@@ -863,6 +863,8 @@ enum Commands {
     ///
     /// By default, scans Claude Desktop, Cursor, Cline and project-local
     /// mcp.json and mcp.toml files. Use --target to list just one client.
+    /// Native FastMCP bundles list each configured transport separately.
+    /// Auto shows both HTTP candidates without contacting the server.
     List {
         /// List only this client (claude, cursor, cline). With --config,
         /// interpret the selected file using this client's format.
@@ -4424,6 +4426,16 @@ fn parse_json_server_entry(
     }
     let mcp_config = McpServerConfig::deserialize(config)
         .map_err(|_| invalid_server_entry(path, source_name, name, "schema validation failed"))?;
+    stdio_server_entry(path, source_name, name, mcp_config, credentials_configured)
+}
+
+fn stdio_server_entry(
+    path: &Path,
+    source_name: &str,
+    name: &str,
+    mcp_config: McpServerConfig,
+    credentials_configured: Option<bool>,
+) -> McpResult<ServerEntry> {
     validate_server_entry_counts(path, source_name, name, &mcp_config)?;
 
     Ok(ServerEntry {
@@ -4440,11 +4452,71 @@ fn parse_json_server_entry(
     })
 }
 
+#[derive(Clone, Copy)]
+enum ListProfile {
+    Project,
+    Native,
+    Client(InstallTarget),
+}
+
+// Native serialization always includes "http" in JSON, even for stdio.
+// Only the client knows how to validate the complete immutable route bundle.
+fn append_native_transports(
+    path: &Path,
+    source_name: &str,
+    name: &str,
+    config: &serde_json::Value,
+    entries: &mut Vec<ServerEntry>,
+) -> McpResult<()> {
+    let invalid = || invalid_server_entry(path, source_name, name, "schema validation failed");
+    let server = fastmcp_client::mcp_config::ServerConfig::deserialize(config)
+        .map_err(|_| invalid())?;
+    let plan = server
+        .http_endpoint_config()
+        .map(fastmcp_client::mcp_config::HttpEndpointConfig::protocol_plan)
+        .transpose()
+        .map_err(|_| invalid())?;
+    if config.get("command").is_some() {
+        let local = McpServerConfig {
+            command: server.command,
+            args: server.args,
+            env: config.get("env").map(|_| server.env),
+            cwd: server.cwd,
+            disabled: server.disabled,
+        };
+        entries.push(stdio_server_entry(path, source_name, name, local, None)?);
+    }
+    if let Some(plan) = plan {
+        let mut add = |transport: &str, endpoint: Option<&str>| -> McpResult<()> {
+            let (endpoint, _) =
+                remote_endpoint_identity(endpoint.ok_or_else(invalid)?).map_err(|_| invalid())?;
+            entries.push(server_entry_from_remote(
+                source_name,
+                name,
+                RemoteServerProjection {
+                    transport: transport.to_owned(),
+                    endpoint,
+                    credentials_configured: false,
+                    enabled: !server.disabled,
+                },
+            ));
+            Ok(())
+        };
+        if plan.policy() != ProtocolPolicy::LegacyOnly {
+            add("streamable-http", plan.modern_post_target())?;
+        }
+        if plan.policy() != ProtocolPolicy::ModernOnly {
+            add("sse", plan.legacy_sse_target())?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_json_server_entries(
     path: &std::path::Path,
     source_name: &str,
     map: &serde_json::Map<String, serde_json::Value>,
-    client_target: Option<InstallTarget>,
+    profile: ListProfile,
 ) -> McpResult<Vec<ServerEntry>> {
     if map.len() > CLI_OUTPUT_MAX_ITEMS {
         return Err(invalid_config_document(
@@ -4456,11 +4528,28 @@ fn parse_json_server_entries(
             ),
         ));
     }
-    map.iter()
-        .map(|(name, config)| {
-            parse_json_server_entry(path, source_name, name, config, client_target)
-        })
-        .collect()
+    let target = match profile {
+        ListProfile::Client(target) => Some(target),
+        ListProfile::Native | ListProfile::Project => None,
+    };
+    let mut entries = Vec::with_capacity(map.len());
+    for (name, config) in map {
+        if matches!(profile, ListProfile::Native) && config.get("http").is_some() {
+            append_native_transports(path, source_name, name, config, &mut entries)?;
+        } else {
+            entries.push(parse_json_server_entry(
+                path, source_name, name, config, target,
+            )?);
+        }
+        if entries.len() > CLI_OUTPUT_MAX_ITEMS {
+            return Err(invalid_config_document(
+                path,
+                source_name,
+                "MCP server registry exceeds the transport limit",
+            ));
+        }
+    }
+    Ok(entries)
 }
 
 /// Client profiles are defined over JSON. Reject TOML values that would be
@@ -4480,7 +4569,7 @@ fn select_server_registry<'a, T>(
     source_name: &str,
     client_target: Option<InstallTarget>,
     get: impl Fn(&str) -> Option<&'a T>,
-) -> McpResult<&'a T> {
+) -> McpResult<(&'a T, ListProfile)> {
     // A project and a client can share a file. The two spellings of the
     // native registry, however, describe the very same field.
     let native = get("mcpServers");
@@ -4494,10 +4583,12 @@ fn select_server_registry<'a, T>(
     }
     let native = native.or(alias);
     let project = get("servers");
-    let selected = if client_target.is_some() {
-        native.or(project)
+    let selected = if let Some(target) = client_target {
+        native.or(project).map(|value| (value, ListProfile::Client(target)))
     } else {
-        project.or(native)
+        project
+            .map(|value| (value, ListProfile::Project))
+            .or_else(|| native.map(|value| (value, ListProfile::Native)))
     };
     selected.ok_or_else(|| {
         invalid_config_document(path, source_name, "expected MCP server registry is missing")
@@ -4584,7 +4675,7 @@ fn load_servers_from_client_config(
     // Client-owned registries legitimately carry target-specific extension
     // fields. Validate a narrow typed allowlist so supported metadata survives
     // listing without turning every misspelled key into silently ignored data.
-    let parsed = parse_json_server_entries(path, source_name, map, Some(target))?;
+    let parsed = parse_json_server_entries(path, source_name, map, ListProfile::Client(target))?;
     servers.extend(parsed);
 
     Ok(())
@@ -4617,7 +4708,7 @@ fn parse_server_config(
                 invalid_config_document(path, source_name, "root must be a TOML table")
             })?;
 
-            let registry =
+            let (registry, profile) =
                 select_server_registry(path, source_name, client_target, |key| root.get(key))?;
             let table = registry.as_table().ok_or_else(|| {
                 invalid_config_document(
@@ -4651,7 +4742,7 @@ fn parse_server_config(
             let bytes = serde_json::to_vec(registry).map_err(|_| invalid())?;
             let registry = parse_config_json(&bytes, path, source_name)?;
             let map = registry.as_object().ok_or_else(invalid)?;
-            let parsed = parse_json_server_entries(path, source_name, map, client_target)?;
+            let parsed = parse_json_server_entries(path, source_name, map, profile)?;
             servers.extend(parsed);
         }
         _ => {
@@ -4663,14 +4754,16 @@ fn parse_server_config(
                 invalid_config_document(path, source_name, "root must be a JSON object")
             })?;
 
-            if jsonc.is_some() && client_target.is_none() && root.contains_key("servers") {
+            let uses_client_registry = client_target.is_some()
+                && (root.contains_key("mcpServers") || root.contains_key("mcp_servers"));
+            if jsonc.is_some() && !uses_client_registry && root.contains_key("servers") {
                 // Apply the client's VS Code import rules, including refusal
                 // of unresolved substitutions and unsupported input controls.
                 fastmcp_client::mcp_config::McpConfig::deserialize(&json).map_err(|_| {
                     invalid_config_document(path, source_name, "unsupported VS Code configuration")
                 })?;
             }
-            let registry =
+            let (registry, profile) =
                 select_server_registry(path, source_name, client_target, |key| root.get(key))?;
             let map = registry.as_object().ok_or_else(|| {
                 invalid_config_document(
@@ -4679,7 +4772,7 @@ fn parse_server_config(
                     "MCP server registry must be a JSON object",
                 )
             })?;
-            let parsed = parse_json_server_entries(path, source_name, map, client_target)?;
+            let parsed = parse_json_server_entries(path, source_name, map, profile)?;
             servers.extend(parsed);
         }
     }
@@ -20649,6 +20742,37 @@ IFS= read -r end
         }
 
         #[test]
+        fn native_transport_limit_is_atomic_for_a_final_stdio_row() {
+            let mut registry = serde_json::Map::from_iter([(
+                "a".to_owned(),
+                serde_json::json!({
+                    "command": "echo",
+                    "http": {
+                        "policy": "ModernOnly", "modernPost": "https://example.test/api",
+                        "credentialPartition": "credential", "securityPartition": "security",
+                        "transportProfile": "http", "policyGeneration": 1,
+                        "configurationGeneration": 1, "legacyReceiptGeneration": 0
+                    }
+                }),
+            )]);
+            for index in 0..CLI_OUTPUT_MAX_ITEMS - 2 {
+                registry.insert(format!("b{index}"), serde_json::json!({"command":"echo"}));
+            }
+            let parse = |rows: &serde_json::Map<String, serde_json::Value>, entries: &mut Vec<_>| {
+                let content = serde_json::json!({"mcpServers":rows}).to_string();
+                parse_server_config(&content, Path::new("native.json"), "test", None, entries)
+            };
+            let mut entries = Vec::new();
+            parse(&registry, &mut entries).unwrap();
+            assert_eq!(entries.len(), CLI_OUTPUT_MAX_ITEMS);
+            let before = serde_json::to_vec(&entries).unwrap();
+            registry.insert("z".to_owned(), serde_json::json!({"command":"echo"}));
+            let error = parse(&registry, &mut entries).unwrap_err();
+            assert!(error.message.contains("transport limit"));
+            assert_eq!(serde_json::to_vec(&entries).unwrap(), before);
+        }
+
+        #[test]
         fn config_registry_and_nested_counts_are_rejected_explicitly() {
             let registry = (0..=CLI_OUTPUT_MAX_ITEMS)
                 .map(|index| {
@@ -20658,9 +20782,13 @@ IFS= read -r end
                     )
                 })
                 .collect::<serde_json::Map<_, _>>();
-            let registry_error =
-                parse_json_server_entries(Path::new("config.json"), "test", &registry, None)
-                    .expect_err("oversized registry must be rejected");
+            let registry_error = parse_json_server_entries(
+                Path::new("config.json"),
+                "test",
+                &registry,
+                ListProfile::Project,
+            )
+            .expect_err("oversized registry must be rejected");
             assert!(registry_error.message.contains("registry contains"));
 
             let nested_arguments = serde_json::Map::from_iter([(

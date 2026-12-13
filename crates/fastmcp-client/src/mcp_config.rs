@@ -672,6 +672,8 @@ pub enum ConfigError {
     InvalidFileByteLimit,
     /// Failed to parse configuration.
     ParseError(String),
+    /// The current registry cannot be serialized in the requested format.
+    SerializationFailed,
     /// Server not found in configuration.
     ServerNotFound(String),
     /// Server is disabled.
@@ -700,6 +702,7 @@ impl std::fmt::Display for ConfigError {
                 f.write_str("Configuration file byte limit is zero or too large")
             }
             ConfigError::ParseError(e) => write!(f, "Failed to parse configuration: {e}"),
+            ConfigError::SerializationFailed => f.write_str("Failed to serialize configuration"),
             ConfigError::ServerNotFound(name) => write!(f, "Server not found: {name}"),
             ConfigError::ServerDisabled(name) => write!(f, "Server is disabled: {name}"),
             ConfigError::HttpNotConfigured(name) => {
@@ -823,15 +826,23 @@ impl McpConfig {
     }
 
     /// Serializes configuration to JSON.
-    #[must_use]
-    pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::SerializationFailed`] if an entry is invalid,
+    /// for example after adding a command to an HTTP-only server.
+    pub fn to_json(&self) -> Result<String, ConfigError> {
+        serde_json::to_string_pretty(self).map_err(|_| ConfigError::SerializationFailed)
     }
 
     /// Serializes configuration to TOML.
-    #[must_use]
-    pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).unwrap_or_else(|_| String::new())
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::SerializationFailed`] if an entry is invalid
+    /// or a value cannot be represented in TOML.
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        toml::to_string_pretty(self).map_err(|_| ConfigError::SerializationFailed)
     }
 
     /// Adds a server configuration.
@@ -1395,7 +1406,7 @@ mod tests {
         for registry in ["mcpServers", "servers"] {
             let (url, peer) = literal_http_peer(route);
             let config = literal_http_config(registry, &url, false);
-            let before = config.to_json();
+            let before = config.to_json().unwrap();
             run_config_client_test(async {
                 let cx = Cx::current().unwrap();
                 let mut client = config.http_client(&cx, "remote").await.unwrap();
@@ -1425,7 +1436,7 @@ mod tests {
                 let result = serde_json::to_value(result.payload).unwrap();
                 assert_eq!(result["tools"].as_array().unwrap().len(), 1);
                 assert_eq!(result["tools"][0]["name"], "configured-tool");
-                assert_eq!(config.to_json(), before);
+                assert_eq!(config.to_json().unwrap(), before);
             });
             let observed = peer.join().unwrap();
             assert_eq!(
@@ -1447,7 +1458,7 @@ mod tests {
             );
             let active = literal_http_config(registry, &url, false);
             let disabled = literal_http_config(registry, &url, true);
-            let before = active.to_json();
+            let before = active.to_json().unwrap();
             run_config_client_test(async {
                 let cx = Cx::current().unwrap();
                 assert!(matches!(
@@ -1485,7 +1496,7 @@ mod tests {
                 ));
                 assert!(serde_json::to_value(&conflicting).is_err());
             });
-            assert_eq!(active.to_json(), before);
+            assert_eq!(active.to_json().unwrap(), before);
             assert!(matches!(
                 listener.accept(),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
@@ -1587,7 +1598,7 @@ mod tests {
         assert_eq!(auto.policy(), ProtocolPolicy::Auto);
 
         let original_auto_key = auto.endpoint_bundle().key();
-        let serialized = config.to_json();
+        let serialized = config.to_json().unwrap();
         let reparsed = McpConfig::from_json(&serialized)
             .expect("canonical endpoint configuration must round-trip");
         let reparsed_auto = reparsed
@@ -1827,11 +1838,11 @@ mod tests {
                 .with_env("KEY", "value"),
         );
 
-        let json = config.to_json();
+        let json = config.to_json().unwrap();
         assert!(json.contains("mcpServers"));
         assert!(json.contains("npx"));
 
-        let toml = config.to_toml();
+        let toml = config.to_toml().unwrap();
         assert!(toml.contains("mcpServers"));
         assert!(toml.contains("npx"));
     }
@@ -2017,7 +2028,7 @@ mod tests {
         run_config_client_test(async {
             let mut config = McpConfig::new();
             config.add_server("cancelled", ServerConfig::new("definitely-not-a-command"));
-            let original_config = config.to_json();
+            let original_config = config.to_json().unwrap();
 
             let active_error = match config.client(&Cx::current().unwrap(), "cancelled").await {
                 Ok(_) => panic!("an unresolved command must not create a client"),
@@ -2031,7 +2042,7 @@ mod tests {
                     ..
                 })
             ));
-            assert_eq!(config.to_json(), original_config);
+            assert_eq!(config.to_json().unwrap(), original_config);
 
             let cancelled_cx = Cx::for_testing();
             cancelled_cx.set_cancel_requested(true);
@@ -2047,7 +2058,7 @@ mod tests {
                     ..
                 })
             ));
-            assert_eq!(config.to_json(), original_config);
+            assert_eq!(config.to_json().unwrap(), original_config);
         });
     }
 
@@ -2257,7 +2268,7 @@ mod tests {
                     .with_env("FASTMCP_CONFIG_EXPECTED_CWD", cwd.as_str())
                     .with_env("FASTMCP_CONFIG_CANARY", "config-modern-env"),
             );
-            let config_before = config.to_json();
+            let config_before = config.to_json().unwrap();
 
             let mut default_client = config
                 .client(&cx, "modern")
@@ -2314,7 +2325,7 @@ mod tests {
                 .close_with_cx(&cx)
                 .await
                 .expect("configured modern client cleanup");
-            assert_eq!(config.to_json(), config_before);
+            assert_eq!(config.to_json().unwrap(), config_before);
         });
     }
 
@@ -2326,7 +2337,7 @@ mod tests {
             let (server, trace) = legacy_fallback_config_fixture(2);
             let mut config = McpConfig::new();
             config.add_server("wrong-id", server);
-            let config_before = config.to_json();
+            let config_before = config.to_json().unwrap();
             let timeout_policy = RequestTimeoutPolicy::new(
                 std::time::Duration::from_millis(100),
                 std::time::Duration::from_secs(1),
@@ -2345,7 +2356,7 @@ mod tests {
             };
 
             assert!(matches!(error, ConfigError::ClientError(_)));
-            assert_eq!(config.to_json(), config_before);
+            assert_eq!(config.to_json().unwrap(), config_before);
             let trace = std::fs::read_to_string(trace).expect("read the rejected discovery trace");
             let events: Vec<_> = trace.lines().collect();
             assert_eq!(
@@ -2382,7 +2393,7 @@ mod tests {
                 .with_cwd("/tmp"),
         );
 
-        let json = config.to_json();
+        let json = config.to_json().unwrap();
         let restored = McpConfig::from_json(&json).expect("round-trip parse");
         let srv = restored.get_server("srv").expect("server present");
         assert_eq!(srv.command, "cmd");
@@ -2399,7 +2410,7 @@ mod tests {
             ServerConfig::new("python").with_args(["-m", "server"]),
         );
 
-        let toml_str = config.to_toml();
+        let toml_str = config.to_toml().unwrap();
         let restored = McpConfig::from_toml(&toml_str).expect("round-trip parse");
         let srv = restored.get_server("srv").expect("server present");
         assert_eq!(srv.command, "python");

@@ -2795,7 +2795,7 @@ fn mcp_config_http_client_disabled_is_zero_contact() {
         })),
     );
     let config = mcp_config_for_live_modern_endpoint(server.address(), true);
-    let serialized_before = config.to_json();
+    let serialized_before = config.to_json().unwrap();
     let cx = Cx::for_request();
 
     let error =
@@ -2813,7 +2813,7 @@ fn mcp_config_http_client_disabled_is_zero_contact() {
         "changing only disabled to true must prevent every HTTP request"
     );
     assert_eq!(
-        config.to_json(),
+        config.to_json().unwrap(),
         serialized_before,
         "zero-contact rejection must leave serialized configuration unchanged"
     );

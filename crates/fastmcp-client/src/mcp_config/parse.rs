@@ -617,14 +617,14 @@ mod tests {
                     assert_eq!(config.enabled_servers().is_empty(), disabled);
                     let key = http.endpoint_bundle().key();
 
-                    let encoded: serde_json::Value =
-                        serde_json::from_str(&config.to_json()).unwrap();
+                    let json = config.to_json().unwrap();
+                    let encoded: serde_json::Value = serde_json::from_str(&json).unwrap();
                     assert!(encoded["mcpServers"]["remote"].get("command").is_none());
                     assert!(encoded["mcpServers"]["remote"].get("args").is_none());
                     assert!(encoded["mcpServers"]["remote"].get("env").is_none());
                     for restored in [
-                        McpConfig::from_json(&config.to_json()).unwrap(),
-                        McpConfig::from_toml(&config.to_toml()).unwrap(),
+                        McpConfig::from_json(&json).unwrap(),
+                        McpConfig::from_toml(&config.to_toml().unwrap()).unwrap(),
                     ] {
                         let remote = restored.get_server("remote").unwrap();
                         assert!(!remote.stdio_configured);

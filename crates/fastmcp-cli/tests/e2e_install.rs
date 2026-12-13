@@ -1024,6 +1024,138 @@ fn list_custom_toml_respects_client_registry_precedence() {
     }
 }
 
+fn native_registry() -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": {
+            "local": {"command":"/bin/echo","env":{"TOKEN":"private-canary"}},
+            "remote": {"type":"http","url":"https://modern.example/private-canary"},
+            "both": {
+                "command":"/bin/cat",
+                "disabled":true,
+                "http":{
+                    "policy":"Auto",
+                    "modernPost":"https://modern.example/private-canary",
+                    "legacySse":"https://legacy.example/sse?token=private-canary",
+                    "legacyMessagePost":"https://post.example/private-canary",
+                    "credentialPartition":"private-canary",
+                    "securityPartition":"private-canary",
+                    "transportProfile":"private-canary",
+                    "policyGeneration":1,
+                    "configurationGeneration":1,
+                    "legacyReceiptGeneration":1
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn list_round_trips_native_client_transports() {
+    const MODERN: &str = "https://modern.example/<redacted-route>";
+    const LEGACY: &str = "https://legacy.example/<redacted-route>";
+    let home = mktemp_home("native-round-trip");
+    for policy in ["Auto", "ModernOnly", "LegacyOnly"] {
+        let mut registry = native_registry();
+        registry["mcpServers"]["both"]["http"]["policy"] = policy.into();
+        let config =
+            fastmcp_client::mcp_config::McpConfig::from_json(&registry.to_string()).unwrap();
+        for (file, source) in [
+            ("native.json", config.to_json().unwrap()),
+            ("native.toml", config.to_toml().unwrap()),
+        ] {
+            let path = home.join(file);
+            write_secure_config_fixture(&path, source);
+            let before = registry_snapshot(&path);
+            for format in ["json", "table"] {
+                let args = ["list", "--config", path.to_str().unwrap(), "-v", "-f", format];
+                let output = run_cli_with_home(&home, &args);
+                assert!(output.status.success(), "{file}: {}", stderr_str(&output));
+                assert!(registry_snapshot(&path) == before);
+                assert!(!stdout_str(&output).contains("private-canary"));
+                assert!(!stdout_str(&output).contains("post.example"));
+                assert!(!stderr_str(&output).contains("private-canary"));
+                if format == "table" {
+                    assert!(stdout_str(&output).contains("/bin/cat"));
+                    assert!(stdout_str(&output).contains("modern.example"));
+                    assert_eq!(
+                        stdout_str(&output).contains("legacy.example"),
+                        policy != "ModernOnly"
+                    );
+                    continue;
+                }
+                let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(result["redacted"], true);
+                let rows = result["servers"].as_array().unwrap();
+                let mut expected = vec![
+                    ("local", "stdio", "/bin/echo", true),
+                    ("remote", "streamable-http", MODERN, true),
+                    ("both", "stdio", "/bin/cat", false),
+                ];
+                if policy != "LegacyOnly" {
+                    expected.push(("both", "streamable-http", MODERN, false));
+                }
+                if policy != "ModernOnly" {
+                    expected.push(("both", "sse", LEGACY, false));
+                }
+                assert_eq!(rows.len(), expected.len());
+                for (name, transport, destination, enabled) in expected {
+                    let row = rows
+                        .iter()
+                        .find(|row| row["name"] == name && row["transport"] == transport)
+                        .unwrap();
+                    let field = if transport == "stdio" {
+                        "command"
+                    } else {
+                        "endpoint"
+                    };
+                    assert_eq!(row[field], destination);
+                    assert_eq!(row["enabled"], enabled);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn list_rejects_invalid_native_bundles() {
+    let home = mktemp_home("native-invalid");
+    let path = home.join("native.json");
+    for (key, value) in [
+        ("legacyMessagePost", serde_json::Value::Null),
+        ("modernPost", "https://user:private-canary@modern.example/".into()),
+        ("modernPost", "https://post.example/private-canary".into()),
+        ("legacySse", "https://legacy.example/#private-canary".into()),
+        ("policy", "invalid".into()),
+        ("unknown", "private-canary".into()),
+    ] {
+        let mut registry = native_registry();
+        registry["mcpServers"]["both"]["http"][key] = value;
+        write_secure_config_fixture(&path, registry.to_string());
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "-f", "json"],
+        );
+        assert!(!output.status.success(), "{key}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(registry_snapshot(&path) == before);
+    }
+    // Explicit client profiles must never inherit native bundle semantics.
+    write_secure_config_fixture(&path, native_registry().to_string());
+    let before = registry_snapshot(&path);
+    for (target, _) in CLIENTS {
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--config", path.to_str().unwrap(), "--target", target, "-f", "json"],
+        );
+        assert!(!output.status.success(), "{target}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(registry_snapshot(&path) == before);
+    }
+}
+
 #[test]
 fn list_recognizes_client_file_dialects() {
     let home = mktemp_home("list-dialects");
@@ -1125,6 +1257,17 @@ fn list_refuses_ambiguous_dialect_controls() {
         assert!(output.stdout.is_empty());
         assert!(!stderr_str(&output).contains("private-canary"));
         assert!(registry_snapshot(&path) == before, "{file}");
+        if file == ".vscode/mcp.json" {
+            let targeted = run_cli_with_home(
+                &home,
+                &["list", "--config", path.to_str().unwrap(), "--target", "cursor"],
+            );
+            assert!(!targeted.status.success());
+            assert!(targeted.stdout.is_empty());
+            assert!(!stderr_str(&targeted).contains("private-canary"));
+            assert!(stderr_str(&targeted).contains("unsupported VS Code configuration"));
+            assert!(registry_snapshot(&path) == before);
+        }
     }
 
     for (target, client_path) in CLIENTS {
