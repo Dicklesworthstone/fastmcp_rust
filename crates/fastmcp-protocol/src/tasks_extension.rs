@@ -468,7 +468,8 @@ impl TaskInputLedger {
         Ok(())
     }
 
-    /// Records the expected response kind and any admitted form schema.
+    /// Records the expected response kind, admitted form schema and offered
+    /// sampling tool names as applicable to each input.
     pub fn from_requests(requests: &TaskInputRequests) -> Result<Self, TaskWireError> {
         Self::validate_requests(requests)?;
         Ok(Self(
@@ -1846,6 +1847,37 @@ mod tests {
             TaskInputLedger::from_requests(&fields),
             Err(TaskWireError::Invalid("inputRequests"))
         );
+    }
+
+    #[test]
+    fn task_sampling_contract_retains_the_issued_tool_names() {
+        use serde_json::json;
+
+        let mut wire = json!({"sample":{"method":"sampling/createMessage","params":{
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "tools":[{"name":"lookup","inputSchema":{"type":"object"}}]
+        }}});
+        let ledger = |wire: Value| {
+            let requests: TaskInputRequests = serde_json::from_value(wire).unwrap();
+            TaskInputLedger::from_requests(&requests).unwrap()
+        };
+        let original = ledger(wire.clone());
+        wire["sample"]["params"]["tools"][0]["name"] = json!("other");
+        let changed = ledger(wire);
+        assert_ne!(original, changed);
+        let answer: TaskInputResponses = serde_json::from_value(json!({
+            "sample":{"role":"assistant","model":"local","content":{
+                "type":"tool_use","name":"lookup","id":"a","input":{}
+            }}
+        }))
+        .unwrap();
+        let before = changed.clone();
+        assert_eq!(
+            changed.validate_responses(&answer),
+            Err(TaskWireError::Invalid("sampling response content"))
+        );
+        assert_eq!(changed, before);
+        original.validate_responses(&answer).unwrap();
     }
 
     #[test]

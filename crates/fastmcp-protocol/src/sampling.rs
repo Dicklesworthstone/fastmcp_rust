@@ -544,14 +544,74 @@ fn blocks(content: &FinalSamplingMessageContent) -> &[SamplingContentBlock] {
     }
 }
 
+/// Tool names a model may return in response to one sampling request.
+/// This retains no messages or schemas and grants no execution authority.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SamplingToolOffer(BTreeSet<String>);
+
+impl fmt::Debug for SamplingToolOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SamplingToolOffer")
+            .field("count", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FinalEmbeddedCreateMessageParams {
+    /// Capture the effective tool offer before transferring the request to a host.
+    #[must_use]
+    pub fn tool_offer(&self) -> SamplingToolOffer {
+        let mut names = BTreeSet::new();
+        if choice(self) != Some(FinalToolChoiceMode::None) {
+            for tool in self.tools.iter().flatten() {
+                if !tool.name.is_empty() {
+                    names.insert(tool.name.clone());
+                }
+            }
+        }
+        SamplingToolOffer(names)
+    }
+}
+
 impl FinalCreateMessageResult {
     /// Check a locally authored sampling answer before converting it into a
     /// map. The enclosing JSON-RPC request, params and inputResponses object
     /// already consume three levels of nesting. The caller still checks the
     /// complete request against the transport's configured byte limit.
-    pub fn validate_for_input_responses(&self) -> Result<(), FinalInputResponseCorrelationError> {
+    pub fn validate_for_input_responses(
+        &self,
+        offer: &SamplingToolOffer,
+    ) -> Result<(), FinalInputResponseCorrelationError> {
         self.validate_embedded_answer(fastmcp_core::limits::HARD_JSON_RPC_MAX_BODY_BYTES, 3)
+            .and_then(|()| self.validate_tool_turn(Some(offer)))
             .map_err(|_| FinalInputResponseCorrelationError::InvalidSamplingContent)
+    }
+
+    // A model may ask for tools. Only a subsequent history message may
+    // carry their results. A raw bridge reply can precede request lookup.
+    pub(crate) fn validate_tool_turn(
+        &self,
+        offer: Option<&SamplingToolOffer>,
+    ) -> Result<(), SamplingToolLoopError> {
+        let mut ids = BTreeSet::new();
+        for block in blocks(&self.content) {
+            let (id, name) = match block {
+                SamplingContentBlock::ToolResult { .. } => {
+                    return Err(SamplingToolLoopError::InvalidResponse);
+                }
+                SamplingContentBlock::ToolUse { id, name, .. } => (id, name),
+                _ => continue,
+            };
+            if self.role != Role::Assistant
+                || id.is_empty()
+                || name.is_empty()
+                || !ids.insert(id)
+                || offer.is_some_and(|tools| !tools.0.contains(name))
+            {
+                return Err(SamplingToolLoopError::InvalidResponse);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_embedded_answer(
@@ -976,6 +1036,7 @@ mod tests {
 
     #[test]
     fn embedded_reply_checks_duplicates_and_depth_before_map_conversion() {
+        let offer = request().tool_offer();
         let with_extra = |key: &str, value| {
             let mut reply = response(json!({"type":"text","text":"ok"}));
             if let FinalSamplingMessageContent::Block(SamplingContentBlock::Text {
@@ -989,11 +1050,11 @@ mod tests {
         let invalid = Err(FinalInputResponseCorrelationError::InvalidSamplingContent);
         // Converting the duplicate to a map would leave an ordinary text block.
         let duplicate = with_extra("text", json!("ok"));
-        assert_eq!(duplicate.validate_for_input_responses(), invalid);
+        assert_eq!(duplicate.validate_for_input_responses(&offer), invalid);
         let valid = with_extra("example.org/text", json!("ok"));
-        assert_eq!(valid.validate_for_input_responses(), Ok(()));
+        assert_eq!(valid.validate_for_input_responses(&offer), Ok(()));
         let shadow = with_extra("_meta", json!({}));
-        assert_eq!(shadow.validate_for_input_responses(), invalid);
+        assert_eq!(shadow.validate_for_input_responses(&offer), invalid);
 
         // Request, params, inputResponses, sampling answer and text block.
         let mut value = Value::Null;
@@ -1002,8 +1063,8 @@ mod tests {
         }
         let exact = with_extra("example.org/depth", value.clone());
         let deeper = with_extra("example.org/depth", Value::Array(vec![value]));
-        assert_eq!(exact.validate_for_input_responses(), Ok(()));
-        assert_eq!(deeper.validate_for_input_responses(), invalid);
+        assert_eq!(exact.validate_for_input_responses(&offer), Ok(()));
+        assert_eq!(deeper.validate_for_input_responses(&offer), invalid);
     }
 
     #[test]

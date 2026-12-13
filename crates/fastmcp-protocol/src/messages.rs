@@ -2319,7 +2319,18 @@ impl FinalEmbeddedInputRequest {
         &self,
         response: &FinalEmbeddedInputResponse,
     ) -> Result<(), FinalInputResponseCorrelationError> {
-        response.validate_for(self.response_kind(), self.form_schema())
+        response.validate_for(
+            self.response_kind(),
+            self.form_schema(),
+            self.tool_offer().as_ref(),
+        )
+    }
+
+    fn tool_offer(&self) -> Option<crate::sampling::SamplingToolOffer> {
+        match self {
+            Self::Sampling(params) => Some(params.tool_offer()),
+            _ => None,
+        }
     }
 
     fn form_schema(&self) -> Option<&AdmittedFinalFormSchema> {
@@ -2335,6 +2346,7 @@ impl FinalEmbeddedInputRequest {
         FinalInputContract {
             kind: self.response_kind(),
             form: self.form_schema().cloned(),
+            offer: self.tool_offer(),
         }
     }
 
@@ -2530,17 +2542,18 @@ pub(crate) fn validate_embedded_sampling_shape(params: &Value) -> Result<(), &'s
     Ok(())
 }
 
-/// Retain the issued form's validator when correlating replies. The kind
-/// alone cannot distinguish two forms with different required fields.
+/// Retain the issued form validator or tool offer when correlating replies.
 #[derive(Clone, Debug)]
 pub(crate) struct FinalInputContract {
     kind: FinalEmbeddedInputKind,
     form: Option<AdmittedFinalFormSchema>,
+    offer: Option<crate::sampling::SamplingToolOffer>,
 }
 
 impl PartialEq for FinalInputContract {
     fn eq(&self, other: &Self) -> bool {
         self.kind == other.kind
+            && self.offer == other.offer
             && self.form.as_ref().map(AdmittedFinalFormSchema::schema)
                 == other.form.as_ref().map(AdmittedFinalFormSchema::schema)
     }
@@ -2553,7 +2566,7 @@ impl FinalInputContract {
         &self,
         response: &FinalEmbeddedInputResponse,
     ) -> Result<(), FinalInputResponseCorrelationError> {
-        response.validate_for(self.kind, self.form.as_ref())
+        response.validate_for(self.kind, self.form.as_ref(), self.offer.as_ref())
     }
 }
 
@@ -2766,12 +2779,14 @@ impl FinalEmbeddedInputResponse {
         &self,
         kind: FinalEmbeddedInputKind,
         form: Option<&AdmittedFinalFormSchema>,
+        offer: Option<&crate::sampling::SamplingToolOffer>,
     ) -> Result<(), FinalInputResponseCorrelationError> {
         if !self.matches_kind(kind) {
             return Err(FinalInputResponseCorrelationError::ResponseKindMismatch);
         }
         if let Self::Sampling(answer) = self {
-            return answer.validate_for_input_responses();
+            let offer = offer.ok_or(FinalInputResponseCorrelationError::InvalidInputRequest)?;
+            return answer.validate_for_input_responses(offer);
         }
         let Some(schema) = form else {
             return Ok(());
@@ -7672,6 +7687,63 @@ mod tests {
         let declined: FinalInputResponses =
             serde_json::from_str(r#"{"form":{"action":"decline"}}"#).unwrap();
         declined.validate_against(&requests).unwrap();
+    }
+
+    #[test]
+    fn sampling_reply_contract_binds_only_offered_calls() {
+        use serde_json::json;
+
+        let mut wire = json!({"sample":{"method":"sampling/createMessage","params":{
+            "maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "tools":[{"name":"lookup","inputSchema":{"type":"object"}}]
+        }}});
+        let call = |id: &str| json!({"type":"tool_use","id":id,"name":"lookup","input":{}});
+        let valid = json!({"role":"assistant","model":"local",
+            "content":[call("a"),call("b")],"stopReason":"future-stop"});
+        let check = |wire: &Value, reply: &Value, valid: bool| {
+            let inputs = crate::result::parse_exact_result_object(&wire.to_string()).unwrap();
+            let request: FinalEmbeddedInputRequest =
+                serde_json::from_value(wire["sample"].clone()).unwrap();
+            let reply: FinalEmbeddedInputResponse = serde_json::from_value(reply.clone()).unwrap();
+            let map =
+                FinalInputResponses::try_from_entries(vec![("sample".to_owned(), reply.clone())])
+                    .unwrap();
+            let expected = if valid {
+                Ok(())
+            } else {
+                Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
+            };
+            assert_eq!(request.validate_response(&reply), expected);
+            assert_eq!(map.validate_against(&inputs), expected);
+            assert_eq!(map.get("sample"), Some(&reply));
+        };
+        check(&wire, &valid, true);
+        for (path, replacement) in [
+            ("/role", json!("user")),
+            ("/content/1/id", json!("a")),
+            ("/content/1/id", json!("")),
+            ("/content/1/name", json!("other")),
+            (
+                "/content/1",
+                json!({"type":"tool_result","toolUseId":"a","content":[]}),
+            ),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).unwrap() = replacement;
+            check(&wire, &bad, false);
+        }
+        wire["sample"]["params"]["toolChoice"] = json!({"mode":"none"});
+        check(&wire, &valid, false);
+        let mut text = valid.clone();
+        text["content"] = json!({"type":"text","text":"ok"});
+        check(&wire, &text, true);
+        wire["sample"]["params"]["toolChoice"]["mode"] = json!("auto");
+        check(&wire, &valid, true);
+        wire["sample"]["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tools");
+        check(&wire, &valid, false);
     }
 
     #[test]

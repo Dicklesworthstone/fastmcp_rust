@@ -13182,6 +13182,22 @@ exec sleep 10
             )
             .with_effects(effects);
             activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+            let mut foreign = sampling_params(true);
+            foreign["tools"][0]["name"] = json!("other");
+            let rejected = stateful_wire_request(
+                &mut host,
+                &mut view,
+                &cx,
+                "shape",
+                "sampling/createMessage",
+                foreign,
+            )
+            .await;
+            assert_eq!(
+                rejected,
+                json!({"jsonrpc":"2.0","id":"shape",
+                    "error":{"code":-32_000,"message":"MCP Apps request rejected"}})
+            );
             for tools in [false, true] {
                 // Reuse the same ID to prove a rejected response retires its
                 // correlation, while never leaking tool content to a plain request.

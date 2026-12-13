@@ -1154,7 +1154,9 @@ impl McpAppsJsonRpcEnvelope {
             | McpAppsRoutedMethod::ResourceTemplatesList
             | McpAppsRoutedMethod::ResourcesRead
             | McpAppsRoutedMethod::PromptsList => require_bounded(Some(result)),
-            McpAppsRoutedMethod::SamplingCreateMessage => decode_sampling_result(result).map(drop),
+            McpAppsRoutedMethod::SamplingCreateMessage => {
+                decode_sampling_result(result, None).map(drop)
+            }
             McpAppsRoutedMethod::Initialized
             | McpAppsRoutedMethod::SizeChanged
             | McpAppsRoutedMethod::RequestTeardown
@@ -1175,13 +1177,14 @@ impl McpAppsJsonRpcEnvelope {
 
     /// Applies the pinned request-dependent sampling response shape before
     /// the Host commits a reply. A request without `tools` uses the stock
-    /// single text/image/audio response; only a request with `tools` enables
-    /// array content and tool-use blocks. This does not execute View tools.
+    /// single text/image/audio response. Providing `tools` enables arrays.
+    /// Assistant calls must name offered tools and respect a disabled tool
+    /// choice. This does not execute View tools.
     pub fn validate_sampling_response_for(
         params: &McpAppsSamplingParams,
         result: &Value,
     ) -> Result<(), McpAppsBridgeError> {
-        let response = decode_sampling_result(result)?;
+        let response = decode_sampling_result(result, Some(params))?;
         if params.tools.is_none()
             && !matches!(
                 response.content,
@@ -1958,11 +1961,20 @@ fn validate_sampling_params(params: Option<&Value>) -> Result<(), McpAppsBridgeE
         .map_err(|_| McpAppsBridgeError::InvalidParams)
 }
 
-fn decode_sampling_result(result: &Value) -> Result<McpAppsSamplingResult, McpAppsBridgeError> {
+fn decode_sampling_result(
+    result: &Value,
+    params: Option<&McpAppsSamplingParams>,
+) -> Result<McpAppsSamplingResult, McpAppsBridgeError> {
     if !result.is_object() || !bounded_json(result, 0) {
         return Err(McpAppsBridgeError::InvalidParams);
     }
-    serde_json::from_value(result.clone()).map_err(|_| McpAppsBridgeError::InvalidParams)
+    let answer: McpAppsSamplingResult =
+        serde_json::from_value(result.clone()).map_err(|_| McpAppsBridgeError::InvalidParams)?;
+    let offer = params.map(McpAppsSamplingParams::tool_offer);
+    answer
+        .validate_tool_turn(offer.as_ref())
+        .map_err(|_| McpAppsBridgeError::InvalidParams)?;
+    Ok(answer)
 }
 
 fn validate_initialize(params: Option<&Value>) -> Result<(), McpAppsBridgeError> {
@@ -3112,6 +3124,42 @@ mod tests {
             let media = json!({"type":"audio","mimeType":mime,"data":"YQ=="});
             check_sampling_content(&json!([media]), &media, mime == "audio/wav");
         }
+    }
+
+    #[test]
+    fn apps_sampling_checks_model_turn_and_offered_names() {
+        let params: McpAppsSamplingParams = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":{"type":"text","text":"go"}}],
+            "maxTokens":16,"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]
+        }))
+        .unwrap();
+        let valid = json!({"role":"assistant","model":"local","content":{
+            "type":"tool_use","name":"lookup","id":"a","input":{}
+        }});
+        let raw = |value: &Value| {
+            McpAppsJsonRpcEnvelope::validate_response_for(
+                McpAppsRoutedMethod::SamplingCreateMessage,
+                value,
+            )
+        };
+        let bound = |value: &Value| {
+            McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, value)
+        };
+        raw(&valid).unwrap();
+        bound(&valid).unwrap();
+        let mut foreign = valid.clone();
+        foreign["content"]["name"] = json!("other");
+        raw(&foreign).unwrap();
+        assert_eq!(bound(&foreign), Err(McpAppsBridgeError::InvalidParams));
+        let mut user = valid.clone();
+        user["role"] = json!("user");
+        let mut result = user.clone();
+        result["content"] = json!({"type":"tool_result","toolUseId":"a","content":[]});
+        for bad in [user, result] {
+            assert_eq!(raw(&bad), Err(McpAppsBridgeError::InvalidParams));
+            assert_eq!(bound(&bad), Err(McpAppsBridgeError::InvalidParams));
+        }
+        bound(&valid).unwrap();
     }
 
     #[test]

@@ -669,6 +669,7 @@ impl ReverseRequestHandlers {
                         "MRTR input request {input_key} requires an installed sampling/createMessage reverse handler"
                     )));
                 };
+                let offer = params.tool_offer();
                 let (result, owner) = invoke_shared_reverse_request_handler(
                     cx,
                     handler,
@@ -676,7 +677,7 @@ impl ReverseRequestHandlers {
                     final_create_message_params_from_embedded(params),
                     checkpoint,
                 )?;
-                let value = checked_mrtr_sampling_response(&result)?;
+                let value = checked_mrtr_sampling_response(&offer, &result)?;
                 Ok((value, owner))
             }
             FinalEmbeddedInputRequest::Roots(params) => {
@@ -732,6 +733,7 @@ impl ReverseRequestHandlers {
                         "MRTR input request {input_key} requires an installed sampling/createMessage reverse handler"
                     )));
                 };
+                let offer = params.tool_offer();
                 let (result, owner) = invoke_mrtr_request_handler_async(
                     cx,
                     handler,
@@ -739,7 +741,7 @@ impl ReverseRequestHandlers {
                     checkpoint,
                 )
                 .await?;
-                let value = checked_mrtr_sampling_response(&result)?;
+                let value = checked_mrtr_sampling_response(&offer, &result)?;
                 Ok((value, owner))
             }
             FinalEmbeddedInputRequest::Roots(params) => {
@@ -1220,10 +1222,11 @@ fn elicit_request_params_from_embedded(
 // Validate while the callback owner is still live. Map conversion can erase
 // duplicate members supplied by a host through a flattened extension.
 fn checked_mrtr_sampling_response(
+    offer: &fastmcp_protocol::sampling::SamplingToolOffer,
     result: &FinalCreateMessageResult,
 ) -> McpResult<serde_json::Value> {
     result
-        .validate_for_input_responses()
+        .validate_for_input_responses(offer)
         .map_err(|error| McpError::invalid_params(error.to_string()))?;
     serde_json::to_value(result)
         .map_err(|_| McpError::internal_error("MRTR sampling response could not serialize"))
@@ -80499,13 +80502,14 @@ esac
 printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"resultType":"complete","content":[]}}}}'
 exec sleep 2"#
         );
-        // Each negative changes only one field of the host's typed reply.
-        for (key, data) in [
-            ("example.org/data", "YQ=="),
-            ("example.org/data", "Y?=="),
-            ("data", "YQ=="),
+        // Exercise host-edited audio and an unsolicited call on a plain request.
+        for audio in [
+            Some(("example.org/data", "YQ==")),
+            Some(("example.org/data", "Y?==")),
+            Some(("data", "YQ==")),
+            None,
         ] {
-            let accepted = key == "example.org/data" && data == "YQ==";
+            let accepted = audio == Some(("example.org/data", "YQ=="));
             let tokens = Arc::new(Mutex::new(Vec::new()));
             let roots = Arc::new(AtomicUsize::new(0));
             let handlers = ReverseRequestHandlers::new()
@@ -80514,6 +80518,14 @@ exec sleep 2"#
                     move |_, token, _| {
                         tokens.lock().unwrap().push(token);
                         Box::pin(async move {
+                            let Some((key, data)) = audio else {
+                                return Ok(serde_json::from_value(serde_json::json!({
+                                    "model":"local","role":"assistant",
+                                    "content":{"type":"tool_use","name":"lookup",
+                                        "id":"lookup-1","input":{}}
+                                }))
+                                .unwrap());
+                            };
                             let mut reply: FinalCreateMessageResult =
                                 serde_json::from_value(serde_json::json!({
                                     "model":"local","role":"assistant",
