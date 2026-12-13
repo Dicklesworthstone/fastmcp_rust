@@ -11,7 +11,6 @@
 //! Host futures must be cancellation-correct on drop and must not hide blocking
 //! work or detached children. Already-committed host effects cannot be undone.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Write};
@@ -26,9 +25,7 @@ use asupersync::types::Time;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::SamplingContentBlock;
 use fastmcp_protocol::sampling::{SamplingToolLoop, SamplingToolLoopStep};
-use fastmcp_protocol::{
-    AdmittedSchema, FinalCreateMessageResult, FinalEmbeddedCreateMessageParams, admit_final_schema,
-};
+use fastmcp_protocol::{FinalCreateMessageResult, FinalEmbeddedCreateMessageParams};
 
 use super::caller::with_caller;
 
@@ -224,27 +221,26 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
     limits: SamplingRunLimits,
     host: &mut H,
 ) -> Result<SamplingRunResult, SamplingRunError> {
+    let mut calls = 0;
+    let mut bytes = 0;
+    run_counted(cx, cancellation, request, limits, host, &mut calls, &mut bytes).await
+}
+
+// Counters are borrowed from the owner so dropping a pending run cannot
+// erase tools already started. Neither executor can bypass this accounting.
+async fn run_counted<H: SamplingHost + ?Sized>(
+    cx: &Cx,
+    cancellation: &McpRequestCancellation,
+    request: FinalEmbeddedCreateMessageParams,
+    limits: SamplingRunLimits,
+    host: &mut H,
+    tool_calls: &mut usize,
+    result_bytes: &mut usize,
+) -> Result<SamplingRunResult, SamplingRunError> {
     let deadline = deadline(cx, cancellation, limits.timeout)?;
     let mut conversation = SamplingToolLoop::new(request, limits.conversation)?;
-    // Reuse the shared schema service for immediate per-result validation.
-    // The protocol controller owns final batch admission; retaining these
-    // admitted outputs avoids executing later tools after an invalid result.
-    let mut outputs: BTreeMap<String, AdmittedSchema> = BTreeMap::new();
-    for tool in conversation
-        .request()
-        .into_iter()
-        .flat_map(|request| request.tools.iter().flatten())
-    {
-        if let Some(schema) = &tool.output_schema {
-            outputs.insert(
-                tool.name.clone(),
-                admit_final_schema(schema.clone())
-                    .map_err(|_| SamplingToolLoopError::InvalidSchema)?,
-            );
-        }
-    }
-    let mut executed_tools = 0;
-    let mut result_bytes = 0_usize;
+    let initial_calls = *tool_calls;
+    let initial_bytes = *result_bytes;
     loop {
         check(cx, cancellation, deadline)?;
         let request = conversation
@@ -272,11 +268,15 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
                 return Ok(SamplingRunResult {
                     response,
                     model_rounds: conversation.round_count(),
-                    executed_tools,
+                    executed_tools: *tool_calls - initial_calls,
                 });
             }
             SamplingToolLoopStep::Tools { count } => {
                 let calls: Vec<_> = conversation.pending_tool_calls().cloned().collect();
+                check(cx, cancellation, deadline)?;
+                let remaining = limits.tool_result_bytes - (*result_bytes - initial_bytes);
+                let mut budget =
+                    ToolResultBudget::reserve(&conversation, remaining, tool_calls, result_bytes)?;
                 within(cx, cancellation, deadline, async {
                     host.approve_tools(cx, cancellation, &calls)
                         .await
@@ -294,22 +294,15 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
                 })?;
                 let results = if let Some(executor) = parallel {
                     executor
-                        .execute(
-                            cx,
-                            cancellation,
-                            deadline,
-                            &calls,
-                            &outputs,
-                            limits.tool_result_bytes,
-                            &mut result_bytes,
-                        )
+                        .execute(cx, cancellation, deadline, &calls, &mut budget)
                         .await?
                 } else {
                     let mut results = Vec::with_capacity(count);
-                    for call in &calls {
+                    for (index, call) in calls.iter().enumerate() {
                         // Yield even when every host callback is immediately ready.
                         cooperate(cx, cancellation, deadline).await?;
                         let result = within(cx, cancellation, deadline, async {
+                            budget.start();
                             host.execute_tool(cx, cancellation, call)
                                 .await
                                 .map_err(|reason| SamplingRunError::Host {
@@ -318,15 +311,11 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
                                 })
                         })
                         .await?;
-                        let remaining = limits.tool_result_bytes - result_bytes;
-                        let bytes = encoded_size(&result, remaining)?;
-                        validate_output(call, &result, &outputs)?;
-                        result_bytes += bytes;
+                        budget.accept(index, call, &result)?;
                         results.push(result);
                     }
                     results
                 };
-                executed_tools += results.len();
                 conversation.submit_tool_results(results)?;
                 cooperate(cx, cancellation, deadline).await?;
             }
@@ -334,37 +323,82 @@ pub async fn run_sampling_tool_loop<H: SamplingHost + ?Sized>(
     }
 }
 
-fn validate_output(
-    call: &SamplingContentBlock,
-    result: &SamplingContentBlock,
-    outputs: &BTreeMap<String, AdmittedSchema>,
-) -> Result<(), SamplingRunError> {
-    let SamplingContentBlock::ToolUse { id, name, .. } = call else {
-        return Err(SamplingToolLoopError::InvalidResponse.into());
-    };
-    let SamplingContentBlock::ToolResult {
-        tool_use_id,
-        structured_content,
-        is_error,
-        ..
-    } = result
-    else {
-        return Err(SamplingToolLoopError::InvalidToolResults.into());
-    };
-    if tool_use_id != id {
-        return Err(SamplingToolLoopError::InvalidToolResults.into());
+// Every admitted tool call needs its own result, even if it returns no
+// content. Pending calls keep their reservations across out-of-order finishes.
+struct ToolResultBudget<'a> {
+    conversation: &'a SamplingToolLoop,
+    remaining: usize,
+    minimums: &'a [usize],
+    overflow: SamplingRunError,
+    calls: &'a mut usize,
+    bytes: &'a mut usize,
+}
+
+impl<'a> ToolResultBudget<'a> {
+    fn reserve(
+        conversation: &'a SamplingToolLoop,
+        result_limit: usize,
+        calls: &'a mut usize,
+        bytes: &'a mut usize,
+    ) -> Result<Self, SamplingRunError> {
+        let (transcript, minimums) = conversation
+            .pending_tool_result_budget()
+            .ok_or(SamplingToolLoopError::WrongPhase)?;
+        let capacity = transcript.min(result_limit);
+        let overflow = if transcript < result_limit {
+            SamplingRunError::Protocol(SamplingToolLoopError::ByteLimit)
+        } else {
+            SamplingRunError::ToolResultByteLimit
+        };
+        let remaining = capacity
+            .checked_sub(minimums.iter().sum())
+            .ok_or(overflow)?;
+        Ok(Self {
+            conversation,
+            remaining,
+            minimums,
+            overflow,
+            calls,
+            bytes,
+        })
     }
-    if *is_error != Some(true) {
-        if let Some(schema) = outputs.get(name) {
-            let value = structured_content
-                .as_ref()
-                .ok_or(SamplingToolLoopError::InvalidToolOutput)?;
-            schema
-                .validate(value)
-                .map_err(|_| SamplingToolLoopError::InvalidToolOutput)?;
-        }
+
+    fn start(&mut self) {
+        *self.calls += 1;
     }
-    Ok(())
+
+    fn accept(
+        &mut self,
+        index: usize,
+        call: &SamplingContentBlock,
+        result: &SamplingContentBlock,
+    ) -> Result<(), SamplingRunError> {
+        let SamplingContentBlock::ToolUse { id, .. } = call else {
+            return Err(SamplingToolLoopError::InvalidResponse.into());
+        };
+        let &minimum = self
+            .minimums
+            .get(index)
+            .ok_or(SamplingToolLoopError::WrongPhase)?;
+        *self.bytes += charge_reserved_bytes(&mut self.remaining, minimum, result)
+            .map_err(|error| match error {
+                SamplingRunError::ToolResultByteLimit => self.overflow,
+                other => other,
+            })?;
+        self.conversation.validate_pending_tool_result(id, result)?;
+        Ok(())
+    }
+}
+
+fn charge_reserved_bytes(
+    remaining: &mut usize,
+    minimum: usize,
+    value: &impl serde::Serialize,
+) -> Result<usize, SamplingRunError> {
+    let available = *remaining + minimum;
+    let charged = encoded_size(value, available)?;
+    *remaining = available - charged;
+    Ok(charged)
 }
 
 // Measure without allocating an extra unbounded serialization buffer.

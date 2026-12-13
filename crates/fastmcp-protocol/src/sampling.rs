@@ -107,7 +107,11 @@ struct ToolSchemas {
 
 enum Phase {
     Ready,
-    Tools(BTreeMap<String, String>),
+    Tools {
+        calls: BTreeMap<String, String>,
+        capacity: usize,
+        minimums: Vec<usize>,
+    },
     Complete(Box<FinalCreateMessageResult>),
     Closed,
 }
@@ -285,19 +289,31 @@ impl SamplingToolLoop {
             content: response.content,
             meta: response.meta,
         });
-        bounded_wire(&next, self.limits.byte_ceiling)?;
+        // Prepare the choice on the private successor before sizing it. The
+        // host cannot read this request until submit_tool_results succeeds.
+        if let Some(tool_choice) = &mut next.tool_choice
+            && tool_choice.mode == Some(FinalToolChoiceMode::Required)
+        {
+            tool_choice.mode = Some(FinalToolChoiceMode::Auto);
+        }
         let count = calls.len();
+        let (capacity, minimums) =
+            result_budget(&next, count, self.limits.byte_ceiling, &self.schemas)?;
         self.request = Some(next);
         self.used_ids.extend(calls.keys().cloned());
         self.rounds += 1;
-        self.phase = Phase::Tools(calls);
+        self.phase = Phase::Tools {
+            calls,
+            capacity,
+            minimums,
+        };
         Ok(SamplingToolLoopStep::Tools { count })
     }
 
     /// Exact admitted tool-use blocks, in model order. Text, audio, image and
     /// metadata remain in the retained assistant message without being flattened.
     pub fn pending_tool_calls(&self) -> impl Iterator<Item = &SamplingContentBlock> {
-        let content = if matches!(self.phase, Phase::Tools(_)) {
+        let content = if matches!(self.phase, Phase::Tools { .. }) {
             self.request
                 .as_ref()
                 .and_then(|r| r.messages.last())
@@ -311,6 +327,35 @@ impl SamplingToolLoop {
             .filter(|block| matches!(block, SamplingContentBlock::ToolUse { .. }))
     }
 
+    /// Returns the maximum sum of encoded result block sizes and the minimum
+    /// size per call in the same order as `pending_tool_calls`. The capacity
+    /// already excludes message and array framing. Each minimum includes the
+    /// ID and, for a tool with an output schema, the shortest legal error reply.
+    pub fn pending_tool_result_budget(&self) -> Option<(usize, &[usize])> {
+        match &self.phase {
+            Phase::Tools {
+                capacity, minimums, ..
+            } => Some((*capacity, minimums)),
+            _ => None,
+        }
+    }
+
+    /// Check a single completion against its expected call ID and the admitted
+    /// output schema before starting more work. This leaves all calls pending.
+    /// The host still bounds each result and submits the complete batch for
+    /// wire, uniqueness and completeness checks.
+    pub fn validate_pending_tool_result(
+        &self,
+        expected_id: &str,
+        result: &SamplingContentBlock,
+    ) -> Result<(), SamplingToolLoopError> {
+        match &self.phase {
+            Phase::Tools { calls, .. } => admit_result(expected_id, result, calls, &self.schemas),
+            Phase::Closed => Err(SamplingToolLoopError::Closed),
+            _ => Err(SamplingToolLoopError::WrongPhase),
+        }
+    }
+
     /// Appends one user message consisting solely of results for the entire
     /// pending batch. Missing, duplicate, foreign and mixed-content results are
     /// refused atomically. Host completion order need not equal model order.
@@ -322,7 +367,7 @@ impl SamplingToolLoop {
         results: Vec<SamplingContentBlock>,
     ) -> Result<(), SamplingToolLoopError> {
         let pending = match &self.phase {
-            Phase::Tools(pending) => pending,
+            Phase::Tools { calls, .. } => calls,
             Phase::Closed => return Err(SamplingToolLoopError::Closed),
             _ => return Err(SamplingToolLoopError::WrongPhase),
         };
@@ -333,11 +378,6 @@ impl SamplingToolLoop {
             .as_ref()
             .ok_or(SamplingToolLoopError::Closed)?
             .clone();
-        if let Some(tool_choice) = &mut next.tool_choice
-            && tool_choice.mode == Some(FinalToolChoiceMode::Required)
-        {
-            tool_choice.mode = Some(FinalToolChoiceMode::Auto);
-        }
         next.messages.push(FinalSamplingMessage {
             role: Role::User,
             content: FinalSamplingMessageContent::Blocks(results),
@@ -430,42 +470,94 @@ fn admit_results(
     }
     let mut seen = BTreeSet::new();
     for result in results {
-        let SamplingContentBlock::ToolResult {
-            tool_use_id,
-            structured_content,
-            is_error,
-            ..
-        } = result
-        else {
+        let SamplingContentBlock::ToolResult { tool_use_id, .. } = result else {
             return Err(SamplingToolLoopError::InvalidToolResults);
         };
-        let name = pending
-            .get(tool_use_id)
-            .ok_or(SamplingToolLoopError::InvalidToolResults)?;
         if !seen.insert(tool_use_id) {
             return Err(SamplingToolLoopError::InvalidToolResults);
         }
-        let schema = schemas
-            .get(name)
-            .ok_or(SamplingToolLoopError::UnknownTool)?;
-        if *is_error != Some(true) {
-            if let Some(output) = &schema.output {
-                let value = structured_content
-                    .as_ref()
-                    .ok_or(SamplingToolLoopError::InvalidToolOutput)?;
-                output
-                    .validate(value)
-                    .map_err(|_| SamplingToolLoopError::InvalidToolOutput)?;
-            }
-        }
+        admit_result(tool_use_id, result, pending, schemas)?;
     }
     Ok(())
 }
 
+fn admit_result(
+    expected_id: &str,
+    result: &SamplingContentBlock,
+    pending: &BTreeMap<String, String>,
+    schemas: &BTreeMap<String, ToolSchemas>,
+) -> Result<(), SamplingToolLoopError> {
+    let SamplingContentBlock::ToolResult {
+        tool_use_id,
+        structured_content,
+        is_error,
+        ..
+    } = result
+    else {
+        return Err(SamplingToolLoopError::InvalidToolResults);
+    };
+    if tool_use_id != expected_id {
+        return Err(SamplingToolLoopError::InvalidToolResults);
+    }
+    let name = pending
+        .get(expected_id)
+        .ok_or(SamplingToolLoopError::InvalidToolResults)?;
+    let schema = schemas
+        .get(name)
+        .ok_or(SamplingToolLoopError::UnknownTool)?;
+    if *is_error != Some(true)
+        && let Some(output) = &schema.output
+    {
+        let value = structured_content
+            .as_ref()
+            .ok_or(SamplingToolLoopError::InvalidToolOutput)?;
+        output
+            .validate(value)
+            .map_err(|_| SamplingToolLoopError::InvalidToolOutput)?;
+    }
+    Ok(())
+}
+
+fn result_budget(
+    next: &FinalEmbeddedCreateMessageParams,
+    count: usize,
+    ceiling: usize,
+    schemas: &BTreeMap<String, ToolSchemas>,
+) -> Result<(usize, Vec<usize>), SamplingToolLoopError> {
+    // One comma before the user message, then count - 1 between results.
+    let framing = br#"{"role":"user","content":[]}"#.len() + count;
+    let capacity = ceiling
+        .checked_sub(bounded_wire(next, ceiling)? + framing)
+        .ok_or(SamplingToolLoopError::ByteLimit)?;
+    let assistant = next.messages.last().ok_or(SamplingToolLoopError::WrongPhase)?;
+    let mut remaining = capacity;
+    let mut minimums = Vec::with_capacity(count);
+    for block in blocks(&assistant.content) {
+        if let SamplingContentBlock::ToolUse { id, name, .. } = block {
+            // The encoded ID includes its two quotes and all escapes.
+            let mut minimum = br#"{"type":"tool_result","toolUseId":"","content":[]}"#.len() - 2
+                + bounded_wire(id, ceiling)?;
+            let schema = schemas
+                .get(name)
+                .ok_or(SamplingToolLoopError::UnknownTool)?;
+            if schema.output.is_some() {
+                // A success must provide structuredContent. Even the shortest
+                // such member is longer than an explicit application error.
+                minimum += br#","isError":true"#.len();
+            }
+            remaining = remaining
+                .checked_sub(minimum)
+                .ok_or(SamplingToolLoopError::ByteLimit)?;
+            minimums.push(minimum);
+        }
+    }
+    Ok((capacity, minimums))
+}
+
 // Never serialize an unbounded intermediate String just to measure its size.
-fn bounded_wire(value: &impl Serialize, max: usize) -> Result<(), SamplingToolLoopError> {
+fn bounded_wire(value: &impl Serialize, max: usize) -> Result<usize, SamplingToolLoopError> {
     crate::jsonrpc::encode_admitted_json(value, max)
-        .map(|_| ())
+        .map(|bytes| bytes.len())
         .map_err(|error| match error {
             crate::RawJsonAdmissionError::DocumentTooLarge => SamplingToolLoopError::ByteLimit,
             _ => SamplingToolLoopError::InvalidRequest,
@@ -616,12 +708,27 @@ mod tests {
             }))
             .unwrap()
         };
+        let valid = result("a", json!(3));
+        assert_eq!(run.validate_pending_tool_result("a", &valid), Ok(()));
+        assert_eq!(
+            run.validate_pending_tool_result("z", &valid),
+            Err(SamplingToolLoopError::InvalidToolResults)
+        );
+        assert_eq!(
+            run.validate_pending_tool_result("a", &result("a", json!("wrong"))),
+            Err(SamplingToolLoopError::InvalidToolOutput)
+        );
+        assert_eq!(run.pending_tool_calls().count(), 2);
         assert_eq!(
             run.submit_tool_results(vec![result("a", json!("wrong")), result("z", json!(3))]),
             Err(SamplingToolLoopError::InvalidToolOutput)
         );
         run.submit_tool_results(vec![result("a", json!(3)), result("z", json!("sunny"))])
             .unwrap();
+        assert_eq!(
+            run.validate_pending_tool_result("a", &valid),
+            Err(SamplingToolLoopError::WrongPhase)
+        );
         let next = serde_json::to_value(run.request().unwrap()).unwrap();
         let results = &next["messages"][2]["content"];
         assert_eq!(results[0]["toolUseId"], "a");
@@ -671,6 +778,60 @@ mod tests {
             ready().accept_response(reply),
             Err(SamplingToolLoopError::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn result_capacity_includes_framing_escaped_ids_and_choice_transition() {
+        let ids = [r#"z"雪"#, "a"];
+        let results = ids.map(|id| {
+            serde_json::from_value::<SamplingContentBlock>(
+                json!({"type":"tool_result","toolUseId":id,"content":[]}),
+            )
+            .unwrap()
+        });
+        let sizes = results
+            .each_ref()
+            .map(|r| serde_json::to_vec(r).unwrap().len());
+        let generated = response(json!([
+            call(ids[0]), {"type":"text","text":"..."}, call(ids[1])
+        ]));
+        for required in [false, true] {
+            let mut initial = request();
+            if required {
+                initial.tool_choice =
+                    Some(serde_json::from_value(json!({"mode":"required"})).unwrap());
+            }
+            let mut baseline =
+                SamplingToolLoop::new(initial.clone(), SamplingToolLoopLimits::default()).unwrap();
+            baseline.accept_response(generated.clone()).unwrap();
+            baseline.submit_tool_results(results.to_vec()).unwrap();
+            let successor = serde_json::to_vec(baseline.request().unwrap()).unwrap();
+            let exact = successor.len();
+            for maximum in [exact, exact - 1] {
+                let limits = SamplingToolLoopLimits::new(2, 2, maximum).unwrap();
+                let mut run = SamplingToolLoop::new(initial.clone(), limits).unwrap();
+                let step = run.accept_response(generated.clone());
+                if maximum == exact {
+                    assert_eq!(step, Ok(SamplingToolLoopStep::Tools { count: 2 }));
+                    assert_eq!(
+                        run.pending_tool_result_budget(),
+                        Some((sizes.iter().sum(), sizes.as_slice()))
+                    );
+                    run.submit_tool_results(results.to_vec()).unwrap();
+                    assert_eq!(serde_json::to_vec(run.request().unwrap()).unwrap(), successor);
+                } else {
+                    assert_eq!(step, Err(SamplingToolLoopError::ByteLimit));
+                    assert_eq!(
+                        serde_json::to_value(run.request().unwrap()).unwrap(),
+                        serde_json::to_value(&initial).unwrap()
+                    );
+                    assert_eq!(run.round_count(), 0);
+                    assert_eq!(run.tool_call_count(), 0);
+                    assert_eq!(run.pending_tool_calls().count(), 0);
+                }
+                assert!(run.pending_tool_result_budget().is_none());
+            }
+        }
     }
 
     #[test]

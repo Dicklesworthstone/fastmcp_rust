@@ -463,6 +463,103 @@ fn round_limit_refuses_before_tool_approval_and_execution() {
 }
 
 #[test]
+fn tool_result_reservations_count_escaped_ids_before_approval() {
+    with_cx(|cx, _, _| {
+        let ids = [r#"a"雪"#, "b"];
+        let empty = |id: &str| -> SamplingContentBlock {
+            serde_json::from_value(json!({"type":"tool_result","toolUseId":id,"content":[]}))
+                .unwrap()
+        };
+        let last = empty(ids[1]);
+        for (first, executed_if_short) in [(empty(ids[0]), 0), (answer(ids[0]), 1)] {
+            let exact = serde_json::to_vec(&first).unwrap().len()
+                + serde_json::to_vec(&last).unwrap().len();
+            for maximum in [exact, exact - 1] {
+                let mut host = Host::new(
+                    vec![response(json!([call(ids[0]), call(ids[1])])), final_response()],
+                    vec![first.clone(), last.clone()],
+                );
+                let limits = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_secs(1),
+                    maximum,
+                )
+                .unwrap();
+                let result = complete(run_sampling_tool_loop(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    request(),
+                    limits,
+                    &mut host,
+                ));
+                if maximum == exact {
+                    assert_eq!(result.unwrap().executed_tools, 2);
+                    assert_eq!(host.calls, ids);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.requests.len(), 2);
+                } else {
+                    assert_eq!(result.err(), Some(SamplingRunError::ToolResultByteLimit));
+                    assert_eq!(host.calls, &ids[..executed_if_short]);
+                    assert_eq!(host.approvals, executed_if_short);
+                    assert_eq!(host.requests.len(), 1);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn conversation_capacity_stops_the_next_tool_before_a_known_overflow() {
+    with_cx(|cx, _, _| {
+        let calls = json!([call("a"), call("b")]);
+        let empty = |id: &str| -> SamplingContentBlock {
+            serde_json::from_value(json!({"type":"tool_result","toolUseId":id,"content":[]}))
+                .unwrap()
+        };
+        for (first, executed_if_short) in [(empty("a"), 0), (answer("a"), 1)] {
+            let results = vec![first, empty("b")];
+            let mut next = serde_json::to_value(request()).unwrap();
+            let messages = next["messages"].as_array_mut().unwrap();
+            messages.push(json!({"role":"assistant","content":calls}));
+            messages.push(json!({"role":"user","content":results}));
+            let exact = serde_json::to_vec(&next).unwrap().len();
+            for maximum in [exact, exact - 1] {
+                let mut host = Host::new(
+                    vec![response(calls.clone()), final_response()],
+                    results.clone(),
+                );
+                let limits = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::new(2, 2, maximum).unwrap(),
+                    Duration::from_secs(1),
+                    4096,
+                )
+                .unwrap();
+                let result = complete(run_sampling_tool_loop(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    request(),
+                    limits,
+                    &mut host,
+                ));
+                if maximum == exact {
+                    assert_eq!(result.unwrap().executed_tools, 2);
+                    assert_eq!(host.calls, ["a", "b"]);
+                    assert_eq!(host.requests[1], next);
+                } else {
+                    assert_eq!(
+                        result.err(),
+                        Some(SamplingRunError::Protocol(SamplingToolLoopError::ByteLimit))
+                    );
+                    assert_eq!(host.calls.len(), executed_if_short);
+                    assert_eq!(host.approvals, executed_if_short);
+                    assert_eq!(host.requests.len(), 1);
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn tool_result_bytes_are_shared_across_model_rounds() {
     with_cx(|cx, _, _| {
         let size = serde_json::to_vec(&answer("a")).unwrap().len();
@@ -1112,6 +1209,38 @@ mod embedded_inputs {
     }
 
     #[test]
+    fn tool_approval_reserves_a_model_round_per_later_input() {
+        with_cx(|cx, _, _| {
+            for rounds in [2, 3] {
+                let mut host = Host::new(
+                    vec![response(call("a")), final_response(), final_response()],
+                    vec![answer("a")],
+                );
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&two_inputs()), None),
+                    RequestId::Number(58),
+                    limits(SamplingRunLimits::default(), rounds, 1),
+                    &mut host,
+                ));
+                if rounds == 2 {
+                    assert_eq!(result.err(), Some(SamplingInputError::ModelRoundLimit));
+                    assert_eq!(host.requests.len(), 1);
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                } else {
+                    assert_eq!(result.unwrap().input_responses.unwrap().len(), 2);
+                    assert_eq!(host.requests.len(), 3);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.calls, ["a"]);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn global_model_budget_stops_a_tool_batch_that_cannot_have_its_results_consumed() {
         with_cx(|cx, _, _| {
             let mut host = Host::new(
@@ -1161,6 +1290,50 @@ mod embedded_inputs {
             assert_eq!(error, SamplingInputError::ToolCallLimit);
             assert_eq!(host.approvals, 1);
             assert_eq!(host.calls, ["a"]);
+        });
+    }
+
+    #[test]
+    fn later_input_with_no_result_capacity_cannot_start_its_tool() {
+        with_cx(|cx, _, _| {
+            let one = serde_json::to_vec(&answer("a")).unwrap().len();
+            for maximum in [2 * one, one] {
+                let run = SamplingRunLimits::new(
+                    SamplingToolLoopLimits::default(),
+                    Duration::from_secs(1),
+                    maximum,
+                )
+                .unwrap();
+                let mut host = Host::new(
+                    vec![
+                        response(call("a")),
+                        final_response(),
+                        response(call("b")),
+                        final_response(),
+                    ],
+                    vec![answer("a"), answer("b")],
+                );
+                let result = complete(resolve_sampling_inputs(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    &all(),
+                    challenge(Some(&two_inputs()), None),
+                    RequestId::Number(60),
+                    limits(run, 4, 2),
+                    &mut host,
+                ));
+                if maximum == one {
+                    assert_eq!(result.err(), Some(SamplingInputError::ToolResultByteLimit));
+                    assert_eq!(host.calls, ["a"]);
+                    assert_eq!(host.approvals, 1);
+                    assert_eq!(host.requests.len(), 3);
+                } else {
+                    assert!(result.is_ok());
+                    assert_eq!(host.calls, ["a", "b"]);
+                    assert_eq!(host.approvals, 2);
+                    assert_eq!(host.requests.len(), 4);
+                }
+            }
         });
     }
 
@@ -1239,6 +1412,51 @@ mod embedded_inputs {
                 Some(SamplingInputError::InputLimit)
             );
             assert!(host.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn minimum_reply_budget_precedes_sampling_and_protects_later_keys() {
+        with_cx(|cx, _, _| {
+            let smallest: FinalCreateMessageResult = serde_json::from_value(json!({
+                "role":"assistant","model":"","content":{"type":"text","text":""}
+            }))
+            .unwrap();
+            for (first, calls_if_short) in [(smallest.clone(), 0), (final_response(), 1)] {
+                let expected = json!({"z/first~\n":first,"a-second":smallest});
+                let exact = serde_json::to_vec(&expected).unwrap().len();
+                for maximum in [exact, exact - 1] {
+                    let limits = SamplingInputLimits::new(
+                        SamplingRunLimits::default(),
+                        2,
+                        2,
+                        0,
+                        4096,
+                        maximum,
+                    )
+                    .unwrap();
+                    let mut host = Host::new(vec![first.clone(), smallest.clone()], vec![]);
+                    let result = complete(resolve_sampling_inputs(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        &all(),
+                        challenge(Some(&two_inputs()), None),
+                        RequestId::Number(63),
+                        limits,
+                        &mut host,
+                    ));
+                    if maximum == exact {
+                        let responses = result.unwrap().input_responses.unwrap();
+                        assert_eq!(serde_json::to_value(responses).unwrap(), expected);
+                        assert_eq!(host.requests.len(), 2);
+                    } else {
+                        assert_eq!(result.err(), Some(SamplingInputError::ReplyByteLimit));
+                        assert_eq!(host.requests.len(), calls_if_short);
+                    }
+                    assert_eq!(host.approvals, 0);
+                    assert!(host.calls.is_empty());
+                }
+            }
         });
     }
 

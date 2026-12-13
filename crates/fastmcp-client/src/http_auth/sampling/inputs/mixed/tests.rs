@@ -10,8 +10,8 @@ use crate::http_auth::sampling::{SamplingHostError, SamplingHostFuture, Sampling
 use fastmcp_protocol::common_types::SamplingContentBlock;
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
-    ClientCapabilities, FinalCreateMessageResult, FinalEmbeddedCreateMessageParams,
-    FinalRequestMeta,
+    ClientCapabilities, ElicitContentValue, FinalCreateMessageResult,
+    FinalEmbeddedCreateMessageParams, FinalRequestMeta, IncludeContext,
 };
 use serde_json::{Value, json};
 
@@ -696,6 +696,94 @@ fn input_and_minimum_reply_bytes_refuse_before_callbacks() {
                 Some(error)
             );
             assert!(host.calls.is_empty());
+        }
+    });
+}
+
+#[test]
+fn selected_reply_budget_counts_only_selected_keys_before_approval() {
+    run(async |cx| {
+        let expected = json!({"z/root~\n":{"roots":[]},"q/url":{"action":"accept"}});
+        let exact = serde_json::to_vec(&expected).unwrap().len();
+        for maximum in [exact, exact - 1] {
+            let sampling =
+                SamplingInputLimits::new(SamplingRunLimits::default(), 4, 0, 0, 4096, maximum)
+                    .unwrap();
+            let mut host = Host::default();
+            host.roots.roots.clear();
+            let result = resolve_selected_core_inputs(
+                &cx,
+                &McpRequestCancellation::new(),
+                &all(),
+                input(MIXED),
+                RequestId::Number(42),
+                CoreInputLimits::new(sampling, 0, 0).unwrap(),
+                &["q/url", "z/root~\n"],
+                &mut host,
+            )
+            .await;
+            if maximum == exact {
+                let replies = result.unwrap().input_responses.unwrap();
+                assert_eq!(serde_json::to_value(replies).unwrap(), expected);
+                assert_eq!(host.approved, ["z/root~\n", "q/url"]);
+                assert_eq!(host.calls, ["approve", "roots", "url"]);
+            } else {
+                assert_eq!(result.err(), Some(CoreInputError::ReplyByteLimit));
+                assert!(host.calls.is_empty());
+                assert!(host.approved.is_empty());
+            }
+        }
+    });
+}
+
+#[test]
+fn form_byte_budget_and_invalid_numbers_are_distinct() {
+    run(async |cx| {
+        let expected =
+            r#"{"a/form":{"action":"accept","content":{"quantity":900719925474099312345}}}"#;
+        let exact = expected.len();
+        for (maximum, invalid, error) in [
+            (exact, None, None),
+            (exact - 1, None, Some(CoreInputError::ReplyByteLimit)),
+            (
+                exact,
+                Some(f64::INFINITY),
+                Some(CoreInputError::InvalidFormContent),
+            ),
+            (
+                exact,
+                Some(f64::NEG_INFINITY),
+                Some(CoreInputError::InvalidFormContent),
+            ),
+        ] {
+            let sampling =
+                SamplingInputLimits::new(SamplingRunLimits::default(), 4, 0, 0, 4096, maximum)
+                    .unwrap();
+            let mut host = Host::default();
+            if let Some(number) = invalid {
+                host.form.content.as_mut().unwrap().insert(
+                    "quantity".to_owned(),
+                    ElicitContentValue::Float(number),
+                );
+            }
+            let reply = resolve_selected_core_inputs(
+                &cx,
+                &McpRequestCancellation::new(),
+                &all(),
+                input(MIXED),
+                RequestId::Number(42),
+                CoreInputLimits::new(sampling, 0, 1).unwrap(),
+                &["a/form"],
+                &mut host,
+            )
+            .await;
+            assert_eq!(host.calls, ["approve", "form"]);
+            if let Some(error) = error {
+                assert_eq!(reply.err(), Some(error));
+            } else {
+                let responses = reply.unwrap().input_responses.unwrap();
+                assert_eq!(serde_json::to_string(&responses).unwrap(), expected);
+            }
         }
     });
 }
