@@ -13673,6 +13673,10 @@ fn prepare_task_input_update(
     current: &FinalTaskSnapshot,
     input_responses: &FinalTaskInputResponses,
 ) -> McpResult<Option<(FinalTask, FinalTaskInputResponses)>> {
+    // Trusted callers can supply a map without going through UpdateTaskParams.
+    // Bound the entire update before ignoring unknown or already answered keys.
+    FinalTaskInputLedger::validate_response_count(input_responses)
+        .map_err(|error| McpError::invalid_params(error.to_string()))?;
     let FinalTask::InputRequired {
         base,
         input_requests,
@@ -13680,21 +13684,23 @@ fn prepare_task_input_update(
     else {
         return Ok(None);
     };
+    // An ignored replay needs neither a rebuilt ledger nor a new generation.
+    if !input_responses
+        .keys()
+        .any(|key| input_requests.contains_key(key))
+    {
+        return Ok(None);
+    }
     let ledger = FinalTaskInputLedger::from_requests(input_requests)
         .map_err(|error| McpError::invalid_params(error.to_string()))?;
-    // Unknown and already-satisfied keys are ignored before type validation.
-    // They cannot cause a new generation, notification or worker handoff.
+    ledger
+        .validate_responses(input_responses)
+        .map_err(|error| McpError::invalid_params(error.to_string()))?;
     let outstanding_responses = input_responses
         .iter()
         .filter(|(key, _)| input_requests.contains_key(*key))
         .map(|(key, response)| (key.clone(), response.clone()))
         .collect::<FinalTaskInputResponses>();
-    if outstanding_responses.is_empty() {
-        return Ok(None);
-    }
-    ledger
-        .validate_responses(&outstanding_responses)
-        .map_err(|error| McpError::invalid_params(error.to_string()))?;
     let mut input_requests = input_requests.clone();
     for key in outstanding_responses.keys() {
         input_requests.remove(key);
@@ -36784,6 +36790,58 @@ mod tests {
                 .is_none(),
             "rejected input cannot create a supervisor handoff"
         );
+    }
+
+    #[test]
+    fn oversized_task_update_preserves_all_state_before_ignored_keys_are_filtered() {
+        use fastmcp_protocol::MAX_TASK_INPUT_MAP_ENTRIES;
+        use serde_json::json;
+
+        for through_dispatch in [false, true] {
+            let store = Arc::new(InMemoryFinalTaskStore::default());
+            let runtime = final_task_runtime(Arc::clone(&store), Arc::new(AtomicBool::new(false)));
+            let id = create_final_task_state_fixture(&runtime, None)
+                .task
+                .base()
+                .task_id
+                .clone();
+            runtime.require_input(&id, final_roots_request(), None).unwrap();
+            let submit = |responses: &FinalTaskInputResponses| {
+                if through_dispatch {
+                    let mut params = final_task_method_parameters(&id);
+                    params["inputResponses"] = serde_json::to_value(responses).unwrap();
+                    ready_task_control(dispatch_final_tasks_update(
+                        &runtime,
+                        &McpContext::new(Cx::for_testing(), 1),
+                        params,
+                        crate::extensions::TaskControlReceipt::default(),
+                    ))
+                } else {
+                    runtime
+                        .update_task(&id, responses)
+                        .map(|reply| serde_json::to_value(reply).unwrap())
+                }
+            };
+            let expected: FinalTaskInputResponses =
+                serde_json::from_value(json!({"roots":{"roots":[]}})).unwrap();
+            let mut responses = expected.clone();
+            for index in 1..MAX_TASK_INPUT_MAP_ENTRIES {
+                responses.insert(format!("stale-{index}"), expected["roots"].clone());
+            }
+            responses.insert("excess".to_owned(), expected["roots"].clone());
+            let before = final_task_restoration_snapshot(&store, &id);
+            let error = submit(&responses).unwrap_err();
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+            assert_eq!(final_task_restoration_snapshot(&store, &id), before);
+            assert!(runtime.take_accepted_input(&id).unwrap().is_none());
+
+            responses.remove("excess");
+            assert_eq!(responses.len(), MAX_TASK_INPUT_MAP_ENTRIES);
+            assert_eq!(submit(&responses).unwrap(), json!({"resultType":"complete"}));
+            let handoff = runtime.take_accepted_input(&id).unwrap().unwrap();
+            assert_eq!(handoff.input_responses(), &expected);
+            assert!(runtime.take_accepted_input(&id).unwrap().is_none());
+        }
     }
 
     #[test]

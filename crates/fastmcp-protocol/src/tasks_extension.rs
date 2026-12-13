@@ -498,6 +498,16 @@ impl TaskInputLedger {
         }
         Ok(Self(contracts))
     }
+
+    /// Check the size of the supplied update before ignoring stale or
+    /// unknown keys. This bound is independent of the current Task state.
+    pub fn validate_response_count(responses: &TaskInputResponses) -> Result<(), TaskWireError> {
+        if responses.len() > MAX_TASK_INPUT_MAP_ENTRIES {
+            return Err(TaskWireError::Invalid("inputResponses"));
+        }
+        Ok(())
+    }
+
     /// Requires each supplied response for an outstanding key to match its
     /// request descriptor.
     ///
@@ -506,9 +516,7 @@ impl TaskInputLedger {
     /// Unknown or already-satisfied keys are intentionally ignored by this
     /// check. The state machine filters them before mutating its ledger.
     pub fn validate_responses(&self, responses: &TaskInputResponses) -> Result<(), TaskWireError> {
-        if responses.len() > MAX_TASK_INPUT_MAP_ENTRIES {
-            return Err(TaskWireError::Invalid("inputResponses"));
-        }
+        Self::validate_response_count(responses)?;
         for (key, response) in responses {
             let Some(contract) = self.0.get(key) else {
                 continue;
@@ -1121,18 +1129,89 @@ pub struct UpdateTaskParams {
     pub request: TaskRequestMeta,
     #[serde(rename = "taskId")]
     pub task_id: TaskId,
-    #[serde(rename = "inputResponses")]
+    #[serde(
+        rename = "inputResponses",
+        serialize_with = "serialize_task_input_responses",
+        deserialize_with = "deserialize_task_input_responses"
+    )]
     pub input_responses: TaskInputResponses,
 }
 
+fn serialize_task_input_responses<S>(
+    responses: &TaskInputResponses,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    TaskInputLedger::validate_response_count(responses).map_err(serde::ser::Error::custom)?;
+    responses.serialize(serializer)
+}
+
+fn deserialize_task_input_responses<'de, D>(
+    deserializer: D,
+) -> Result<TaskInputResponses, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Responses;
+
+    impl<'de> serde::de::Visitor<'de> for Responses {
+        type Value = TaskInputResponses;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a bounded object of Task input responses")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut responses = TaskInputResponses::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if responses.len() == MAX_TASK_INPUT_MAP_ENTRIES {
+                    return Err(A::Error::custom("too many Task input responses"));
+                }
+                let std::collections::btree_map::Entry::Vacant(slot) = responses.entry(key) else {
+                    return Err(A::Error::custom("duplicate Task input response key"));
+                };
+                slot.insert(map.next_value()?);
+            }
+            Ok(responses)
+        }
+    }
+
+    deserializer.deserialize_map(Responses)
+}
+
 /// JSON-RPC task request wire value. Its `method` is validated by [`TaskMethodRequest::decode`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TaskMethodRequest<P> {
     pub jsonrpc: String,
     pub id: RequestId,
     pub method: String,
     pub params: P,
+}
+
+impl<'de, P: Deserialize<'de>> Deserialize<'de> for TaskMethodRequest<P> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire<P> {
+            jsonrpc: String,
+            id: RequestId,
+            method: String,
+            params: P,
+        }
+
+        let wire: Wire<P> = crate::types::deserialize_wire_object(deserializer)?;
+        Ok(Self {
+            jsonrpc: wire.jsonrpc,
+            id: wire.id,
+            method: wire.method,
+            params: wire.params,
+        })
+    }
 }
 
 impl<P> TaskMethodRequest<P> {
@@ -2294,6 +2373,83 @@ mod tests {
             serde_json::to_value(before).expect("after state"),
             "rejection must not alter task input state"
         );
+    }
+
+    #[test]
+    fn task_control_envelopes_require_named_fields() {
+        use serde_json::json;
+
+        let requests = TaskInputRequests::new();
+        let ledger = TaskInputLedger::from_requests(&requests).unwrap();
+        let before = ledger.clone();
+        for method in [TASK_GET, TASK_CANCEL, TASK_UPDATE] {
+            let mut params = json!({"taskId":"task-1","_meta":{
+                "io.modelcontextprotocol/protocolVersion":FINAL_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientCapabilities":{}
+            }});
+            if method == TASK_UPDATE {
+                params["inputResponses"] = json!({});
+            }
+            let named = json!({"jsonrpc":"2.0","id":7,"method":method,"params":params});
+            let positional = json!(["2.0",7,method,params]);
+            let decode = |value| match method {
+                TASK_GET => TaskMethodRequest::decode(value).map(|request| request.id),
+                TASK_CANCEL => TaskMethodRequest::decode_cancel(value).map(|request| request.id),
+                TASK_UPDATE => {
+                    TaskMethodRequest::decode_update(value, &ledger).map(|request| request.id)
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(decode(named.clone()).unwrap(), RequestId::Number(7));
+            assert!(decode(positional).is_err());
+            let mut extra = named.clone();
+            extra["result"] = json!({});
+            assert!(decode(extra).is_err());
+            assert_eq!(decode(named).unwrap(), RequestId::Number(7));
+        }
+        assert_eq!(ledger, before);
+    }
+
+    #[test]
+    fn task_update_checks_the_whole_response_map_before_correlation() {
+        use serde_json::json;
+
+        let requests = serde_json::from_value(json!({"roots":{"method":"roots/list"}})).unwrap();
+        let ledger = TaskInputLedger::from_requests(&requests).unwrap();
+        let before = ledger.clone();
+        let mut wire = json!({
+            "jsonrpc":"2.0","id":7,"method":"tasks/update","params":{
+                "taskId":"task-1","_meta":{
+                    "io.modelcontextprotocol/protocolVersion":FINAL_PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities":{}
+                },
+                "inputResponses":{"roots":{"roots":[]}}
+            }
+        });
+        let repeated = wire.to_string().replacen(
+            r#""roots":{"roots":[]}"#,
+            r#""roots":{"action":"decline"},"r\u006fots":{"roots":[]}"#,
+            1,
+        );
+        assert_eq!(serde_json::from_str::<Value>(&repeated).unwrap(), wire);
+        assert!(serde_json::from_str::<TaskMethodRequest<UpdateTaskParams>>(&repeated).is_err());
+        for index in 1..MAX_TASK_INPUT_MAP_ENTRIES {
+            wire["params"]["inputResponses"][format!("old-{index}")] = json!({"roots":[]});
+        }
+        let valid = TaskMethodRequest::decode_update(wire.clone(), &ledger).unwrap();
+        assert_eq!(valid.params.input_responses.len(), MAX_TASK_INPUT_MAP_ENTRIES);
+        assert_eq!(serde_json::to_value(&valid).unwrap(), wire);
+        let mut too_many = valid.clone();
+        let answer = valid.params.input_responses["roots"].clone();
+        too_many.params.input_responses.insert("extra".into(), answer);
+        assert!(serde_json::to_string(&too_many).is_err());
+        assert!(serde_json::to_value(&too_many.params).is_err());
+        let mut invalid = wire.clone();
+        invalid["params"]["inputResponses"]["extra"] = json!({"roots":[]});
+        assert!(serde_json::from_value::<UpdateTaskParams>(invalid["params"].clone()).is_err());
+        assert!(TaskMethodRequest::decode_update(invalid, &ledger).is_err());
+        assert_eq!(ledger, before);
+        assert_eq!(TaskMethodRequest::decode_update(wire, &ledger).unwrap(), valid);
     }
 
     #[test]
