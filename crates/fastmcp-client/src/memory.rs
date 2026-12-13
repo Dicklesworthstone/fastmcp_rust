@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, poll_fn};
+use std::ops::ControlFlow;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
@@ -959,16 +960,16 @@ impl MemoryClient {
             .next_id
             .checked_add(1)
             .ok_or_else(|| McpError::internal_error("Memory request IDs exhausted"))?;
-        let wire = JsonRpcRequest::new(method, Some(parameters), self.next_id);
+        let mut wire = JsonRpcRequest::new(method, Some(parameters), self.next_id);
         // Admission/serialization errors must be observable even behind a full
         // queue. The commit permit repeats the transport's exact same check.
         fastmcp_transport::Codec::new()
             .encode_request(&wire)
             .map_err(transport_error_from_codec)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
-        loop {
+        let deferred = self.sender.is_stdio();
+        let mut inner = loop {
             self.flush_controls(cx, cancellation, deadline).await?;
-            let deferred = self.sender.is_stdio();
             let permit = reserve_capacity(
                 &mut self.sender,
                 &mut self.receiver,
@@ -983,7 +984,7 @@ impl MemoryClient {
                 self.executor.prepare_external(
                     cx,
                     cancellation,
-                    wire.clone(),
+                    wire,
                     ExternalExecutionPolicy::Request(timeout_policy),
                     |message| permit.send(message),
                 )?
@@ -991,7 +992,7 @@ impl MemoryClient {
                 self.executor.execute_external(
                     cx,
                     cancellation,
-                    wire.clone(),
+                    wire,
                     timeout_policy,
                     |message| {
                         permit.send(message)?;
@@ -1002,25 +1003,27 @@ impl MemoryClient {
                     },
                 )?
             };
-            if let Some(mut inner) = committed {
-                self.flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()), publication)
-                    .await?;
-                if deferred {
-                    self.executor.confirm_external_commit(&mut inner)?;
-                }
-                self.next_id = next_id;
-                return Ok(MemoryRequestExecution {
-                    owner: Arc::clone(&self.owner),
-                    inner,
-                    request,
-                    notifications: VecDeque::new(),
-                    allow_tasks,
-                    finished: false,
-                });
+            match committed {
+                // A sibling retired during the capacity wait. The unused
+                // permit aborts before we flush its control and try again.
+                ControlFlow::Continue(unsent) => wire = unsent,
+                ControlFlow::Break(inner) => break inner,
             }
-            // A sibling dropped while capacity was pending. Its control is
-            // now authoritative; the unused permit aborts before retrying.
+        };
+        self.flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()), publication)
+            .await?;
+        if deferred {
+            self.executor.confirm_external_commit(&mut inner)?;
         }
+        self.next_id = next_id;
+        Ok(MemoryRequestExecution {
+            owner: Arc::clone(&self.owner),
+            inner,
+            request,
+            notifications: VecDeque::new(),
+            allow_tasks,
+            finished: false,
+        })
     }
 
     /// Publishes one negotiated client-to-server extension request.
@@ -1144,14 +1147,14 @@ impl MemoryClient {
             .next_id
             .checked_add(1)
             .ok_or_else(|| McpError::internal_error("Memory request IDs exhausted"))?;
-        let wire = JsonRpcRequest::new(method, Some(parameters), self.next_id);
+        let mut wire = JsonRpcRequest::new(method, Some(parameters), self.next_id);
         fastmcp_transport::Codec::new()
             .encode_request(&wire)
             .map_err(transport_error_from_codec)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
-        loop {
+        let deferred = self.sender.is_stdio();
+        let mut inner = loop {
             self.flush_controls(cx, cancellation, deadline).await?;
-            let deferred = self.sender.is_stdio();
             let permit = reserve_capacity(
                 &mut self.sender,
                 &mut self.receiver,
@@ -1167,7 +1170,7 @@ impl MemoryClient {
                 self.executor.prepare_external(
                     cx,
                     cancellation,
-                    wire.clone(),
+                    wire,
                     ExternalExecutionPolicy::Extension(timeout_policy, admission.clone()),
                     |message| permit.send(message),
                 )?
@@ -1175,28 +1178,30 @@ impl MemoryClient {
                 self.executor.execute_external_extension(
                     cx,
                     cancellation,
-                    wire.clone(),
+                    wire,
                     timeout_policy,
                     admission.clone(),
                     |message| permit.send(message),
                 )?
             };
-            if let Some(mut inner) = committed {
-                self.flush_staged_checked(cx, cancellation, deadline, &mut before_send, None)
-                    .await?;
-                if deferred {
-                    self.executor.confirm_external_commit(&mut inner)?;
-                }
-                self.next_id = next_id;
-                return Ok(MemoryExtensionExecution {
-                    owner: Arc::clone(&self.owner),
-                    inner,
-                    notifications: VecDeque::new(),
-                    raw_result_source: None,
-                    finished: false,
-                });
+            match committed {
+                ControlFlow::Continue(unsent) => wire = unsent,
+                ControlFlow::Break(inner) => break inner,
             }
+        };
+        self.flush_staged_checked(cx, cancellation, deadline, &mut before_send, None)
+            .await?;
+        if deferred {
+            self.executor.confirm_external_commit(&mut inner)?;
         }
+        self.next_id = next_id;
+        Ok(MemoryExtensionExecution {
+            owner: Arc::clone(&self.owner),
+            inner,
+            notifications: VecDeque::new(),
+            raw_result_source: None,
+            finished: false,
+        })
     }
 
     /// Publishes one extension notification with fresh local activation proof.
@@ -1222,7 +1227,7 @@ impl MemoryClient {
         let parameters =
             self.session
                 .prepare_final_extension_notification(extension_id, method, parameters)?;
-        let wire = JsonRpcRequest::notification(method, Some(parameters));
+        let mut wire = JsonRpcRequest::notification(method, Some(parameters));
         fastmcp_transport::Codec::new()
             .encode_request(&wire)
             .map_err(transport_error_from_codec)?;
@@ -1239,16 +1244,18 @@ impl MemoryClient {
                 deadline,
             )
             .await?;
-            if self.executor.send_external_notification(
+            let published = self.executor.send_external_notification(
                 cx,
                 cancellation,
-                wire.clone(),
+                wire,
                 |message| permit.send(message),
-            )? {
-                self.flush_staged(cx, cancellation, deadline).await?;
-                return Ok(());
+            )?;
+            match published {
+                ControlFlow::Continue(unsent) => wire = unsent,
+                ControlFlow::Break(()) => break,
             }
         }
+        self.flush_staged(cx, cancellation, deadline).await
     }
 
     /// Drives this connection until one event for the selected handle is ready.

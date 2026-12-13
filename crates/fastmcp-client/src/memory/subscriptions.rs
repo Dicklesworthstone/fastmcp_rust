@@ -846,14 +846,14 @@ impl MemoryClient {
             .next_id
             .checked_add(1)
             .ok_or_else(|| McpError::internal_error("Memory request IDs exhausted"))?;
-        let wire = JsonRpcRequest::new("subscriptions/listen", Some(parameters), self.next_id);
+        let mut wire = JsonRpcRequest::new("subscriptions/listen", Some(parameters), self.next_id);
         fastmcp_transport::Codec::new()
             .encode_request(&wire)
             .map_err(transport_error_from_codec)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
-        loop {
+        let deferred = self.sender.is_stdio();
+        let inner = loop {
             self.flush_controls(cx, cancellation, deadline).await?;
-            let deferred = self.sender.is_stdio();
             let permit = reserve_capacity(
                 &mut self.sender,
                 &mut self.receiver,
@@ -868,7 +868,7 @@ impl MemoryClient {
                 self.executor.prepare_external(
                     cx,
                     cancellation,
-                    wire.clone(),
+                    wire,
                     ExternalExecutionPolicy::Subscription(timeout_policy),
                     |message| permit.send(message),
                 )?
@@ -876,48 +876,49 @@ impl MemoryClient {
                 self.executor.execute_external_subscription(
                     cx,
                     cancellation,
-                    wire.clone(),
+                    wire,
                     timeout_policy,
                     |message| permit.send(message),
                 )?
             };
-            if let Some(inner) = committed {
-                let request_id = inner.request_id().clone();
-                let key = request_id
-                    .correlation_key()
-                    .expect("executor admitted the request ID");
-                let state = Arc::new(Mutex::new(SubscriptionState {
-                    inner,
-                    request,
-                    requested,
-                    accepted: None,
-                    resource_relations,
-                    events: VecDeque::new(),
-                    event_bytes: 0,
-                    queue_budget: Arc::clone(&self.subscriptions.queue_budget),
-                    terminal_result: None,
-                    finished: false,
-                }));
-                self.subscriptions
-                    .owners
-                    .insert(key, Arc::downgrade(&state));
-                // Install the listener before awaiting a native write. An
-                // acknowledgement may arrive while the writer is flushing;
-                // it must be admitted by this exact owner and filter.
-                self.flush_staged(cx, cancellation, deadline).await?;
-                if deferred {
-                    self.executor
-                        .confirm_external_commit(&mut lock(&state).inner)?;
-                }
-                self.next_id = next_id;
-                return Ok(MemorySubscriptionExecution {
-                    owner: Arc::clone(&self.owner),
-                    request_id,
-                    state,
-                    executor: self.executor.clone(),
-                });
+            match committed {
+                ControlFlow::Continue(unsent) => wire = unsent,
+                ControlFlow::Break(inner) => break inner,
             }
+        };
+        let request_id = inner.request_id().clone();
+        let key = request_id
+            .correlation_key()
+            .expect("executor admitted the request ID");
+        let state = Arc::new(Mutex::new(SubscriptionState {
+            inner,
+            request,
+            requested,
+            accepted: None,
+            resource_relations,
+            events: VecDeque::new(),
+            event_bytes: 0,
+            queue_budget: Arc::clone(&self.subscriptions.queue_budget),
+            terminal_result: None,
+            finished: false,
+        }));
+        self.subscriptions
+            .owners
+            .insert(key, Arc::downgrade(&state));
+        // Install the listener before awaiting a native write. An
+        // acknowledgement may arrive while the writer is flushing.
+        self.flush_staged(cx, cancellation, deadline).await?;
+        if deferred {
+            self.executor
+                .confirm_external_commit(&mut lock(&state).inner)?;
         }
+        self.next_id = next_id;
+        Ok(MemorySubscriptionExecution {
+            owner: Arc::clone(&self.owner),
+            request_id,
+            state,
+            executor: self.executor.clone(),
+        })
     }
 
     /// Drives the shared connection until this listener has one admitted event.

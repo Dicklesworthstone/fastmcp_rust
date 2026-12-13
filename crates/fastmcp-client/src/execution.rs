@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::ControlFlow;
 #[cfg(feature = "tasks")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -66,6 +67,10 @@ pub(crate) enum ExternalExecutionPolicy {
     Extension(RequestTimeoutPolicy, ClientExtensionResultAdmission),
     Subscription(SubscriptionTimeoutPolicy),
 }
+
+/// A reserved writer either finishes admission or returns the untouched
+/// document for the next capacity turn. No payload copy is needed for retry.
+pub(crate) type Publication<T> = ControlFlow<T, JsonRpcRequest>;
 
 /// Exact queue ownership retained across a native asynchronous control write.
 pub(crate) enum PreparedExternalControl {
@@ -1984,7 +1989,7 @@ where
     }
 
     /// Commits a request through an already reserved, synchronous publication.
-    /// `None` means newly retired owners have controls that must precede it.
+    /// `Continue(request)` means a control must precede this request.
     /// That outcome performs no publication or request/generation allocation.
     pub(crate) fn execute_external(
         &self,
@@ -1993,7 +1998,7 @@ where
         request: Request,
         timeout_policy: RequestTimeoutPolicy,
         commit: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
-    ) -> McpResult<Option<RequestExecution<T>>> {
+    ) -> McpResult<Publication<RequestExecution<T>>> {
         timeout_policy.validate()?;
         if !self.state.borrow().external_writes {
             return Err(McpError::invalid_request(
@@ -2021,7 +2026,7 @@ where
         timeout_policy: RequestTimeoutPolicy,
         admission: ClientExtensionResultAdmission,
         commit: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
-    ) -> McpResult<Option<RequestExecution<T>>> {
+    ) -> McpResult<Publication<RequestExecution<T>>> {
         timeout_policy.validate()?;
         admission.validate_request(self.protocol_era(), &request.method)?;
         if !self.state.borrow().external_writes {
@@ -2049,7 +2054,7 @@ where
         request: Request,
         timeout_policy: SubscriptionTimeoutPolicy,
         commit: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
-    ) -> McpResult<Option<RequestExecution<T>>> {
+    ) -> McpResult<Publication<RequestExecution<T>>> {
         timeout_policy.validate()?;
         if !self.state.borrow().external_writes
             || self.protocol_era() != ProtocolEra::Modern2026
@@ -2092,7 +2097,7 @@ where
         request: Request,
         policy: ExternalExecutionPolicy,
         stage: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
-    ) -> McpResult<Option<RequestExecution<T>>> {
+    ) -> McpResult<Publication<RequestExecution<T>>> {
         if !self.state.borrow().external_writes {
             return Err(McpError::invalid_request(
                 "Executor does not own external writes",
@@ -2286,22 +2291,22 @@ where
             false,
             |transport, cx, message| transport.send_with_commit_status(cx, message),
         )?
-        .then_some(())
+        .break_value()
         .ok_or_else(|| {
             McpError::internal_error("Synchronous notification publication was deferred")
         })
     }
 
     /// Publishes through an owned asynchronous channel's reserved send permit.
-    /// `false` means a newly retired owner's control must be flushed first;
-    /// the callback has not run and the caller can release the unused permit.
+    /// `Continue(notification)` returns the document when a control must
+    /// be flushed first. The unused permit is released without publication.
     pub(crate) fn send_external_notification(
         &self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         notification: JsonRpcRequest,
         commit: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
-    ) -> McpResult<bool> {
+    ) -> McpResult<Publication<()>> {
         self.send_notification_with_commit(
             cx,
             Some(cancellation),
@@ -2318,7 +2323,7 @@ where
         notification: JsonRpcRequest,
         external_writes: bool,
         commit: impl FnOnce(&mut T, &Cx, &JsonRpcMessage) -> Result<(), TransportSendError>,
-    ) -> McpResult<bool> {
+    ) -> McpResult<Publication<()>> {
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
         let checkpoint = || {
@@ -2370,7 +2375,7 @@ where
         self.finish_control_turn_locked(cx, &mut state)?;
         checkpoint()?;
         if external_writes && state.deferred_control_count() != 0 {
-            return Ok(false);
+            return Ok(ControlFlow::Continue(notification));
         }
         commit(
             &mut state.transport,
@@ -2378,7 +2383,7 @@ where
             &JsonRpcMessage::Request(notification),
         )
         .map_err(|error| self.handle_application_send_error_locked(cx.cx, &mut state, error))?;
-        Ok(true)
+        Ok(ControlFlow::Break(()))
     }
 
     /// Services original caller lifetimes without attempting transport I/O.
@@ -2718,6 +2723,7 @@ where
             before_commit,
             |transport, cx, message| transport.send_with_commit_status(cx, message),
         )?
+        .break_value()
         .ok_or_else(|| McpError::internal_error("Synchronous executor deferred its own send"))
     }
 
@@ -2729,7 +2735,7 @@ where
         request_cancellation: Option<McpRequestCancellation>,
         extension_result: Option<ClientExtensionResultAdmission>,
         commit: impl FnOnce(&mut T, &Cx, &JsonRpcMessage) -> Result<(), TransportSendError>,
-    ) -> McpResult<Option<RequestExecution<T>>> {
+    ) -> McpResult<Publication<RequestExecution<T>>> {
         self.execute_with_commit_mode(
             cx,
             request,
@@ -2752,7 +2758,7 @@ where
         send_committed: bool,
         before_commit: Option<&dyn Fn() -> McpResult<()>>,
         commit: impl FnOnce(&mut T, &Cx, &JsonRpcMessage) -> Result<(), TransportSendError>,
-    ) -> McpResult<Option<RequestExecution<T>>> {
+    ) -> McpResult<Publication<RequestExecution<T>>> {
         timeout_policy.check_retained_lifetime()?;
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
@@ -2768,9 +2774,8 @@ where
         {
             return Err(McpError::request_cancelled());
         }
-        // Validate the actual envelope before inspecting parameters, cloning
-        // the message or servicing other owners. A custom transport need not
-        // serialize its requests through the JSON codec.
+        // Validate the envelope before inspecting parameters or servicing
+        // other owners. A custom transport may bypass the JSON codec.
         request.validate().map_err(McpError::invalid_params)?;
         let request_id = request.id.clone().ok_or_else(|| {
             McpError::invalid_params("Request execution requires a JSON-RPC request ID")
@@ -2790,7 +2795,7 @@ where
         self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
         self.finish_control_turn_locked(cx, &mut state)?;
         if state.external_writes && state.deferred_control_count() != 0 {
-            return Ok(None);
+            return Ok(ControlFlow::Continue(request));
         }
         // Servicing a deferred control can exhaust this caller's remaining
         // budget. Do not admit another application write after that local
@@ -2850,7 +2855,6 @@ where
             .next_generation
             .checked_add(1)
             .ok_or_else(|| McpError::internal_error("Client execution generation exhausted"))?;
-        let message = JsonRpcMessage::Request(request.clone());
         // External publication is the ownership boundary. Maintenance and
         // admission above cannot extend the original caller's authority.
         if request_cancellation.as_ref().is_some_and(|cancellation| {
@@ -2871,8 +2875,12 @@ where
         if let Some(check) = before_commit {
             check()?;
         }
+        let message = JsonRpcMessage::Request(request);
         commit(&mut state.transport, cx, &message)
             .map_err(|error| self.handle_application_send_error_locked(cx.cx, &mut state, error))?;
+        let JsonRpcMessage::Request(request) = message else {
+            unreachable!("the publisher only borrowed the request");
+        };
         state.next_generation = generation;
 
         let committed_at = Instant::now();
@@ -2896,12 +2904,14 @@ where
         let subscription_lifetime = (send_committed
             && matches!(timeout_policy, ExecutionTimeoutPolicy::Subscription { .. }))
         .then(|| {
-                Arc::new(SubscriptionLifetime {
-                    caller: cx.cx.clone(),
-                    request_cancellation: request_cancellation.clone(),
-                    absolute_deadline,
-                })
-            });
+            Arc::new(SubscriptionLifetime {
+                caller: cx.cx.clone(),
+                request_cancellation: request_cancellation.clone(),
+                absolute_deadline,
+            })
+        });
+        #[cfg(feature = "tasks")]
+        let method = request.method.clone();
         state.pending.insert(
             correlation_key.clone(),
             PendingExecution {
@@ -2923,12 +2933,12 @@ where
                 timeout_policy,
                 advertised_progress_key,
                 last_progress: None,
-                method: request.method.clone(),
+                method: request.method,
                 extension_result,
             },
         );
 
-        Ok(Some(RequestExecution {
+        Ok(ControlFlow::Break(RequestExecution {
             request_id,
             generation,
             owner_dropped,
@@ -2936,7 +2946,7 @@ where
             #[cfg(unix)]
             subscription_lifetime,
             #[cfg(feature = "tasks")]
-            method: request.method,
+            method,
             #[cfg(feature = "tasks")]
             params: request.params,
             #[cfg(feature = "tasks")]
@@ -7151,16 +7161,18 @@ mod tests {
                     |_| Ok(()),
                 )
                 .unwrap()
+                .break_value()
                 .unwrap();
             drop(owner);
             let published = Cell::new(false);
             assert!(
-                !executor
+                executor
                     .send_external_notification(&cx, &cancellation, notification(), |_| {
                         published.set(true);
                         Ok(())
                     })
                     .unwrap()
+                    .is_continue()
             );
             assert!(!published.get());
             assert!(
@@ -7181,6 +7193,7 @@ mod tests {
                         Ok(())
                     })
                     .unwrap()
+                    .is_break()
             );
             assert!(published.get());
             assert_eq!(executor.state.borrow().next_generation, 1);
@@ -8420,6 +8433,162 @@ mod tests {
         assert_eq!(error.message, "Method not found");
     }
 
+    fn publication_document(id: Option<i64>) -> JsonRpcRequest {
+        let params = format!(
+            r#"{{"z":1.20e+4,"nested":{{"text":"{}"}},"a":null}}"#,
+            "payload".repeat(4096)
+        );
+        let mut document =
+            JsonRpcRequest::notification_with_raw_params("example/document", params, 64 * 1024)
+                .unwrap();
+        document.id = id.map(RequestId::Number);
+        document
+    }
+
+    fn publication_buffer(params: Option<&Value>) -> *const u8 {
+        params.unwrap()["nested"]["text"].as_str().unwrap().as_ptr()
+    }
+
+    #[test]
+    fn sync_commit_borrows_the_original_request_payload() {
+        let cx = Cx::for_testing();
+        let (transport, mut peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(1);
+        let executor = RequestExecutor::new(transport);
+        let document = publication_document(Some(41));
+        let buffer = publication_buffer(document.params.as_ref());
+        let expected = serde_json::to_vec(&document).unwrap();
+        let owner = executor
+            .execute_with_commit(
+                &cx,
+                document,
+                ExecutionTimeoutPolicy::Request(RequestTimeoutPolicy::default()),
+                None,
+                None,
+                |transport, cx, message| {
+                    let JsonRpcMessage::Request(wire) = message else {
+                        panic!("expected the outgoing request");
+                    };
+                    assert_eq!(publication_buffer(wire.params.as_ref()), buffer);
+                    transport.send_with_commit_status(cx, message)
+                },
+            )
+            .unwrap()
+            .break_value()
+            .unwrap();
+        assert_eq!(owner.request_id(), &RequestId::Number(41));
+        #[cfg(feature = "tasks")]
+        assert_eq!(publication_buffer(owner.params.as_ref()), buffer);
+        let frame = peer.recv_with_source(&cx).unwrap();
+        assert_eq!(frame.source(), expected.as_slice());
+        assert!(frame.raw_params().unwrap().starts_with(r#"{"z":1.20e+4,"#));
+    }
+
+    #[test]
+    fn external_publication_returns_the_same_request_until_controls_commit() {
+        for staged in [false, true] {
+            let cx = Cx::for_testing();
+            let cancellation = McpRequestCancellation::new();
+            let executor = RequestExecutor::with_external_driver(
+                ScriptedTransport::new([]),
+                ProtocolEra::Modern2026,
+            );
+            let source = serde_json::to_vec(&legacy_reverse_request(700)).unwrap();
+            executor
+                .drive_frame(&cx, ReceivedTransportFrame::admit(source).unwrap())
+                .unwrap();
+            let mut document = publication_document(Some(42));
+            let buffer = publication_buffer(document.params.as_ref());
+            let expected = serde_json::to_vec(&document).unwrap();
+            let calls = Cell::new(0);
+            let publish = |message: &JsonRpcMessage| {
+                calls.set(calls.get() + 1);
+                let JsonRpcMessage::Request(wire) = message else {
+                    panic!("expected a request after servicing the peer");
+                };
+                assert_eq!(publication_buffer(wire.params.as_ref()), buffer);
+                assert_eq!(serde_json::to_vec(message).unwrap(), expected);
+                Ok(())
+            };
+            let attempt = |request| {
+                let policy = RequestTimeoutPolicy::default();
+                if staged {
+                    executor.prepare_external(
+                        &cx,
+                        &cancellation,
+                        request,
+                        ExternalExecutionPolicy::Request(policy),
+                        publish,
+                    )
+                } else {
+                    executor.execute_external(&cx, &cancellation, request, policy, publish)
+                }
+            };
+            for _ in 0..2 {
+                document = attempt(document).unwrap().continue_value().unwrap();
+                assert_eq!(publication_buffer(document.params.as_ref()), buffer);
+                assert_eq!(calls.get(), 0);
+                assert_eq!(executor.state.borrow().next_generation, 0);
+                assert!(executor.pending_records().is_empty());
+            }
+            assert!(executor.commit_external_control(|_| Ok(())).unwrap());
+            let mut owner = attempt(document).unwrap().break_value().unwrap();
+            assert_eq!(calls.get(), 1);
+            assert_eq!(owner.generation(), 1);
+            assert_eq!(owner.request_id(), &RequestId::Number(42));
+            #[cfg(feature = "tasks")]
+            assert_eq!(publication_buffer(owner.params.as_ref()), buffer);
+            assert_eq!(executor.pending_records()[0].send_committed, !staged);
+            if staged {
+                executor.confirm_external_commit(&mut owner).unwrap();
+                assert!(executor.pending_records()[0].send_committed);
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_notifications_reuse_exact_params_and_publish_once() {
+        let cx = Cx::for_testing();
+        let cancellation = McpRequestCancellation::new();
+        let executor = RequestExecutor::with_external_driver(
+            ScriptedTransport::new([]),
+            ProtocolEra::Modern2026,
+        );
+        let source = serde_json::to_vec(&legacy_reverse_request(700)).unwrap();
+        executor
+            .drive_frame(&cx, ReceivedTransportFrame::admit(source).unwrap())
+            .unwrap();
+        let document = publication_document(None);
+        let buffer = publication_buffer(document.params.as_ref());
+        let expected = serde_json::to_vec(&document).unwrap();
+        let unsent = executor
+            .send_external_notification(&cx, &cancellation, document, |_| {
+                panic!("no notification may pass the queued reply");
+            })
+            .unwrap()
+            .continue_value()
+            .unwrap();
+        assert_eq!(publication_buffer(unsent.params.as_ref()), buffer);
+        assert!(executor.commit_external_control(|_| Ok(())).unwrap());
+        let calls = Cell::new(0);
+        let result = executor
+            .send_external_notification(&cx, &cancellation, unsent, |message| {
+                calls.set(calls.get() + 1);
+                let JsonRpcMessage::Request(wire) = message else {
+                    panic!("expected a notification");
+                };
+                assert!(wire.is_notification());
+                assert_eq!(publication_buffer(wire.params.as_ref()), buffer);
+                assert_eq!(serde_json::to_vec(message).unwrap(), expected);
+                Ok(())
+            })
+            .unwrap();
+        assert!(result.is_break());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(executor.state.borrow().next_generation, 0);
+        assert!(executor.pending_records().is_empty());
+    }
+
     #[test]
     fn prepared_external_drop_under_state_contention_releases_without_cancellation() {
         let cx = Cx::for_testing();
@@ -8437,6 +8606,7 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap()
+            .break_value()
             .unwrap();
         let state = executor.state.borrow_mut();
         drop(prepared);
@@ -8455,6 +8625,7 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap()
+            .break_value()
             .unwrap();
         executor.confirm_external_commit(&mut reuse).unwrap();
         assert!(executor.pending_records()[0].send_committed);
@@ -8481,6 +8652,7 @@ mod tests {
                 },
             )
             .unwrap()
+            .break_value()
             .unwrap();
         let before = executor.pending_records();
         let source = serde_json::to_vec(&legacy_reverse_request(42)).unwrap();
@@ -8511,7 +8683,7 @@ mod tests {
                     |_| panic!("new application work cannot pass an uncommitted control"),
                 )
                 .unwrap()
-                .is_none()
+                .is_continue()
         );
         assert_eq!(executor.state.borrow().next_generation, first.generation());
 
@@ -8549,6 +8721,7 @@ mod tests {
                 },
             )
             .unwrap()
+            .break_value()
             .unwrap();
         assert_eq!(second.generation(), first.generation() + 1);
         assert_eq!(committed.len(), 3);
@@ -10616,6 +10789,7 @@ mod tests {
                         |message| sender.send(&live, message),
                     )
                     .unwrap()
+                    .break_value()
                     .unwrap();
                 let mut second = executor
                     .execute_external(
@@ -10626,6 +10800,7 @@ mod tests {
                         |message| sender.send(&live, message),
                     )
                     .unwrap()
+                    .break_value()
                     .unwrap();
                 let commit = |message: &JsonRpcMessage| {
                     sender.send(&caller, message)?;
