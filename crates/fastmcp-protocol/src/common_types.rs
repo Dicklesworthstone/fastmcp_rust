@@ -1369,6 +1369,15 @@ impl OpenMetadata {
         })
     }
 
+    /// Metadata copied from a notification is already bounded but may use
+    /// reserved keys or values that are invalid in ordinary metadata.
+    pub(crate) fn validate_as_ordinary(&self) -> Result<(), CommonTypeError> {
+        if !self.0.keys().all(|key| valid_metadata_key(key)) {
+            return Err(CommonTypeError::Invalid("metadata key"));
+        }
+        self.validate_reserved_values()
+    }
+
     fn validate_reserved_values(&self) -> Result<(), CommonTypeError> {
         if self.protocol_version()?.is_some() && self.client_capabilities()?.is_none() {
             return Err(CommonTypeError::Invalid("client capabilities"));

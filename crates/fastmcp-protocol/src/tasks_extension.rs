@@ -472,11 +472,9 @@ impl TaskInputLedger {
     pub fn validate_requests(requests: &TaskInputRequests) -> Result<(), TaskWireError> {
         Self::check_count(requests)?;
         for request in requests.values() {
-            if let FinalEmbeddedInputRequest::Sampling(params) = request {
-                params
-                    .validate_for_input_requests()
-                    .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
-            }
+            request
+                .validate_for_input_requests()
+                .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
         }
         Ok(())
     }
@@ -553,11 +551,12 @@ impl Serialize for FinalTaskError {
             members.insert("data".to_owned(), data.clone());
         }
         for (key, value) in &self.additional {
-            if members.insert(key.clone(), value.clone()).is_some() {
+            if matches!(key.as_str(), "code" | "message" | "data") {
                 return Err(serde::ser::Error::custom(
                     "task error additional member collides",
                 ));
             }
+            members.insert(key.clone(), value.clone());
         }
         Value::Object(members).serialize(serializer)
     }
@@ -568,21 +567,27 @@ impl<'de> Deserialize<'de> for FinalTaskError {
     where
         D: Deserializer<'de>,
     {
-        let Value::Object(mut members) = Value::deserialize(deserializer)? else {
-            return Err(D::Error::custom("task error must be an object"));
+        let wire = WireValue::deserialize(deserializer)?.into_json();
+        let value = serde_json::from_str(&wire).map_err(D::Error::custom)?;
+        Self::from_admitted_value(value).map_err(D::Error::custom)
+    }
+}
+
+impl FinalTaskError {
+    fn from_admitted_value(value: Value) -> serde_json::Result<Self> {
+        let Value::Object(mut members) = value else {
+            return Err(serde_json::Error::custom("task error must be an object"));
         };
         let code = serde_json::from_value(
             members
                 .remove("code")
-                .ok_or_else(|| D::Error::custom("task error requires code"))?,
-        )
-        .map_err(D::Error::custom)?;
+                .ok_or_else(|| serde_json::Error::custom("task error requires code"))?,
+        )?;
         let message = serde_json::from_value(
             members
                 .remove("message")
-                .ok_or_else(|| D::Error::custom("task error requires message"))?,
-        )
-        .map_err(D::Error::custom)?;
+                .ok_or_else(|| serde_json::Error::custom("task error requires message"))?,
+        )?;
         Ok(Self {
             code,
             message,
@@ -837,6 +842,7 @@ where
 struct TaskBaseWire {
     #[serde(rename = "taskId")]
     task_id: TaskId,
+    #[serde(deserialize_with = "crate::messages::deserialize_string_discriminant")]
     status: TaskStatus,
     #[serde(rename = "statusMessage", default)]
     status_message: OptionalTaskField<String>,
@@ -855,7 +861,7 @@ impl<'de> Deserialize<'de> for TaskBase {
     where
         D: Deserializer<'de>,
     {
-        let wire = TaskBaseWire::deserialize(deserializer)?;
+        let wire: TaskBaseWire = crate::types::deserialize_wire_object(deserializer)?;
         Ok(Self {
             task_id: wire.task_id,
             status: wire.status,
@@ -896,6 +902,19 @@ pub enum Task {
 }
 
 impl Task {
+    /// Status implied by the payload variant. The editable [`TaskBase::status`]
+    /// must match this value before a task can be stored or sent.
+    #[must_use]
+    pub const fn variant_status(&self) -> TaskStatus {
+        match self {
+            Self::Working(_) => TaskStatus::Working,
+            Self::InputRequired { .. } => TaskStatus::InputRequired,
+            Self::Completed { .. } => TaskStatus::Completed,
+            Self::Failed { .. } => TaskStatus::Failed,
+            Self::Cancelled(_) => TaskStatus::Cancelled,
+        }
+    }
+
     /// Returns common fields.
     #[must_use]
     pub fn base(&self) -> &TaskBase {
@@ -992,8 +1011,8 @@ fn decode_task_members(wire: &str, mut members: Map<String, Value>) -> Result<Ta
             Ok(Task::Completed { base, result })
         }
         (TaskStatus::Failed, Some((_, Some(value)))) => {
-            let error =
-                serde_json::from_value(value).map_err(|_| TaskWireError::Invalid("error"))?;
+            let error = FinalTaskError::from_admitted_value(value)
+                .map_err(|_| TaskWireError::Invalid("error"))?;
             Ok(Task::Failed { base, error })
         }
         _ => Err(TaskWireError::Invalid("task")),
@@ -1005,6 +1024,16 @@ where
     M: SerializeMap,
 {
     let base = task.base();
+    // The public base is editable independently of the variant. In
+    // particular, Working and Cancelled have identical payload shapes.
+    if base.status != task.variant_status() {
+        return Err(serde::ser::Error::custom(
+            "task status does not match its variant",
+        ));
+    }
+    if let Task::InputRequired { input_requests, .. } = task {
+        TaskInputLedger::check_count(input_requests).map_err(serde::ser::Error::custom)?;
+    }
     map.serialize_entry("taskId", &base.task_id)?;
     map.serialize_entry("status", &base.status)?;
     if let Some(status_message) = &base.status_message {
@@ -1704,6 +1733,212 @@ mod tests {
                     .expect("nonnegative test duration"),
             ),
             poll_interval_ms: None,
+        }
+    }
+
+    #[test]
+    fn task_base_requires_named_fields_and_string_status() {
+        use serde_json::json;
+
+        let mut valid = serde_json::to_value(base(TaskStatus::Working)).unwrap();
+        valid["statusMessage"] = json!("running");
+        valid["pollIntervalMs"] = json!(1);
+        let decoded: TaskBase = serde_json::from_value(valid.clone()).unwrap();
+        let mut tagged = valid.clone();
+        tagged["status"] = json!({"working":null});
+        let positional = json!([
+            valid["taskId"],
+            valid["status"],
+            valid["statusMessage"],
+            valid["createdAt"],
+            valid["lastUpdatedAt"],
+            valid["ttlMs"],
+            valid["pollIntervalMs"]
+        ]);
+        for invalid in [tagged, positional] {
+            let wire = serde_json::to_string(&invalid).unwrap();
+            assert!(serde_json::from_str::<TaskBase>(&wire).is_err());
+            assert!(serde_json::from_value::<TaskBase>(invalid).is_err());
+        }
+        assert_eq!(serde_json::to_value(decoded).unwrap(), valid);
+    }
+
+    #[test]
+    fn authored_tasks_refuse_inconsistent_status_and_oversized_input_maps() {
+        use crate::messages::FinalEmbeddedRootsListParams;
+        use serde_json::json;
+
+        fn check<T: Serialize + serde::de::DeserializeOwned>(value: &T, valid: bool) {
+            let wire = serde_json::to_string(value);
+            let object = serde_json::to_value(value);
+            if valid {
+                let decoded: T = serde_json::from_str(&wire.unwrap()).unwrap();
+                assert_eq!(serde_json::to_value(decoded).unwrap(), object.unwrap());
+            } else {
+                assert!(wire.is_err());
+                assert!(object.is_err());
+            }
+        }
+
+        let envelopes = |task: &Task, valid| {
+            check(task, valid);
+            let create = CreateTaskResult {
+                task: task.clone(),
+                meta: None,
+                additional: BTreeMap::new(),
+            };
+            let get = CompleteTaskResult {
+                task: task.clone(),
+                meta: None,
+                additional: BTreeMap::new(),
+            };
+            let notification = TaskStatusNotification::new(TaskStatusNotificationParams {
+                task: task.clone(),
+                meta: None,
+                additional: BTreeMap::new(),
+            });
+            check(&create, valid);
+            check(&get, valid);
+            check(&notification, valid);
+        };
+        let roots = FinalEmbeddedInputRequest::Roots(FinalEmbeddedRootsListParams::default());
+        let mut inputs: TaskInputRequests = (0..MAX_TASK_INPUT_MAP_ENTRIES)
+            .map(|index| (format!("key-{index}"), roots.clone()))
+            .collect();
+        for task in [
+            Task::Working(base(TaskStatus::Working)),
+            Task::Cancelled(base(TaskStatus::Cancelled)),
+            Task::Completed {
+                base: base(TaskStatus::Completed),
+                result: serde_json::from_value(json!({"content":[]})).unwrap(),
+            },
+            Task::Failed {
+                base: base(TaskStatus::Failed),
+                error: serde_json::from_value(json!({"code":-1,"message":"failed"})).unwrap(),
+            },
+            Task::InputRequired {
+                base: base(TaskStatus::InputRequired),
+                input_requests: inputs.clone(),
+            },
+        ] {
+            assert_eq!(task.variant_status(), task.base().status);
+            envelopes(&task, true);
+            let original = serde_json::to_value(&task).unwrap();
+            let mut edited = task.clone();
+            let status = match &mut edited {
+                Task::Working(base)
+                | Task::Cancelled(base)
+                | Task::InputRequired { base, .. }
+                | Task::Completed { base, .. }
+                | Task::Failed { base, .. } => &mut base.status,
+            };
+            *status = if *status == TaskStatus::Working {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Working
+            };
+            assert_eq!(edited.variant_status(), task.variant_status());
+            assert_ne!(edited.variant_status(), edited.base().status);
+            envelopes(&edited, false);
+            assert_eq!(serde_json::to_value(task).unwrap(), original);
+        }
+        inputs.insert("extra".to_owned(), roots);
+        let over_limit = Task::InputRequired {
+            base: base(TaskStatus::InputRequired),
+            input_requests: inputs,
+        };
+        envelopes(&over_limit, false);
+    }
+
+    #[test]
+    fn failed_task_error_preserves_data_presence_and_rejects_ambiguous_members() {
+        use serde_json::json;
+
+        let wire = json!({"code":-1,"message":"failed","future":{"data":1}});
+        let original: FinalTaskError = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(original.data, None);
+        assert_eq!(serde_json::to_value(&original).unwrap(), wire);
+        for key in ["code", "message", "data"] {
+            let mut edited = original.clone();
+            edited.additional.insert(key.to_owned(), Value::Null);
+            assert!(serde_json::to_value(&edited).is_err());
+            let failed = Task::Failed {
+                base: base(TaskStatus::Failed),
+                error: edited,
+            };
+            assert!(serde_json::to_string(&failed).is_err());
+        }
+        for ambiguous in [
+            r#"{"code":-1,"code":0,"message":"failed"}"#,
+            r#"{"code":-1,"message":"failed","data":null,"d\u0061ta":1}"#,
+            r#"{"code":-1,"message":"failed","future":{"data":1,"data":2}}"#,
+        ] {
+            assert!(serde_json::from_str::<FinalTaskError>(ambiguous).is_err());
+        }
+        let mut explicit = wire.clone();
+        explicit["data"] = Value::Null;
+        let decoded: FinalTaskError = serde_json::from_value(explicit.clone()).unwrap();
+        assert_eq!(decoded.data, Some(Value::Null));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), explicit);
+        assert_eq!(serde_json::to_value(original).unwrap(), wire);
+    }
+
+    #[test]
+    fn task_ledger_checks_edited_roots_and_elicitation_before_accepting_answers() {
+        use crate::messages::{ElicitMode, FinalEmbeddedElicitationParams as Elicitation};
+        use serde_json::json;
+
+        let requests: TaskInputRequests = serde_json::from_value(json!({
+            "roots":{"method":"roots/list"},
+            "form":{"method":"elicitation/create","params":{
+                "message":"Choose","requestedSchema":{
+                    "type":"object","properties":{"name":{"type":"string"}}
+                }
+            }},
+            "url":{"method":"elicitation/create","params":{
+                "mode":"url","message":"Review","url":"https://example.org/review"
+            }}
+        }))
+        .unwrap();
+        let answers: TaskInputResponses = serde_json::from_value(json!({
+            "roots":{"roots":[]}, "form":{"action":"decline"}, "url":{"action":"decline"}
+        }))
+        .unwrap();
+        let ledger = TaskInputLedger::from_requests(&requests).unwrap();
+        TaskInputLedger::validate_requests(&requests).unwrap();
+        ledger.validate_responses(&answers).unwrap();
+        for (key, answer) in &answers {
+            requests[key].validate_response(answer).unwrap();
+            let mut edited = requests.clone();
+            let request = edited.get_mut(key).unwrap();
+            match request {
+                FinalEmbeddedInputRequest::Roots(params) => {
+                    let meta = json!({"io.modelcontextprotocol/clientCapabilities":{}});
+                    params.meta = Some(serde_json::from_value(meta).unwrap());
+                }
+                FinalEmbeddedInputRequest::Elicitation(Elicitation::Form(p)) => {
+                    p.mode = ElicitMode::Url;
+                }
+                FinalEmbeddedInputRequest::Elicitation(Elicitation::Url(p)) => {
+                    p.mode = ElicitMode::Form;
+                }
+                FinalEmbeddedInputRequest::Sampling(_) => unreachable!(),
+            }
+            assert_eq!(
+                request.validate_response(answer),
+                Err(FinalInputResponseCorrelationError::InvalidInputRequest)
+            );
+            assert!(serde_json::to_value(&edited).is_err());
+            assert_eq!(
+                TaskInputLedger::validate_requests(&edited),
+                Err(TaskWireError::Invalid("inputRequests"))
+            );
+            assert_eq!(
+                TaskInputLedger::from_requests(&edited),
+                Err(TaskWireError::Invalid("inputRequests"))
+            );
+            ledger.validate_responses(&answers).unwrap();
+            assert_eq!(TaskInputLedger::from_requests(&requests).unwrap(), ledger);
         }
     }
 

@@ -2362,17 +2362,22 @@ impl FinalEmbeddedInputRequest {
         response.validate_for(
             self.response_kind(),
             self.form_schema(),
-            self.tool_offer()?.as_ref(),
+            self.validate_for_input_requests()?.as_ref(),
         )
     }
 
-    fn tool_offer(
+    // Public descriptor fields may have changed since decoding. Validate
+    // before binding an answer or admitting a worker's input transition.
+    pub(crate) fn validate_for_input_requests(
         &self,
     ) -> Result<Option<crate::sampling::SamplingToolOffer>, FinalInputResponseCorrelationError> {
         match self {
-            Self::Sampling(params) => params.validate_for_input_requests().map(Some),
-            _ => Ok(None),
+            Self::Sampling(params) => return params.validate_for_input_requests().map(Some),
+            Self::Roots(params) => params.validate(),
+            Self::Elicitation(params) => params.validate_mode(),
         }
+        .map_err(|_| FinalInputResponseCorrelationError::InvalidInputRequest)?;
+        Ok(None)
     }
 
     fn form_schema(&self) -> Option<&AdmittedFinalFormSchema> {
@@ -2390,7 +2395,7 @@ impl FinalEmbeddedInputRequest {
         Ok(FinalInputContract {
             kind: self.response_kind(),
             form: self.form_schema().cloned(),
-            offer: self.tool_offer()?,
+            offer: self.validate_for_input_requests()?,
         })
     }
 
@@ -2484,13 +2489,9 @@ impl FinalEmbeddedInputRequest {
             }
             "roots/list" => {
                 let params = params.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-                if params.get("_meta").is_some_and(|meta| !meta.is_object()) {
-                    return Err("roots metadata must be an object");
-                }
-                let params: FinalEmbeddedRootsListParams =
-                    serde_json::from_value(params).map_err(|_| "invalid roots parameters")?;
-                params.validate()?;
-                Ok(Self::Roots(params))
+                serde_json::from_value(params)
+                    .map(Self::Roots)
+                    .map_err(|_| "invalid roots parameters")
             }
             "elicitation/create" => {
                 let params = params.ok_or("elicitation descriptor requires params")?;
@@ -2685,12 +2686,47 @@ impl<'de> Deserialize<'de> for FinalEmbeddedCreateMessageParams {
 }
 
 /// Bounded generic metadata permitted on an embedded roots descriptor.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct FinalEmbeddedRootsListParams {
     /// Generic inert metadata. It cannot carry final request authority.
-    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<OpenMetadata>,
+}
+
+impl Serialize for FinalEmbeddedRootsListParams {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.validate().map_err(serde::ser::Error::custom)?;
+        let mut map = serializer.serialize_map(Some(usize::from(self.meta.is_some())))?;
+        if let Some(meta) = &self.meta {
+            map.serialize_entry("_meta", meta)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for FinalEmbeddedRootsListParams {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(
+                rename = "_meta",
+                default,
+                deserialize_with = "deserialize_optional_input_metadata"
+            )]
+            meta: Option<OpenMetadata>,
+        }
+
+        let wire: Wire = crate::types::deserialize_wire_object(deserializer)?;
+        let params = Self { meta: wire.meta };
+        params.validate().map_err(serde::de::Error::custom)?;
+        Ok(params)
+    }
 }
 
 impl FinalEmbeddedRootsListParams {
@@ -2709,7 +2745,8 @@ impl FinalEmbeddedRootsListParams {
         {
             return Err("embedded roots metadata cannot carry outer request authority");
         }
-        Ok(())
+        meta.validate_as_ordinary()
+            .map_err(|_| "invalid embedded roots metadata")
     }
 }
 
@@ -2722,20 +2759,29 @@ pub enum FinalEmbeddedElicitationParams {
     Url(FinalEmbeddedUrlElicitationParams),
 }
 
+impl FinalEmbeddedElicitationParams {
+    fn validate_mode(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Form(params) if params.mode != ElicitMode::Form => {
+                Err("form elicitation descriptor must use mode form")
+            }
+            Self::Url(params) if params.mode != ElicitMode::Url => {
+                Err("URL elicitation descriptor must use mode url")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Serialize for FinalEmbeddedElicitationParams {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
+        self.validate_mode().map_err(serde::ser::Error::custom)?;
         match self {
-            Self::Form(params) if params.mode == ElicitMode::Form => params.serialize(serializer),
-            Self::Url(params) if params.mode == ElicitMode::Url => params.serialize(serializer),
-            Self::Form(_) => Err(serde::ser::Error::custom(
-                "form elicitation descriptor must use mode form",
-            )),
-            Self::Url(_) => Err(serde::ser::Error::custom(
-                "URL elicitation descriptor must use mode url",
-            )),
+            Self::Form(params) => params.serialize(serializer),
+            Self::Url(params) => params.serialize(serializer),
         }
     }
 }
@@ -7958,6 +8004,48 @@ mod tests {
             serde_json::from_str::<FinalEmbeddedCreateMessageParams>(embedded_fractional).is_err(),
             "changing only embedded final maxTokens from a huge integer to a fraction must reject"
         );
+    }
+
+    #[test]
+    fn embedded_roots_metadata_has_the_same_limits_on_input_and_output() {
+        use serde_json::json;
+
+        let valid = json!({"_meta":{"com.example/hint":1}});
+        let params: FinalEmbeddedRootsListParams = serde_json::from_value(valid.clone()).unwrap();
+        let request = FinalEmbeddedInputRequest::Roots(params.clone());
+        let wire = json!({"method":"roots/list","params":valid});
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        for (key, value) in [
+            (FINAL_PROTOCOL_VERSION_META_KEY, json!(FINAL_PROTOCOL_VERSION)),
+            (FINAL_CLIENT_CAPABILITIES_META_KEY, json!({})),
+            ("io.modelcontextprotocol/serverInfo", json!(false)),
+            ("io.modelcontextprotocol/future", json!(1)),
+        ] {
+            let mut edited = params.clone();
+            edited.meta = Some(
+                OpenMetadata::try_from_notification_entries([(key.to_owned(), value.clone())])
+                    .unwrap(),
+            );
+            let invalid = json!({"_meta":{(key):value}});
+            assert!(
+                serde_json::from_value::<FinalEmbeddedRootsListParams>(invalid.clone()).is_err()
+            );
+            let embedded = json!({"method":"roots/list","params":invalid});
+            assert!(serde_json::from_value::<FinalEmbeddedInputRequest>(embedded).is_err());
+            assert!(serde_json::to_string(&edited).is_err());
+            assert!(serde_json::to_value(FinalEmbeddedInputRequest::Roots(edited)).is_err());
+        }
+        for invalid in [
+            json!([]),
+            json!([{}]),
+            json!({"_meta":null}),
+            json!({"_meta":[]}),
+        ] {
+            assert!(serde_json::from_value::<FinalEmbeddedRootsListParams>(invalid).is_err());
+        }
+        let decoded: FinalEmbeddedInputRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
     }
 
     #[test]

@@ -6458,23 +6458,16 @@ fn validate_final_task_runtime_durations(task: &FinalTask) -> McpResult<()> {
 /// with its variant. In particular, an empty `input_required` task would have
 /// no valid MRTR handoff to recover or deliver to a supervisor.
 fn validate_final_task_storage_shape(task: &FinalTask) -> McpResult<()> {
-    let expected_status = match task {
-        FinalTask::Working(_) => FinalTaskStatus::Working,
-        FinalTask::InputRequired { input_requests, .. } => {
-            if input_requests.is_empty() {
-                return Err(McpError::invalid_params(
-                    "input_required tasks require at least one input request",
-                ));
-            }
-            FinalTaskInputLedger::validate_requests(input_requests)
-                .map_err(|error| McpError::invalid_params(error.to_string()))?;
-            FinalTaskStatus::InputRequired
+    if let FinalTask::InputRequired { input_requests, .. } = task {
+        if input_requests.is_empty() {
+            return Err(McpError::invalid_params(
+                "input_required tasks require at least one input request",
+            ));
         }
-        FinalTask::Completed { .. } => FinalTaskStatus::Completed,
-        FinalTask::Failed { .. } => FinalTaskStatus::Failed,
-        FinalTask::Cancelled(_) => FinalTaskStatus::Cancelled,
-    };
-    if task.base().status != expected_status {
+        FinalTaskInputLedger::validate_requests(input_requests)
+            .map_err(|error| McpError::invalid_params(error.to_string()))?;
+    }
+    if task.base().status != task.variant_status() {
         return Err(McpError::invalid_params(
             "Final task status must match its status-specific payload",
         ));
@@ -20335,6 +20328,48 @@ mod tests {
         }
 
         #[test]
+        fn invalid_input_descriptors_leave_the_same_worker_free_to_retry() {
+            use fastmcp_protocol::FinalEmbeddedInputRequest;
+            use serde_json::json;
+
+            for resumed in [false, true] {
+                let fixture = Fixture::new(resumed);
+                let require = |requests| match &fixture.handoff {
+                    FinalTaskSupervisorHandoff::Initial(work) => work.require_input(requests, None),
+                    FinalTaskSupervisorHandoff::Resumed(work) => work.require_input(requests, None),
+                };
+                let state = || final_task_restoration_snapshot(&fixture.store, &fixture.task_id);
+                let before = state();
+                let facts = fixture.facts();
+                let valid: FinalTaskInputRequests = serde_json::from_value(json!({
+                    "next-roots":{"method":"roots/list"}
+                }))
+                .unwrap();
+                let mut edited = valid.clone();
+                let FinalEmbeddedInputRequest::Roots(params) = edited.get_mut("next-roots").unwrap()
+                else {
+                    unreachable!();
+                };
+                let meta = json!({"io.modelcontextprotocol/clientCapabilities":{}});
+                params.meta = Some(serde_json::from_value(meta).unwrap());
+                let error = require(edited).unwrap_err();
+                assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+                assert_eq!(state(), before);
+                assert_eq!(fixture.facts(), facts);
+                assert!(fixture.events.lock().unwrap().is_empty());
+
+                let accepted = require(valid).unwrap();
+                assert!(matches!(accepted, FinalTask::InputRequired { .. }));
+                let wire = serde_json::to_value(&accepted).unwrap();
+                assert_eq!(wire["inputRequests"]["next-roots"]["method"], "roots/list");
+                assert_eq!(serde_json::to_value(fixture.snapshot().task()).unwrap(), wire);
+                let events = fixture.events.lock().unwrap();
+                assert_eq!(events.len(), 1);
+                assert_eq!(serde_json::to_value(&events[0]).unwrap(), wire);
+            }
+        }
+
+        #[test]
         fn working_status_can_enter_input_required_and_continue_a_resumed_invocation() {
             let mut fixture = Fixture::new(false);
             fixture.update(Some("initial-work")).unwrap();
@@ -31208,6 +31243,35 @@ mod tests {
                 .expect("replacement task lookup is readable")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn task_store_and_wire_reject_the_same_inconsistent_status() {
+        let store = InMemoryFinalTaskStore::default();
+        let task = final_working_task_with_ttl("status-consistency", 60_000);
+        let id = task.base().task_id.clone();
+        let before = final_task_restoration_snapshot(&store, &id);
+        let mut edited = task.clone();
+        let FinalTask::Working(base) = &mut edited else {
+            unreachable!();
+        };
+        base.status = FinalTaskStatus::Cancelled;
+        assert!(serde_json::to_string(&edited).is_err());
+        let create = |task: FinalTask| {
+            let notification = final_task_notification(&task);
+            store.create_task_with_work(task, notification, final_test_work_descriptor())
+        };
+        let error = create(edited).unwrap_err();
+        assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+        assert_eq!(final_task_restoration_snapshot(&store, &id), before);
+        assert_eq!(store.task_count(), 0);
+
+        let snapshot = create(task).unwrap();
+        assert_eq!(snapshot.task().base().task_id, id);
+        assert_eq!(snapshot.task().base().status, FinalTaskStatus::Working);
+        let published = store.latest_notification(&id).unwrap();
+        assert!(final_tasks_match_exactly(snapshot.task(), &published.params.task).unwrap());
+        assert_eq!(store.task_count(), 1);
     }
 
     #[test]
