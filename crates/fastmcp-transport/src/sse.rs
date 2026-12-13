@@ -763,6 +763,14 @@ fn has_invalid_sse_data_characters(data: &str) -> bool {
 }
 
 #[cfg(feature = "legacy-2024-11-05")]
+fn sse_line_too_large(limit: usize) -> TransportError {
+    TransportError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("SSE line exceeds maximum size of {limit} bytes"),
+    ))
+}
+
+#[cfg(feature = "legacy-2024-11-05")]
 fn sse_event_too_large() -> TransportError {
     TransportError::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -1081,7 +1089,8 @@ impl<R: Read> SseReader<R> {
                         }
                     }
                     self.reader.consume(1);
-                    *consumed_input = true;
+                    // This is still the previous delimiter. In particular,
+                    // it cannot start the next event after a dispatch.
                     continue;
                 }
             }
@@ -1098,13 +1107,7 @@ impl<R: Read> SseReader<R> {
             // Check if this would exceed our limit
             if self.line_buffer.len().saturating_add(bytes_to_consume) > self.max_line_size {
                 self.line_buffer.clear();
-                return Err(TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "SSE line exceeds maximum size of {} bytes",
-                        self.max_line_size
-                    ),
-                )));
+                return Err(sse_line_too_large(self.max_line_size));
             }
 
             *event_bytes += bytes_to_consume;
@@ -1124,27 +1127,26 @@ impl<R: Read> SseReader<R> {
             *consumed_input = true;
 
             if delimiter.is_some() {
-                // A blank CR ends the block immediately except at the exact
-                // cap. Only there must we distinguish CR from an oversized
-                // CRLF before the caller can observe the event.
-                if ended_with_cr
-                    && self.line_buffer.is_empty()
-                    && *event_bytes == MAX_SSE_EVENT_SIZE
-                {
-                    loop {
-                        sse_checkpoint(cx)?;
-                        match self.reader.fill_buf() {
-                            Ok(bytes) if bytes.first() == Some(&b'\n') => {
-                                return Err(sse_event_too_large());
-                            }
-                            Ok(_) => break,
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(TransportError::Io(e)),
-                        }
-                    }
-                }
                 self.discard_lf_after_cr = ended_with_cr;
                 return Ok(total_read);
+            }
+        }
+    }
+
+    // Only a CR exactly at a bound needs lookahead. Leave any byte in
+    // the buffer for read_line_bounded, including a non-LF next field.
+    fn followed_by_lf(reader: &mut BufReader<R>, cx: &Cx) -> Result<bool, TransportError> {
+        use std::io::BufRead;
+
+        loop {
+            sse_checkpoint(cx)?;
+            match reader.fill_buf() {
+                Ok(bytes) => {
+                    sse_checkpoint(cx)?;
+                    return Ok(bytes.first() == Some(&b'\n'));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(TransportError::Io(error)),
             }
         }
     }
@@ -1218,15 +1220,60 @@ impl<R: Read> SseReader<R> {
                 decode_sse_line(raw, self.max_line_size.saturating_sub(delimiter_bytes))
             else {
                 self.terminal = true;
-                return Err(TransportError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "SSE line exceeds maximum size of {} bytes",
-                        self.max_line_size
-                    ),
-                )));
+                return Err(sse_line_too_large(self.max_line_size));
             };
             let line = line.as_ref();
+
+            // A field without a colon has an empty value. Strip at most
+            // one ASCII space. A comment has an empty, ignored field name.
+            let (field, raw_value) = line.split_once(':').unwrap_or((line, ""));
+            let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
+            if field == "data" {
+                data_lines += 1;
+                if data_lines > MAX_SSE_DATA_LINES {
+                    self.terminal = true;
+                    return Err(TransportError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "SSE event exceeds maximum number of data lines",
+                    )));
+                }
+                // Reject an oversized payload without waiting for another byte.
+                let next_size = data
+                    .len()
+                    .saturating_add(usize::from(has_data))
+                    .saturating_add(value.len());
+                if next_size > MAX_SSE_MESSAGE_SIZE {
+                    self.terminal = true;
+                    return Err(TransportError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "SSE event data exceeds maximum size of {MAX_SSE_MESSAGE_SIZE} bytes"
+                        ),
+                    )));
+                }
+            }
+
+            // Charge both bytes of CRLF before committing a persistent field
+            // or dispatching an event, even if the LF needs a separate read.
+            let full_line = bytes_read == self.max_line_size
+                || line.len() + delimiter_bytes == self.max_line_size;
+            if self.discard_lf_after_cr && (full_line || event_bytes == MAX_SSE_EVENT_SIZE) {
+                match Self::followed_by_lf(&mut self.reader, cx) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        self.terminal = true;
+                        return Err(if full_line {
+                            sse_line_too_large(self.max_line_size)
+                        } else {
+                            sse_event_too_large()
+                        });
+                    }
+                    Err(error) => {
+                        self.terminal = true;
+                        return Err(error);
+                    }
+                }
+            }
 
             // Empty line = end of event
             if line.is_empty() {
@@ -1253,16 +1300,6 @@ impl<R: Read> SseReader<R> {
                 continue;
             }
 
-            // Comment line (starts with ':')
-            if line.starts_with(':') {
-                continue;
-            }
-
-            // A field without a colon has the empty string as its value.
-            let (field, raw_value) = line.split_once(':').unwrap_or((line, ""));
-            // If present, exactly one leading ASCII space is removed.
-            let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
-
             match field {
                 "event" => {
                     if value.is_empty() {
@@ -1277,30 +1314,6 @@ impl<R: Read> SseReader<R> {
                     }
                 }
                 "data" => {
-                    data_lines += 1;
-                    if data_lines > MAX_SSE_DATA_LINES {
-                        self.terminal = true;
-                        return Err(TransportError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "SSE event exceeds maximum number of data lines",
-                        )));
-                    }
-                    // Check accumulated data size to prevent memory exhaustion.
-                    let separator_size = usize::from(has_data);
-                    let next_size = data
-                        .len()
-                        .saturating_add(separator_size)
-                        .saturating_add(value.len());
-                    if next_size > MAX_SSE_MESSAGE_SIZE {
-                        self.terminal = true;
-                        return Err(TransportError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "SSE event data exceeds maximum size of {} bytes",
-                                MAX_SSE_MESSAGE_SIZE
-                            ),
-                        )));
-                    }
                     if has_data {
                         data.push('\n');
                     }
@@ -1829,17 +1842,20 @@ impl<W: Write, R: Iterator> SseServerTransport<W, R> {
     /// response to the event stream.
     #[must_use]
     pub fn into_split(self) -> (SseServerRecvHalf<R>, SseServerSendHalf<W>) {
+        // A partial send can close the writer before the next unsplit
+        // operation observes it. Splitting must preserve that terminal state.
+        let closed = self.closed || self.writer.closed;
         (
             SseServerRecvHalf {
                 request_codec: self.request_codec,
                 request_source: self.request_source,
-                closed: self.closed,
+                closed,
             },
             SseServerSendHalf {
                 writer: self.writer,
                 endpoint_sent: self.endpoint_sent,
                 endpoint_url: self.endpoint_url,
-                closed: self.closed,
+                closed,
             },
         )
     }
@@ -2271,6 +2287,26 @@ mod tests {
     }
 
     #[test]
+    fn splitting_a_failed_server_writer_cannot_reopen_ingress() {
+        let cx = Cx::for_testing();
+        let post = JsonRpcRequest::new("tools/list", None, 41_i64);
+        let reply = JsonRpcMessage::Response(JsonRpcResponse::success(
+            41.into(),
+            serde_json::json!({"tools": []}),
+        ));
+        let mut server =
+            SseServerTransport::new(PartialWriteThenFail::default(), [post].into_iter(), "/mcp");
+        assert!(matches!(server.send(&cx, &reply), Err(TransportError::Io(_))));
+        let (mut recv, mut send) = server.into_split();
+        let prefix = send.writer.inner().bytes.clone();
+        assert!(!prefix.is_empty());
+        assert!(matches!(recv.recv(&cx), Err(TransportError::Closed)));
+        assert_eq!(recv.request_source.len(), 1);
+        assert!(matches!(send.send(&cx, &reply), Err(TransportError::Closed)));
+        assert_eq!(send.writer.inner().bytes, prefix);
+    }
+
+    #[test]
     fn exact_legacy_sse_writes_only_methods_owned_by_the_sending_peer() {
         #[derive(Default)]
         struct Posts(Vec<LegacySseMessagePost>);
@@ -2580,6 +2616,70 @@ data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":3}\n\n";
         assert!(matches!(reader.read_event(&cx), Err(TransportError::Io(_))));
         assert_eq!(reader.last_event_id(), Some("known"));
         assert!(reader.terminal);
+    }
+
+    #[test]
+    fn crlf_charges_both_bytes_before_committing_raw_and_decoded_fields() {
+        // Each field needs ten bytes after decoding. Only the second one
+        // reaches that length through UTF-8 replacement.
+        for (field, id, retry) in [
+            (b"id: abcdef".as_slice(), "abcdef", 5),
+            (b"id: \xff\xff".as_slice(), "\u{FFFD}\u{FFFD}", 5),
+            (b"retry: 123".as_slice(), "old", 123),
+        ] {
+            for ending in ["\n", "\r", "\r\n"] {
+                let mut wire = b"id: old\nretry: 5\n\n".to_vec();
+                wire.extend_from_slice(field);
+                wire.extend_from_slice(ending.as_bytes());
+                wire.extend_from_slice(b"data: ok\n\n");
+                for limit in [11, 12] {
+                    let check = |source: &mut dyn Read| {
+                        let mut reader = SseReader::new(source);
+                        reader.max_line_size = limit;
+                        let cx = Cx::for_testing();
+                        if limit == 11 && ending == "\r\n" {
+                            assert!(matches!(
+                                reader.read_event(&cx),
+                                Err(TransportError::Io(e))
+                                    if e.kind() == std::io::ErrorKind::InvalidData
+                            ));
+                            assert_eq!(reader.last_event_id(), Some("old"));
+                            assert_eq!(reader.retry_interval(), Some(5));
+                            assert!(matches!(reader.read_event(&cx), Err(TransportError::Closed)));
+                        } else {
+                            let event = reader.read_event(&cx).unwrap().unwrap();
+                            assert_eq!(event.data, "ok");
+                            assert_eq!(event.id.as_deref(), Some(id));
+                            assert_eq!(event.retry, Some(retry));
+                        }
+                    };
+                    check(&mut Cursor::new(&wire));
+                    check(&mut ByteAtATime {
+                        inner: Cursor::new(wire.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crlf_comment_line_enforces_the_full_wire_limit() {
+        let cx = Cx::for_testing();
+        for extra in [0, 1] {
+            let mut wire = vec![b':'];
+            wire.resize(MAX_SSE_LINE_SIZE - 2 + extra, b'x');
+            wire.extend_from_slice(b"\r\ndata: ok\r\n\r\n");
+            let mut reader = SseReader::new(Cursor::new(wire));
+            if extra == 0 {
+                assert_eq!(reader.read_event(&cx).unwrap().unwrap().data, "ok");
+            } else {
+                assert!(matches!(
+                    reader.read_event(&cx),
+                    Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
+                ));
+                assert!(matches!(reader.read_event(&cx), Err(TransportError::Closed)));
+            }
+        }
     }
 
     #[test]

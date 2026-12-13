@@ -180,12 +180,11 @@ mod ingress_budget {
     }
 
     fn assert_response(message: JsonRpcMessage) {
-        let JsonRpcMessage::Response(response) = message else {
-            panic!("expected the original response");
-        };
-        let json = serde_json::to_value(response).expect("response JSON");
-        assert_eq!(json["id"], 41);
-        assert_eq!(json["result"]["ok"], true);
+        assert!(matches!(&message, JsonRpcMessage::Response(_)));
+        assert_eq!(
+            serde_json::to_value(message).expect("response JSON"),
+            serde_json::json!({"jsonrpc": "2.0", "id": 41, "result": {"ok": true}})
+        );
     }
 
     #[test]
@@ -291,6 +290,34 @@ mod ingress_budget {
     }
 
     #[test]
+    fn cancellation_on_previous_crlf_tail_preserves_the_next_event() {
+        for tail in ["\n", ""] {
+            let wire = format!("data: first\r\r{tail}data: second\n\n");
+            let probe = ProbeReader::new(wire.into_bytes(), 1);
+            let control = Arc::clone(&probe.control);
+            let effects = Arc::clone(&probe.effects);
+            let mut reader = SseReader::new(probe);
+            let live = Cx::for_testing();
+            assert_eq!(reader.read_event(&live).unwrap().unwrap().data, "first");
+            let before = snapshot(&effects);
+            let caller = Cx::for_testing();
+            control.lock().expect("read control").cancel_after_progress = Some(caller.clone());
+            assert!(matches!(
+                reader.read_event(&caller),
+                Err(TransportError::Cancelled)
+            ));
+            assert_eq!(snapshot(&effects).bytes, before.bytes + 1);
+            if tail.is_empty() {
+                // The one byte was the start of the new field, not a delimiter.
+                assert!(matches!(reader.read_event(&live), Err(TransportError::Closed)));
+            } else {
+                assert_eq!(reader.read_event(&live).unwrap().unwrap().data, "second");
+                assert!(reader.read_event(&live).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn cr_lf_and_crlf_boundaries_remain_chunk_invariant() {
         let wire = b"id: 9\r\ndata: one\r\ndata: two\r\n\r\ndata: after\r\r";
         for chunk in [1, 2, 3, wire.len()] {
@@ -355,13 +382,38 @@ mod ingress_budget {
         );
     }
 
-    // This receive-only scenario must never attempt an outbound HTTP request.
-    struct NoPost;
+    struct CountedPosts(Arc<AtomicUsize>);
 
-    impl LegacySsePostSink for NoPost {
-        fn post(&mut self, _cx: &Cx, _post: LegacySseMessagePost) -> Result<(), TransportError> {
-            panic!("receive and establish must not POST");
+    impl LegacySsePostSink for CountedPosts {
+        fn post(&mut self, _cx: &Cx, post: LegacySseMessagePost) -> Result<(), TransportError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(post.endpoint(), "/original");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(post.body()).expect("POST JSON"),
+                serde_json::json!({"jsonrpc": "2.0", "method": "ping", "id": 41})
+            );
+            Ok(())
         }
+    }
+
+    #[test]
+    fn exact_legacy_client_keeps_post_and_receive_after_endpoint_delimiter_cancellation() {
+        let mut wire = b"event: endpoint\r\ndata: /original\r\n\r\n".to_vec();
+        wire.extend(message_wire());
+        let probe = ProbeReader::new(wire, 1);
+        let control = Arc::clone(&probe.control);
+        let posts = Arc::new(AtomicUsize::new(0));
+        let mut client = LegacySseClientTransport::new(probe, CountedPosts(Arc::clone(&posts)));
+        let live = Cx::for_testing();
+        assert_eq!(client.establish(&live).unwrap(), "/original");
+        let caller = Cx::for_testing();
+        control.lock().expect("read control").cancel_after_progress = Some(caller.clone());
+        assert!(matches!(client.recv(&caller), Err(TransportError::Cancelled)));
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+        let ping = JsonRpcMessage::Request(JsonRpcRequest::new("ping", None, 41_i64));
+        client.send(&live, &ping).unwrap();
+        assert_response(client.recv(&live).unwrap());
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -372,7 +424,8 @@ mod ingress_budget {
         wire.extend(message_wire());
         let probe = ProbeReader::new(wire, 3);
         let effects = Arc::clone(&probe.effects);
-        let mut client = LegacySseClientTransport::new(probe, NoPost);
+        let posts = Arc::new(AtomicUsize::new(0));
+        let mut client = LegacySseClientTransport::new(probe, CountedPosts(Arc::clone(&posts)));
         assert!(matches!(
             client.establish(&expired_context()),
             Err(TransportError::Timeout)
@@ -391,6 +444,7 @@ mod ingress_budget {
         assert_eq!(snapshot(&effects), before_receive);
         assert_response(client.recv(&Cx::for_testing()).expect("preserved response"));
         assert_eq!(client.advertised_endpoint(), Some("/original"));
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -402,7 +456,8 @@ mod ingress_budget {
         let probe = ProbeReader::new(wire, 1);
         let effects = Arc::clone(&probe.effects);
         let control = Arc::clone(&probe.control);
-        let mut client = LegacySseClientTransport::new(probe, NoPost);
+        let posts = Arc::new(AtomicUsize::new(0));
+        let mut client = LegacySseClientTransport::new(probe, CountedPosts(Arc::clone(&posts)));
         client.establish(&Cx::for_testing()).expect("establish");
         let before = snapshot(&effects);
         let cx = Cx::for_testing();
@@ -416,6 +471,7 @@ mod ingress_budget {
             Err(TransportError::Closed)
         ));
         assert_eq!(snapshot(&effects), stopped);
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
     }
 
     struct CountedRequests {
@@ -440,12 +496,11 @@ mod ingress_budget {
     }
 
     fn assert_request(message: JsonRpcMessage) {
-        let JsonRpcMessage::Request(request) = message else {
-            panic!("expected original request");
-        };
-        let json = serde_json::to_value(request).expect("request JSON");
-        assert_eq!(json["id"], 73);
-        assert_eq!(json["method"], "tools/list");
+        assert!(matches!(&message, JsonRpcMessage::Request(_)));
+        assert_eq!(
+            serde_json::to_value(message).expect("request JSON"),
+            serde_json::json!({"jsonrpc": "2.0", "method": "tools/list", "id": 73})
+        );
     }
 
     #[test]
