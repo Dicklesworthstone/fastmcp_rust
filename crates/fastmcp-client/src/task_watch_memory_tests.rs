@@ -108,6 +108,7 @@ async fn receive(
     id: Option<i64>,
 ) -> JsonRpcRequest {
     let JsonRpcMessage::Request(request) = peer.recv_async(cx).await.unwrap() else {
+        // ubs:ignore[rust.ownership.panic-macro] Test assertion on the peer's frame direction.
         panic!("expected a Memory client request");
     };
     assert_eq!(request.method, method);
@@ -396,6 +397,70 @@ fn memory_task_watch_driver_falls_back_once_after_empty_ack_or_peer_termination(
             );
             let peer = server.join(&cx).await.unwrap();
             finish(&cx, &mut client, peer, vec![], 5).await;
+        }
+    });
+}
+
+#[test]
+fn memory_task_watch_driver_stops_at_poll_limit_only_after_listener_retirement() {
+    run(|cx| async move {
+        for listening in [false, true] {
+            let (mut client, handle, mut peer) = attached(&cx, task("working", None, 1)).await;
+            let mut server = cx
+                .spawn(move |peer_cx| async move {
+                    listen(&peer_cx, &mut peer, 3).await;
+                    let ids = if listening {
+                        json!([TASK_ID])
+                    } else {
+                        json!([])
+                    };
+                    peer.send_async(&peer_cx, &acknowledgement(3, ids))
+                        .await
+                        .unwrap();
+                    if !listening {
+                        receive_cancel(&peer_cx, &mut peer, 3).await;
+                    }
+                    receive(&peer_cx, &mut peer, "tasks/get", Some(4)).await;
+                    let mut last = task("working", None, 2);
+                    last["pollIntervalMs"] = json!(600_001);
+                    peer.send_async(&peer_cx, &task_response(4, last))
+                        .await
+                        .unwrap();
+                    if listening {
+                        let done = task_notification(3, task("completed", None, 3));
+                        peer.send_async(&peer_cx, &done).await.unwrap();
+                    }
+                    peer
+                })
+                .unwrap();
+
+            let policy = FinalTaskDrivePolicy::new(
+                FinalTaskWaitPolicy::new(Duration::from_secs(5), 1, Duration::from_millis(150))
+                    .unwrap(),
+                1,
+                1,
+                1024,
+                1024,
+            )
+            .unwrap();
+            let mut driver = handle.into_driver(policy);
+            let live = McpRequestCancellation::new();
+            let outcome = driver
+                .drive_watching_with_memory(&cx, &mut client, &live)
+                .await
+                .unwrap();
+            let peer = server.join(&cx).await.unwrap();
+            if listening {
+                assert_eq!(outcome, FinalTaskWaitOutcome::Completed);
+                assert!(matches!(driver.task(), FinalTask::Completed { .. }));
+                finish(&cx, &mut client, peer, vec![3], 5).await;
+            } else {
+                assert_eq!(outcome, FinalTaskWaitOutcome::PollLimitReached);
+                assert!(matches!(driver.task(), FinalTask::Working(_)));
+                let interval = driver.task().base().poll_interval_ms.as_ref().unwrap();
+                assert_eq!(interval.try_as_millis(), Ok(600_001));
+                finish(&cx, &mut client, peer, vec![], 5).await;
+            }
         }
     });
 }
@@ -1303,6 +1368,7 @@ mod watch_caller_lifetime {
     fn ready_as<F: Future>(future: F, caller: &Cx) -> F::Output {
         match poll_as(pin!(future), caller) {
             Poll::Ready(result) => result,
+            // ubs:ignore[rust.ownership.panic-macro] The test requires a single ready poll.
             Poll::Pending => panic!("this watch operation must be immediately decidable"),
         }
     }
@@ -1755,6 +1821,7 @@ async fn memory_input_custody_after_stop(cx: Cx, acknowledged: bool, cancel: boo
         .unwrap()
     };
     let JsonRpcMessage::Request(update) = request else {
+        // ubs:ignore[rust.ownership.panic-macro] Test assertion on the observed update frame.
         panic!("expected input update");
     };
     assert_eq!(update.method, "tasks/update");

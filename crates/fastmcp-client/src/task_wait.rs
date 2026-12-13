@@ -2880,6 +2880,12 @@ async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
         {
             return Ok(outcome);
         }
+        // A live listener can still deliver completion without another read.
+        // After retirement, waiting for a forbidden poll can mask the limit
+        // as a timeout when the peer interval exceeds the remaining budget.
+        if watch.listener.is_none() && polls >= policy.wait.maximum_polls {
+            return Ok(FinalTaskWaitOutcome::PollLimitReached);
+        }
         if updates != previous_updates {
             schedule = TaskPollSchedule::new(cx, driver.task(), policy.wait, recovery.backoff)?;
         }
