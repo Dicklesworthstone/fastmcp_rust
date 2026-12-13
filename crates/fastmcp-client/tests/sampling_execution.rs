@@ -1337,6 +1337,11 @@ mod embedded_inputs {
         with_cx(|cx, _, _| {
             let first = plain_descriptor();
             let mut invalid = vec![json!({"method":"sampling/createMessage","params":[]})];
+            for field in ["annotations", "_meta"] {
+                let mut later = first.clone();
+                later["params"]["messages"][0]["content"][field] = Value::Null;
+                invalid.push(later);
+            }
             for field in ["tools", "toolChoice", "includeContext"] {
                 let mut later = first.clone();
                 later["params"][field] = Value::Null;

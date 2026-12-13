@@ -552,27 +552,26 @@ fn admit_calls(
 ) -> Result<BTreeMap<String, String>, SamplingToolLoopError> {
     let mut calls = BTreeMap::new();
     for block in blocks(content) {
-        match block {
-            SamplingContentBlock::ToolUse {
-                id, name, input, ..
-            } => {
-                if id.is_empty()
-                    || used.contains(id)
-                    || calls.insert(id.clone(), name.clone()).is_some()
-                {
-                    return Err(SamplingToolLoopError::RepeatedToolId);
-                }
-                let schema = schemas
-                    .get(name)
-                    .ok_or(SamplingToolLoopError::UnknownTool)?;
-                schema
-                    .input
-                    .validate(&Value::Object(input.clone()))
-                    .map_err(|_| SamplingToolLoopError::InvalidToolInput)?;
-            }
-            SamplingContentBlock::ToolResult { .. } => return Err(invalid_content),
-            _ => block.validate_content().map_err(|_| invalid_content)?,
+        if matches!(block, SamplingContentBlock::ToolResult { .. }) {
+            return Err(invalid_content);
         }
+        block.validate_content().map_err(|_| invalid_content)?;
+        let SamplingContentBlock::ToolUse {
+            id, name, input, ..
+        } = block
+        else {
+            continue;
+        };
+        if id.is_empty() || used.contains(id) || calls.insert(id.clone(), name.clone()).is_some() {
+            return Err(SamplingToolLoopError::RepeatedToolId);
+        }
+        let schema = schemas
+            .get(name)
+            .ok_or(SamplingToolLoopError::UnknownTool)?;
+        schema
+            .input
+            .validate(&Value::Object(input.clone()))
+            .map_err(|_| SamplingToolLoopError::InvalidToolInput)?;
     }
     Ok(calls)
 }
@@ -608,19 +607,12 @@ fn admit_result(
         tool_use_id,
         structured_content,
         is_error,
-        additional,
         ..
     } = result
     else {
         return Err(SamplingToolLoopError::InvalidToolResults);
     };
-    // A flattened member can impersonate an absent optional field without
-    // duplicating a key. Admission and the next model must see the same result.
-    if tool_use_id != expected_id
-        || ["isError", "structuredContent", "_meta"]
-            .iter()
-            .any(|key| additional.contains_key(*key))
-    {
+    if tool_use_id != expected_id {
         return Err(SamplingToolLoopError::InvalidToolResults);
     }
     let name = pending
@@ -992,6 +984,65 @@ mod tests {
         assert_eq!(run.validate_pending_tool_result("a", &exact), Ok(()));
         run.submit_tool_results(vec![exact]).unwrap();
         assert_eq!(run.request().unwrap().messages.len(), 3);
+    }
+
+    #[test]
+    fn typed_sampling_extensions_cannot_inject_absent_block_fields() {
+        for (wire, field) in [
+            (call("a"), "_meta"),
+            (json!({"type":"text","text":"hello"}), "annotations"),
+            (
+                json!({"type":"image","data":"YQ==","mimeType":"image/png"}),
+                "_meta",
+            ),
+            (
+                json!({"type":"audio","data":"YQ==","mimeType":"audio/wav"}),
+                "annotations",
+            ),
+        ] {
+            let with_extra = |key: &str| {
+                let mut block: SamplingContentBlock = serde_json::from_value(wire.clone()).unwrap();
+                match &mut block {
+                    SamplingContentBlock::ToolUse { additional, .. }
+                    | SamplingContentBlock::Text { additional, .. }
+                    | SamplingContentBlock::Image { additional, .. }
+                    | SamplingContentBlock::Audio { additional, .. }
+                    | SamplingContentBlock::ToolResult { additional, .. } => {
+                        additional.insert(key.to_owned(), json!({}));
+                    }
+                }
+                block
+            };
+            let mut forged = response(wire.clone());
+            forged.content = FinalSamplingMessageContent::Block(with_extra(field));
+            let mut run = ready();
+            assert_eq!(
+                run.accept_response(forged),
+                Err(SamplingToolLoopError::InvalidResponse)
+            );
+            assert_eq!(run.round_count(), 0);
+            assert_eq!(run.tool_call_count(), 0);
+            assert_eq!(run.pending_tool_calls().count(), 0);
+            let name = format!("example.org/{field}");
+            let mut valid = response(wire.clone());
+            valid.content = FinalSamplingMessageContent::Block(with_extra(&name));
+            if wire["type"] == "tool_use" {
+                run.accept_response(valid).unwrap();
+                assert_eq!(run.pending_tool_calls().count(), 1);
+                run.submit_tool_results(vec![answer("a")]).unwrap();
+                let next = serde_json::to_value(run.request().unwrap()).unwrap();
+                assert_eq!(next["messages"][1]["content"].get(&name), Some(&json!({})));
+            } else {
+                let mut history = request();
+                history.messages[0].content = FinalSamplingMessageContent::Block(with_extra(field));
+                assert_eq!(
+                    SamplingToolLoop::new(history, SamplingToolLoopLimits::default()).unwrap_err(),
+                    SamplingToolLoopError::InvalidHistory
+                );
+                run.accept_response(valid.clone()).unwrap();
+                assert_eq!(run.result(), Some(&valid));
+            }
+        }
     }
 
     #[test]

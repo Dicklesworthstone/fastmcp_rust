@@ -2311,9 +2311,18 @@ pub enum SamplingContentBlock {
     /// Text sampling content.
     Text {
         text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
@@ -2324,9 +2333,18 @@ pub enum SamplingContentBlock {
         data: String,
         #[serde(rename = "mimeType", deserialize_with = "deserialize_image_mime")]
         mime_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
@@ -2337,9 +2355,18 @@ pub enum SamplingContentBlock {
         data: String,
         #[serde(rename = "mimeType", deserialize_with = "deserialize_audio_mime")]
         mime_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         annotations: Option<Annotations>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
@@ -2349,7 +2376,12 @@ pub enum SamplingContentBlock {
         id: String,
         name: String,
         input: serde_json::Map<String, Value>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
@@ -2360,16 +2392,26 @@ pub enum SamplingContentBlock {
         tool_use_id: String,
         content: Vec<ContentBlock>,
         /// Presence remains distinct from the protocol default of false.
-        #[serde(rename = "isError", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "isError",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         is_error: Option<bool>,
         #[serde(
             rename = "structuredContent",
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_present_json_value"
+            deserialize_with = "deserialize_present"
         )]
         structured_content: Option<Value>,
-        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "_meta",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_present"
+        )]
         meta: Option<OpenMetadata>,
         #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
         additional: BTreeMap<String, Value>,
@@ -2380,6 +2422,20 @@ impl SamplingContentBlock {
     // Applications can construct or edit these public variants after wire
     // admission. Check the borrowed fields again at the execution boundary.
     pub(crate) fn validate_content(&self) -> Result<(), CommonTypeError> {
+        // A flattened member can fill in an absent field without duplicating
+        // any key. Do not let the next consumer see different typed fields.
+        let (additional, optional): (_, &[&str]) = match self {
+            Self::Text { additional, .. }
+            | Self::Image { additional, .. }
+            | Self::Audio { additional, .. } => (additional, &["annotations", "_meta"]),
+            Self::ToolUse { additional, .. } => (additional, &["_meta"]),
+            Self::ToolResult { additional, .. } => {
+                (additional, &["isError", "structuredContent", "_meta"])
+            }
+        };
+        if optional.iter().any(|key| additional.contains_key(*key)) {
+            return Err(CommonTypeError::Invalid("sampling extension field"));
+        }
         match self {
             Self::Image {
                 data,
@@ -2410,11 +2466,14 @@ impl SamplingContentBlock {
     }
 }
 
-fn deserialize_present_json_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+// Serde's default handles absence. For a present field, only a type like
+// Value that admits JSON null may preserve it as Some(Value::Null).
+pub(crate) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_binary_data<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -4162,6 +4221,37 @@ mod tests {
             readmitted, typed,
             "fractional rejection cannot mutate the admitted cancellation ID"
         );
+    }
+
+    #[test]
+    fn sampling_optional_members_validate_present_values_without_erasing_null() {
+        for mut wire in [
+            json!({"type":"text","text":"ok","annotations":{}}),
+            json!({"type":"image","data":"YQ==","mimeType":"image/png","annotations":{}}),
+            json!({"type":"audio","data":"YQ==","mimeType":"audio/wav","annotations":{}}),
+            json!({"type":"tool_use","id":"a","name":"lookup","input":{}}),
+            json!({"type":"tool_result","toolUseId":"a","content":[],
+                "isError":false,"structuredContent":null}),
+        ] {
+            wire["_meta"] = json!({"example.org/hint":null});
+            wire["example.org/extra"] = Value::Null;
+            for key in ["annotations", "_meta", "isError"] {
+                if wire.get(key).is_none() {
+                    continue;
+                }
+                let mut bad = wire.clone();
+                bad[key] = Value::Null;
+                assert!(serde_json::from_value::<SamplingContentBlock>(bad.clone()).is_err());
+                let raw = serde_json::to_vec(&bad).unwrap();
+                assert!(serde_json::from_slice::<SamplingContentBlock>(&raw).is_err());
+                bad.as_object_mut().unwrap().remove(key);
+                let absent: SamplingContentBlock = serde_json::from_value(bad.clone()).unwrap();
+                assert_eq!(serde_json::to_value(absent).unwrap(), bad);
+            }
+            let raw = serde_json::to_vec(&wire).unwrap();
+            let block: SamplingContentBlock = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(serde_json::to_value(block).unwrap(), wire);
+        }
     }
 
     #[test]

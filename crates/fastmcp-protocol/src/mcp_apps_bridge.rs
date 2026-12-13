@@ -603,19 +603,9 @@ pub struct McpAppsSamplingCapability {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_present_sampling_capability"
+        deserialize_with = "crate::common_types::deserialize_present"
     )]
     pub tools: Option<McpAppsCapabilityMarker>,
-}
-
-fn deserialize_present_sampling_capability<'de, D, T>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 /// Stock sampling parameters carried from an Apps View to its Host.
@@ -679,7 +669,7 @@ pub struct McpAppsPinnedHostCapabilities {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_present_sampling_capability"
+        deserialize_with = "crate::common_types::deserialize_present"
     )]
     pub sampling: Option<McpAppsSamplingCapability>,
 }
@@ -3023,33 +3013,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn apps_sampling_rejects_invalid_request_and_response_media() {
-        let params = json!({
+    fn check_sampling_content(input: &Value, output: &Value, valid: bool) {
+        let mut params = json!({
             "messages":[{"role":"user","content":{"type":"text","text":"listen"}}],
             "maxTokens":128
         });
         let original: McpAppsSamplingParams = serde_json::from_value(params.clone()).unwrap();
+        params["messages"][0]["content"] = input.clone();
+        let wire = json!({
+            "jsonrpc":"2.0","id":"sample","method":"sampling/createMessage","params":params
+        });
+        let decoded =
+            McpAppsJsonRpcEnvelope::decode(McpAppsBridgeDirection::ViewToHost, &wire.to_string());
+        let reply = json!({"role":"assistant","model":"host","content":output});
+        let result = McpAppsJsonRpcEnvelope::validate_sampling_response_for(&original, &reply);
+        if valid {
+            assert!(matches!(decoded, Ok(McpAppsJsonRpcEnvelope::Request { .. })));
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(decoded, Err(McpAppsBridgeError::InvalidParams));
+            assert_eq!(result, Err(McpAppsBridgeError::InvalidParams));
+        }
+    }
+
+    #[test]
+    fn apps_sampling_rejects_null_block_metadata_in_both_directions() {
+        for meta in [json!({}), Value::Null] {
+            let block = json!({"type":"text","text":"listen","_meta":meta});
+            check_sampling_content(&block, &block, !meta.is_null());
+        }
+    }
+
+    #[test]
+    fn apps_sampling_rejects_invalid_request_and_response_media() {
         for mime in ["audio/wav", "image/png"] {
             let media = json!({"type":"audio","mimeType":mime,"data":"YQ=="});
-            let mut request = params.clone();
-            request["messages"][0]["content"] = json!([media]);
-            let wire = json!({
-                "jsonrpc":"2.0","id":"sample","method":"sampling/createMessage","params":request
-            });
-            let decoded = McpAppsJsonRpcEnvelope::decode(
-                McpAppsBridgeDirection::ViewToHost,
-                &wire.to_string(),
-            );
-            let reply = json!({"role":"assistant","model":"host","content":media});
-            let result = McpAppsJsonRpcEnvelope::validate_sampling_response_for(&original, &reply);
-            if mime == "audio/wav" {
-                assert!(matches!(decoded, Ok(McpAppsJsonRpcEnvelope::Request { .. })));
-                assert_eq!(result, Ok(()));
-            } else {
-                assert_eq!(decoded, Err(McpAppsBridgeError::InvalidParams));
-                assert_eq!(result, Err(McpAppsBridgeError::InvalidParams));
-            }
+            check_sampling_content(&json!([media]), &media, mime == "audio/wav");
         }
     }
 
