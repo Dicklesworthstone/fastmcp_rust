@@ -2076,6 +2076,48 @@ fn remove_tasks_client_extension(parameters: &mut serde_json::Value) {
     }
 }
 
+/// Keep the result contract attached to the method until the last metadata
+/// merge. Generic core callers can receive a negotiated Task handle, while
+/// ordinary tool callers expect a completion or a request for input.
+#[derive(Clone, Copy, Debug)]
+enum CoreMethod<'a> {
+    OrdinaryToolCall,
+    Negotiated(&'a str),
+}
+
+impl<'a> CoreMethod<'a> {
+    fn ordinary(method: &'a str) -> Self {
+        match method {
+            "tools/call" => Self::OrdinaryToolCall,
+            _ => Self::Negotiated(method),
+        }
+    }
+
+    const fn name(self) -> &'a str {
+        match self {
+            Self::OrdinaryToolCall => "tools/call",
+            Self::Negotiated(method) => method,
+        }
+    }
+
+    const fn omits_tasks(self) -> bool {
+        matches!(self, Self::OrdinaryToolCall)
+    }
+}
+
+#[cfg(feature = "tasks")]
+fn reject_undeclared_task_result(result: &CoreResult) -> McpResult<()> {
+    if matches!(
+        result,
+        CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
+    ) {
+        return Err(McpError::invalid_request(
+            "Undeclared tools/call peer task result rejected",
+        ));
+    }
+    Ok(())
+}
+
 /// Overlays inbound sampling/elicitation/roots without replacing extension
 /// advertisements already stamped on `_meta` client capabilities.
 #[cfg(feature = "tasks")]
@@ -9987,7 +10029,7 @@ where
                         cx,
                         cancellation,
                         Some(budget.deadline),
-                        method,
+                        CoreMethod::ordinary(method),
                         page_parameters,
                         FinalCachePolicy::for_page(&budget),
                     )
@@ -10602,7 +10644,14 @@ where
     {
         self.require_modern(method)?;
         match self
-            .request_core_verb_with_cancellation(cx, cancellation, method, parameters)
+            .request_core_verb_with_cache_options(
+                cx,
+                Some(cancellation),
+                None,
+                CoreMethod::Negotiated(method),
+                parameters,
+                FinalCachePolicy::Reuse,
+            )
             .await?
         {
             CoreResult::Final(result) => Ok(result),
@@ -10780,7 +10829,7 @@ where
             cx,
             cancellation,
             deadline,
-            method,
+            CoreMethod::ordinary(method),
             parameters,
             FinalCachePolicy::Reuse,
         )
@@ -10792,7 +10841,7 @@ where
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
         deadline: Option<Instant>,
-        method: &str,
+        operation: CoreMethod<'_>,
         parameters: serde_json::Value,
         cache_policy: FinalCachePolicy,
     ) -> McpResult<CoreResult>
@@ -10808,9 +10857,14 @@ where
         if let Some(deadline) = deadline {
             check_mrtr_operation(cx, cancellation, deadline)?;
         }
+        let method = operation.name();
         let era = self.selected_protocol_era();
         let parameters = if era == ProtocolEra::Modern2026 {
-            self.with_modern_request_metadata(parameters)?
+            let mut parameters = self.with_modern_request_metadata(parameters)?;
+            if operation.omits_tasks() {
+                remove_tasks_client_extension(&mut parameters);
+            }
+            parameters
         } else {
             parameters
         };
@@ -10884,6 +10938,10 @@ where
                 return Err(error);
             }
         };
+        #[cfg(feature = "tasks")]
+        if operation.omits_tasks() {
+            reject_undeclared_task_result(&result)?;
+        }
         if let (Some(key), Some(generation)) = (key, generation) {
             self.check_websocket_cache_lifetime(cx, cancellation, deadline)?;
             let scope = final_cache_hints(&result).map(|(_, scope)| scope);
@@ -15951,6 +16009,17 @@ enum RequestCancellationTerminalElection {
 }
 
 impl RequestCancellationTerminalElection {
+    #[cfg(feature = "tasks")]
+    fn for_core_request(request: &CoreRequest, tasks_declared: bool) -> Self {
+        if tasks_declared && matches!(request, CoreRequest::Final(FinalCoreRequest::ToolsCall(_))) {
+            Self::FinalToolsCallTask {
+                request: Box::new(request.clone()),
+            }
+        } else {
+            Self::CancelFirst
+        }
+    }
+
     fn response_wins(
         self,
         #[cfg_attr(not(feature = "tasks"), allow(unused_variables))]
@@ -18085,7 +18154,7 @@ impl HttpClient {
         self.request_final_core_with_cache_policy(
             cx,
             Some(cancellation),
-            method,
+            CoreMethod::Negotiated(method),
             parameters,
             None,
             FinalCachePolicy::Bypass,
@@ -18595,7 +18664,7 @@ impl HttpClient {
         self.request_final_core_with_optional_cancellation(
             cx,
             None,
-            method.as_ref(),
+            CoreMethod::Negotiated(method.as_ref()),
             parameters,
             None,
         )
@@ -18620,7 +18689,7 @@ impl HttpClient {
         self.request_final_core_with_optional_cancellation(
             cx,
             Some(cancellation),
-            method.as_ref(),
+            CoreMethod::Negotiated(method.as_ref()),
             parameters,
             None,
         )
@@ -18631,7 +18700,7 @@ impl HttpClient {
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
-        method: &str,
+        method: CoreMethod<'_>,
         parameters: serde_json::Value,
         parameter_headers: Option<&http_executor::parameter_headers::ReviewedToolHeaders>,
     ) -> Result<CoreResult, HttpClientError> {
@@ -18651,7 +18720,7 @@ impl HttpClient {
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
-        method: &str,
+        operation: CoreMethod<'_>,
         parameters: serde_json::Value,
         parameter_headers: Option<&http_executor::parameter_headers::ReviewedToolHeaders>,
         cache_policy: FinalCachePolicy,
@@ -18666,7 +18735,11 @@ impl HttpClient {
             .is_some_and(OutboundTraceDecision::requires_uncacheable_response);
         self.final_result_cache
             .synchronize_trace_uncacheable(trace_uncacheable);
-        let core_parameters = self.core_request_parameters(&parameters)?;
+        let method = operation.name();
+        let mut core_parameters = self.core_request_parameters(&parameters)?;
+        if operation.omits_tasks() {
+            remove_tasks_client_extension(&mut core_parameters);
+        }
         let core_request =
             CoreRequest::decode(self.selected_protocol_era(), method, Some(&core_parameters))
                 .map_err(|_| {
@@ -18719,29 +18792,32 @@ impl HttpClient {
             .as_ref()
             .map(|key| self.final_result_cache.begin_fetch(key.result_set()));
         let request_id = self.next_request_id()?;
-        let client_extensions = self.final_core_client_extensions();
+        let client_extensions = if operation.omits_tasks() {
+            None
+        } else {
+            self.final_core_client_extensions()
+        };
         let response = {
             let mut observer = Self::final_http_notification_observer(
                 &mut self.final_result_cache,
                 &mut self.final_server_notifications,
                 &mut self.final_progress_notifications,
             );
-            match (parameter_headers, cancellation) {
-                (Some(reviewed), cancellation) => {
+            match (operation, cancellation) {
+                (CoreMethod::OrdinaryToolCall, cancellation) => {
                     self.connection
-                        .request_tool_call_json_with_parameter_headers(
+                        .request_ordinary_tool_call_json(
                             cx,
                             cancellation,
                             core_parameters,
                             request_id,
                             DEFAULT_FINAL_CACHE_MAX_BYTES,
-                            client_extensions.as_ref(),
                             Some(&mut observer),
-                            reviewed,
+                            parameter_headers,
                         )
                         .await
                 }
-                (None, Some(cancellation)) => {
+                (CoreMethod::Negotiated(_), Some(cancellation)) => {
                     self.connection
                         .request_json_with_result_source_at_with_cancellation(
                             cx,
@@ -18755,7 +18831,7 @@ impl HttpClient {
                         )
                         .await
                 }
-                (None, None) => {
+                (CoreMethod::Negotiated(_), None) => {
                     self.connection
                         .request_json_with_result_source_at(
                             cx,
@@ -18790,6 +18866,10 @@ impl HttpClient {
             result_source.as_deref(),
         )
         .map_err(HttpClientError::CoreResult)?;
+        #[cfg(feature = "tasks")]
+        if operation.omits_tasks() {
+            reject_undeclared_task_result(&result)?;
+        }
         if let Some(diagnostic) = ttl_diagnostic {
             record_cache_ttl_diagnostic(&mut self.final_cache_ttl_diagnostics, diagnostic);
         }
@@ -19236,7 +19316,7 @@ impl HttpClient {
                     .request_final_core_with_cache_policy(
                         cx,
                         cancellation,
-                        method,
+                        CoreMethod::ordinary(method),
                         page_parameters,
                         None,
                         FinalCachePolicy::for_page(budget),
@@ -19894,7 +19974,7 @@ impl HttpClient {
                     .request_final_core_with_optional_cancellation(
                         cx,
                         None,
-                        "tools/call",
+                        CoreMethod::OrdinaryToolCall,
                         parameters.clone(),
                         Some(reviewed),
                     )
@@ -19911,7 +19991,7 @@ impl HttpClient {
                 self.request_final_core_with_optional_cancellation(
                     cx,
                     None,
-                    "tools/call",
+                    CoreMethod::OrdinaryToolCall,
                     parameters,
                     Some(&refreshed),
                 )
@@ -19995,7 +20075,7 @@ impl HttpClient {
                         .request_final_core_with_cache_policy(
                             cx,
                             cancellation,
-                            "tools/list",
+                            CoreMethod::Negotiated("tools/list"),
                             parameters,
                             None,
                             FinalCachePolicy::Traverse,
@@ -20145,21 +20225,15 @@ impl HttpClient {
             .filter(|handlers| handlers.has_modern_handlers())
             .cloned();
         let Some(handlers) = handlers else {
-            return match cancellation {
-                Some(cancellation) => {
-                    self.request_final_core_with_cancellation(
-                        cx,
-                        cancellation,
-                        method,
-                        original_parameters,
-                    )
-                    .await
-                }
-                None => {
-                    self.request_final_core(cx, method, original_parameters)
-                        .await
-                }
-            };
+            return self
+                .request_final_core_with_optional_cancellation(
+                    cx,
+                    cancellation,
+                    CoreMethod::ordinary(method),
+                    original_parameters,
+                    None,
+                )
+                .await;
         };
         let deadline = mrtr_operation_deadline(cx, self.request_timeout_policy)?;
         let mut driver = MrtrDriver::new(
@@ -20177,18 +20251,15 @@ impl HttpClient {
             let mut parameters = original_parameters.clone();
             loop {
                 driver.before_request()?;
-                let result = match cancellation {
-                    Some(cancellation) => {
-                        self.request_final_core_with_cancellation(
-                            cx,
-                            cancellation,
-                            method,
-                            parameters,
-                        )
-                        .await?
-                    }
-                    None => self.request_final_core(cx, method, parameters).await?,
-                };
+                let result = self
+                    .request_final_core_with_optional_cancellation(
+                        cx,
+                        cancellation,
+                        CoreMethod::ordinary(method),
+                        parameters,
+                        None,
+                    )
+                    .await?;
                 check_mrtr_operation(cx, cancellation, deadline)?;
                 let Some(input_required) = mrtr_input_required_for_method(method, &result) else {
                     return Ok(result);
@@ -25489,15 +25560,9 @@ impl Client {
         result: &CoreResult,
         tasks_admitted: bool,
     ) -> McpResult<()> {
-        if !tasks_admitted
-            && matches!(
-                result,
-                CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
-            )
-        {
-            return Err(self.terminate_connection(McpError::invalid_request(
-                "Undeclared tools/call peer task result rejected",
-            )));
+        if !tasks_admitted {
+            reject_undeclared_task_result(result)
+                .map_err(|error| self.terminate_connection(error))?;
         }
         Ok(())
     }
@@ -26055,10 +26120,9 @@ impl Client {
     /// Sends one selected-era core request without advertising the official
     /// Tasks extension on that request.
     ///
-    /// This is an integration hook for a gateway whose downstream caller did
-    /// not negotiate Tasks. It preserves every other configured extension and
-    /// prevents an upstream from committing a Task the gateway cannot relay.
-    #[cfg(feature = "tasks")]
+    /// Used by complete-result facades and gateways whose downstream caller
+    /// cannot receive a Task. Preserve other extensions even when the client
+    /// was built without typed Tasks support.
     #[doc(hidden)]
     pub fn request_core_with_cancellation_without_tasks<F>(
         &mut self,
@@ -26124,6 +26188,11 @@ impl Client {
 
         #[cfg(feature = "tasks")]
         let tasks_declared = self.is_tasks_declared_and_negotiated(&params_value);
+        #[cfg(feature = "tasks")]
+        let election =
+            RequestCancellationTerminalElection::for_core_request(&core_request, tasks_declared);
+        #[cfg(not(feature = "tasks"))]
+        let election = RequestCancellationTerminalElection::CancelFirst;
 
         self.last_core_result_receipt = None;
         let received = self.send_prepared_request_with_request_cancellation(
@@ -26131,7 +26200,7 @@ impl Client {
             cancellation,
             method,
             params_value,
-            RequestCancellationTerminalElection::CancelFirst,
+            election,
             on_committed,
         )?;
         let (result, ttl_diagnostic) = decode_core_result_with_cache_ttl_from_source(
@@ -29302,6 +29371,9 @@ impl Client {
     /// Installed modern reverse handlers are not followed on this path; use
     /// [`Self::call_tool_typed`] or [`Self::call_tool_with_mrtr_retry`] when
     /// the caller must resume `input_required`.
+    ///
+    /// This selected-era API can return a Task when the `tasks` feature is
+    /// enabled and discovery admits it. The caller owns that handle.
     pub fn call_tool_with_cancellation(
         &mut self,
         cx: &Cx,
@@ -29323,12 +29395,19 @@ impl Client {
                 "Client tools/call parameters could not serialize: {error}"
             ))
         })?;
+        #[cfg(feature = "tasks")]
+        let advertise_tasks = self.server_discovery().is_some_and(|discovery| {
+            admit_final_tasks_result_discriminator(discovery, OFFICIAL_TASKS_RESULT_DISCRIMINATOR)
+                .is_ok()
+        });
+        #[cfg(not(feature = "tasks"))]
+        let advertise_tasks = false;
         self.request_core_with_cancellation_policy(
             cx,
             cancellation,
             "tools/call",
             parameters,
-            false,
+            advertise_tasks,
             |_| {},
         )
     }
@@ -29491,9 +29570,7 @@ impl Client {
                     cancellation,
                     "tools/call",
                     parameters,
-                    RequestCancellationTerminalElection::FinalToolsCallTask {
-                        request: Box::new(request.clone()),
-                    },
+                    RequestCancellationTerminalElection::for_core_request(&request, true),
                     |_| {},
                 )?
             };
@@ -37081,11 +37158,12 @@ exec sleep 2
                     .unwrap_err()
             } else {
                 client
-                    .call_tool_with_cancellation(
+                    .request_core_with_cancellation_without_tasks(
                         &cx,
                         &McpRequestCancellation::new(),
-                        "durable-tool",
-                        arguments,
+                        "tools/call",
+                        serde_json::json!({"name":"durable-tool", "arguments":arguments}),
+                        |_| {},
                     )
                     .unwrap_err()
             };
@@ -45308,6 +45386,90 @@ exec sleep 2
                 .expect("valid JSON number"),
         );
         result
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_ordinary_tool_calls_withhold_tasks_across_retries_and_retain_explicit_outcomes() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let handlers = ReverseRequestHandlers::new().with_modern_roots_list(|_, _, _| {
+                Box::pin(async { Ok(FinalEmbeddedRootsListResult { roots: Vec::new() }) })
+            });
+            let (mut client, mut peer) = websocket_tasks_mrtr_fixture(&cx, true, handlers).await;
+            let mut server = cx
+                .spawn(move |cx| async move {
+                    for id in 2..=7 {
+                        let request =
+                            websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", id).await;
+                        let params = request.params.unwrap();
+                        let meta = &params["_meta"];
+                        let caps = &meta[FINAL_CLIENT_CAPABILITIES_META_KEY];
+                        assert!(caps["roots"].is_object());
+                        assert_eq!(
+                            caps["extensions"].get(fastmcp_protocol::TASKS_EXTENSION),
+                            (id >= 6).then_some(&serde_json::json!({}))
+                        );
+                        if id == 3 {
+                            assert_eq!(params["requestState"], "retry");
+                            assert_eq!(
+                                params["inputResponses"]["roots"]["roots"],
+                                serde_json::json!([])
+                            );
+                        }
+                        if id == 4 {
+                            assert_eq!(meta["progressToken"], "track");
+                        }
+                        let response = if id == 2 {
+                            serde_json::json!({
+                                "resultType":"input_required", "requestState":"retry",
+                                "inputRequests":{"roots":{"method":"roots/list"}}
+                            })
+                        } else {
+                            websocket_tasks_mrtr_terminal(id >= 5)
+                        };
+                        websocket_tasks_mrtr_reply(&cx, &mut peer, id, response).await;
+                    }
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                })
+                .unwrap();
+            let args = serde_json::json!({});
+            let cancellation = McpRequestCancellation::new();
+            assert!(matches!(
+                client.call_tool(&cx, "job", args.clone()).await.unwrap(),
+                CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+            ));
+            let result = client
+                .call_tool_with_progress_marker(&cx, "job", args.clone(), "track".into())
+                .await
+                .unwrap();
+            assert!(matches!(
+                result,
+                CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+            ));
+            let error = client
+                .call_tool_with_cancellation(&cx, &cancellation, "job", args.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            let result = client
+                .request_final_core_with_cancellation(
+                    &cx,
+                    &cancellation,
+                    "tools/call",
+                    serde_json::json!({"name":"job", "arguments":{}}),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(result, FinalCoreResult::ToolsCallTask { .. }));
+            let outcome = client
+                .call_tool_final_outcome(&cx, "job", args)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, FinalToolCallOutcome::Task(_)));
+            client.close(&cx).await.unwrap();
+            assert!(matches!(server.join(&cx).await, Ok(())));
+        });
     }
 
     #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
@@ -61169,6 +61331,153 @@ exec sleep 2
             }
         }))
         .expect("HTTP cache tools/list response serializes")
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn public_http_ordinary_tool_call_rejects_unsolicited_task_and_retains_negotiation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let peer = http_catalog_test_server(listener, 3, |index, request| {
+            if index == 0 {
+                assert_eq!(request["method"], "server/discover");
+                return (
+                    "application/json",
+                    modern_tasks_discovery_response("task-peer", serde_json::json!({})),
+                );
+            }
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(request["id"], index + 1);
+            let extensions =
+                &request["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"];
+            assert_eq!(
+                extensions.get(fastmcp_protocol::TASKS_EXTENSION).is_some(),
+                index == 2
+            );
+            let response = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"],
+                "result":{
+                    "resultType":"task", "taskId":"task-73", "status":"working",
+                    "createdAt":"2026-07-28T12:00:00.000Z",
+                    "lastUpdatedAt":"2026-07-28T12:00:00.000Z", "ttlMs":null
+                }
+            });
+            ("application/json", response.to_string())
+        });
+        let cx = timer_test_caller();
+        let mut client = http_test_runtime_block_on(
+            ClientBuilder::new()
+                .protocol_plan(http_cache_test_plan(&target))
+                .connect_http_client_with_cx(&cx),
+        )
+        .unwrap();
+        let error = http_test_runtime_block_on(client.call_tool(&cx, "job", serde_json::json!({})))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            HttpClientError::CoreResult(error) if error.code == McpErrorCode::InvalidRequest
+        ));
+        let result = http_test_runtime_block_on(client.request_final_core_with_cancellation(
+            &cx,
+            &McpRequestCancellation::new(),
+            "tools/call",
+            serde_json::json!({"name":"job", "arguments":{}}),
+        ))
+        .unwrap();
+        let CoreResult::Final(FinalCoreResult::ToolsCallTask { result }) = result else {
+            panic!("the negotiated request must retain its Task");
+        };
+        assert_eq!(result.task.base().task_id.as_str(), "task-73");
+        assert_eq!(peer.join().unwrap().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_http_ordinary_tool_calls_withhold_configured_tasks_on_every_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let peer = http_catalog_test_server(listener, 6, |index, request| {
+            assert_eq!(request["id"], index + 1);
+            if index == 0 {
+                assert_eq!(request["method"], "server/discover");
+                return (
+                    "application/json",
+                    modern_discovery_response("ordinary-peer", &[MODERN_PROTOCOL_VERSION]),
+                );
+            }
+            assert_eq!(request["method"], "tools/call");
+            let params = &request["params"];
+            let meta = &params["_meta"];
+            let caps = &meta[FINAL_CLIENT_CAPABILITIES_META_KEY];
+            assert_eq!(
+                caps["extensions"],
+                serde_json::json!({"com.example/retained":{"keep":true}})
+            );
+            assert!(caps["sampling"].is_object());
+            if index == 1 {
+                return (
+                    "application/json",
+                    String::from_utf8(public_http_sampling_input_required_body(2)).unwrap(),
+                );
+            }
+            if index == 2 {
+                assert_eq!(params["requestState"], "retry-sample");
+                assert_eq!(params["inputResponses"]["sample"]["content"]["text"], "sampled");
+            }
+            if index == 4 {
+                assert_eq!(meta["progressToken"], "track");
+            }
+            let response = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"],
+                "result":{"resultType":"complete", "content":[], "isError":false}
+            });
+            ("application/json", response.to_string())
+        });
+        let cx = timer_test_caller();
+        let mut client = http_test_runtime_block_on(
+            ClientBuilder::new()
+                .protocol_plan(http_cache_test_plan(&target))
+                .capabilities(ClientCapabilities {
+                    extensions: Some(BTreeMap::from([
+                        ("io.modelcontextprotocol/tasks".to_owned(), serde_json::json!({})),
+                        ("com.example/retained".to_owned(), serde_json::json!({"keep":true})),
+                    ])),
+                    ..ClientCapabilities::default()
+                })
+                .reverse_request_handlers(public_http_sampling_handler())
+                .connect_http_client_with_cx(&cx),
+        )
+        .unwrap();
+        let reviewed = http_parameter_header_test_review(&client);
+        let args = serde_json::json!({"region":"east"});
+        let results = http_test_runtime_block_on(async {
+            [
+                client.call_tool(&cx, "lookup", args.clone()).await,
+                client
+                    .call_tool_with_cancellation(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        "lookup",
+                        args.clone(),
+                    )
+                    .await,
+                client
+                    .call_tool_with_progress_marker(&cx, "lookup", args.clone(), "track".into())
+                    .await,
+                client
+                    .call_tool_with_parameter_headers(&cx, "lookup", args, &reviewed, &|_| true)
+                    .await,
+            ]
+        });
+        for result in results {
+            assert!(matches!(
+                result.unwrap(),
+                CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+            ));
+        }
+        assert_eq!(peer.join().unwrap().len(), 6);
     }
 
     #[cfg(all(unix, feature = "tasks"))]
@@ -79597,6 +79906,42 @@ while IFS= read -r unexpected; do exit 19; done
         assert_eq!(error.code, McpErrorCode::InvalidRequest);
         assert!(!client.is_initialized());
         client.close().expect("contradictory Tasks client cleanup");
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn stdio_core_cancellation_preserves_only_negotiated_task_terminals() {
+        let task = serde_json::json!({
+            "resultType":"task", "taskId":"task-91", "status":"working",
+            "createdAt":"2026-07-28T12:00:00.000Z",
+            "lastUpdatedAt":"2026-07-28T12:00:00.000Z", "ttlMs":null
+        });
+        let mut malformed = task.clone();
+        malformed["serverInfo"] = serde_json::json!({"name":"unexpected","version":"1"});
+        let complete = serde_json::json!({"resultType":"complete","content":[]});
+        for negotiated in [false, true] {
+            let mut capabilities = ClientCapabilities::default();
+            if negotiated {
+                capabilities.extensions = Some(BTreeMap::from([(
+                    fastmcp_protocol::TASKS_EXTENSION.to_owned(),
+                    serde_json::json!({}),
+                )]));
+            }
+            let meta = FinalRequestMeta::new(capabilities);
+            let params = serde_json::json!({"name":"job","arguments":{},"_meta":meta});
+            let request =
+                CoreRequest::decode(ProtocolEra::Modern2026, "tools/call", Some(&params)).unwrap();
+            for (result, wins) in [(&task, negotiated), (&malformed, false), (&complete, false)] {
+                let response = ReceivedJsonRpcResponse {
+                    response: JsonRpcResponse::success(RequestId::Number(91), result.clone()),
+                    raw_result: Some(result.to_string()),
+                    receipt: Instant::now(),
+                };
+                let election =
+                    RequestCancellationTerminalElection::for_core_request(&request, negotiated);
+                assert_eq!(election.response_wins(&response), wins);
+            }
+        }
     }
 
     #[cfg(unix)]

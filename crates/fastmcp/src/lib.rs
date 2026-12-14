@@ -8333,10 +8333,15 @@ pub mod modern {
             name: &str,
             arguments: JsonValue,
         ) -> McpResult<FinalCallToolResult> {
-            match self
-                .inner
-                .call_tool_with_cancellation(cx, cancellation, name, arguments)?
-            {
+            // This facade can deliver only a completed tool result. The
+            // selected-era client's cancellable method also accepts Tasks.
+            match self.inner.request_core_with_cancellation_without_tasks(
+                cx,
+                cancellation,
+                "tools/call",
+                serde_json::json!({"name": name, "arguments": arguments}),
+                |_| {},
+            )? {
                 fastmcp_protocol::CoreResult::Final(
                     fastmcp_protocol::FinalCoreResult::ToolsCall { result, .. },
                 ) => Ok(result.payload),

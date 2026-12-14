@@ -84,7 +84,8 @@ use crate::session::{
 use crate::sse::{BoundedSseParser, SseEndOfStream, SseLimits, SseParseError, SsePushError};
 use crate::{
     AsyncMrtrResponderFn, ClientHttpNegotiation, ClientHttpNegotiationDecision,
-    ClientHttpNegotiationError, ClientProtocolPlan, HttpClientError, MAX_MRTR_CONTINUATION_ROUNDS,
+    ClientHttpNegotiationError, ClientProtocolPlan, CoreMethod, HttpClientError,
+    MAX_MRTR_CONTINUATION_ROUNDS,
     MAX_MRTR_TOTAL_INPUT_RESPONSES, MrtrInputResponses, MrtrResponderFuture, OperationMrtrResponder,
     RequestTimeoutPolicy, RequestTimeoutSource,
     ResourceSubscriptionRelations, ReverseRequestHandlers, SubscriptionListenRequest,
@@ -6192,8 +6193,8 @@ pub enum ClientHttpResponse {
 #[derive(Debug, Clone, Copy)]
 enum ModernRequestAdmission<'a> {
     Core(&'a str),
-    /// A core request carrying reviewed `Mcp-Param-*` mirrors.
-    CoreWithParameterHeaders(&'a str, &'a parameter_headers::ReviewedToolHeaders),
+    /// An ordinary tool call with optional reviewed `Mcp-Param-*` mirrors.
+    OrdinaryToolCall(Option<&'a parameter_headers::ReviewedToolHeaders>),
     FinalExtension(&'a str),
 }
 
@@ -7624,7 +7625,13 @@ impl ClientHttpConnection {
         request_id: RequestId,
     ) -> Result<ClientHttpResponse, ClientHttpConnectionError> {
         self.request_with_optional_cancellation(
-            cx, None, method, parameters, request_id, None, None,
+            cx,
+            None,
+            CoreMethod::Negotiated(method.as_ref()),
+            parameters,
+            request_id,
+            None,
+            None,
         )
         .await
     }
@@ -7636,13 +7643,12 @@ impl ClientHttpConnection {
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
-        method: impl AsRef<str>,
+        method: CoreMethod<'_>,
         parameters: serde_json::Value,
         request_id: RequestId,
         client_extensions: Option<&BTreeMap<String, serde_json::Value>>,
         parameter_headers: Option<&parameter_headers::ReviewedToolHeaders>,
     ) -> Result<ClientHttpResponse, ClientHttpConnectionError> {
-        let method = method.as_ref();
         match self {
             Self::Modern(client) => match cancellation {
                 Some(cancellation) => client
@@ -7681,6 +7687,7 @@ impl ClientHttpConnection {
                 client_extension_runtime,
                 ..
             }) => {
+                let method = method.name();
                 if parameter_headers.is_some() {
                     return Err(ClientHttpConnectionError::FinalToolCallRequiresModern);
                 }
@@ -7927,21 +7934,18 @@ impl ClientHttpConnection {
         .await
     }
 
-    /// Sends one modern `tools/call` whose exact built body receives the
-    /// reviewed `Mcp-Param-*` mirrors, with the same response handling as
-    /// [`Self::request_json_with_result_source_at`]. A projection failure
-    /// sends nothing; a legacy connection refuses the plan.
+    /// Sends one ordinary `tools/call` without advertising Tasks. A reviewed
+    /// header plan applies to the exact built body and requires modern HTTP.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn request_tool_call_json_with_parameter_headers(
+    pub(crate) async fn request_ordinary_tool_call_json(
         &mut self,
         cx: &Cx,
         cancellation: Option<&McpRequestCancellation>,
         parameters: serde_json::Value,
         request_id: RequestId,
         maximum_response_bytes: usize,
-        client_extensions: Option<&BTreeMap<String, serde_json::Value>>,
         observer: Option<ModernHttpNotificationObserver<'_>>,
-        reviewed: &parameter_headers::ReviewedToolHeaders,
+        reviewed: Option<&parameter_headers::ReviewedToolHeaders>,
     ) -> Result<
         (
             JsonRpcResponse,
@@ -7960,11 +7964,11 @@ impl ClientHttpConnection {
         self.request_json_with_result_source_at_inner(
             cx,
             cancellation,
-            ModernRequestAdmission::CoreWithParameterHeaders("tools/call", reviewed),
+            ModernRequestAdmission::OrdinaryToolCall(reviewed),
             parameters,
             request_id,
             maximum_response_bytes,
-            client_extensions,
+            None,
             observer,
         )
         .await
@@ -8092,7 +8096,7 @@ impl ClientHttpConnection {
                 self.request_with_optional_cancellation(
                     cx,
                     cancellation,
-                    method,
+                    CoreMethod::Negotiated(method),
                     parameters,
                     request_id.clone(),
                     client_extensions,
@@ -8100,15 +8104,15 @@ impl ClientHttpConnection {
                 )
                 .await?
             }
-            ModernRequestAdmission::CoreWithParameterHeaders(method, reviewed) => {
+            ModernRequestAdmission::OrdinaryToolCall(reviewed) => {
                 self.request_with_optional_cancellation(
                     cx,
                     cancellation,
-                    method,
+                    CoreMethod::OrdinaryToolCall,
                     parameters,
                     request_id.clone(),
-                    client_extensions,
-                    Some(reviewed),
+                    None,
+                    reviewed,
                 )
                 .await?
             }
@@ -10273,8 +10277,15 @@ impl ModernHttpClient {
         parameters: serde_json::Value,
         request_id: Option<RequestId>,
     ) -> Result<ModernHttpResponseStream, ModernHttpClientError> {
-        self.request_with_client_extensions(cx, method.as_ref(), parameters, request_id, None, None)
-            .await
+        self.request_with_client_extensions(
+            cx,
+            CoreMethod::Negotiated(method.as_ref()),
+            parameters,
+            request_id,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Measures the configured metadata and JSON-RPC envelope independently
@@ -10746,12 +10757,13 @@ impl ModernHttpClient {
     async fn request_with_client_extensions(
         &self,
         cx: &Cx,
-        method: &str,
+        operation: CoreMethod<'_>,
         parameters: serde_json::Value,
         request_id: Option<RequestId>,
         client_extensions: Option<&BTreeMap<String, serde_json::Value>>,
         parameter_headers: Option<&parameter_headers::ReviewedToolHeaders>,
     ) -> Result<ModernHttpResponseStream, ModernHttpClientError> {
+        let method = operation.name();
         validate_final_method(method, request_id.is_some())?;
         if request_id.is_none() {
             return Err(ModernHttpClientError::ClientNotificationPostUnsupported {
@@ -10764,7 +10776,7 @@ impl ModernHttpClient {
             parameters,
             request_id,
             client_extensions,
-            false,
+            operation.omits_tasks(),
         )?;
         let request = with_optional_parameter_headers(request, parameter_headers)?;
         self.execute_post_discovery_request(cx, &request).await
@@ -10846,7 +10858,7 @@ impl ModernHttpClient {
         &self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
-        method: &str,
+        operation: CoreMethod<'_>,
         parameters: serde_json::Value,
         request_id: Option<RequestId>,
         client_extensions: Option<&BTreeMap<String, serde_json::Value>>,
@@ -10857,6 +10869,7 @@ impl ModernHttpClient {
                 ModernHttpExecutorError::Cancelled,
             ));
         }
+        let method = operation.name();
         validate_final_method(method, request_id.is_some())?;
         if request_id.is_none() {
             return Err(ModernHttpClientError::ClientNotificationPostUnsupported {
@@ -10869,7 +10882,7 @@ impl ModernHttpClient {
             parameters,
             request_id,
             client_extensions,
-            false,
+            operation.omits_tasks(),
         )?;
         let request = with_optional_parameter_headers(request, parameter_headers)?;
         self.execute_post_discovery_request_with_cancellation(cx, cancellation, &request)

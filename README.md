@@ -1875,10 +1875,12 @@ continuation usable. Completion, cancellation, expiry, and listener shutdown
 reclaim the corresponding retained state. These are process-local payload
 limits, rather than allocator measurements or durable continuation storage.
 
-Ordinary typed stdio tool calls omit the Tasks capability, including calls
-with a cancellation token or progress callback. To receive a durable Task
-handle, enable `tasks` and use `Client::call_tool_final_outcome` or
-`modern::Client::call_tool_outcome`.
+Ordinary HTTP and WebSocket tool calls, stdio progress callbacks and
+`modern::Client::call_tool_with_cancellation` omit the Tasks capability.
+For a durable stdio Task handle, enable `tasks` and use
+`modern::Client::call_tool_outcome` or `Client::call_tool_final_outcome`.
+The lower-level stdio `Client::call_tool_with_cancellation` also accepts
+Tasks when negotiated. Its caller must handle the `ToolsCallTask` result.
 
 With the `tasks` feature on Unix, `Client::call_tool_final_outcome_with_cx`
 creates tasks without blocking the runtime while waiting for the peer. It
