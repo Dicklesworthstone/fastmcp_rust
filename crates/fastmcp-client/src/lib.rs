@@ -15883,6 +15883,7 @@ fn remote_log_metadata(message: &LogMessageParams) -> RemoteLogMetadata {
 struct ReceivedJsonRpcResponse {
     response: JsonRpcResponse,
     raw_result: Option<String>,
+    receipt: Instant,
 }
 
 /// Selects the cancellation election used after a final response has already
@@ -16070,13 +16071,14 @@ impl ResponseRegistry {
 
     #[cfg(test)]
     fn route(&mut self, response: JsonRpcResponse) -> ResponseRoute {
-        self.route_with_raw_result(response, None)
+        self.route_with_raw_result(response, None, Instant::now())
     }
 
     fn route_with_raw_result(
         &mut self,
         response: JsonRpcResponse,
         raw_result: Option<String>,
+        receipt: Instant,
     ) -> ResponseRoute {
         self.prune_expired_retained_state(Instant::now());
         if self.terminal_error.is_some() {
@@ -16126,6 +16128,7 @@ impl ResponseRegistry {
         match pending.sender.send_blocking(Ok(ReceivedJsonRpcResponse {
             response,
             raw_result,
+            receipt,
         })) {
             Ok(()) => ResponseRoute::Delivered,
             Err(_) => {
@@ -16349,10 +16352,11 @@ impl SharedResponseRegistry {
         &self,
         response: JsonRpcResponse,
         raw_result: Option<String>,
+        receipt: Instant,
     ) -> ResponseRoute {
         self.lock()
             .map_or(ResponseRoute::ConnectionClosed, |mut registry| {
-                registry.route_with_raw_result(response, raw_result)
+                registry.route_with_raw_result(response, raw_result, receipt)
             })
     }
 
@@ -21898,9 +21902,18 @@ impl StdioRequestExecutor {
         &self,
         execution: &mut StdioRequestExecution,
     ) -> McpResult<Option<(JsonRpcResponse, Option<String>, Vec<JsonRpcRequest>)>> {
-        let Some((response, raw_result, stream)) = self
+        Ok(self
+            .try_take_received_response(execution)?
+            .map(|(response, raw, stream, _)| (response, raw, stream)))
+    }
+
+    fn try_take_received_response(
+        &self,
+        execution: &mut StdioRequestExecution,
+    ) -> McpResult<Option<(JsonRpcResponse, Option<String>, Vec<JsonRpcRequest>, Instant)>> {
+        let Some((response, raw_result, stream, receipt)) = self
             .executor
-            .try_take_response_with_raw_result_and_stream(&mut execution.execution)?
+            .try_take_received_response(&mut execution.execution)?
         else {
             return Ok(None);
         };
@@ -21914,7 +21927,7 @@ impl StdioRequestExecutor {
             self.fail_connection(error.clone());
             return Err(error);
         }
-        Ok(Some((response, raw_result, stream)))
+        Ok(Some((response, raw_result, stream, receipt)))
     }
 
     fn service(&self, cx: &Cx) -> McpResult<()> {
@@ -23191,7 +23204,7 @@ impl Client {
             self.decode_modern_discovery_initialization(ReceivedPreparedResult {
                 result,
                 raw_result: received.raw_result,
-                receipt: Instant::now(),
+                receipt: received.receipt,
             })?
         } else {
             let result = decode_response_payload(result)?;
@@ -23862,12 +23875,53 @@ impl Client {
             .map_or(Ok(()), Err)
     }
 
-    fn reverse_callback_poll_deadline(&self, deadline: Instant) -> Instant {
-        deadline.min(
-            Instant::now()
-                .checked_add(REVERSE_CALLBACK_POLL_SLICE)
-                .unwrap_or(deadline),
-        )
+    /// Wake periodically to service callbacks without expiring a partial
+    /// line. Even when the request has just expired, let the reader decide
+    /// whether the stream is aligned enough for a request-local timeout.
+    fn recv_child_callback_slice(
+        &mut self,
+        cx: &Cx,
+        deadline: Instant,
+    ) -> Result<Option<(ReceivedTransportFrame, Instant)>, TransportError> {
+        let slice = Instant::now()
+            .checked_add(REVERSE_CALLBACK_POLL_SLICE)
+            .unwrap_or(deadline)
+            .min(deadline);
+        #[cfg(unix)]
+        {
+            let hard = self
+                .multiplexed_executor
+                .as_ref()
+                .and_then(StdioRequestExecutor::next_pending_deadline)
+                .map_or(deadline, |sibling| deadline.min(sibling));
+            let received = if let Some(io) = &mut self.selected_io {
+                io.receiver.recv_slice_with_source(cx, slice, Some(hard))
+            } else {
+                // Initial discovery can precede installation of selected I/O.
+                SharedStdioRecv(Arc::clone(&self.transport))
+                    .recv_slice_with_source(cx, slice, Some(hard))
+            };
+            match received {
+                // An idle sibling can time out while our request remains live.
+                Err(TransportError::ReceiveDeadlineExceeded)
+                    if hard < deadline && !self.transport_is_closed() =>
+                {
+                    Ok(None)
+                }
+                other => other,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match self.recv_next_child_frame(cx, Some(slice)) {
+                Err(TransportError::ReceiveDeadlineExceeded)
+                    if slice < deadline && !self.transport_is_closed() =>
+                {
+                    Ok(None)
+                }
+                received => received.map(Some),
+            }
+        }
     }
 
     fn cancel_reverse_callback_pool(&self) {
@@ -25968,6 +26022,7 @@ impl Client {
         let ReceivedJsonRpcResponse {
             mut response,
             raw_result,
+            receipt,
         } = self.recv_response_with_request_cancellation(
             cx,
             waiter,
@@ -25975,7 +26030,6 @@ impl Client {
             cancellation,
             terminal_election,
         )?;
-        let receipt = Instant::now();
         if let Some(error) = response.error.take() {
             return Err(json_rpc_error_to_mcp(error));
         }
@@ -26021,10 +26075,9 @@ impl Client {
             for notification in execution.take_stream_notifications()? {
                 self.retain_stream_notification(&notification)?;
             }
-            if let Some((mut response, raw_result, stream)) =
-                executor.try_take_response_with_raw_result_and_stream(&mut execution)?
+            if let Some((mut response, raw_result, stream, receipt)) =
+                executor.try_take_received_response(&mut execution)?
             {
-                let receipt = Instant::now();
                 if let Some(error) = response.error.take() {
                     return Err(json_rpc_error_to_mcp(error));
                 }
@@ -26098,8 +26151,8 @@ impl Client {
         let ReceivedJsonRpcResponse {
             mut response,
             raw_result,
+            receipt,
         } = self.recv_response_with_cx(cx, waiter, deadlines)?;
-        let receipt = Instant::now();
 
         // Check for error response
         if let Some(error) = response.error.take() {
@@ -26155,7 +26208,6 @@ impl Client {
             Ok(received) => received,
             Err(signal) => return Ok(Err(signal)),
         };
-        let receipt = Instant::now();
         let mut response = received.response;
         if let Some(error) = response.error.take() {
             if authorizes_auto_legacy_fallback(&error) {
@@ -26172,7 +26224,7 @@ impl Client {
         Ok(Ok(ReceivedPreparedResult {
             result,
             raw_result: received.raw_result,
-            receipt,
+            receipt: received.receipt,
         }))
     }
 
@@ -26482,8 +26534,8 @@ impl Client {
                 self.cancel_request(execution.request_id().clone(), None)?;
                 return Err(McpError::request_cancelled());
             }
-            if let Some((mut response, raw_result)) =
-                executor.try_take_response_with_raw_result(&mut execution)?
+            if let Some((mut response, raw_result, _, receipt)) =
+                executor.try_take_received_response(&mut execution)?
             {
                 let result = response
                     .result
@@ -26498,7 +26550,7 @@ impl Client {
                 if let Some(diagnostic) = diagnostic {
                     self.retain_final_cache_ttl_diagnostic(diagnostic);
                 }
-                self.last_core_result_receipt = Some(Instant::now());
+                self.last_core_result_receipt = Some(receipt);
                 return mcp_apps::project_reused_core_result(method, result);
             }
 
@@ -26723,7 +26775,7 @@ impl Client {
             return fetch(self);
         }
 
-        self.drain_final_cache_invalidations(pagination)?;
+        let cache_idle = self.drain_final_cache_invalidations(pagination)?;
         let key = self.final_cache_key(method, semantic_parameters, cursor, result_set)?;
         let cursor_origin = self.final_result_cache.capture_cursor_origin(&key);
         // A present nextCursor requires another peer page even when its opaque
@@ -26731,8 +26783,7 @@ impl Client {
         // in a cached loop. Only the first page of an automatic traversal may
         // read from cache; subsequent pages still populate the cache and carry
         // the same generation/scope provenance as ordinary page requests.
-        let lookup = pagination
-            .is_none_or(|pagination| pagination.pages == 1)
+        let lookup = (cache_idle && pagination.is_none_or(|pagination| pagination.pages == 1))
             .then(|| self.final_result_cache.lookup_page_at(&key, Instant::now()));
         match lookup {
             Some(FinalCachePageLookup::Fresh(page)) => {
@@ -26752,7 +26803,8 @@ impl Client {
             lookup => {
                 let miss = match lookup {
                     Some(FinalCachePageLookup::Miss(miss)) => Some(miss),
-                    None => None,
+                    // Only a replay may be treated as a cached prefix.
+                    None => Some(FinalCacheMiss::Disabled),
                     Some(FinalCachePageLookup::Fresh(_)) => unreachable!(),
                 };
                 let generation = self.final_result_cache.begin_fetch(key.result_set());
@@ -26804,7 +26856,7 @@ impl Client {
     fn drain_final_cache_invalidations(
         &mut self,
         pagination: Option<&PaginationBudget>,
-    ) -> McpResult<()> {
+    ) -> McpResult<bool> {
         if self.cx.checkpoint().is_err() {
             return Err(McpError::request_cancelled());
         }
@@ -26813,36 +26865,21 @@ impl Client {
         {
             let cx = self.cx.clone();
             let deadline = Instant::now() + FINAL_CACHE_NOTIFICATION_DRAIN_WINDOW;
-            loop {
-                if let Some(pagination) = pagination {
-                    pagination.check_deadline()?;
+            let deadline = pagination.map_or(deadline, |budget| deadline.min(budget.deadline));
+            // The replay probe is a scheduling slice. Only an actual request
+            // deadline may close the connection on a partial line.
+            for _ in 0..MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                if Instant::now() >= deadline
+                    || !self.drive_multiplexed_stdio_turn_until(&cx, Some(deadline))?
+                {
+                    break;
                 }
-                let receive_deadline = self.reverse_callback_poll_deadline(
-                    pagination.map_or(deadline, |pagination| deadline.min(pagination.deadline)),
-                );
-                let received = self.recv_next_child_frame(&cx, Some(receive_deadline));
-                let (frame, received_at) = match received {
-                    Ok(received) => received,
-                    Err(TransportError::ReceiveDeadlineExceeded) if !self.transport_is_closed() => {
-                        if let Some(pagination) = pagination {
-                            pagination.check_deadline()?;
-                        }
-                        if receive_deadline < deadline {
-                            self.drain_completed_reverse_callbacks()
-                                .map_err(|error| self.terminate_connection(error))?;
-                            continue;
-                        }
-                        return Ok(());
-                    }
-                    Err(TransportError::Cancelled) if !self.transport_is_closed() => {
-                        return Err(self.terminate_connection(McpError::request_cancelled()));
-                    }
-                    Err(error) => {
-                        return Err(self.terminate_stdio_transport_error(error));
-                    }
-                };
-                self.process_selected_ingress_frame(&cx, frame, received_at)?;
             }
+            if let Some(pagination) = pagination {
+                pagination.check_deadline()?;
+            }
+            cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+            self.stdio_cache_ingress_idle()
         }
 
         #[cfg(not(unix))]
@@ -26851,7 +26888,7 @@ impl Client {
                 pagination.check_deadline()?;
             }
             self.final_result_cache.clear();
-            Ok(())
+            Ok(false)
         }
     }
 
@@ -27199,7 +27236,9 @@ impl Client {
                 return Ok(page.result);
             }
             Some(FinalCachePageLookup::Miss(miss)) => Some(miss),
-            None => None,
+            // Busy ingress bypassed replay, so this is a wire page even if
+            // the notification ultimately belongs to a different catalog.
+            None => Some(FinalCacheMiss::Disabled),
         };
         let generation = self.final_result_cache.begin_fetch(key.result_set());
         let fetch_started = Instant::now();
@@ -27225,12 +27264,7 @@ impl Client {
             return Err(McpError::request_cancelled());
         }
         let scope = final_cache_hints(&result).map(|(_, scope)| scope);
-        // The yielding decoder records dequeue time. Bound freshness by fetch
-        // start so wire latency or a parked caller cannot extend the peer TTL.
-        let receipt = self
-            .last_core_result_receipt
-            .take()
-            .map_or(fetch_started, |receipt| receipt.min(fetch_started));
+        let receipt = self.last_core_result_receipt.take().unwrap_or(fetch_started);
         let page_result_set = key.result_set().clone();
         let _ =
             self.final_result_cache
@@ -27637,7 +27671,9 @@ impl Client {
         }
         let response = response.clone();
         let raw_result = raw_result_from_admitted_response(&response, frame, "stdio")?;
-        Ok(self.responses.route_with_raw_result(response, raw_result))
+        Ok(self
+            .responses
+            .route_with_raw_result(response, raw_result, received_at))
     }
 
     fn finish_timeout_after_complete_frame(
@@ -27796,20 +27832,14 @@ impl Client {
                 return Err(McpError::request_cancelled());
             }
 
-            if let Some(kind) = deadlines.expired_at(Instant::now()) {
-                return Err(self.timeout_committed_request(&expected_id, kind));
-            }
-
-            let receive_deadline = self.reverse_callback_poll_deadline(deadlines.next());
-            let (frame, received_at) = match self.recv_next_child_frame(cx, Some(receive_deadline))
-            {
-                Ok(received) => received,
+            let (frame, received_at) = match self.recv_child_callback_slice(cx, deadlines.next()) {
+                Ok(Some(received)) => received,
+                Ok(None) => {
+                    self.drain_completed_reverse_callbacks()
+                        .map_err(|error| self.terminate_connection(error))?;
+                    continue;
+                }
                 Err(TransportError::ReceiveDeadlineExceeded) => {
-                    if receive_deadline < deadlines.next() && !self.transport_is_closed() {
-                        self.drain_completed_reverse_callbacks()
-                            .map_err(|error| self.terminate_connection(error))?;
-                        continue;
-                    }
                     let kind = deadlines
                         .expired_at(Instant::now())
                         .unwrap_or_else(|| deadlines.next_kind());
@@ -27999,20 +28029,14 @@ impl Client {
                 });
             }
 
-            if let Some(kind) = deadlines.expired_at(Instant::now()) {
-                return Err(self.timeout_committed_request(&expected_id, kind));
-            }
-
-            let receive_deadline = self.reverse_callback_poll_deadline(deadlines.next());
-            let (frame, received_at) = match self.recv_next_child_frame(&cx, Some(receive_deadline))
-            {
-                Ok(received) => received,
+            let (frame, received_at) = match self.recv_child_callback_slice(&cx, deadlines.next()) {
+                Ok(Some(received)) => received,
+                Ok(None) => {
+                    self.drain_completed_reverse_callbacks()
+                        .map_err(|error| self.terminate_connection(error))?;
+                    continue;
+                }
                 Err(TransportError::ReceiveDeadlineExceeded) => {
-                    if receive_deadline < deadlines.next() && !self.transport_is_closed() {
-                        self.drain_completed_reverse_callbacks()
-                            .map_err(|error| self.terminate_connection(error))?;
-                        continue;
-                    }
                     let kind = deadlines
                         .expired_at(Instant::now())
                         .unwrap_or_else(|| deadlines.next_kind());
@@ -29613,6 +29637,7 @@ impl Client {
         let ReceivedJsonRpcResponse {
             mut response,
             raw_result,
+            receipt,
         } = self.recv_response_with_progress(
             waiter,
             expected_marker,
@@ -29620,7 +29645,6 @@ impl Client {
             timeout_policy,
             deadlines,
         )?;
-        let receipt = Instant::now();
 
         // Check for error response
         if let Some(error) = response.error.take() {
@@ -29665,20 +29689,14 @@ impl Client {
                 return Ok(response);
             }
 
-            if let Some(kind) = deadlines.expired_at(Instant::now()) {
-                return Err(self.timeout_committed_request(&expected_id, kind));
-            }
-
-            let receive_deadline = self.reverse_callback_poll_deadline(deadlines.next());
-            let (frame, received_at) = match self.recv_next_child_frame(&cx, Some(receive_deadline))
-            {
-                Ok(received) => received,
+            let (frame, received_at) = match self.recv_child_callback_slice(&cx, deadlines.next()) {
+                Ok(Some(received)) => received,
+                Ok(None) => {
+                    self.drain_completed_reverse_callbacks()
+                        .map_err(|error| self.terminate_connection(error))?;
+                    continue;
+                }
                 Err(TransportError::ReceiveDeadlineExceeded) => {
-                    if receive_deadline < deadlines.next() && !self.transport_is_closed() {
-                        self.drain_completed_reverse_callbacks()
-                            .map_err(|error| self.terminate_connection(error))?;
-                        continue;
-                    }
                     let kind = deadlines
                         .expired_at(Instant::now())
                         .unwrap_or_else(|| deadlines.next_kind());
@@ -32144,6 +32162,11 @@ impl Client {
             asupersync::runtime::yield_now().await;
         }
         self.check_stdio_cache_lifetime(cx, cancellation, operation_deadline)?;
+        self.stdio_cache_ingress_idle()
+    }
+
+    #[cfg(unix)]
+    fn stdio_cache_ingress_idle(&self) -> McpResult<bool> {
         // A scheduling pause or a consumed frame may exhaust the bound even
         // when ingress is now idle. Probe without reading beyond that bound.
         let ready = self
@@ -32218,7 +32241,7 @@ impl Client {
                 return Ok(page.result);
             }
             Some(FinalCachePageLookup::Miss(miss)) => Some(miss),
-            None => None,
+            None => Some(FinalCacheMiss::Disabled),
         };
         let generation = self.final_result_cache.begin_fetch(key.result_set());
         let fetch_started = Instant::now();
@@ -32238,12 +32261,7 @@ impl Client {
         };
         self.check_stdio_cache_lifetime(cx, cancellation, deadline)?;
         let scope = final_cache_hints(&result).map(|(_, scope)| scope);
-        // The yielding decoder records dequeue time. Bound freshness by fetch
-        // start so wire latency or a parked caller cannot extend the peer TTL.
-        let receipt = self
-            .last_core_result_receipt
-            .take()
-            .map_or(fetch_started, |receipt| receipt.min(fetch_started));
+        let receipt = self.last_core_result_receipt.take().unwrap_or(fetch_started);
         let page_result_set = key.result_set().clone();
         let _ =
             self.final_result_cache
@@ -32693,7 +32711,7 @@ impl Client {
             };
             let mut terminal = executor
                 .executor
-                .try_take_response_with_raw_result_and_stream(&mut execution.execution)
+                .try_take_received_response(&mut execution.execution)
                 .map_err(|error| {
                     if let Some(stopped) = &stopped {
                         stopped.clone()
@@ -32721,7 +32739,7 @@ impl Client {
                 return Err(error);
             }
             let notifications = match &mut terminal {
-                Some((_, _, stream)) => std::mem::take(stream),
+                Some((_, _, stream, _)) => std::mem::take(stream),
                 None => execution.take_stream_notifications()?,
             };
             for notification in notifications {
@@ -32838,7 +32856,7 @@ impl Client {
                 }
                 return Err(McpError::request_cancelled());
             }
-            if let Some((mut response, raw_result, _)) = terminal {
+            if let Some((mut response, raw_result, _, receipt)) = terminal {
                 if let Some(error) = response.error.take() {
                     return Err(json_rpc_error_to_mcp(error));
                 }
@@ -32853,7 +32871,7 @@ impl Client {
                 return Ok(ReceivedPreparedResult {
                     result,
                     raw_result,
-                    receipt: Instant::now(),
+                    receipt,
                 });
             }
             self.drive_yielding_stdio_slice_until(operation_deadline)?;
@@ -68523,6 +68541,62 @@ exec sleep 30
     }
 
     #[cfg(unix)]
+    #[test]
+    fn stdio_callback_poll_retains_split_responses_until_the_request_deadline() {
+        let script = r#"IFS= read -r request || exit 1
+printf '%s' '{"jsonrpc":"2.0","id":2,"result":{"value":'
+IFS= read -r resume || exit 2
+case "$resume" in *test/resume*) ;; *) exit 3 ;; esac
+printf '%s\n' '1.2300e+2}}'
+while IFS= read -r unexpected; do exit 4; done
+"#;
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            script,
+            Duration::from_secs(5),
+            MODERN_PROTOCOL_VERSION,
+        );
+        let cx = client.cx.clone();
+        let waiter = client.responses.register(RequestId::Number(2)).unwrap();
+        client
+            .send_to_server(&JsonRpcMessage::Request(JsonRpcRequest::new(
+                "test/split",
+                None,
+                2,
+            )))
+            .unwrap();
+        let deadlines = RequestDeadlines::start_at(client.timeout_policy, Instant::now()).unwrap();
+        // The peer waits for an explicit release. Exercise a slice with the
+        // prefix already retained even if the peer started late.
+        while !client.transport.lock().unwrap().has_buffered_input() {
+            assert!(Instant::now() < deadlines.next());
+            assert!(
+                client
+                    .recv_child_callback_slice(&cx, deadlines.next())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            client
+                .recv_child_callback_slice(&cx, deadlines.next())
+                .unwrap()
+                .is_none()
+        );
+        assert!(client.transport.lock().unwrap().has_buffered_input());
+        client
+            .send_to_server(&JsonRpcMessage::Request(JsonRpcRequest::notification(
+                "test/resume",
+                None,
+            )))
+            .unwrap();
+        let received = client.recv_response_with_cx(&cx, waiter, deadlines).unwrap();
+        assert_eq!(received.raw_result.as_deref(), Some(r#"{"value":1.2300e+2}"#));
+        assert_eq!(client.responses.pending_len(), 0);
+        assert!(!client.transport_is_closed());
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
     #[cfg(feature = "legacy-2024-11-05")]
     #[test]
     fn partial_frame_timeout_is_connection_terminal() {
@@ -70244,6 +70318,32 @@ exec sleep 30
     // ========================================
     // Response pump correlation tests
     // ========================================
+
+    #[test]
+    fn response_registry_preserves_each_ingress_time_and_raw_result() {
+        let registry = SharedResponseRegistry::new();
+        let mut first = registry.register(RequestId::Number(1)).unwrap();
+        let mut second = registry.register(RequestId::Number(2)).unwrap();
+        let later = Instant::now();
+        let earlier = later - Duration::from_millis(1);
+        for (id, receipt, source) in [(2, earlier, "2.00"), (1, later, "1.0")] {
+            assert_eq!(
+                registry.route_with_raw_result(
+                    JsonRpcResponse::success(RequestId::Number(id), serde_json::json!(id)),
+                    Some(source.to_owned()),
+                    receipt,
+                ),
+                ResponseRoute::Delivered
+            );
+        }
+        let owners = [(&mut first, later, "1.0"), (&mut second, earlier, "2.00")];
+        for (waiter, receipt, source) in owners {
+            let received = waiter.try_response().unwrap().unwrap();
+            assert_eq!(received.receipt, receipt);
+            assert_eq!(received.raw_result.as_deref(), Some(source));
+        }
+        assert_eq!(registry.pending_len(), 0);
+    }
 
     #[test]
     fn response_registry_preserves_reordered_responses_for_exact_waiters() {
@@ -83760,6 +83860,68 @@ exec sleep 2
 
     #[cfg(unix)]
     #[test]
+    fn cache_03_stdio_busy_collector_keeps_the_fetched_first_page() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let first =
+                http_catalog_test_result("tools/list", "first", Some("next"), 60_000, "private");
+            let last = http_catalog_test_result("tools/list", "last", None, 60_000, "private");
+            let mut script = stdio_catalog_test_discovery_script();
+            // The resource change blocks a replay, but cannot invalidate tools.
+            script.push_str(&format!(
+                "printf '%s' '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"'\n\
+                 IFS= read -r request || exit 60\n\
+                 case \"$request\" in *'\"method\":\"tools/list\"'*) ;; *) exit 61 ;; esac\n\
+                 printf '%s\\n' '}}' '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{first}}}'\n\
+                 IFS= read -r request || exit 62\n\
+                 case \"$request\" in *'\"cursor\":\"next\"'*) ;; *) exit 63 ;; esac\n\
+                 printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{last}}}'\n\
+                 while IFS= read -r unexpected; do exit 64; done\n"
+            ));
+            for yielding in [false, true] {
+                let mut client = ClientBuilder::new()
+                    .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
+                    .client_info("typed-catalog-client", "7.2")
+                    .max_retries(0)
+                    .connect_stdio_with_cx(&cx, "sh", &["-c", &script])
+                    .await
+                    .unwrap();
+                let fixture_deadline = Instant::now() + Duration::from_secs(5);
+                while !client.transport.lock().unwrap().has_ready_input().unwrap() {
+                    assert!(Instant::now() < fixture_deadline);
+                    asupersync::runtime::yield_now().await;
+                }
+                let params = ListToolsParams {
+                    cursor: None,
+                    include_tags: Some(vec!["visible".to_owned()]),
+                    exclude_tags: Some(vec!["hidden".to_owned()]),
+                };
+                let catalog = if yielding {
+                    client
+                        .list_all_tools_with_cx(&cx, &McpRequestCancellation::new(), params)
+                        .await
+                } else {
+                    client.list_all_tools(params)
+                }
+                .unwrap();
+                assert_eq!(catalog.pages().len(), 2);
+                assert_eq!(catalog.item_count(), 2);
+                for (page, name) in catalog.pages().iter().zip(["first", "last"]) {
+                    assert!(page.encode().unwrap().contains(name));
+                }
+                assert_eq!(client.peek_next_request_id(), 4);
+                assert_eq!(client.final_result_cache_stats().hits, 0);
+                assert!(matches!(
+                    client.take_final_server_notifications().as_slice(),
+                    [ServerNotification::ResourcesListChanged(None)]
+                ));
+                client.close().unwrap();
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cache_03_stdio_async_collector_rebuilds_after_a_fragmented_invalidation() {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -83957,6 +84119,58 @@ exec sleep 2
 
     #[cfg(unix)]
     #[test]
+    fn cache_03_stdio_sync_partial_update_fences_replay_without_closing() {
+        let uri = "file:///changing";
+        let old = r#"{"resultType":"complete","contents":[{"uri":"file:///changing","text":"old"}],"ttlMs":60000,"cacheScope":"private"}"#;
+        let during = r#"{"resultType":"complete","contents":[{"uri":"file:///changing","text":"during"}],"ttlMs":60000,"cacheScope":"private"}"#;
+        let stable = r#"{"resultType":"complete","contents":[{"uri":"file:///changing","text":"stable"}],"ttlMs":60000,"cacheScope":"private"}"#;
+        let mut script = stdio_catalog_test_discovery_script();
+        script.push_str(&stdio_cache_resource_exchange(2, uri, old));
+        // The peer cannot complete the notification until the client has
+        // bypassed its old entry and committed a real second request.
+        script.push_str(&format!(
+            "printf '%s' '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",'\n\
+             IFS= read -r request || exit 25\n\
+             case \"$request\" in *'\"method\":\"resources/read\"'*) ;; *) exit 26 ;; esac\n\
+             case \"$request\" in *'\"id\":3,'*|*'\"id\":3}}'*) ;; *) exit 27 ;; esac\n\
+             printf '%s\\n' '\"params\":{{\"uri\":\"{uri}\"}}}}'\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{during}}}'\n"
+        ));
+        script.push_str(&stdio_cache_resource_exchange(4, uri, stable));
+        script.push_str("while IFS= read -r unexpected; do exit 28; done\n");
+        let mut client = connect_stdio_catalog_test_client(&script);
+        let first = client.read_resource_typed(uri).unwrap();
+        assert!(first.encode().unwrap().contains("\"text\":\"old\""));
+        let fixture_deadline = Instant::now() + Duration::from_secs(5);
+        while !client.transport.lock().unwrap().has_ready_input().unwrap() {
+            assert!(Instant::now() < fixture_deadline);
+            std::thread::yield_now();
+        }
+        let second = client.read_resource_typed(uri).unwrap();
+        assert!(second.encode().unwrap().contains("\"text\":\"during\""));
+        assert_eq!(client.final_result_cache_stats().fills, 1);
+        assert_eq!(client.final_result_cache_stats().hits, 0);
+        assert!(matches!(
+            client.take_final_server_notifications().as_slice(),
+            [ServerNotification::ResourceUpdated(update)] if update.uri.as_str() == uri
+        ));
+        let third = client.read_resource_typed(uri).unwrap();
+        assert!(third.encode().unwrap().contains("\"text\":\"stable\""));
+        let replay = client.read_resource_typed(uri).unwrap();
+        crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+            &third.encode().unwrap(),
+            &replay.encode().unwrap(),
+            "only a response after the update can replay",
+        );
+        assert_eq!(client.final_result_cache_stats().fills, 2);
+        assert_eq!(client.final_result_cache_stats().hits, 1);
+        assert_eq!(client.peek_next_request_id(), 5);
+        assert!(client.take_final_server_notifications().is_empty());
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cache_03_stdio_async_resources_drain_and_fence_fragmented_invalidations() {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -84112,6 +84326,63 @@ while IFS= read -r unexpected; do exit 37; done
             assert_eq!(client.peek_next_request_id(), 6);
             assert_eq!(client.final_result_cache_stats().fills, 0);
             assert_eq!(client.final_result_cache_stats().hits, 0);
+            client.close().unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_stdio_yielding_ttl_starts_at_correlated_ingress() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let uri = "file:///clock";
+            let mut script = stdio_catalog_test_discovery_script();
+            script.push_str(
+                "IFS= read -r request || exit 30\n\
+                 case \"$request\" in *'\"method\":\"resources/read\"'*) ;; *) exit 31 ;; esac\n\
+                 while IFS= read -r unexpected; do exit 32; done\n",
+            );
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
+                .client_info("typed-catalog-client", "7.2")
+                .max_retries(0)
+                .connect_stdio_with_cx(&cx, "sh", &["-c", &script])
+                .await
+                .unwrap();
+            let key = client
+                .final_cache_key(
+                    "resources/read",
+                    serde_json::json!({"uri": uri}),
+                    None,
+                    FinalCacheResultSet::Resource(uri.to_owned()),
+                )
+                .unwrap();
+            let executor = client.multiplexed_stdio_executor().unwrap();
+            let cancellation = McpRequestCancellation::new();
+            let mut pending = Box::pin(client.read_resource_with_cx(&cx, &cancellation, uri));
+            let fixture_deadline = Instant::now() + Duration::from_secs(5);
+            while !executor.owns_response_id(&RequestId::Number(2)) {
+                assert!(Instant::now() < fixture_deadline);
+                let polled = std::future::poll_fn(|task| {
+                    std::task::Poll::Ready(pending.as_mut().poll(task))
+                });
+                assert!(polled.await.is_pending());
+            }
+            // Use a known ingress instant so either fetch time or dequeue
+            // time would put the expiry on the wrong side of a boundary.
+            let frame = ReceivedTransportFrame::admit(
+                br#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","contents":[{"uri":"file:///clock","text":"clock"}],"ttlMs":60000,"cacheScope":"private"}}"#.to_vec(),
+            )
+            .unwrap();
+            let receipt = Instant::now();
+            executor.drive_frame(&cx, frame, receipt).unwrap();
+            let result = pending.await.unwrap();
+            assert!(result.encode().unwrap().contains("\"text\":\"clock\""));
+            let expiry = receipt + Duration::from_secs(60);
+            let cache = &client.final_result_cache;
+            assert!(cache.has_fresh_entry_at(&key, expiry - Duration::from_nanos(1)));
+            assert!(!cache.has_fresh_entry_at(&key, expiry));
+            assert_eq!(client.peek_next_request_id(), 3);
             client.close().unwrap();
         });
     }
