@@ -14678,7 +14678,11 @@ mod tests {
             "[]",
             "{}",
         ] {
-            assert_eq!(decode(ttl).unwrap_err().code, McpErrorCode::InvalidRequest, "{ttl}");
+            assert_eq!(
+                decode(ttl).unwrap_err().code,
+                McpErrorCode::InvalidRequest,
+                "{ttl}"
+            );
         }
     }
 

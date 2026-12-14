@@ -42048,6 +42048,122 @@ exec sleep 2
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
+    fn cache_03_websocket_ttl_deviations_are_stale_and_keep_exact_fields() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for method in [
+                "tools/list",
+                "resources/list",
+                "resources/templates/list",
+                "prompts/list",
+            ] {
+                let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+                for (id, ttl) in [(2, ""), (3, "\"ttlMs\":-1.2e1,")] {
+                    let response =
+                        websocket_cache_test_response(id, method, "stale", None, "private")
+                            .replacen("\"ttlMs\":60000,", ttl, 1);
+                    write_server_text_frame(&mut peer, &response).await;
+                    let result = client
+                        .list_catalog_page(&cx, method, serde_json::json!({}))
+                        .await
+                        .unwrap();
+                    let encoded = result.encode().unwrap();
+                    assert!(encoded.contains("\"ttlMs\":0"));
+                    assert!(encoded.contains("\"ttlMs\":999"));
+                    assert!(encoded.contains("\"vendorDecimal\":1.2300e+42"));
+                    assert_eq!(client.final_result_cache_stats().fills, 0);
+                    assert_eq!(client.final_result_cache_stats().hits, 0);
+                }
+                assert_eq!(
+                    client.take_final_cache_ttl_diagnostics(),
+                    [
+                        FinalCacheTtlDiagnostic::Missing,
+                        FinalCacheTtlDiagnostic::Negative
+                    ]
+                );
+                let fresh = websocket_cache_test_response(4, method, "fresh", None, "private");
+                write_server_text_frame(&mut peer, &fresh).await;
+                for _ in 0..2 {
+                    let result = client
+                        .list_catalog_page(&cx, method, serde_json::json!({}))
+                        .await
+                        .unwrap();
+                    assert!(result.encode().unwrap().contains("fresh"));
+                }
+                assert_eq!(client.next_id, 5);
+                assert_eq!(client.final_result_cache_stats().hits, 1);
+                assert_eq!(client.final_result_cache_stats().fills, 1);
+                assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+                client.close(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn cache_03_websocket_ttl_diagnostics_are_bounded_and_drain_once() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+            // A single negative between two runs of missing TTLs identifies
+            // which end of the queue was evicted.
+            for id in 2..=66 {
+                let ttl = if id == 3 { r#""ttlMs":-1,"# } else { "" };
+                let source = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"resultType":"complete","contents":[],{ttl}"cacheScope":"private"}}}}"#
+                );
+                write_server_text_frame(&mut peer, &source).await;
+                let result = client.read_resource(&cx, "file:///ttl").await.unwrap();
+                assert!(result.encode().unwrap().contains("\"ttlMs\":0"));
+            }
+            assert_eq!(client.next_id, 67);
+            assert_eq!(client.final_result_cache_stats().fills, 0);
+            assert_eq!(client.final_result_cache_stats().hits, 0);
+            let mut expected = vec![FinalCacheTtlDiagnostic::Missing; 64];
+            expected[0] = FinalCacheTtlDiagnostic::Negative;
+            assert_eq!(client.take_final_cache_ttl_diagnostics(), expected);
+            assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+            client.close(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn cache_03_websocket_malformed_ttls_do_not_mutate_cached_results() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+            let fresh = websocket_cache_test_response(2, "tools/list", "keep", None, "private");
+            write_server_text_frame(&mut peer, &fresh).await;
+            let original = client.list_tools(&cx, None).await.unwrap();
+            // Force the same query onto the wire while preserving the prior entry.
+            client.set_final_result_cache_enabled(false);
+            for ttl in ["-1.5", "null", "18446744073709551616", r#""-1""#] {
+                let id = client.next_id;
+                let source = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"resultType":"complete","tools":[],"cacheScope":"private","ttlMs":{ttl}}}}}"#
+                );
+                write_server_text_frame(&mut peer, &source).await;
+                let error = client.list_tools(&cx, None).await.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+            }
+            client.set_final_result_cache_enabled(true);
+            let replay = client.list_tools(&cx, None).await.unwrap();
+            crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+                &original.encode().unwrap(),
+                &replay.encode().unwrap(),
+                "rejected hints leave the retained result intact",
+            );
+            assert_eq!(client.next_id, 7);
+            assert_eq!(client.final_result_cache_stats().fills, 1);
+            assert_eq!(client.final_result_cache_stats().hits, 1);
+            client.close(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
     fn cache_03_websocket_all_catalogs_replay_exact_results_and_partition_query_identity() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -84623,6 +84739,28 @@ while IFS= read -r unexpected; do exit 37; done
 
     #[cfg(unix)]
     #[test]
+    fn cache_03_stdio_rejects_a_fractional_negative_ttl_without_a_fill() {
+        let script = modern_typed_list_client_script(
+            r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[],"ttlMs":-1.5,"cacheScope":"private"}}"#,
+        );
+        let mut client = Client::stdio_with_protocol_plan_with_cx(
+            Cx::for_request(),
+            "sh",
+            &["-c", script.as_str()],
+            ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+        )
+        .unwrap();
+        let error = client.list_tools_typed(None).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert_eq!(client.final_result_cache_stats().fills, 0);
+        assert_eq!(client.final_result_cache_stats().hits, 0);
+        assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+        assert!(!client.is_initialized());
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cache_03_invalid_ttls_are_immediately_stale_and_do_not_close_the_client() {
         let discovery = modern_discovery_response(
             "cache-ttl-compatibility-modern-server",
@@ -84637,7 +84775,7 @@ while IFS= read -r unexpected; do exit 37; done
              printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"resultType\":\"complete\",\"tools\":[],\"cacheScope\":\"private\"}}}}' ;; *) exit 1 ;; esac; \
              IFS= read -r third || exit 1; \
              case \"$third\" in *tools/list*io.modelcontextprotocol/protocolVersion*2026-07-28*) \
-             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"resultType\":\"complete\",\"tools\":[],\"ttlMs\":-1.5,\"cacheScope\":\"private\"}}}}' ;; *) exit 1 ;; esac; \
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"resultType\":\"complete\",\"tools\":[],\"ttlMs\":-1,\"cacheScope\":\"private\"}}}}' ;; *) exit 1 ;; esac; \
              IFS= read -r fourth || exit 1; \
              case \"$fourth\" in *tools/call*io.modelcontextprotocol/protocolVersion*2026-07-28*) \
              printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{\"resultType\":\"complete\",\"content\":[],\"isError\":false}}}}' ;; *) exit 1 ;; esac; \

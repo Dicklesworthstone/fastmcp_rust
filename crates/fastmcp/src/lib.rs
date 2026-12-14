@@ -17605,6 +17605,57 @@ mod tests {
 
     #[cfg(all(feature = "legacy-2024-11-05", feature = "websocket-experimental"))]
     #[test]
+    fn facade_websocket_clients_drain_peer_cache_ttl_diagnostics() {
+        run_test(|| async {
+            let cx = super::Cx::current().unwrap();
+            for auto in [false, true] {
+                let (io, mut peer) = facade_async_websocket_pair();
+                for response in [
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"ttl-peer","version":"1.0"}},"ttlMs":0,"cacheScope":"private"}}"#,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[],"cacheScope":"private"}}"#,
+                ] {
+                    write_facade_server_text_frame(&mut peer, response).await;
+                }
+                let transport = super::AsyncWsClientTransport::from_upgraded(io);
+                let diagnostics = if auto {
+                    let mut transport = Some(transport);
+                    let mut client = super::auto::client_builder()
+                        .connect_websocket_auto_with_cx(&cx, move |_| {
+                            let transport = transport.take();
+                            async move {
+                                transport.ok_or_else(|| {
+                                    super::McpError::internal_error("Unexpected fallback")
+                                })
+                            }
+                        })
+                        .await
+                        .unwrap();
+                    let tools = client.list_tools(&cx, None).await.unwrap();
+                    assert!(tools.encode().unwrap().contains("\"ttlMs\":0"));
+                    let events = client.take_final_cache_ttl_diagnostics();
+                    assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+                    client.close(&cx).await.unwrap();
+                    events
+                } else {
+                    let mut client = super::modern::ClientBuilder::new()
+                        .connect_websocket_with_cx(&cx, transport)
+                        .await
+                        .unwrap();
+                    let tools = client.list_tools(&cx, None).await.unwrap();
+                    assert!(tools.tools.is_empty());
+                    assert_eq!(tools.ttl_ms.try_as_millis(), Ok(0));
+                    let events = client.take_final_cache_ttl_diagnostics();
+                    assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+                    client.close(&cx).await.unwrap();
+                    events
+                };
+                assert_eq!(diagnostics, [super::FinalCacheTtlDiagnostic::Missing]);
+            }
+        });
+    }
+
+    #[cfg(all(feature = "legacy-2024-11-05", feature = "websocket-experimental"))]
+    #[test]
     fn facade_auto_websocket_modern_typed_verbs_positive() {
         run_test(|| async {
             let cx = super::Cx::current().expect("test runtime installs caller context");
