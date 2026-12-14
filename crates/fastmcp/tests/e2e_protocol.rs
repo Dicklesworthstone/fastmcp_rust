@@ -3019,9 +3019,10 @@ fn e2e_public_stdio_tools_list_changed_is_retained_on_incremental_listen() {
 
 #[cfg(unix)]
 #[test]
-fn e2e_public_stdio_modern_hide_echo_refuses_later_call_and_show_restores() {
+fn e2e_public_stdio_modern_hide_echo_is_request_local_across_calls() {
     let mut client = connect_modern_stdio_to_shipped_echo_server("modern-only")
         .expect("a ModernOnly facade client connects to the shipped echo server");
+    client.set_final_result_cache_enabled(false);
 
     let before = client
         .call_tool("echo", json!({"message": "alpha"}))
@@ -3042,37 +3043,37 @@ fn e2e_public_stdio_modern_hide_echo_refuses_later_call_and_show_restores() {
             ContentBlock::Text { text, .. } => text == "hidden",
             _ => false,
         }),
-        "modern stdio session state must retain disable_tool: {hidden:?}"
+        "modern stdio must admit disable_tool within its request: {hidden:?}"
     );
 
-    let disabled = client.call_tool("echo", json!({"message": "beta"}));
-    let disabled = match disabled {
-        Ok(result) => {
-            assert!(
-                result.is_error,
-                "hide_echo must turn a later echo call into a tool-level error: {result:?}"
-            );
-            format!("{result:?}")
-        }
-        Err(error) => format!("{error:?}"),
-    };
+    let later = client
+        .call_tool("echo", json!({"message": "beta"}))
+        .expect("a later request on the same modern stdio connection must still admit echo");
     assert!(
-        disabled.contains("disabled")
-            || disabled.contains("echo")
-            || disabled.contains("Method not found")
-            || disabled.contains("MethodNotFound"),
-        "the refused echo call must name the session-disabled tool: {disabled}"
+        !later.is_error
+            && later.content.iter().any(|content| match content {
+                ContentBlock::Text { text, .. } => text == "beta",
+                _ => false,
+            }),
+        "a modern stdio request must not inherit the previous request's hidden tool: {later:?}"
+    );
+    let listed = client
+        .list_tools(None)
+        .expect("the next request must list the unchanged modern tool catalog");
+    assert!(
+        listed.tools.iter().any(|tool| tool.name == "echo"),
+        "request-local visibility must not remove echo from a later tools/list: {listed:?}"
     );
 
     let peer = client
         .call_tool("add", json!({"a": 2, "b": 3}))
-        .expect("changing only the missing hide must keep an undisabled tool callable");
+        .expect("another tool must remain callable after the request-local hide");
     assert!(
         peer.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text.contains('5'),
             _ => false,
         }),
-        "an undisabled peer tool must still complete after hide_echo: {peer:?}"
+        "another tool must still complete after hide_echo: {peer:?}"
     );
 
     let shown = client
@@ -3083,22 +3084,60 @@ fn e2e_public_stdio_modern_hide_echo_refuses_later_call_and_show_restores() {
             ContentBlock::Text { text, .. } => text == "shown",
             _ => false,
         }),
-        "modern stdio session state must retain enable_tool: {shown:?}"
+        "modern stdio must admit enable_tool within a fresh request: {shown:?}"
     );
     let restored = client
         .call_tool("echo", json!({"message": "gamma"}))
-        .expect("show_echo must restore a later echo call on the same modern session");
+        .expect("a later echo call must remain callable after request-local show_echo");
     assert!(
         restored.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text.contains("gamma"),
             _ => false,
         }),
-        "the restored modern stdio echo must retain the handler text: {restored:?}"
+        "the later modern stdio echo must retain the handler text: {restored:?}"
     );
 
     client
         .close()
         .expect("modern-only stdio hide_echo client cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_public_stdio_modern_session_state_is_request_local_across_calls() {
+    let mut client = connect_modern_stdio_to_shipped_echo_server("modern-only")
+        .expect("a ModernOnly facade client connects to the shipped echo server");
+    client.set_final_result_cache_enabled(false);
+
+    for value in ["alpha", "beta"] {
+        let written = client
+            .call_tool("state_probe", json!({"action": "write", "value": value}))
+            .expect("the current modern stdio request must support state writes");
+        assert!(
+            !written.is_error
+                && written.content.iter().any(|content| match content {
+                    ContentBlock::Text { text, .. } => text == &format!("state:{value}"),
+                    _ => false,
+                }),
+            "a handler must read its own request-local write: {written:?}"
+        );
+
+        let later = client
+            .call_tool("state_probe", json!({"action": "read", "value": ""}))
+            .expect("a later request on the same stdio connection must complete");
+        assert!(
+            !later.is_error
+                && later.content.iter().any(|content| match content {
+                    ContentBlock::Text { text, .. } => text == "state:missing",
+                    _ => false,
+                }),
+            "reusing a modern stdio connection must not expose a prior request's state: {later:?}"
+        );
+    }
+
+    client
+        .close()
+        .expect("modern-only stdio request-local state client cleanup");
 }
 
 #[cfg(unix)]

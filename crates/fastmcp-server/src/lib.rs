@@ -74236,7 +74236,7 @@ mod lib_unit_tests {
     }
 
     #[test]
-    fn public_http_modern_disabled_components_reject_only_the_same_session() {
+    fn public_http_modern_disabled_components_do_not_persist_between_requests() {
         let cx = Cx::for_testing();
         let calls = Arc::new(AtomicUsize::new(0));
         let endpoint = Server::new("modern-http-session-disablement", "1.0.0")
@@ -74267,14 +74267,14 @@ mod lib_unit_tests {
         ));
 
         let comparison = modern_http_json_tool_request("http_session_disabling_tool", 904);
-        let rejected = block_on(first_client.handle_async(&cx, comparison.clone()))
-            .expect("same-session disablement must be represented as JSON-RPC");
+        let repeated = block_on(first_client.handle_async(&cx, comparison.clone()))
+            .expect("a reused modern transport must dispatch an independent request");
         assert!(matches!(
-            rejected,
+            repeated,
             ServerHttpEndpointResponse::Immediate(response)
                 if serde_json::from_slice::<JsonRpcResponse>(&response.body).is_ok_and(|response| {
                     response.id == Some(904_i64.into())
-                        && response.error.is_some_and(|error| error.code.as_i32() == Some(-32601))
+                        && response.error.is_none()
                 })
         ));
 
@@ -74286,7 +74286,7 @@ mod lib_unit_tests {
                 if serde_json::from_slice::<JsonRpcResponse>(&response.body)
                     .is_ok_and(|response| response.id == Some(904_i64.into()) && response.error.is_none())
         ));
-        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(calls.load(Ordering::Acquire), 3);
     }
 
     #[test]

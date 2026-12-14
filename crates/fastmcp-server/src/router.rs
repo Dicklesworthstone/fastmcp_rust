@@ -286,20 +286,21 @@ impl InboundRequestContext {
     }
 
     pub(crate) fn request_context(&self) -> McpContext {
-        // Anonymous modern HTTP POSTs are request-local. Give each one a
-        // fresh SessionState so disable_*/enable_* can mutate and publish
-        // list_changed to live subscriptions/listen streams without inventing
-        // a durable Mcp-Session-Id.
-        let context = self.state.clone().map_or_else(
-            || McpContext::with_state(self.cx.clone(), self.request_id, SessionState::new()),
-            |state| McpContext::with_state(self.cx.clone(), self.request_id, state),
+        // Every modern dispatch owns fresh application state, even when the
+        // transport remains open. Nested calls still share this request's bag.
+        let context = McpContext::with_state(
+            self.cx.clone(),
+            self.request_id,
+            SessionState::ephemeral(),
         );
         let context = match &self.http_parameter_headers {
             Some(headers) => context.with_http_parameter_headers(Arc::clone(headers)),
             None => context,
         };
-        if self.mrtr_continuation_cancellation.is_some() {
-            context.with_retained_continuation_owner()
+        if self.mrtr_continuation_cancellation.is_some()
+            && let Some(owner) = &self.state
+        {
+            context.with_retained_continuation_binding(owner)
         } else {
             context
         }
@@ -341,13 +342,14 @@ impl InboundRequestContext {
     }
 }
 
-/// State and retained-continuation ownership for a modern transport boundary.
+/// Retained-continuation ownership for a modern transport boundary.
 ///
 /// Durable stdio and custom-transport owners cancel their MRTR continuations
 /// when disconnected or dropped. Ephemeral HTTP request owners are different:
-/// their mutable state is request-local, while eligible router-owned opaque
-/// continuations can survive that one POST for a later bound stateless retry.
-/// Request contexts retain only clones of the state and cancellation capability.
+/// eligible router-owned opaque continuations can survive that one POST for a
+/// later bound stateless retry. Every request has fresh application state; only
+/// the immutable continuation binding and cancellation capability cross that
+/// request boundary.
 pub struct ModernConnection {
     state: SessionState,
     continuation_cancellation: fastmcp_core::McpRequestCancellation,
@@ -362,18 +364,17 @@ pub(crate) struct ModernConnectionRequestContext {
 }
 
 impl ModernConnection {
-    /// Creates durable state and continuation ownership for one custom modern
+    /// Creates durable continuation ownership for one custom modern
     /// transport connection.
     #[must_use]
     pub fn new() -> Self {
         Self::with_state(SessionState::new())
     }
 
-    /// One modern HTTP POST. The bag is request-local: disable/enable can
-    /// publish `list_changed` without a durable `Mcp-Session-Id`, and the
-    /// response cache must not treat it as a partition identity. Eligible
-    /// MRTR state is owned separately by the router and bound to the resumed
-    /// operation rather than to this ephemeral bag.
+    /// Continuation eligibility for one modern HTTP POST. Eligible MRTR state
+    /// is owned by the router and bound to the resumed operation, allowing a
+    /// later POST to retry it without a durable `Mcp-Session-Id`. Handler state
+    /// is created separately for each dispatch.
     pub(crate) fn new_request_local() -> Self {
         Self::with_state(SessionState::ephemeral())
     }
@@ -795,7 +796,7 @@ fn final_mrtr_binding(
     let Some(session_partition) = request_ctx.retained_continuation_partition() else {
         return Ok(None);
     };
-    let is_stateless = request_ctx.session_is_ephemeral();
+    let is_stateless = request_ctx.retained_continuation_is_stateless();
     let session_partition = if is_stateless {
         mrtr_digest(&"fastmcp-mrtr-stateless-partition-v1")?
     } else {
@@ -10270,6 +10271,81 @@ mod router_tests {
         state: &SessionState,
     ) -> McpContext {
         McpContext::with_state(cx.clone(), request_id, state.clone()).with_budget_ceiling(budget)
+    }
+
+    #[test]
+    fn modern_inbound_reuses_continuation_ownership_without_reusing_application_state() {
+        for transport in [
+            InboundRequestTransport::Stdio,
+            InboundRequestTransport::Http,
+            InboundRequestTransport::WebSocket,
+            InboundRequestTransport::Memory,
+        ] {
+            let connection = ModernConnection::new();
+            let inbound = InboundRequestContext::with_modern_connection(
+                Cx::for_testing(),
+                1,
+                transport,
+                &connection,
+            );
+            let first = inbound.request_context();
+            assert!(first.set_state("prior-request-value", 41));
+            assert!(first.disable_tool("private-tool"));
+            assert!(first.disable_resource("file:///private-resource"));
+            assert!(first.disable_prompt("private-prompt"));
+            let nested = first.clone();
+            assert_eq!(nested.get_state::<u64>("prior-request-value"), Some(41));
+            assert!(!nested.is_tool_enabled("private-tool"));
+            assert!(!nested.is_resource_enabled("file:///private-resource"));
+            assert!(!nested.is_prompt_enabled("private-prompt"));
+
+            // Even reusing one sanitized ingress value starts a new dispatch.
+            let repeated = inbound.request_context();
+            let later = InboundRequestContext::with_modern_connection(
+                first.cx().clone(),
+                2,
+                transport,
+                &connection,
+            )
+            .request_context();
+            for independent in [&repeated, &later] {
+                assert!(!independent.has_state("prior-request-value"), "{transport:?}");
+                assert!(independent.is_tool_enabled("private-tool"), "{transport:?}");
+                assert!(
+                    independent.is_resource_enabled("file:///private-resource"),
+                    "{transport:?}"
+                );
+                assert!(
+                    independent.is_prompt_enabled("private-prompt"),
+                    "{transport:?}"
+                );
+                assert!(independent.session_is_ephemeral(), "{transport:?}");
+                assert!(
+                    !independent.retained_continuation_is_stateless(),
+                    "{transport:?}"
+                );
+                assert_eq!(
+                    independent.retained_continuation_partition(),
+                    first.retained_continuation_partition(),
+                    "{transport:?}"
+                );
+            }
+            assert!(first.retained_continuation_partition().is_some());
+            assert!(!first.retained_continuation_is_stateless(), "{transport:?}");
+            let unrelated = ModernConnection::new();
+            let foreign = InboundRequestContext::with_modern_connection(
+                first.cx().clone(),
+                3,
+                transport,
+                &unrelated,
+            )
+            .request_context();
+            assert_ne!(
+                foreign.retained_continuation_partition(),
+                first.retained_continuation_partition(),
+                "{transport:?}"
+            );
+        }
     }
 
     async fn yield_once() {
@@ -27359,7 +27435,7 @@ mod router_tests {
     }
 
     #[test]
-    fn modern_connection_disablements_block_final_handlers_before_mrtr_state_is_minted() {
+    fn modern_request_disablements_block_final_handlers_before_mrtr_state_is_minted() {
         let tool_final_calls = Arc::new(AtomicUsize::new(0));
         let resource_final_calls = Arc::new(AtomicUsize::new(0));
         let prompt_final_calls = Arc::new(AtomicUsize::new(0));
@@ -27462,7 +27538,7 @@ mod router_tests {
         assert_eq!(
             serde_json::to_vec(&tool_request).expect("tool request remains serializable"),
             request_bytes[0],
-            "connection state is the sole tool-request admission difference"
+            "request state is the sole tool-request admission difference"
         );
         let tool_error = block_on(router.dispatch_stateless_with_continuation_cancellation(
             &denied_ctx,
@@ -27475,7 +27551,7 @@ mod router_tests {
         assert_eq!(
             serde_json::to_vec(&resource_request).expect("resource request remains serializable"),
             request_bytes[1],
-            "connection state is the sole resource-request admission difference"
+            "request state is the sole resource-request admission difference"
         );
         let resource_error = block_on(router.dispatch_stateless_with_continuation_cancellation(
             &denied_ctx,
@@ -27488,7 +27564,7 @@ mod router_tests {
         assert_eq!(
             serde_json::to_vec(&prompt_request).expect("prompt request remains serializable"),
             request_bytes[2],
-            "connection state is the sole prompt-request admission difference"
+            "request state is the sole prompt-request admission difference"
         );
         let prompt_error = block_on(router.dispatch_stateless_with_continuation_cancellation(
             &denied_ctx,
@@ -27516,8 +27592,8 @@ mod router_tests {
     }
 
     #[test]
-    fn modern_final_catalogs_ignore_connection_disablements_while_exact_legacy_lists_remain_stateful()
-     {
+    fn modern_final_catalogs_ignore_request_disablements_while_exact_legacy_lists_remain_stateful()
+    {
         let template_uri = "file:///input-required-template/{id}";
         let mut router = Router::new();
         router
@@ -27690,7 +27766,7 @@ mod router_tests {
             &connection,
         );
         let later_ctx = later_inbound.request_context();
-        let read_error = block_on(router.dispatch_stateless(
+        let read_result = block_on(router.dispatch_stateless(
             &later_ctx,
             &JsonRpcRequest::new(
                 "resources/read",
@@ -27701,15 +27777,14 @@ mod router_tests {
                 631_i64,
             ),
         ))
-        .expect_err(
-            "a later inbound on the same modern connection must refuse the disabled resource",
+        .expect("a later request on the same modern connection can read the resource");
+        assert_eq!(read_result["resultType"], "complete");
+        assert_eq!(
+            read_result["contents"][0]["uri"],
+            "file:///connection-scoped-resource"
         );
-        assert_eq!(read_error.code, McpErrorCode::ResourceNotFound);
-        assert!(
-            read_error.message.contains("disabled"),
-            "the refused resource read must keep the session-disabled message: {read_error:?}"
-        );
-        let prompt_error = block_on(router.dispatch_stateless(
+        assert_eq!(read_result["contents"][0]["text"], "content");
+        let prompt_result = block_on(router.dispatch_stateless(
             &later_ctx,
             &JsonRpcRequest::new(
                 "prompts/get",
@@ -27720,15 +27795,10 @@ mod router_tests {
                 632_i64,
             ),
         ))
-        .expect_err(
-            "a later inbound on the same modern connection must refuse the disabled prompt",
-        );
-        assert_eq!(prompt_error.code, McpErrorCode::PromptNotFound);
-        assert!(
-            prompt_error.message.contains("disabled"),
-            "the refused prompt get must keep the session-disabled message: {prompt_error:?}"
-        );
-        let tool_error = block_on(router.dispatch_stateless(
+        .expect("a later request on the same modern connection can get the prompt");
+        assert_eq!(prompt_result["resultType"], "complete");
+        assert_eq!(prompt_result["messages"], serde_json::json!([]));
+        let tool_result = block_on(router.dispatch_stateless(
             &later_ctx,
             &JsonRpcRequest::new(
                 "tools/call",
@@ -27740,11 +27810,11 @@ mod router_tests {
                 633_i64,
             ),
         ))
-        .expect_err("a later inbound on the same modern connection must refuse the disabled tool");
-        assert_eq!(tool_error.code, McpErrorCode::MethodNotFound);
-        assert!(
-            tool_error.message.contains("disabled"),
-            "the refused tool call must keep the session-disabled message: {tool_error:?}"
+        .expect("a later request on the same modern connection can call the tool");
+        assert_eq!(tool_result["resultType"], "complete");
+        assert_eq!(
+            tool_result["content"][0]["text"],
+            "called connection-scoped-tool"
         );
     }
 

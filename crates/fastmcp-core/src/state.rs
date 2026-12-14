@@ -1,4 +1,4 @@
-//! Session state storage for per-session key-value data.
+//! State storage for request-local and legacy session key-value data.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 
 const CACHE_PARTITION_BYTES: usize = 32;
 
-/// Thread-safe session state container for per-session key-value storage.
+/// Thread-safe state container for request-local or legacy session storage.
 ///
-/// This allows handlers to store and retrieve state that persists across
-/// requests within a single MCP session. The state is typed as JSON values
-/// to support flexible data storage.
+/// Modern handlers share state within one request and its nested calls. Exact
+/// MCP 2024-11-05 sessions also retain state across requests. Values are typed
+/// as JSON to support flexible data storage.
 ///
 /// # Thread Safety
 ///
@@ -34,9 +34,9 @@ pub struct SessionState {
     local: Option<Arc<Mutex<HashMap<String, serde_json::Value>>>>,
     cache_partition: Option<[u8; CACHE_PARTITION_BYTES]>,
     revision: Arc<AtomicU64>,
-    /// Request-local modern HTTP state is not a durable client session.
+    /// Request-local modern state is not a durable client session.
     /// Response caching must treat it as the stateless partition; otherwise
-    /// every POST mints a unique identity and the cache never hits.
+    /// every request mints a unique identity and the cache never hits.
     ephemeral: bool,
 }
 
@@ -109,7 +109,7 @@ impl SessionState {
 
     /// Creates request-local session state that is not a durable client session.
     ///
-    /// Modern Streamable HTTP opens a fresh bag on every POST so
+    /// Every modern transport opens a fresh bag for each request so
     /// `disable_*` / `enable_*` can publish `list_changed` without inventing
     /// `Mcp-Session-Id`. Response caching must not treat that bag as a
     /// partition identity.

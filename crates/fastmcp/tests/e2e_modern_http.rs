@@ -7014,14 +7014,14 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
 
     let hidden = runtime_block_on_bounded(&cx, client.call_tool(&cx, "ext/hide_echo", json!({})))
         .expect(
-            "the live stdio as_proxy gateway must forward hide_echo to the shipped echo session",
+            "the live stdio as_proxy gateway must forward hide_echo to the shipped echo server",
         );
     assert!(
         hidden.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text == "hidden",
             _ => false,
         }),
-        "as_proxy must retain the echo disable_tool mutation: {hidden:?}"
+        "as_proxy must admit the request-local echo disable_tool mutation: {hidden:?}"
     );
     let still_listed = runtime_block_on_bounded(&cx, client.list_tools(&cx, None)).expect(
         "the live stdio as_proxy gateway must keep its install-time catalog after hide_echo",
@@ -7033,21 +7033,21 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
             .any(|tool| tool.name == "ext/echo"),
         "as_proxy must not drop the prefixed echo tool from the gateway snapshot: {still_listed:?}"
     );
-    let disabled = runtime_block_on_bounded(
+    let after_hide = runtime_block_on_bounded(
         &cx,
         client.call_tool(&cx, "ext/echo", json!({ "message": "after-hide" })),
     )
-    .expect("hide_echo on the live stdio session must keep the public tools/call result");
+    .expect("a later request on the modern stdio upstream must still admit the prefixed echo tool");
     assert!(
-        disabled.is_error,
-        "hide_echo on the live stdio session must mark a later ext/echo call as a tool error: {disabled:?}"
+        !after_hide.is_error,
+        "the shared modern stdio connection must not retain request-local tool visibility: {after_hide:?}"
     );
     assert!(
-        disabled.content.iter().any(|content| match content {
-            ContentBlock::Text { text, .. } => text.contains("Method not found"),
+        after_hide.content.iter().any(|content| match content {
+            ContentBlock::Text { text, .. } => text == "after-hide",
             _ => false,
         }),
-        "the refused ext/echo call must keep the session-disabled MethodNotFound tool error: {disabled:?}"
+        "the later ext/echo call must reach the upstream handler after request-local hide: {after_hide:?}"
     );
     let added = runtime_block_on_bounded(
         &cx,
@@ -7076,7 +7076,7 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
         &cx,
         client.call_tool(&cx, "ext/echo", json!({ "message": "after-show" })),
     )
-    .expect("show_echo on the live stdio session must restore the prefixed echo tool");
+    .expect("the prefixed echo tool must remain callable after request-local show_echo");
     assert!(
         restored.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text == "after-show",
@@ -7185,14 +7185,14 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
 
     let hidden_catalog =
         runtime_block_on_bounded(&cx, client.call_tool(&cx, "ext/hide_catalog", json!({}))).expect(
-            "the live stdio as_proxy gateway must forward hide_catalog to the shipped echo session",
+            "the live stdio as_proxy gateway must forward hide_catalog to the shipped echo server",
         );
     assert!(
         hidden_catalog.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text == "hidden",
             _ => false,
         }),
-        "as_proxy must retain the echo disable_resource and disable_prompt mutations: {hidden_catalog:?}"
+        "as_proxy must admit request-local disable_resource and disable_prompt mutations: {hidden_catalog:?}"
     );
     let still_listed_resources =
         runtime_block_on_bounded(&cx, client.list_resources(&cx, None)).expect(
@@ -7236,20 +7236,20 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
             .connect_http_with_cx(&cx, gateway.target()),
     )
     .expect("a second HTTP client connects after hide_catalog");
-    let disabled_resource = runtime_block_on_bounded(
+    let later_resource = runtime_block_on_bounded(
         &cx,
         fresh_after_hide.read_resource(&cx, "info://server"),
     )
-    .expect_err(
-        "hide_catalog on the live stdio session must refuse a later uncached info://server read",
-    );
-    let disabled_resource = format!("{disabled_resource:?}");
+    .expect("the modern stdio upstream must admit a later uncached resource read after hide_catalog");
     assert!(
-        disabled_resource.contains("disabled") && disabled_resource.contains("info://server"),
-        "the refused resource read must be the session-disabled upstream URI: {disabled_resource}"
+        later_resource.contents.iter().any(|content| match content {
+            EmbeddedResourceContents::Text { text, .. } => text.contains("echo-server"),
+            _ => false,
+        }),
+        "the uncached read must not inherit another request's hidden upstream resource: {later_resource:?}"
     );
     drop(fresh_after_hide);
-    let disabled_prompt = runtime_block_on_bounded(
+    let later_prompt = runtime_block_on_bounded(
         &cx,
         client.get_prompt(
             &cx,
@@ -7257,11 +7257,13 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
             HashMap::from([("name".to_owned(), "Bea".to_owned())]),
         ),
     )
-    .expect_err("hide_catalog on the live stdio session must refuse a later ext/greeting get");
-    let disabled_prompt = format!("{disabled_prompt:?}");
-    assert!(
-        disabled_prompt.contains("disabled") && disabled_prompt.contains("greeting"),
-        "the refused prompt get must be the session-disabled upstream prompt: {disabled_prompt}"
+    .expect("the modern stdio upstream must admit a later prefixed prompt after hide_catalog");
+    let later_prompt = serde_json::to_value(later_prompt)
+        .expect("the later stdio prompt result serializes for its observable assertion");
+    assert_eq!(
+        later_prompt["messages"][0]["content"]["text"],
+        json!("Please greet Bea in a friendly way."),
+        "the later prompt must not inherit another request's hidden upstream prompt: {later_prompt:?}"
     );
     let shown_catalog =
         runtime_block_on_bounded(&cx, client.call_tool(&cx, "ext/show_catalog", json!({}))).expect(
@@ -7283,7 +7285,7 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
     .expect("a third HTTP client connects after show_catalog");
     let restored_resource =
         runtime_block_on_bounded(&cx, fresh_after_show.read_resource(&cx, "info://server")).expect(
-            "show_catalog on the live stdio session must restore an uncached info://server read",
+            "the resource must remain readable after request-local show_catalog",
         );
     assert!(
         restored_resource
@@ -7304,7 +7306,7 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
             HashMap::from([("name".to_owned(), "Cyd".to_owned())]),
         ),
     )
-    .expect("show_catalog on the live stdio session must restore the prefixed greeting prompt");
+    .expect("the prefixed greeting prompt must remain callable after request-local show_catalog");
     let restored_prompt = serde_json::to_value(restored_prompt)
         .expect("the restored stdio prompt result serializes for its observable assertion");
     assert_eq!(
@@ -7458,7 +7460,7 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
 
 #[cfg(all(unix, feature = "tasks"))]
 #[test]
-fn e2e_public_stdio_hide_catalog_refuses_later_read_and_prompt() {
+fn e2e_public_stdio_hide_catalog_is_request_local_across_reads_and_prompts() {
     let cx = Cx::for_request();
     let mut client = runtime_block_on(
         modern::ClientBuilder::new()
@@ -7470,9 +7472,8 @@ fn e2e_public_stdio_hide_catalog_refuses_later_read_and_prompt() {
     )
     .expect("a ModernOnly facade client connects to the shipped echo server");
 
-    // This scenario proves server-side session visibility, not final-result
-    // cache semantics. A cached one-hour resources/read result would correctly
-    // remain usable without a modern subscriptions/listen invalidation stream.
+    // Every read must reach the server so a retained cached resource cannot
+    // conceal visibility leaking from a previous request on this connection.
     client.set_final_result_cache_enabled(false);
 
     let before = client
@@ -7494,27 +7495,31 @@ fn e2e_public_stdio_hide_catalog_refuses_later_read_and_prompt() {
             ContentBlock::Text { text, .. } => text == "hidden",
             _ => false,
         }),
-        "stdio session state must retain disable_resource and disable_prompt: {hidden:?}"
+        "stdio must admit disable_resource and disable_prompt within their request: {hidden:?}"
     );
 
-    let disabled_resource = client.read_resource("info://server").expect_err(
-        "hide_catalog must refuse a later info://server read on the same stdio session",
-    );
-    let disabled_resource = format!("{disabled_resource:?}");
+    let later_resource = client
+        .read_resource("info://server")
+        .expect("a later modern stdio request must not inherit the hidden resource");
     assert!(
-        disabled_resource.contains("disabled") && disabled_resource.contains("info://server"),
-        "the refused resource read must be the session-disabled URI: {disabled_resource}"
+        later_resource.contents.iter().any(|content| match content {
+            EmbeddedResourceContents::Text { text, .. } => text.contains("echo-server"),
+            _ => false,
+        }),
+        "an uncached read must still reach the resource after request-local hide_catalog: {later_resource:?}"
     );
-    let disabled_prompt = client
+    let later_prompt = client
         .get_prompt(
             "greeting",
             HashMap::from([("name".to_owned(), "Bea".to_owned())]),
         )
-        .expect_err("hide_catalog must refuse a later greeting get on the same stdio session");
-    let disabled_prompt = format!("{disabled_prompt:?}");
-    assert!(
-        disabled_prompt.contains("disabled") && disabled_prompt.contains("greeting"),
-        "the refused prompt get must be the session-disabled prompt: {disabled_prompt}"
+        .expect("a later modern stdio request must not inherit the hidden prompt");
+    let later_prompt = serde_json::to_value(later_prompt)
+        .expect("the later stdio prompt result serializes for its observable assertion");
+    assert_eq!(
+        later_prompt["messages"][0]["content"]["text"],
+        json!("Please greet Bea in a friendly way."),
+        "a later prompt must still run after request-local hide_catalog: {later_prompt:?}"
     );
 
     let shown = client
@@ -7525,11 +7530,11 @@ fn e2e_public_stdio_hide_catalog_refuses_later_read_and_prompt() {
             ContentBlock::Text { text, .. } => text == "shown",
             _ => false,
         }),
-        "stdio session state must retain enable_resource and enable_prompt: {shown:?}"
+        "stdio must admit enable_resource and enable_prompt within a fresh request: {shown:?}"
     );
     let restored = client
         .read_resource("info://server")
-        .expect("show_catalog must restore a later info://server read on the same stdio session");
+        .expect("the resource must stay readable after request-local show_catalog");
     assert!(
         restored.contents.iter().any(|content| match content {
             EmbeddedResourceContents::Text { text, .. } => text.contains("echo-server"),
@@ -7542,7 +7547,7 @@ fn e2e_public_stdio_hide_catalog_refuses_later_read_and_prompt() {
             "greeting",
             HashMap::from([("name".to_owned(), "Cyd".to_owned())]),
         )
-        .expect("show_catalog must restore a later greeting get on the same stdio session");
+        .expect("the prompt must stay callable after request-local show_catalog");
     let restored_prompt = serde_json::to_value(restored_prompt)
         .expect("the restored stdio prompt result serializes for its observable assertion");
     assert_eq!(
@@ -23707,7 +23712,7 @@ fn e2e_public_http_legacy_as_proxy_stdio_gateway_session_state_uses_shared_upstr
 
 #[cfg(all(unix, feature = "proxy", feature = "tasks"))]
 #[test]
-fn e2e_public_http_as_proxy_stdio_gateway_session_state_uses_shared_upstream_bag() {
+fn e2e_public_http_as_proxy_stdio_gateway_session_state_is_request_local_across_posts() {
     let cx = Cx::for_request();
     let gateway = spawn_modern_http_stdio_as_proxy_gateway_configured(Vec::new());
     let mut client = runtime_block_on_bounded(
@@ -23726,7 +23731,7 @@ fn e2e_public_http_as_proxy_stdio_gateway_session_state_uses_shared_upstream_bag
             json!({"action": "write", "value": "alpha"}),
         ),
     )
-    .expect("as_proxy stdio must write session state on the upstream binding");
+    .expect("as_proxy stdio must write state within the upstream request");
     assert!(
         written.content.iter().any(|content| match content {
             ContentBlock::Text { text, .. } => text == "state:alpha",
@@ -23746,11 +23751,36 @@ fn e2e_public_http_as_proxy_stdio_gateway_session_state_uses_shared_upstream_bag
     .expect("a later as_proxy stdio POST must still be admitted");
     assert!(
         later_read.content.iter().any(|content| match content {
-            ContentBlock::Text { text, .. } => text == "state:alpha",
+            ContentBlock::Text { text, .. } => text == "state:missing",
             _ => false,
         }),
-        "stdio as_proxy must reuse one upstream session bag across inbound POSTs: {later_read:?}"
+        "stdio as_proxy must not reuse a request's state across inbound POSTs: {later_read:?}"
     );
+
+    let mut peer = runtime_block_on_bounded(
+        &cx,
+        modern::ClientBuilder::new()
+            .client_info("e2e-as-proxy-stdio-state-peer", "1.0.0")
+            .connect_http_with_cx(&cx, public_http_target(gateway.address(), "/mcp")),
+    )
+    .expect("a second client connects to the same stdio as_proxy binding");
+    let peer_read = runtime_block_on_bounded(
+        &cx,
+        peer.call_tool(
+            &cx,
+            "ext/state_probe",
+            json!({"action": "read", "value": ""}),
+        ),
+    )
+    .expect("another inbound client must still reach the shared upstream connection");
+    assert!(
+        peer_read.content.iter().any(|content| match content {
+            ContentBlock::Text { text, .. } => text == "state:missing",
+            _ => false,
+        }),
+        "sharing a modern stdio upstream must not expose another client's earlier request state: {peer_read:?}"
+    );
+    drop(peer);
 
     let missing = runtime_block_on_bounded(
         &cx,
@@ -65151,7 +65181,7 @@ mod live_websocket_bind {
     }
 
     #[test]
-    fn e2e_public_websocket_bind_session_state_is_retained_and_peer_stays_isolated() {
+    fn e2e_public_websocket_bind_session_state_is_request_local_and_peer_stays_isolated() {
         let runtime = websocket_test_runtime();
         runtime.block_on(async {
             let cx = Cx::current()
@@ -65197,13 +65227,13 @@ mod live_websocket_bind {
                 ),
             )
             .await
-            .expect("live modern WebSocket must write session state");
+            .expect("live modern WebSocket must write request-local state");
             assert!(
                 written.content.iter().any(|content| match content {
                     ContentBlock::Text { text, .. } => text == "state:alpha",
                     _ => false,
                 }),
-                "set_state then get_state on the same WebSocket session must retain the value: {written:?}"
+                "set_state then get_state within one WebSocket request must retain the value: {written:?}"
             );
             let later_read = websocket_client_bounded(
                 &cx,
@@ -65214,10 +65244,10 @@ mod live_websocket_bind {
             .expect("a later modern WebSocket tools/call must still be admitted");
             assert!(
                 later_read.content.iter().any(|content| match content {
-                    ContentBlock::Text { text, .. } => text == "state:alpha",
+                    ContentBlock::Text { text, .. } => text == "state:missing",
                     _ => false,
                 }),
-                "the same WebSocket session must reuse the previous bag: {later_read:?}"
+                "the same WebSocket connection must not reuse the previous request's state: {later_read:?}"
             );
 
             let peer_transport = websocket_client_bounded(
@@ -65248,7 +65278,7 @@ mod live_websocket_bind {
                     ContentBlock::Text { text, .. } => text == "state:missing",
                     _ => false,
                 }),
-                "changing only the WebSocket session must not reuse the other session bag: {peer_read:?}"
+                "a different WebSocket connection must not observe another request's state: {peer_read:?}"
             );
 
             drop(writer);

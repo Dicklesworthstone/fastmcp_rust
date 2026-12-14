@@ -1874,21 +1874,20 @@ pub struct McpContext {
     /// Nested component access follows this surface so a modern parent cannot
     /// bypass final argument admission by calling [`Self::get_prompt`].
     final_request_surface: bool,
-    /// Whether transport admission installed MRTR continuation ownership or
-    /// eligibility for this request.
+    /// Immutable transport-authorized MRTR continuation binding.
     ///
     /// Durable transports own the resulting partition directly. A one-shot
-    /// modern HTTP POST also sets this flag, but its ephemeral partition is
+    /// modern HTTP POST also installs a binding, but its ephemeral partition is
     /// only an eligibility token: the router substitutes its stateless domain
     /// and owns that continuation until consumption, expiry, or listener
     /// shutdown.
-    retained_continuation_owner: bool,
+    retained_continuation_owner: Option<RetainedContinuationOwner>,
     /// `Mcp-Param-*` fields transport admission received with a modern HTTP
     /// request. `None` for every transport that has no such header block.
     http_parameter_headers: Option<Arc<[(String, String)]>>,
     /// Optional progress reporter for long-running operations.
     progress_reporter: Option<ProgressReporter>,
-    /// Session state for per-session key-value storage.
+    /// Request-local state, or persistent state for an exact-2024 session.
     state: Option<SessionState>,
     /// Session cache partition captured when cache lookup is admitted.
     cache_admission_partition: Arc<Mutex<Option<([u8; 32], u64)>>>,
@@ -1945,6 +1944,23 @@ pub struct McpContext {
     catalog_publisher: Option<Arc<dyn CatalogChangePublisher>>,
 }
 
+/// Only immutable custody facts survive transport admission. Retaining this
+/// binding must not retain a connection's application state.
+#[derive(Clone, Copy)]
+struct RetainedContinuationOwner {
+    partition: Option<[u8; 32]>,
+    stateless: bool,
+}
+
+impl RetainedContinuationOwner {
+    fn new(state: &SessionState) -> Self {
+        Self {
+            partition: state.retained_continuation_partition(),
+            stateless: state.is_ephemeral(),
+        }
+    }
+}
+
 impl std::fmt::Debug for McpContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let budget_state = *self
@@ -1973,7 +1989,7 @@ impl std::fmt::Debug for McpContext {
             .field("final_request_surface", &self.final_request_surface)
             .field(
                 "retained_continuation_owner",
-                &self.retained_continuation_owner,
+                &self.retained_continuation_owner.is_some(),
             )
             .field(
                 "http_parameter_header_count",
@@ -2194,7 +2210,7 @@ impl McpContext {
             trace_context: TraceContext::default(),
             trace_recovery: TraceContextRecovery::default(),
             final_request_surface: false,
-            retained_continuation_owner: false,
+            retained_continuation_owner: None,
             http_parameter_headers: None,
             progress_reporter: None,
             state: None,
@@ -2246,7 +2262,7 @@ impl McpContext {
             trace_context: TraceContext::default(),
             trace_recovery: TraceContextRecovery::default(),
             final_request_surface: false,
-            retained_continuation_owner: false,
+            retained_continuation_owner: None,
             http_parameter_headers: None,
             progress_reporter: None,
             state: Some(state),
@@ -2299,7 +2315,7 @@ impl McpContext {
             trace_context: TraceContext::default(),
             trace_recovery: TraceContextRecovery::default(),
             final_request_surface: false,
-            retained_continuation_owner: false,
+            retained_continuation_owner: None,
             http_parameter_headers: None,
             progress_reporter: Some(reporter),
             state: None,
@@ -2356,7 +2372,7 @@ impl McpContext {
             trace_context: TraceContext::default(),
             trace_recovery: TraceContextRecovery::default(),
             final_request_surface: false,
-            retained_continuation_owner: false,
+            retained_continuation_owner: None,
             http_parameter_headers: None,
             progress_reporter: Some(reporter),
             state: Some(state),
@@ -2763,7 +2779,20 @@ impl McpContext {
     #[doc(hidden)]
     #[must_use]
     pub fn with_retained_continuation_owner(mut self) -> Self {
-        self.retained_continuation_owner = true;
+        self.retained_continuation_owner = self.state.as_ref().map(RetainedContinuationOwner::new);
+        self
+    }
+
+    /// Installs transport continuation custody independently of handler state.
+    ///
+    /// Only transport admission may install this binding. It captures the
+    /// opaque owner and its lifetime mode without retaining or exposing the
+    /// owner's mutable state. Modern requests can therefore have fresh local
+    /// state while retries retain the original transport's authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_retained_continuation_binding(mut self, owner: &SessionState) -> Self {
+        self.retained_continuation_owner = Some(RetainedContinuationOwner::new(owner));
         self
     }
 
@@ -2792,7 +2821,19 @@ impl McpContext {
     #[doc(hidden)]
     #[must_use]
     pub fn has_retained_continuation_owner(&self) -> bool {
-        self.request_scope_is_active() && self.retained_continuation_owner
+        self.request_scope_is_active() && self.retained_continuation_owner.is_some()
+    }
+
+    /// Whether transport admission selected operation-bound stateless retries.
+    /// This describes continuation custody, independently of request-local
+    /// application state or response-cache partitioning.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_continuation_is_stateless(&self) -> bool {
+        self.request_scope_is_active()
+            && self
+                .retained_continuation_owner
+                .is_some_and(|owner| owner.stateless)
     }
 
     /// Returns the transport-authorized partition associated with retained
@@ -2802,7 +2843,7 @@ impl McpContext {
     /// HTTP state deliberately has no response-cache partition and contributes
     /// only an ownership/eligibility identity; the server router replaces that
     /// ephemeral value with its operation- and principal-bound stateless
-    /// continuation domain. Requiring the explicit transport owner flag keeps
+    /// continuation domain. Requiring an explicit transport binding keeps
     /// an ordinary context with state from manufacturing continuation
     /// authority.
     #[doc(hidden)]
@@ -2811,7 +2852,7 @@ impl McpContext {
         if !self.has_retained_continuation_owner() {
             return None;
         }
-        self.state.as_ref()?.retained_continuation_partition()
+        self.retained_continuation_owner?.partition
     }
 
     /// Sets the prompt get depth for this context.
@@ -3810,6 +3851,7 @@ impl McpContext {
         self.auth = Arc::default();
         self.auth_state = Arc::new(AtomicU8::new(REQUEST_AUTH_UNCOMMITTED));
         self.state = None;
+        self.retained_continuation_owner = None;
         self.progress_reporter = None;
         self.sampling_sender = None;
         self.elicitation_sender = None;
@@ -3822,7 +3864,9 @@ impl McpContext {
 
     /// Sets a value in session state.
     ///
-    /// The value persists across requests within the same session.
+    /// The value is shared by nested calls within the current request. Exact
+    /// MCP 2024-11-05 sessions also retain it across requests; modern requests
+    /// start with fresh state on every transport.
     /// Returns `true` if the value was successfully stored.
     /// Returns `false` if session state is not available or serialization fails.
     ///
@@ -3882,9 +3926,10 @@ impl McpContext {
 
     /// Returns the session state attached to this context, if any.
     ///
-    /// Final dispatch uses this shared bag so a later inbound on the same
-    /// modern connection still sees `disable_*` mutations from earlier
-    /// requests. Cloning the returned value shares the underlying store.
+    /// Cloning this bag shares state within the current request. Modern
+    /// dispatch never reuses it for a later inbound request; retained
+    /// continuations have a separate transport-authorized binding. Exact
+    /// MCP 2024-11-05 sessions retain their own shared bag across requests.
     #[must_use]
     pub fn session_state(&self) -> Option<&SessionState> {
         self.state.as_ref()
@@ -5704,6 +5749,53 @@ mod tests {
         drop(guard);
         assert!(!scoped.has_retained_continuation_owner());
         assert!(scoped.retained_continuation_partition().is_none());
+    }
+
+    #[test]
+    fn retained_continuation_binding_is_independent_of_request_state_and_auth_staging() {
+        for owner in [SessionState::new(), SessionState::ephemeral()] {
+            let request = McpContext::with_state(Cx::for_testing(), 1, SessionState::ephemeral())
+                .with_retained_continuation_binding(&owner);
+            assert!(request.session_is_ephemeral());
+            assert_eq!(
+                request.retained_continuation_is_stateless(),
+                owner.is_ephemeral()
+            );
+            assert_eq!(
+                request.retained_continuation_partition(),
+                owner.retained_continuation_partition()
+            );
+            assert!(request.set_state("request-value", 41));
+            assert!(request.disable_tool("request-tool"));
+            assert_eq!(request.clone().get_state::<u64>("request-value"), Some(41));
+            assert!(!request.clone().is_tool_enabled("request-tool"));
+
+            let later = McpContext::with_state(Cx::for_testing(), 2, SessionState::ephemeral())
+                .with_retained_continuation_binding(&owner);
+            assert!(!later.has_state("request-value"));
+            assert!(later.is_tool_enabled("request-tool"));
+            assert_eq!(
+                later.retained_continuation_partition(),
+                request.retained_continuation_partition()
+            );
+            assert_eq!(
+                later.retained_continuation_is_stateless(),
+                owner.is_ephemeral()
+            );
+
+            let staged = request.clone().with_isolated_auth();
+            assert!(!staged.has_retained_continuation_owner());
+            assert!(staged.retained_continuation_partition().is_none());
+            assert!(!staged.retained_continuation_is_stateless());
+            assert!(request.has_retained_continuation_owner());
+
+            let (scoped, guard) = request.begin_request_scope().unwrap();
+            assert!(scoped.has_retained_continuation_owner());
+            drop(guard);
+            assert!(!scoped.has_retained_continuation_owner());
+            assert!(scoped.retained_continuation_partition().is_none());
+            assert!(!scoped.retained_continuation_is_stateless());
+        }
     }
 
     #[test]
