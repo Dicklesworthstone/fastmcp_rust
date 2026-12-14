@@ -120,6 +120,16 @@ where
 }
 
 impl ClientReceiver {
+    // Memory delivers whole frames. Native stdio can suspend mid-frame or
+    // yield to the executor while more input is ready.
+    pub(super) fn idle_after_pending(&self) -> bool {
+        match self {
+            Self::Memory(receiver) => !receiver.is_closed(),
+            Self::Stdio(Some(receiver)) => receiver.last_read_was_idle(),
+            Self::Stdio(None) => false,
+        }
+    }
+
     // Record delivery before the caller resumes a pending application write,
     // control write or receive turn. All three dispatch the same observation.
     pub(super) async fn recv_with_source_async(

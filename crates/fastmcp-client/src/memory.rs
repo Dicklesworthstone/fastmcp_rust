@@ -1824,8 +1824,9 @@ impl MemoryClient {
         ))
     }
 
-    /// Returns true only after observing an empty live receive queue. A busy
-    /// peer is bounded and forces an ordinary request instead of a cache hit.
+    /// Returns true only after observing idle ingress. A partial stdio line
+    /// may already contain an invalidation, so let ordinary request processing
+    /// finish reading it before returning a result.
     async fn drain_ready_cache_frames(
         &mut self,
         cx: &Cx,
@@ -1847,7 +1848,7 @@ impl MemoryClient {
                 poll_fn(|task| Poll::Ready(receiving.as_mut().poll(task))).await
             };
             match received {
-                Poll::Pending => return Ok(true),
+                Poll::Pending => return Ok(self.receiver.idle_after_pending()),
                 Poll::Ready(Ok(frame)) => {
                     admit_frame(&self.executor, &mut self.subscriptions, cx, frame)?;
                 }

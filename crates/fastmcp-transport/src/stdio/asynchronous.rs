@@ -59,6 +59,7 @@ pub(super) struct ReadState {
     start: usize,
     scanned: usize,
     eof: bool,
+    idle_read: bool,
 }
 
 impl ReadState {
@@ -278,6 +279,7 @@ async fn receive<R: AsyncRead + Unpin>(
     terminal: &Terminal,
     server_ingress: bool,
 ) -> Result<ReceivedTransportFrame, TransportError> {
+    state.idle_read = false;
     let mut chunks = 0;
     loop {
         if terminal.is_closed() || reader.is_none() {
@@ -356,11 +358,14 @@ async fn receive<R: AsyncRead + Unpin>(
                     )));
                 };
                 let mut output = ReadBuf::new(&mut bytes[..limit]);
-                Pin::new(reader)
-                    .poll_read(task, &mut output)
-                    .map(|result| result.map(|()| output.filled().len()))
+                let read = Pin::new(reader).poll_read(task, &mut output);
+                // The consumed prefix has already been compacted. A retry
+                // after Interrupted also suspends, without observing idle I/O.
+                state.idle_read = read.is_pending() && state.buffer.is_empty();
+                read.map(|result| result.map(|()| output.filled().len()))
             })
             .await;
+            state.idle_read = false;
             match result {
                 Ok(0) => state.eof = true,
                 Ok(count) => {
@@ -726,6 +731,14 @@ impl<R: AsyncRead + Unpin> AsyncStdioRecvHalf<R> {
         }
         fail_read(&mut self.reader, &mut self.state, &self.terminal);
         Ok(())
+    }
+
+    /// After dropping a pending receive, reports whether the underlying read
+    /// was pending with no buffered input. A partial line, cooperative yield
+    /// or interrupted read returns false. New bytes may arrive at any time.
+    #[must_use]
+    pub fn last_read_was_idle(&self) -> bool {
+        self.state.idle_read && !self.is_closed()
     }
 
     /// Reports whether ingress or the shared connection is closed.
@@ -1222,6 +1235,44 @@ mod tests {
                 .source(),
             source
         );
+    }
+
+    #[test]
+    fn async_stdio_idle_requires_pending_read_without_buffered_input() {
+        let feed = Arc::new(Feed::default());
+        let transport =
+            AsyncStdioTransport::from_io(FeedReader(Arc::clone(&feed)), Vec::<u8>::new());
+        let (mut receiver, _sender) = transport.into_split();
+        let cx = Cx::for_testing();
+        assert!(!receiver.last_read_was_idle());
+        assert!(poll(pin!(receiver.recv_async(&cx)), Waker::noop()).is_pending());
+        assert!(receiver.last_read_was_idle());
+
+        let source = br#"{"jsonrpc":"2.0","method":"test/resume","id":4}"#;
+        feed.push(&source[..19]);
+        assert!(poll(pin!(receiver.recv_async(&cx)), Waker::noop()).is_pending());
+        assert!(!receiver.last_read_was_idle());
+        feed.push(&[&source[19..], b"\n"].concat());
+        let frame = ready(receiver.recv_with_source_async(&cx)).unwrap();
+        assert_eq!(frame.source(), source);
+        assert!(!receiver.last_read_was_idle());
+
+        // One successful read and these blank lines exactly exhaust a turn.
+        // Even with zero unread bytes the next read has yet to be polled.
+        feed.push(&[b'\n'; READ_TURN_CHUNKS - 1]);
+        assert!(poll(pin!(receiver.recv_async(&cx)), Waker::noop()).is_pending());
+        assert!(!receiver.last_read_was_idle());
+        assert!(poll(pin!(receiver.recv_async(&cx)), Waker::noop()).is_pending());
+        assert!(receiver.last_read_was_idle());
+        receiver.close(&cx).unwrap();
+        assert!(!receiver.last_read_was_idle());
+
+        let (_, transport) = interrupting(Some(1), &[source.as_slice(), b"\n"].concat());
+        let (mut receiver, _writer) = transport.into_split();
+        assert!(poll(pin!(receiver.recv_async(&cx)), Waker::noop()).is_pending());
+        assert!(!receiver.last_read_was_idle());
+        let frame = ready(receiver.recv_with_source_async(&cx)).unwrap();
+        assert_eq!(frame.source(), source);
     }
 
     #[test]

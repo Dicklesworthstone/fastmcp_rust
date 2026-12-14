@@ -184,6 +184,7 @@ async fn connect_with(
             .await
             .unwrap();
     let JsonRpcMessage::Request(discover) = &peer.messages()[0] else {
+        // ubs:ignore[rust.ownership.panic-macro] Test assertion on the discovery frame direction.
         panic!("connect must publish discovery");
     };
     assert_eq!(discover.method, "server/discover");
@@ -212,6 +213,7 @@ async fn final_result(
         {
             Some(AsyncStdioRequestEvent::Result(result)) => return *result,
             Some(AsyncStdioRequestEvent::Notification(_)) => {}
+            // ubs:ignore[rust.ownership.panic-macro] Test requires a terminal result.
             None => panic!("execution ended without a result"),
         }
     }
@@ -356,6 +358,64 @@ fn async_stdio_client_partial_write_drop_fails_siblings_without_appending_anothe
         assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
         client.close(&cx).unwrap();
         assert!(peer.0.lock().unwrap().read_dropped);
+    });
+}
+
+#[test]
+fn async_stdio_client_partial_invalidation_prevents_cache_replay() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let page = |name: &str| {
+            let mut result = tools();
+            result["ttlMs"] = serde_json::json!(60_000);
+            result["tools"] = serde_json::json!([{"name":name,"inputSchema":{"type":"object"}}]);
+            result
+        };
+        let name = |result: CoreResult| {
+            let value: Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            value["tools"][0]["name"].as_str().unwrap().to_owned()
+        };
+
+        peer.result(2, page("before"));
+        for _ in 0..2 {
+            let result = client.list_tools(&cx, &live, None).await.unwrap();
+            assert_eq!(name(result), "before");
+        }
+        assert_eq!(peer.messages().len(), 2);
+        assert_eq!(client.final_result_cache_stats().hits, 1);
+
+        peer.input(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_"#);
+        {
+            let mut refresh = pin!(client.list_tools(&cx, &live, None));
+            assert!(poll_once(refresh.as_mut()).await.is_pending());
+            assert!(matches!(
+                &peer.messages()[2],
+                JsonRpcMessage::Request(request)
+                    if request.method == "tools/list" && request.id == Some(RequestId::Number(3))
+            ));
+            peer.input("changed\",\"params\":{}}\n");
+            peer.result(3, page("during"));
+            assert_eq!(name(refresh.await.unwrap()), "during");
+        }
+        let events = client.take_server_notifications();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].method, "notifications/tools/list_changed");
+        let stats = client.final_result_cache_stats();
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.invalidations, 1);
+        assert_eq!(stats.fills, 1, "the invalidation fenced the in-flight fill");
+
+        peer.result(4, page("after"));
+        for _ in 0..2 {
+            let result = client.list_tools(&cx, &live, None).await.unwrap();
+            assert_eq!(name(result), "after");
+        }
+        assert_eq!(peer.messages().len(), 4);
+        assert_eq!(client.final_result_cache_stats().hits, 2);
+        assert_eq!(client.final_result_cache_stats().fills, 2);
+        assert!(client.take_server_notifications().is_empty());
+        client.close(&cx).unwrap();
     });
 }
 
