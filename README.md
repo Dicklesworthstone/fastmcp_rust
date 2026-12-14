@@ -1797,11 +1797,11 @@ With `websocket-experimental`, high-level modern WebSocket catalog calls and
 initial resource reads reuse complete results while their peer TTL remains
 fresh. Freshness starts when the receive loop matches the response ID, so
 response processing consumes part of that lifetime. Entries belong to one
-connection, retain exact result metadata and
-unknown members, and report only their remaining TTL. Queued catalog/resource
-notifications are processed before a candidate hit; invalidation also fences
-responses already in flight. A full catalog traversal rebuilds a cached
-nonterminal prefix under its existing cumulative limits.
+connection, retain exact result metadata and unknown members, and report
+only their remaining TTL. The client processes queued catalog and resource
+notifications before replaying a cached result. Invalidation also prevents
+an in-flight response from restoring an outdated entry. A full catalog
+traversal rebuilds a cached nonterminal prefix under its existing limits.
 
 The native modern HTTP and WebSocket clients cache each catalog page
 separately. If the peer rejects a cursor supplied by a cached page, the
@@ -1815,11 +1815,11 @@ WebSocket clients expose the last 64 such events in arrival order through
 `take_final_cache_ttl_diagnostics()`. Reading them drains the queue.
 Fractional, nonnumeric, null, and out-of-range TTLs are protocol errors.
 
-With `apps` enabled, the WebSocket Apps Host applies the same TTL rules
-to resource reads, catalog pages, and tool lookups. Each View request
-fetches its own results without reading or filling the shared cache.
-After releasing the Host, drain the connection's TTL diagnostics with
-`take_final_cache_ttl_diagnostics()`.
+With `apps` enabled, the HTTP and WebSocket Apps Hosts apply the same
+TTL rules to resource reads, catalog pages, and tool lookups. Each View
+request fetches its own results without reading or filling the native
+client's cache. After releasing the Host, call
+`take_final_cache_ttl_diagnostics()` on the client to drain the queue.
 
 The direct, `auto`, and `modern` WebSocket clients expose
 `final_result_cache_enabled`, `set_final_result_cache_enabled`,

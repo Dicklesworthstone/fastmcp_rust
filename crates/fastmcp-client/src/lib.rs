@@ -18059,10 +18059,32 @@ impl HttpClient {
             }
         };
         let result = self
-            .request_final_core_with_cancellation(cx, cancellation, core_method, parameters)
-            .await
-            .map_err(|error| McpError::invalid_request(error.to_string()))?;
+            .request_apps_uncached_core(cx, cancellation, core_method, parameters)
+            .await?;
         mcp_apps::project_reused_core_result(method, result)
+    }
+
+    /// A View operation owns a fresh HTTP request, including resource reads
+    /// that enter the server-input driver. Keep notification handling active.
+    #[cfg(feature = "apps")]
+    async fn request_apps_uncached_core(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        parameters: serde_json::Value,
+    ) -> McpResult<CoreResult> {
+        self.request_final_core_with_cache_policy(
+            cx,
+            Some(cancellation),
+            method,
+            parameters,
+            None,
+            HttpCachePolicy::Bypass,
+        )
+        .await
+        .map(|(result, _)| result)
+        .map_err(|error| McpError::invalid_request(error.to_string()))
     }
 
     /// Returns the immutable policy and endpoints used to create this client.
@@ -18611,7 +18633,7 @@ impl HttpClient {
             method,
             parameters,
             parameter_headers,
-            true,
+            HttpCachePolicy::Reuse,
         )
         .await
         .map(|(result, _)| result)
@@ -18624,7 +18646,7 @@ impl HttpClient {
         method: &str,
         parameters: serde_json::Value,
         parameter_headers: Option<&http_executor::parameter_headers::ReviewedToolHeaders>,
-        read_cache: bool,
+        cache_policy: HttpCachePolicy,
     ) -> Result<(CoreResult, Option<FinalCachePageState>), HttpClientError> {
         if cx.checkpoint().is_err()
             || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
@@ -18644,7 +18666,13 @@ impl HttpClient {
                         "HTTP core request parameters do not match the negotiated protocol era",
                     ))
                 })?;
-        let result_set = final_cache_result_set(&core_request);
+        let result_set = match cache_policy {
+            HttpCachePolicy::Reuse | HttpCachePolicy::Refresh => {
+                final_cache_result_set(&core_request)
+            }
+            #[cfg(feature = "apps")]
+            HttpCachePolicy::Bypass => None,
+        };
         let key = if self.selected_protocol_era() == ProtocolEra::Modern2026 {
             result_set
                 .as_ref()
@@ -18663,7 +18691,7 @@ impl HttpClient {
             .and_then(|key| self.final_result_cache.capture_cursor_origin(key));
         // Every branch below assigns or returns before the value is read.
         let mut miss: Option<FinalCacheMiss>;
-        if read_cache && let Some(key) = key.as_ref() {
+        if let (HttpCachePolicy::Reuse, Some(key)) = (cache_policy, key.as_ref()) {
             match self.final_result_cache.lookup_page_at(key, Instant::now()) {
                 FinalCachePageLookup::Fresh(page) => {
                     if cx.checkpoint().is_err()
@@ -19209,7 +19237,11 @@ impl HttpClient {
                         method,
                         page_parameters,
                         None,
-                        budget.pages == 1,
+                        if budget.pages == 1 {
+                            HttpCachePolicy::Reuse
+                        } else {
+                            HttpCachePolicy::Refresh
+                        },
                     )
                     .await;
                 if cx.checkpoint().is_err()
@@ -19968,7 +20000,7 @@ impl HttpClient {
                             "tools/list",
                             parameters,
                             None,
-                            false,
+                            HttpCachePolicy::Refresh,
                         )
                         .await?;
                     if cx.checkpoint().is_err()
@@ -21040,6 +21072,17 @@ fn record_cache_ttl_diagnostic(
         diagnostics.pop_front();
     }
     diagnostics.push_back(diagnostic);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HttpCachePolicy {
+    /// Serve a fresh hit or populate the cache from the peer.
+    Reuse,
+    /// Fetch from the peer and retain normal fill and cursor tracking.
+    Refresh,
+    /// No lookup, fill or attribution to previously cached cursors.
+    #[cfg(feature = "apps")]
+    Bypass,
 }
 
 #[derive(Clone, Copy, Debug)]

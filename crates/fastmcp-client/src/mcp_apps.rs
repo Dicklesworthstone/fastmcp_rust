@@ -4908,9 +4908,8 @@ impl McpAppsServerInputClient for crate::HttpClient {
         crate::check_mrtr_operation(cx, Some(cancellation), deadline)?;
         if !matches!(method, "tools/list" | "tools/call") {
             return self
-                .request_final_core_with_cancellation(cx, cancellation, method, params)
-                .await
-                .map_err(|error| McpError::invalid_request(error.to_string()));
+                .request_apps_uncached_core(cx, cancellation, method, params)
+                .await;
         }
         use crate::http_executor::{ClientHttpConnection, ModernHttpResponseKind};
 
@@ -5007,10 +5006,7 @@ impl McpAppsServerInputClient for crate::HttpClient {
             ));
         }
         if let Some(diagnostic) = diagnostic {
-            if self.final_cache_ttl_diagnostics.len() >= crate::MAX_FINAL_CACHE_TTL_DIAGNOSTICS {
-                self.final_cache_ttl_diagnostics.pop_front();
-            }
-            self.final_cache_ttl_diagnostics.push_back(diagnostic);
+            crate::record_cache_ttl_diagnostic(&mut self.final_cache_ttl_diagnostics, diagnostic);
         }
         Ok(result)
     }
@@ -6872,6 +6868,95 @@ exec sleep 10
             .connect_http_client_with_cx(cx)
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn public_http_apps_cacheable_views_always_receive_fresh_core_results() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            for sse in [false, true] {
+                for (method, field, label) in [
+                    ("resources/list", "resources", "name"),
+                    ("resources/templates/list", "resourceTemplates", "name"),
+                    ("prompts/list", "prompts", "name"),
+                    ("resources/read", "contents", "text"),
+                ] {
+                    let params = if method == "resources/read" {
+                        json!({"uri":"test://entry"})
+                    } else {
+                        json!({})
+                    };
+                    let result = |value: &str| {
+                        let item = match method {
+                            "resources/list" => json!({"name":value,"uri":"test://entry"}),
+                            "resources/templates/list" => {
+                                json!({"name":value,"uriTemplate":"test://{entry}"})
+                            }
+                            "prompts/list" => json!({"name":value}),
+                            "resources/read" => json!({"uri":"test://entry","text":value}),
+                            _ => unreachable!(),
+                        };
+                        let mut result = json!({"resultType":"complete","cacheScope":"private"});
+                        result[field] = json!([item]);
+                        if value != "missing" {
+                            result["ttlMs"] = json!(60_000);
+                        }
+                        result
+                    };
+                    let results = ["native", "first", "second", "missing"].map(result);
+                    let (address, peer) =
+                        server_input_http_peer_with_catalog(results.into(), false, sse, false);
+                    let mut client = server_input_http_client(&cx, address).await;
+                    let native = client
+                        .request_final_core(&cx, method, params.clone())
+                        .await
+                        .unwrap();
+                    let stats = client.final_result_cache_stats();
+                    assert_eq!(stats.fills, 1);
+                    let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+                    let mut host = client
+                        .mcp_apps_wire_host(transport, wire_configuration())
+                        .unwrap();
+                    host.bind_server_catalogs(catalog_binding(), true).unwrap();
+                    activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                    for (value, ttl) in [("first", 60_000), ("second", 60_000), ("missing", 0)] {
+                        let response = stateful_wire_request(
+                            &mut host,
+                            &mut view,
+                            &cx,
+                            "same-view-id",
+                            method,
+                            params.clone(),
+                        )
+                        .await;
+                        assert_eq!(response["result"][field][0][label], value);
+                        assert_eq!(response["result"]["ttlMs"], ttl);
+                    }
+                    drop(host);
+                    assert_eq!(client.final_result_cache_stats(), stats);
+                    assert_eq!(
+                        client.take_final_cache_ttl_diagnostics(),
+                        vec![crate::FinalCacheTtlDiagnostic::Missing]
+                    );
+                    let requests = peer.join().unwrap();
+                    assert_eq!(requests.len(), 5);
+                    for request in &requests[1..] {
+                        assert_eq!(request["method"], method);
+                        assert_ne!(request["id"], "same-view-id");
+                    }
+                    let replay = client.request_final_core(&cx, method, params).await.unwrap();
+                    crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+                        &native.encode().unwrap(),
+                        &replay.encode().unwrap(),
+                        method,
+                    );
+                    assert_eq!(client.final_result_cache_stats().hits, stats.hits + 1);
+                }
+            }
+        });
     }
 
     #[test]
