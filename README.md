@@ -1803,11 +1803,12 @@ notifications before replaying a cached result. Invalidation also prevents
 an in-flight response from restoring an outdated entry. A full catalog
 traversal rebuilds a cached nonterminal prefix under its existing limits.
 
-The native modern HTTP and WebSocket clients cache each catalog page
-separately. If the peer rejects a cursor supplied by a cached page, the
-client invalidates the catalog even when the progress token or log level
-changed between requests. Filters, capabilities and application metadata
-still distinguish queries.
+The native modern clients cache catalog pages separately. During a full
+traversal, a rejected continuation invalidates the catalog even if the
+page that supplied the cursor had zero TTL. A standalone request needs
+a matching cached page to establish where the cursor came from. Progress
+tokens and log levels can change between requests. Filters, capabilities
+and application metadata still distinguish queries.
 
 For modern catalogs and resource reads, a missing `ttlMs` or a negative
 integer gives the result zero freshness. The direct, `auto`, and `modern`

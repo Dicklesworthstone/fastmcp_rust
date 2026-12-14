@@ -39,8 +39,8 @@ use crate::execution::{
 };
 use crate::session::{ClientExtensionResultAdmission, ClientExtensionRuntime, ClientSession};
 use crate::{
-    CachePartitionKey, FinalCacheKey, FinalCacheMiss, FinalCachePageState, FinalCacheStats,
-    RequestTimeoutPolicy, ReverseRequestHandlers, final_cache_result_set, transport_error_to_mcp,
+    CachePartitionKey, FinalCacheKey, FinalCacheMiss, FinalCachePageState, FinalCachePolicy,
+    FinalCacheStats, RequestTimeoutPolicy, ReverseRequestHandlers, transport_error_to_mcp,
 };
 
 #[cfg(feature = "apps")]
@@ -1557,9 +1557,15 @@ impl MemoryClient {
             || serde_json::json!({}),
             |cursor| serde_json::json!({"cursor": cursor}),
         );
-        self.cached_core_request(cx, cancellation, "tools/list", parameters, true)
-            .await
-            .map(|(result, _)| result)
+        self.cached_core_request(
+            cx,
+            cancellation,
+            "tools/list",
+            parameters,
+            FinalCachePolicy::Reuse,
+        )
+        .await
+        .map(|(result, _)| result)
     }
 
     /// Completes a prompt argument or resource-template variable in MCP 2026-07-28.
@@ -1728,14 +1734,14 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         method: &str,
         parameters: Value,
-        read_cache: bool,
+        cache_policy: FinalCachePolicy,
     ) -> McpResult<(CoreResult, Option<FinalCachePageState>)> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
         let core_parameters = self.parameters_with_tasks(parameters.clone(), false)?;
         let request = CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&core_parameters))
             .map_err(|_| McpError::invalid_params("Invalid Memory cacheable request parameters"))?;
-        let Some(result_set) = final_cache_result_set(&request) else {
+        let Some(result_set) = cache_policy.result_set(&request) else {
             return self
                 .request_core(cx, cancellation, method, parameters)
                 .await
@@ -1771,12 +1777,9 @@ impl MemoryClient {
             CachePartitionKey::new("memory-client-connection"),
             result_set.clone(),
         );
-        let origin = self
-            .subscriptions
-            .final_result_cache
-            .capture_cursor_origin(&key);
+        let origin = cache_policy.cursor_origin(&self.subscriptions.final_result_cache, &key);
         let mut miss = Some(FinalCacheMiss::Disabled);
-        if read_cache {
+        if matches!(cache_policy, FinalCachePolicy::Reuse) {
             // Probe without counting a hit: queued invalidations may retire
             // this candidate before its one real lookup. A cold request does
             // not need an ingress drain before ordinary send admission.

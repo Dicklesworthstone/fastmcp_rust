@@ -9980,7 +9980,7 @@ where
                         Some(budget.deadline),
                         method,
                         page_parameters,
-                        budget.pages == 1,
+                        FinalCachePolicy::for_page(&budget),
                     )
                     .await;
                 let result = match page {
@@ -9994,7 +9994,6 @@ where
                             return Err(McpError::request_cancelled());
                         }
                         budget.check_deadline()?;
-                        self.invalidate_websocket_catalog_cache(method);
                         rebuilds += 1;
                         continue 'rebuild;
                     }
@@ -10774,7 +10773,7 @@ where
             deadline,
             method,
             parameters,
-            true,
+            FinalCachePolicy::Reuse,
         )
         .await
     }
@@ -10786,7 +10785,7 @@ where
         deadline: Option<Instant>,
         method: &str,
         parameters: serde_json::Value,
-        read_cache: bool,
+        cache_policy: FinalCachePolicy,
     ) -> McpResult<CoreResult>
     where
         IO: Send + 'static,
@@ -10820,7 +10819,7 @@ where
             && parameters.get("inputResponses").is_none()
             && parameters.get("task").is_none()
         {
-            final_cache_result_set(&request)
+            cache_policy.result_set(&request)
                 .map(|result_set| self.websocket_final_cache_key(method, &parameters, result_set))
                 .transpose()?
         } else {
@@ -10828,9 +10827,9 @@ where
         };
         let origin = key
             .as_ref()
-            .and_then(|key| self.final_result_cache.capture_cursor_origin(key));
+            .and_then(|key| cache_policy.cursor_origin(&self.final_result_cache, key));
         let mut miss = Some(FinalCacheMiss::Disabled);
-        if read_cache && let Some(key) = key.as_ref() {
+        if let (FinalCachePolicy::Reuse, Some(key)) = (cache_policy, key.as_ref()) {
             let candidate = self
                 .final_result_cache
                 .has_fresh_entry_at(key, Instant::now());
@@ -18080,7 +18079,7 @@ impl HttpClient {
             method,
             parameters,
             None,
-            HttpCachePolicy::Bypass,
+            FinalCachePolicy::Bypass,
         )
         .await
         .map(|(result, _)| result)
@@ -18633,7 +18632,7 @@ impl HttpClient {
             method,
             parameters,
             parameter_headers,
-            HttpCachePolicy::Reuse,
+            FinalCachePolicy::Reuse,
         )
         .await
         .map(|(result, _)| result)
@@ -18646,7 +18645,7 @@ impl HttpClient {
         method: &str,
         parameters: serde_json::Value,
         parameter_headers: Option<&http_executor::parameter_headers::ReviewedToolHeaders>,
-        cache_policy: HttpCachePolicy,
+        cache_policy: FinalCachePolicy,
     ) -> Result<(CoreResult, Option<FinalCachePageState>), HttpClientError> {
         if cx.checkpoint().is_err()
             || cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
@@ -18666,13 +18665,7 @@ impl HttpClient {
                         "HTTP core request parameters do not match the negotiated protocol era",
                     ))
                 })?;
-        let result_set = match cache_policy {
-            HttpCachePolicy::Reuse | HttpCachePolicy::Refresh => {
-                final_cache_result_set(&core_request)
-            }
-            #[cfg(feature = "apps")]
-            HttpCachePolicy::Bypass => None,
-        };
+        let result_set = cache_policy.result_set(&core_request);
         let key = if self.selected_protocol_era() == ProtocolEra::Modern2026 {
             result_set
                 .as_ref()
@@ -18688,10 +18681,10 @@ impl HttpClient {
         // retained evidence that its cursor belongs to this exact query.
         let cursor_origin = key
             .as_ref()
-            .and_then(|key| self.final_result_cache.capture_cursor_origin(key));
+            .and_then(|key| cache_policy.cursor_origin(&self.final_result_cache, key));
         // Every branch below assigns or returns before the value is read.
         let mut miss: Option<FinalCacheMiss>;
-        if let (HttpCachePolicy::Reuse, Some(key)) = (cache_policy, key.as_ref()) {
+        if let (FinalCachePolicy::Reuse, Some(key)) = (cache_policy, key.as_ref()) {
             match self.final_result_cache.lookup_page_at(key, Instant::now()) {
                 FinalCachePageLookup::Fresh(page) => {
                     if cx.checkpoint().is_err()
@@ -19237,11 +19230,7 @@ impl HttpClient {
                         method,
                         page_parameters,
                         None,
-                        if budget.pages == 1 {
-                            HttpCachePolicy::Reuse
-                        } else {
-                            HttpCachePolicy::Refresh
-                        },
+                        FinalCachePolicy::for_page(budget),
                     )
                     .await;
                 if cx.checkpoint().is_err()
@@ -20000,7 +19989,7 @@ impl HttpClient {
                             "tools/list",
                             parameters,
                             None,
-                            HttpCachePolicy::Refresh,
+                            FinalCachePolicy::Traverse,
                         )
                         .await?;
                     if cx.checkpoint().is_err()
@@ -21075,14 +21064,47 @@ fn record_cache_ttl_diagnostic(
 }
 
 #[derive(Clone, Copy, Debug)]
-enum HttpCachePolicy {
+enum FinalCachePolicy {
     /// Serve a fresh hit or populate the cache from the peer.
     Reuse,
-    /// Fetch from the peer and retain normal fill and cursor tracking.
-    Refresh,
+    /// Fetch a fresh page. Any cursor came from the preceding peer page.
+    Traverse,
     /// No lookup, fill or attribution to previously cached cursors.
     #[cfg(feature = "apps")]
     Bypass,
+}
+
+impl FinalCachePolicy {
+    fn for_page(budget: &PaginationBudget) -> Self {
+        // The initial request may carry a caller-supplied cursor. Rebuilds
+        // keep the original budget and always start without a cursor.
+        if budget.pages == 1 {
+            Self::Reuse
+        } else {
+            Self::Traverse
+        }
+    }
+
+    fn result_set(self, request: &CoreRequest) -> Option<FinalCacheResultSet> {
+        match self {
+            Self::Reuse | Self::Traverse => final_cache_result_set(request),
+            #[cfg(feature = "apps")]
+            Self::Bypass => None,
+        }
+    }
+
+    fn cursor_origin<'key>(
+        self,
+        results: &FinalResultCache,
+        key: &'key FinalCacheKey,
+    ) -> Option<cache::FinalCacheCursorOrigin<'key>> {
+        match self {
+            Self::Reuse => results.capture_cursor_origin(key),
+            Self::Traverse => results.traversal_cursor_origin(key),
+            #[cfg(feature = "apps")]
+            Self::Bypass => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -26898,13 +26920,14 @@ impl Client {
 
         let cache_idle = self.drain_final_cache_invalidations(pagination)?;
         let key = self.final_cache_key(method, semantic_parameters, cursor, result_set)?;
-        let cursor_origin = self.final_result_cache.capture_cursor_origin(&key);
+        let policy = pagination.map_or(FinalCachePolicy::Reuse, FinalCachePolicy::for_page);
+        let cursor_origin = policy.cursor_origin(&self.final_result_cache, &key);
         // A present nextCursor requires another peer page even when its opaque
         // token repeats. Reusing a prior page here can trap a stateful cursor
         // in a cached loop. Only the first page of an automatic traversal may
         // read from cache; subsequent pages still populate the cache and carry
         // the same generation/scope provenance as ordinary page requests.
-        let lookup = (cache_idle && pagination.is_none_or(|pagination| pagination.pages == 1))
+        let lookup = (cache_idle && matches!(policy, FinalCachePolicy::Reuse))
             .then(|| self.final_result_cache.lookup_page_at(&key, Instant::now()));
         match lookup {
             Some(FinalCachePageLookup::Fresh(page)) => {
@@ -27076,7 +27099,6 @@ impl Client {
                             && error.code == McpErrorCode::InvalidParams
                             && rebuilds == 0 =>
                     {
-                        self.final_result_cache.invalidate_result_set(&result_set);
                         rebuilds += 1;
                         continue 'rebuild;
                     }
@@ -27246,7 +27268,6 @@ impl Client {
                             && rebuilds == 0
                             && !cancelled =>
                     {
-                        self.final_result_cache.invalidate_result_set(&result_set);
                         rebuilds += 1;
                         continue 'rebuild;
                     }
@@ -27338,10 +27359,11 @@ impl Client {
             .drain_final_cache_invalidations_with_cx(cx, cancellation, budget)
             .await?;
         let key = self.final_cache_key(method, semantic_parameters.clone(), cursor, result_set)?;
-        let cursor_origin = self.final_result_cache.capture_cursor_origin(&key);
+        let policy = FinalCachePolicy::for_page(budget);
+        let cursor_origin = policy.cursor_origin(&self.final_result_cache, &key);
         // Only a first page can use a cached entry. Present opaque cursors
         // always cause a new request, even if their bytes repeat.
-        let lookup = (budget.pages == 1 && cache_idle)
+        let lookup = (matches!(policy, FinalCachePolicy::Reuse) && cache_idle)
             .then(|| self.final_result_cache.lookup_page_at(&key, Instant::now()));
         let miss = match lookup {
             Some(FinalCachePageLookup::Fresh(page)) => {
@@ -43788,6 +43810,32 @@ exec sleep 2
                     client.close(&cx).await.unwrap();
                     assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
                 }
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn cache_03_websocket_rejected_unstored_continuation_retires_prefix_once() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for rejected in [true, false] {
+                let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+                for id in 2..=6 {
+                    write_server_text_frame(&mut peer, &catalog_rejection_response(id, rejected))
+                        .await;
+                }
+                let error = client
+                    .list_all_tools(&cx, ListToolsParams::default())
+                    .await
+                    .unwrap_err();
+                assert_catalog_rejection(error.code, client.final_result_cache_stats(), rejected);
+                if rejected {
+                    write_server_text_frame(&mut peer, &catalog_rejection_response(7, rejected))
+                        .await;
+                }
+                let page = client.list_tools(&cx, None).await.unwrap();
+                assert_catalog_recovery(&page, client.final_result_cache_stats(), rejected);
             }
         });
     }
@@ -62988,7 +63036,6 @@ exec sleep 2
         })
     }
 
-    #[cfg(unix)]
     fn http_catalog_test_result(
         method: &str,
         name: &str,
@@ -64221,6 +64268,93 @@ exec sleep 2
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(client.final_result_cache_stats().fills, 0);
         assert_eq!(client.final_result_cache_stats().hits, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_http_rejected_unstored_continuation_retires_prefix_once() {
+        for rejected in [true, false] {
+            let (mut client, listener) = http_owned_execution_fixture();
+            let count = if rejected { 6 } else { 5 };
+            let server = http_catalog_test_server(listener, count, move |index, request| {
+                let cursor = match index {
+                    1 => Some("first"),
+                    3 => Some("second"),
+                    4 => Some(""),
+                    _ => None,
+                };
+                let id = i64::try_from(index).unwrap() + 2;
+                assert_eq!(request["method"], "tools/list");
+                assert_eq!(request["id"], id);
+                assert_eq!(
+                    request["params"].get("cursor"),
+                    cursor.map(serde_json::Value::from).as_ref()
+                );
+                ("application/json", catalog_rejection_response(id, rejected))
+            });
+            let cx = timer_test_caller();
+            let error = http_test_runtime_block_on(
+                client.list_all_tools(&cx, ListToolsParams::default()),
+            )
+            .unwrap_err();
+            let HttpClientError::CoreResult(error) = error else {
+                panic!("expected a correlated peer error");
+            };
+            assert_catalog_rejection(error.code, client.final_result_cache_stats(), rejected);
+            let page = http_test_runtime_block_on(client.list_tools(&cx, None)).unwrap();
+            assert_catalog_recovery(&page, client.final_result_cache_stats(), rejected);
+            assert_eq!(server.join().unwrap().len(), count);
+        }
+    }
+
+    // The first rejection follows a stored page and spends the one rebuild.
+    // The next follows a zero-TTL page. Only the second error code varies.
+    pub(super) fn catalog_rejection_response(id: i64, rejected: bool) -> String {
+        let (name, next, ttl) = match id {
+            2 => ("discarded", Some("first"), 60_000),
+            4 => ("rebuilt", Some("second"), 60_000),
+            5 => ("middle", Some(""), 0),
+            7 => ("recovered", None, 60_000),
+            3 | 6 => {
+                let code = if id == 3 || rejected { -32602 } else { -32601 };
+                return serde_json::json!({
+                    "jsonrpc":"2.0", "id":id, "error":{"code":code, "message":"page failed"}
+                })
+                .to_string();
+            }
+            _ => panic!("unexpected catalog request {id}"),
+        };
+        serde_json::json!({
+            "jsonrpc":"2.0", "id":id,
+            "result":http_catalog_test_result("tools/list", name, next, ttl, "private")
+        })
+        .to_string()
+    }
+
+    pub(super) fn assert_catalog_rejection(
+        code: McpErrorCode,
+        stats: FinalCacheStats,
+        rejected: bool,
+    ) {
+        if rejected {
+            assert_eq!(code, McpErrorCode::InvalidParams);
+            assert_eq!(stats.invalidations, 2);
+        } else {
+            assert_eq!(code, McpErrorCode::MethodNotFound);
+            assert_eq!(stats.invalidations, 1);
+        }
+        assert_eq!(stats.hits, 0);
+    }
+
+    pub(super) fn assert_catalog_recovery(
+        page: &CoreResult,
+        stats: FinalCacheStats,
+        rejected: bool,
+    ) {
+        let page: serde_json::Value = serde_json::from_str(&page.encode().unwrap()).unwrap();
+        let expected = if rejected { "recovered" } else { "rebuilt" };
+        assert_eq!(page["tools"][0]["name"], expected);
+        assert_eq!(stats.hits, u64::from(!rejected));
     }
 
     #[cfg(unix)]
@@ -85483,6 +85617,42 @@ while IFS= read -r unexpected; do exit 37; done
         client
             .close()
             .expect("modern disabled-cache list-restart cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_stdio_rejected_unstored_continuation_retires_prefix_once() {
+        for cooperative in [false, true] {
+            for rejected in [true, false] {
+                let mut script = stdio_catalog_test_discovery_script();
+                let last = if rejected { 7 } else { 6 };
+                for id in 2..=last {
+                    let response = catalog_rejection_response(id, rejected);
+                    script.push_str(&format!(
+                        "IFS= read -r request || exit 4\n\
+                         case \"$request\" in *'\"method\":\"tools/list\"'*) ;; *) exit 5 ;; esac\n\
+                         printf '%s\\n' '{response}'\n"
+                    ));
+                }
+                script.push_str("while IFS= read -r unexpected; do exit 6; done\n");
+                let mut client = connect_stdio_catalog_test_client(&script);
+                let params = ListToolsParams::default();
+                let result = if cooperative {
+                    http_test_runtime_block_on(client.list_all_tools_with_cx(
+                        &Cx::for_request(),
+                        &McpRequestCancellation::new(),
+                        params,
+                    ))
+                } else {
+                    client.list_all_tools(params)
+                };
+                let error = result.unwrap_err();
+                assert_catalog_rejection(error.code, client.final_result_cache_stats(), rejected);
+                let page = client.list_tools_typed(None).unwrap();
+                assert_catalog_recovery(&page, client.final_result_cache_stats(), rejected);
+                client.close().unwrap();
+            }
+        }
     }
 
     #[cfg(unix)]

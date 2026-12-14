@@ -19,10 +19,10 @@ use serde_json::Value;
 use super::{MemoryClient, MemoryClientBuilder, MemoryRequestEvent, checkpoint};
 use crate::execution::{MrtrDriver, MrtrDriverLimits};
 use crate::{
-    MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES, MrtrInputResponses,
-    MrtrResponderFuture, OperationMrtrResponder, ReverseRequestHandlers, SyncMrtrResponderFn,
-    check_mrtr_operation, mrtr_input_required_for_method, mrtr_operation_deadline,
-    mrtr_retry_parameters, wait_for_mrtr_operation,
+    FinalCachePolicy, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES,
+    MrtrInputResponses, MrtrResponderFuture, OperationMrtrResponder, ReverseRequestHandlers,
+    SyncMrtrResponderFn, check_mrtr_operation, mrtr_input_required_for_method,
+    mrtr_operation_deadline, mrtr_retry_parameters, wait_for_mrtr_operation,
 };
 
 #[cfg(feature = "tasks")]
@@ -309,7 +309,13 @@ impl MemoryClient {
             OperationMrtrResponder::Installed(self.reverse_request_handlers.clone());
         if !responder.has_handler() {
             return self
-                .cached_core_request(cx, cancellation, method, original_parameters, true)
+                .cached_core_request(
+                    cx,
+                    cancellation,
+                    method,
+                    original_parameters,
+                    FinalCachePolicy::Reuse,
+                )
                 .await
                 .map(|(result, _)| result);
         }
@@ -392,9 +398,15 @@ impl MemoryClient {
                     }
                 } else if first_round {
                     first_round = false;
-                    self.cached_core_request(cx, cancellation, method, parameters, true)
-                        .await?
-                        .0
+                    self.cached_core_request(
+                        cx,
+                        cancellation,
+                        method,
+                        parameters,
+                        FinalCachePolicy::Reuse,
+                    )
+                    .await?
+                    .0
                 } else {
                     self.request_core(cx, cancellation, method, parameters)
                         .await?

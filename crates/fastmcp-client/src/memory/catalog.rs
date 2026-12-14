@@ -13,8 +13,8 @@ use serde_json::Value;
 use super::{MemoryClient, checkpoint, wait_turn};
 use crate::cache::final_cache_hints;
 use crate::{
-    CollectedCatalog, FinalCachePageState, FinalCacheResultSet, PaginationBudget, catalog_page,
-    list_catalog_wire_parameters,
+    CollectedCatalog, FinalCachePageState, FinalCachePolicy, FinalCacheResultSet, PaginationBudget,
+    catalog_page, list_catalog_wire_parameters,
 };
 
 impl MemoryClient {
@@ -38,7 +38,7 @@ impl MemoryClient {
                 params.include_tags.as_ref(),
                 params.exclude_tags.as_ref(),
             ),
-            true,
+            FinalCachePolicy::Reuse,
         )
         .await
         .map(|(result, _)| result)
@@ -60,7 +60,7 @@ impl MemoryClient {
                 params.include_tags.as_ref(),
                 params.exclude_tags.as_ref(),
             ),
-            true,
+            FinalCachePolicy::Reuse,
         )
         .await
         .map(|(result, _)| result)
@@ -82,7 +82,7 @@ impl MemoryClient {
                 params.include_tags.as_ref(),
                 params.exclude_tags.as_ref(),
             ),
-            true,
+            FinalCachePolicy::Reuse,
         )
         .await
         .map(|(result, _)| result)
@@ -104,7 +104,7 @@ impl MemoryClient {
                 params.include_tags.as_ref(),
                 params.exclude_tags.as_ref(),
             ),
-            true,
+            FinalCachePolicy::Reuse,
         )
         .await
         .map(|(result, _)| result)
@@ -268,9 +268,6 @@ impl MemoryClient {
                     {
                         checkpoint(cx, cancellation)?;
                         budget.check_deadline()?;
-                        self.subscriptions
-                            .final_result_cache
-                            .invalidate_result_set(&result_set);
                         rebuilds += 1;
                         continue 'rebuild;
                     }
@@ -335,10 +332,13 @@ impl MemoryClient {
         // This future owns its page execution. Dropping it at the traversal
         // boundary either releases an unpublished reservation or retires that
         // exact committed request through the existing executor tombstone path.
-        let mut request =
-            pin!(
-                self.cached_core_request(cx, cancellation, method, parameters, budget.pages == 1,)
-            );
+        let mut request = pin!(self.cached_core_request(
+            cx,
+            cancellation,
+            method,
+            parameters,
+            FinalCachePolicy::for_page(budget),
+        ));
         loop {
             checkpoint(cx, cancellation)?;
             budget.check_deadline()?;
@@ -1282,6 +1282,51 @@ mod tests {
                     ordinary_survives(&cx, &mut client, &mut peer).await;
                     client.close(&cx).unwrap();
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn memory_cache_rejected_unstored_continuation_retires_prefix_once() {
+        use crate::tests::{
+            assert_catalog_recovery, assert_catalog_rejection, catalog_rejection_response,
+        };
+
+        run(|cx| async move {
+            for rejected in [true, false] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let mut server = cx
+                    .spawn(move |peer_cx| async move {
+                        let last = if rejected { 7 } else { 6 };
+                        for id in 2..=last {
+                            let cursor = match id {
+                                3 => Some("first"),
+                                5 => Some("second"),
+                                6 => Some(""),
+                                _ => None,
+                            };
+                            assert_parameters(
+                                receive(&peer_cx, &mut peer, "tools/list", Some(id)).await,
+                                cursor,
+                            );
+                            let source = catalog_rejection_response(id, rejected);
+                            let message: JsonRpcMessage = serde_json::from_str(&source).unwrap();
+                            peer.send_async(&peer_cx, &message).await.unwrap();
+                        }
+                        peer
+                    })
+                    .unwrap();
+                let token = McpRequestCancellation::new();
+                let error = collect(&mut client, &cx, &token, "tools/list", None)
+                    .await
+                    .unwrap_err();
+                assert_catalog_rejection(error.code, client.final_result_cache_stats(), rejected);
+                let page = one_page(&mut client, &cx, &token, "tools/list", None)
+                    .await
+                    .unwrap();
+                assert_catalog_recovery(&page, client.final_result_cache_stats(), rejected);
+                let _peer = server.join(&cx).await.unwrap();
+                client.close(&cx).unwrap();
             }
         });
     }

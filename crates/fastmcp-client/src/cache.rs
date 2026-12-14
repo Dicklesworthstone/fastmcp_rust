@@ -737,6 +737,20 @@ impl FinalResultCache {
         supplied_by_baseline.then_some(FinalCacheCursorOrigin { key, generation })
     }
 
+    /// A collector following a typed nextCursor already knows its origin,
+    /// even if the supplying page had zero TTL or was evicted. Never use
+    /// this for an initial cursor supplied by the caller.
+    pub(crate) fn traversal_cursor_origin<'key>(
+        &self,
+        key: &'key FinalCacheKey,
+    ) -> Option<FinalCacheCursorOrigin<'key>> {
+        key.cursor.as_ref()?;
+        Some(FinalCacheCursorOrigin {
+            key,
+            generation: self.begin_fetch(key.result_set()),
+        })
+    }
+
     /// Retires a rejected cursor's baseline only while the request-local
     /// provenance still names the current cache generation.
     pub(crate) fn invalidate_rejected_cursor(
