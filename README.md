@@ -2175,8 +2175,10 @@ handlers installed, the complete `input_required` result is returned.
 `complete_with_cx` and `ping_with_cx` provide the corresponding ordinary
 completion and liveness operations.
 
-Initial complete resource reads use the same connection-local result cache as
-the synchronous typed resource API. Replays preserve result metadata and exact
+Initial complete resource reads share a connection-local result cache with
+the synchronous typed API, including reads with installed reverse handlers
+or a responder passed to `read_resource_with_mrtr_retry`. A fresh hit needs
+no input callback or request ID. Replays preserve result metadata and exact
 unknown fields while aging the peer's TTL. Before a replay, the sole stdio
 reader processes ready invalidations; partial frames, buffered input, or a
 busy peer force a fresh request. Cancellation also applies to cache hits.
@@ -2426,6 +2428,12 @@ auto protocol policy. Core-only builds omit Tasks from help and explain
 the required feature when a Tasks command is attempted.
 
 ### Awaiting application input during a request
+
+Modern HTTP and stdio clients can reuse a fresh result for an initial
+`resources/read`. Each continuation goes to the peer with a new request ID.
+On HTTP, even an empty `requestState` string or `inputResponses` object
+bypasses cache lookup and storage. A continuation leaves an existing
+initial result for the same URI subject to its original expiry and updates.
 
 The memory client offers `call_tool_with_async_mrtr_retry`,
 `read_resource_with_async_mrtr_retry`, and

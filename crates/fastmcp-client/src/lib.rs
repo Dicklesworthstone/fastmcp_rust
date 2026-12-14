@@ -20949,9 +20949,14 @@ fn final_cache_result_set(request: &CoreRequest) -> Option<FinalCacheResultSet> 
         FinalCoreRequest::ToolsList(_) => Some(FinalCacheResultSet::Tools),
         FinalCoreRequest::ResourcesList(_) => Some(FinalCacheResultSet::Resources),
         FinalCoreRequest::ResourceTemplatesList(_) => Some(FinalCacheResultSet::ResourceTemplates),
-        FinalCoreRequest::ResourcesRead(params) => Some(FinalCacheResultSet::Resource(
-            params.uri.as_str().to_owned(),
-        )),
+        // A continuation is a new exchange even if the peer repeats its
+        // opaque state and the caller supplies identical answers. Presence
+        // alone matters, including an empty string or response map.
+        FinalCoreRequest::ResourcesRead(params)
+            if params.request_state.is_none() && params.input_responses.is_none() =>
+        {
+            Some(FinalCacheResultSet::Resource(params.uri.as_str().to_owned()))
+        }
         FinalCoreRequest::PromptsList(_) => Some(FinalCacheResultSet::Prompts),
         _ => None,
     }
@@ -29008,18 +29013,41 @@ impl Client {
         let limits =
             MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?;
         let mut driver = MrtrDriver::new(&cx, deadline, limits)?;
+        // Match the initial read key used by the yielding and handler-free
+        // clients. Request metadata is added separately for the wire.
+        let mut initial_read = (method == "resources/read").then(|| original_parameters.clone());
         let original_parameters = self.prepare_request_parameters(original_parameters)?;
         let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
         let mut parameters = original_parameters.clone();
 
         loop {
             driver.before_request()?;
-            let result = self.send_typed_core_request_with_cx_until(
-                &cx,
-                driver.deadline(),
-                method,
-                parameters,
-            )?;
+            let send = |client: &mut Self| {
+                client.send_typed_core_request_with_cx_until(&cx, deadline, method, parameters)
+            };
+            let result = if let Some(semantic) = initial_read.take() {
+                let result_set = self
+                    .prepared_core_request(method, &original_parameters)?
+                    .as_ref()
+                    .and_then(final_cache_result_set)
+                    .ok_or_else(|| McpError::invalid_params("Expected an initial resource read"))?;
+                let result = self.cached_final_core_request(
+                    method,
+                    semantic,
+                    None,
+                    result_set,
+                    None,
+                    |client| {
+                        let result = send(client)?;
+                        driver.before_request()?;
+                        Ok(result)
+                    },
+                )?;
+                driver.before_request()?;
+                result
+            } else {
+                send(self)?
+            };
             let Some(input_required) = mrtr_input_required_for_method(method, &result) else {
                 return Ok(result);
             };
@@ -63830,6 +63858,141 @@ exec sleep 2
 
     #[cfg(unix)]
     #[test]
+    fn cache_03_http_resource_continuations_bypass_cache_even_when_empty() {
+        let (mut client, listener) = http_owned_execution_fixture();
+        let peer = http_catalog_test_server(listener, 7, |index, request| {
+            assert_eq!(request["id"], index + 2);
+            assert_eq!(request["method"], "resources/read");
+            assert_eq!(request["params"]["uri"], "file:///read");
+            let result = serde_json::json!({
+                "resultType":"complete", "ttlMs":60000, "cacheScope":"private",
+                "contents":[{"uri":"file:///read","text":format!("wire-{index}")}]
+            });
+            let response = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+            ("application/json", response.to_string())
+        });
+        let cx = timer_test_caller();
+        let initial =
+            http_test_runtime_block_on(client.read_resource(&cx, "file:///read")).unwrap();
+        assert!(initial.encode().unwrap().contains("\"text\":\"wire-0\""));
+        let baseline = client.final_result_cache_stats();
+        assert_eq!(baseline.fills, 1);
+        let cancellation = McpRequestCancellation::new();
+        for (index, params) in [
+            serde_json::json!({"uri":"file:///read","requestState":""}),
+            serde_json::json!({"uri":"file:///read","inputResponses":{}}),
+            serde_json::json!({"uri":"file:///read","requestState":"opaque","inputResponses":{}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let first = http_test_runtime_block_on(client.request_final_core(
+                &cx,
+                "resources/read",
+                params.clone(),
+            ))
+            .unwrap();
+            let second = http_test_runtime_block_on(client.request_final_core_with_cancellation(
+                &cx,
+                &cancellation,
+                "resources/read",
+                params,
+            ))
+            .unwrap();
+            for (offset, result) in [first, second].into_iter().enumerate() {
+                let wire = index * 2 + offset + 1;
+                let encoded = result.encode().unwrap();
+                assert!(encoded.contains(&format!("\"text\":\"wire-{wire}\"")));
+            }
+            assert_eq!(client.final_result_cache_stats(), baseline);
+        }
+        let requests = peer.join().unwrap();
+        assert_eq!(requests[1]["params"]["requestState"], "");
+        assert!(requests[1]["params"].get("inputResponses").is_none());
+        assert_eq!(requests[3]["params"]["inputResponses"], serde_json::json!({}));
+        assert!(requests[3]["params"].get("requestState").is_none());
+        assert_eq!(requests[5]["params"]["requestState"], "opaque");
+        assert_eq!(requests[5]["params"]["inputResponses"], serde_json::json!({}));
+        for pair in requests[1..].chunks_exact(2) {
+            assert_eq!(pair[0]["params"], pair[1]["params"]);
+        }
+        let replay = http_test_runtime_block_on(client.read_resource(&cx, "file:///read")).unwrap();
+        crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+            &initial.encode().unwrap(),
+            &replay.encode().unwrap(),
+            "continuations leave the initial entry intact",
+        );
+        assert_eq!(client.final_result_cache_stats().hits, 1);
+        assert_eq!(client.next_id.load(Ordering::Relaxed), 9);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_http_installed_resource_continuations_always_reach_the_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let peer = http_catalog_test_server(listener, 5, |index, request| {
+            assert_eq!(request["id"], index + 1);
+            if index == 0 {
+                assert_eq!(request["method"], "server/discover");
+                return (
+                    "application/json",
+                    modern_discovery_response("resource-peer", &[MODERN_PROTOCOL_VERSION]),
+                );
+            }
+            assert_eq!(request["method"], "resources/read");
+            let params = &request["params"];
+            assert_eq!(params["uri"], "file:///consent");
+            let result = if matches!(index, 1 | 3) {
+                assert!(params.get("requestState").is_none());
+                assert!(params.get("inputResponses").is_none());
+                serde_json::json!({
+                    "resultType":"input_required", "requestState":"same-state",
+                    "inputRequests":{"roots":{"method":"roots/list"}}
+                })
+            } else {
+                assert_eq!(params["requestState"], "same-state");
+                assert_eq!(
+                    params["inputResponses"],
+                    serde_json::json!({"roots":{"roots":[]}})
+                );
+                serde_json::json!({
+                    "resultType":"complete", "ttlMs":60000, "cacheScope":"public",
+                    "contents":[{"uri":"file:///consent","text":format!("reply-{index}")}]
+                })
+            };
+            let response = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+            ("application/json", response.to_string())
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cx = timer_test_caller();
+        let mut client = http_test_runtime_block_on(
+            ClientBuilder::new()
+                .protocol_plan(http_cache_test_plan(&target))
+                .capabilities(serde_json::from_value(serde_json::json!({"roots":{}})).unwrap())
+                .reverse_request_handlers(installed_mrtr_counting_roots_handler(&calls))
+                .connect_http_client_with_cx(&cx),
+        )
+        .unwrap();
+        let first =
+            http_test_runtime_block_on(client.read_resource(&cx, "file:///consent")).unwrap();
+        assert!(first.encode().unwrap().contains("\"text\":\"reply-2\""));
+        let second = http_test_runtime_block_on(client.read_resource_with_cancellation(
+            &cx,
+            &McpRequestCancellation::new(),
+            "file:///consent",
+        ))
+        .unwrap();
+        assert!(second.encode().unwrap().contains("\"text\":\"reply-4\""));
+        assert_eq!(peer.join().unwrap().len(), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.final_result_cache_stats().fills, 0);
+        assert_eq!(client.final_result_cache_stats().hits, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cache_03_http_full_catalog_rebuilds_rejected_cursor_once_with_original_filters() {
         for reject_rebuild in [false, true] {
             let (mut client, listener) = http_owned_execution_fixture();
@@ -84410,6 +84573,81 @@ exec sleep 2
                 client.close().unwrap();
             }
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_stdio_sync_resource_cache_only_replays_the_initial_round() {
+        let mut script = stdio_catalog_test_discovery_script();
+        let uri = "file:///ordinary";
+        script.push_str(&stdio_cache_resource_exchange(
+            2,
+            uri,
+            r#"{"resultType":"complete","contents":[{"uri":"file:///ordinary","text":"cached"}],"ttlMs":60000,"cacheScope":"private","vendorDecimal":1.20e+4}"#,
+        ));
+        script.push_str(
+            r#"for id in 3 5; do
+    IFS= read -r request || exit 30
+    case "$request" in *'"uri":"file:///consent"'*) ;; *) exit 31 ;; esac
+    case "$request" in *inputResponses*|*requestState*) exit 32 ;; *) ;; esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"input_required","inputRequests":{"roots":{"method":"roots/list"}},"requestState":"repeat"}}\n' "$id"
+    IFS= read -r continuation || exit 33
+    case "$continuation" in *'"requestState":"repeat"'*) ;; *) exit 34 ;; esac
+    case "$continuation" in *'"inputResponses":{"roots":{"roots":[]}}'*) ;; *) exit 35 ;; esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","contents":[{"uri":"file:///consent","text":"round-%s"}],"ttlMs":60000,"cacheScope":"private"}}\n' "$((id + 1))" "$id"
+done
+while IFS= read -r unexpected; do exit 36; done
+"#,
+        );
+        let cx = timer_test_caller();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut client = http_test_runtime_block_on(
+            ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
+                .client_info("typed-catalog-client", "7.2")
+                .capabilities(serde_json::from_value(serde_json::json!({"roots":{}})).unwrap())
+                .reverse_request_handlers(installed_mrtr_counting_roots_handler(&calls))
+                .max_retries(0)
+                .connect_stdio_with_cx(&cx, "sh", &["-c", &script]),
+        )
+        .unwrap();
+        let original = client.read_resource_typed(uri).unwrap().encode().unwrap();
+        assert!(original.contains("\"vendorDecimal\":1.20e+4"));
+        assert_eq!(client.final_result_cache_stats().fills, 1);
+        let explicit = client
+            .read_resource_with_mrtr_retry(uri, |_| panic!("a fresh read requires no input"))
+            .unwrap();
+        let yielding = http_test_runtime_block_on(client.read_resource_with_cx(
+            &cx,
+            &McpRequestCancellation::new(),
+            uri,
+        ))
+        .unwrap();
+        for replay in [explicit, yielding] {
+            crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+                &original,
+                &replay.encode().unwrap(),
+                "initial reads share the exact stdio cache entry",
+            );
+        }
+        assert_eq!(client.peek_next_request_id(), 3);
+        assert_eq!(client.final_result_cache_stats().hits, 2);
+        let installed = client.read_resource_typed("file:///consent").unwrap();
+        assert!(installed.encode().unwrap().contains("\"text\":\"round-3\""));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut explicit_calls = 0;
+        let explicit = client
+            .read_resource_with_mrtr_retry("file:///consent", |input| {
+                explicit_calls += 1;
+                Ok(mrtr_budget_responses(input))
+            })
+            .unwrap();
+        assert!(explicit.encode().unwrap().contains("\"text\":\"round-5\""));
+        assert_eq!(explicit_calls, 1);
+        assert_eq!(client.peek_next_request_id(), 7);
+        assert_eq!(client.final_result_cache_stats().fills, 1);
+        assert_eq!(client.final_result_cache_stats().hits, 2);
+        client.close().unwrap();
     }
 
     #[cfg(unix)]
