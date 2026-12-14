@@ -27042,7 +27042,7 @@ impl Client {
         initial_cursor: Option<String>,
         include_tags: Option<Vec<String>>,
         exclude_tags: Option<Vec<String>>,
-        mut budget: PaginationBudget,
+        budget: PaginationBudget,
     ) -> McpResult<CollectedCatalog> {
         if initial_cursor.is_some() {
             return Err(McpError::invalid_params(
@@ -27060,6 +27060,63 @@ impl Client {
                 ));
             }
         };
+        let (pages, item_count) = self.collect_stdio_pages(
+            result_set,
+            None,
+            include_tags.as_ref(),
+            exclude_tags.as_ref(),
+            budget,
+            |pages, result, budget| {
+                let (items, next_cursor) = catalog_page(method, &result)?;
+                budget.account_core_page(&result, items)?;
+                pages.push(result);
+                Ok(next_cursor)
+            },
+        )?;
+        Ok(CollectedCatalog {
+            method,
+            pages,
+            item_count,
+        })
+    }
+
+    /// Project each page before following its cursor. A page that cannot be
+    /// represented must fail without requesting any further pages.
+    fn collect_projected_catalog<T: serde::Serialize>(
+        &mut self,
+        result_set: FinalCacheResultSet,
+        initial_cursor: Option<&str>,
+        include_tags: Option<&Vec<String>>,
+        exclude_tags: Option<&Vec<String>>,
+        project: impl Fn(CoreResult) -> McpResult<(Vec<T>, Option<String>)>,
+    ) -> McpResult<Vec<T>> {
+        let (items, _) = self.collect_stdio_pages(
+            result_set,
+            bounded_cursor_parameter(initial_cursor)?,
+            include_tags,
+            exclude_tags,
+            PaginationBudget::for_request(self.timeout_policy),
+            |all, result, budget| {
+                let (items, next_cursor) = project(result)?;
+                budget.account_page(&items)?;
+                all.extend(items);
+                Ok(next_cursor)
+            },
+        )?;
+        Ok(items)
+    }
+
+    /// Discovery, every page and the single permitted rebuild consume one
+    /// budget. The caller chooses the representation and accounts its bytes.
+    fn collect_stdio_pages<T>(
+        &mut self,
+        result_set: FinalCacheResultSet,
+        mut initial_cursor: Option<String>,
+        include_tags: Option<&Vec<String>>,
+        exclude_tags: Option<&Vec<String>>,
+        mut budget: PaginationBudget,
+        push: impl Fn(&mut Vec<T>, CoreResult, &mut PaginationBudget) -> McpResult<Option<String>>,
+    ) -> McpResult<(Vec<T>, usize)> {
         if self.cx.checkpoint().is_err() {
             return Err(McpError::request_cancelled());
         }
@@ -27074,9 +27131,9 @@ impl Client {
 
         let mut rebuilds = 0;
         'rebuild: loop {
-            let mut pages = Vec::new();
-            let mut item_count = 0;
-            let mut cursor: Option<String> = None;
+            let mut output = Vec::new();
+            let previous_items = budget.items;
+            let mut cursor = initial_cursor.take();
             let mut baseline = None;
             loop {
                 if self.cx.checkpoint().is_err() {
@@ -27086,16 +27143,19 @@ impl Client {
                 let page = self.request_paginated_catalog_page(
                     result_set.clone(),
                     cursor.as_deref(),
-                    include_tags.as_ref(),
-                    exclude_tags.as_ref(),
+                    include_tags,
+                    exclude_tags,
                     &budget,
                 );
                 if self.cx.checkpoint().is_err() {
                     return Err(McpError::request_cancelled());
                 }
                 let result = match page {
+                    // A caller-supplied starting cursor is not evidence of
+                    // a failed continuation. Preserve that first error.
                     Err(error)
-                        if cursor.is_some()
+                        if budget.pages > 1
+                            && cursor.is_some()
                             && error.code == McpErrorCode::InvalidParams
                             && rebuilds == 0 =>
                     {
@@ -27104,21 +27164,9 @@ impl Client {
                     }
                     other => other?,
                 };
-                let (page_items, next_cursor) = catalog_page(method, &result)?;
-                budget.account_core_page(&result, page_items)?;
-                let next_cursor = budget.admit_next_cursor(next_cursor)?;
-                // A cached prefix may belong to an expired server snapshot.
-                // Only a terminal cached first page can satisfy a collection;
-                // the bounded rebuild bypasses cache for every later page.
-                let cached_prefix = budget.pages == 1
-                    && next_cursor.is_some()
-                    && self
-                        .last_final_cache_page
-                        .as_ref()
-                        .is_some_and(|state| state.miss.is_none());
-                let changed = self.final_list_restart_needed(&result_set, &mut baseline);
-                if cached_prefix || changed {
-                    self.final_result_cache.invalidate_result_set(&result_set);
+                let next_cursor = push(&mut output, result, &mut budget)?;
+                cursor = budget.admit_next_cursor(next_cursor)?;
+                if self.final_list_restart_needed(&result_set, &mut baseline, cursor.is_some()) {
                     if rebuilds != 0 {
                         return Err(McpError::invalid_request(
                             FINAL_CACHE_LIST_RESTART_LIMIT_ERROR,
@@ -27127,18 +27175,10 @@ impl Client {
                     rebuilds += 1;
                     continue 'rebuild;
                 }
-                // account_core_page already bounds the aggregate count,
-                // including every page discarded by the one allowed rebuild.
-                item_count += page_items;
-                pages.push(result);
-                cursor = next_cursor;
                 budget.check_deadline()?;
                 if cursor.is_none() {
-                    return Ok(CollectedCatalog {
-                        method,
-                        pages,
-                        item_count,
-                    });
+                    // Discarded pages count against the limits only.
+                    return Ok((output, budget.items - previous_items));
                 }
             }
         }
@@ -27281,16 +27321,8 @@ impl Client {
                 }
                 let (page_items, next_cursor) = catalog_page(method, &result)?;
                 budget.account_core_page(&result, page_items)?;
-                let next_cursor = budget.admit_next_cursor(next_cursor)?;
-                let cached_prefix = budget.pages == 1
-                    && next_cursor.is_some()
-                    && self
-                        .last_final_cache_page
-                        .as_ref()
-                        .is_some_and(|state| state.miss.is_none());
-                let changed = self.final_list_restart_needed(&result_set, &mut baseline);
-                if cached_prefix || changed {
-                    self.final_result_cache.invalidate_result_set(&result_set);
+                cursor = budget.admit_next_cursor(next_cursor)?;
+                if self.final_list_restart_needed(&result_set, &mut baseline, cursor.is_some()) {
                     if rebuilds != 0 {
                         return Err(McpError::invalid_request(
                             FINAL_CACHE_LIST_RESTART_LIMIT_ERROR,
@@ -27303,7 +27335,6 @@ impl Client {
                 // the consistent traversal becomes the returned collection.
                 item_count += page_items;
                 pages.push(result);
-                cursor = next_cursor;
                 budget.check_deadline()?;
                 if cursor.is_none() {
                     return Ok(CollectedCatalog {
@@ -27545,6 +27576,7 @@ impl Client {
         &mut self,
         result_set: &FinalCacheResultSet,
         baseline: &mut Option<(FinalCacheGeneration, fastmcp_protocol::CacheScope)>,
+        has_more: bool,
     ) -> bool {
         let Some(page) = self.last_final_cache_page.take() else {
             return false;
@@ -27553,7 +27585,10 @@ impl Client {
             || baseline.is_some_and(|(generation, _)| generation != page.generation);
         let invalidated_during_fetch = matches!(page.miss, Some(FinalCacheMiss::Invalidated));
         let scope_drift = baseline.is_some_and(|(_, scope)| scope != page.scope);
-        if generation_drift || invalidated_during_fetch || scope_drift {
+        // A cached prefix may belong to an expired server snapshot. Only
+        // a terminal cached page can satisfy a collection on its own.
+        let cached_prefix = has_more && page.miss.is_none();
+        if cached_prefix || generation_drift || invalidated_during_fetch || scope_drift {
             self.final_result_cache.invalidate_result_set(result_set);
             return true;
         }
@@ -29017,49 +29052,13 @@ impl Client {
 
     /// Follows peer cursors for one tag-filtered tools/list query.
     pub fn list_tools_with_params(&mut self, params: ListToolsParams) -> McpResult<Vec<Tool>> {
-        self.ensure_initialized()?;
-        let include_tags = params.include_tags.clone();
-        let exclude_tags = params.exclude_tags.clone();
-        let mut restarts = 0;
-        let mut budget = PaginationBudget::for_request(self.timeout_policy);
-        'rebuild: loop {
-            let mut all = Vec::new();
-            let mut cursor = if restarts == 0 {
-                bounded_cursor_parameter(params.cursor.as_deref())?
-            } else {
-                None
-            };
-            let mut baseline = None;
-
-            loop {
-                budget.begin_page()?;
-                let (tools, next_cursor) =
-                    convenience_tools_page(self.request_paginated_catalog_page(
-                        FinalCacheResultSet::Tools,
-                        cursor.as_deref(),
-                        include_tags.as_ref(),
-                        exclude_tags.as_ref(),
-                        &budget,
-                    )?)?;
-                budget.account_page(&tools)?;
-                let next_cursor = budget.admit_next_cursor(next_cursor)?;
-                if self.final_list_restart_needed(&FinalCacheResultSet::Tools, &mut baseline) {
-                    restarts += 1;
-                    if restarts > 1 {
-                        return Err(McpError::invalid_request(
-                            FINAL_CACHE_LIST_RESTART_LIMIT_ERROR,
-                        ));
-                    }
-                    continue 'rebuild;
-                }
-                all.extend(tools);
-                cursor = next_cursor;
-                budget.check_deadline()?;
-                if cursor.is_none() {
-                    return Ok(all);
-                }
-            }
-        }
+        self.collect_projected_catalog(
+            FinalCacheResultSet::Tools,
+            params.cursor.as_deref(),
+            params.include_tags.as_ref(),
+            params.exclude_tags.as_ref(),
+            convenience_tools_page,
+        )
     }
 
     /// Acquires at most one bounded page of tools.
@@ -30099,49 +30098,13 @@ impl Client {
         &mut self,
         params: ListResourcesParams,
     ) -> McpResult<Vec<Resource>> {
-        self.ensure_initialized()?;
-        let include_tags = params.include_tags.clone();
-        let exclude_tags = params.exclude_tags.clone();
-        let mut restarts = 0;
-        let mut budget = PaginationBudget::for_request(self.timeout_policy);
-        'rebuild: loop {
-            let mut all = Vec::new();
-            let mut cursor = if restarts == 0 {
-                bounded_cursor_parameter(params.cursor.as_deref())?
-            } else {
-                None
-            };
-            let mut baseline = None;
-
-            loop {
-                budget.begin_page()?;
-                let (resources, next_cursor) =
-                    convenience_resources_page(self.request_paginated_catalog_page(
-                        FinalCacheResultSet::Resources,
-                        cursor.as_deref(),
-                        include_tags.as_ref(),
-                        exclude_tags.as_ref(),
-                        &budget,
-                    )?)?;
-                budget.account_page(&resources)?;
-                let next_cursor = budget.admit_next_cursor(next_cursor)?;
-                if self.final_list_restart_needed(&FinalCacheResultSet::Resources, &mut baseline) {
-                    restarts += 1;
-                    if restarts > 1 {
-                        return Err(McpError::invalid_request(
-                            FINAL_CACHE_LIST_RESTART_LIMIT_ERROR,
-                        ));
-                    }
-                    continue 'rebuild;
-                }
-                all.extend(resources);
-                cursor = next_cursor;
-                budget.check_deadline()?;
-                if cursor.is_none() {
-                    return Ok(all);
-                }
-            }
-        }
+        self.collect_projected_catalog(
+            FinalCacheResultSet::Resources,
+            params.cursor.as_deref(),
+            params.include_tags.as_ref(),
+            params.exclude_tags.as_ref(),
+            convenience_resources_page,
+        )
     }
 
     /// Acquires at most one bounded page of resources.
@@ -30236,52 +30199,13 @@ impl Client {
         &mut self,
         params: ListResourceTemplatesParams,
     ) -> McpResult<Vec<ResourceTemplate>> {
-        self.ensure_initialized()?;
-        let include_tags = params.include_tags.clone();
-        let exclude_tags = params.exclude_tags.clone();
-        let mut restarts = 0;
-        let mut budget = PaginationBudget::for_request(self.timeout_policy);
-        'rebuild: loop {
-            let mut all = Vec::new();
-            let mut cursor = if restarts == 0 {
-                bounded_cursor_parameter(params.cursor.as_deref())?
-            } else {
-                None
-            };
-            let mut baseline = None;
-
-            loop {
-                budget.begin_page()?;
-                let (resource_templates, next_cursor) =
-                    convenience_resource_templates_page(self.request_paginated_catalog_page(
-                        FinalCacheResultSet::ResourceTemplates,
-                        cursor.as_deref(),
-                        include_tags.as_ref(),
-                        exclude_tags.as_ref(),
-                        &budget,
-                    )?)?;
-                budget.account_page(&resource_templates)?;
-                let next_cursor = budget.admit_next_cursor(next_cursor)?;
-                if self.final_list_restart_needed(
-                    &FinalCacheResultSet::ResourceTemplates,
-                    &mut baseline,
-                ) {
-                    restarts += 1;
-                    if restarts > 1 {
-                        return Err(McpError::invalid_request(
-                            FINAL_CACHE_LIST_RESTART_LIMIT_ERROR,
-                        ));
-                    }
-                    continue 'rebuild;
-                }
-                all.extend(resource_templates);
-                cursor = next_cursor;
-                budget.check_deadline()?;
-                if cursor.is_none() {
-                    return Ok(all);
-                }
-            }
-        }
+        self.collect_projected_catalog(
+            FinalCacheResultSet::ResourceTemplates,
+            params.cursor.as_deref(),
+            params.include_tags.as_ref(),
+            params.exclude_tags.as_ref(),
+            convenience_resource_templates_page,
+        )
     }
 
     /// Acquires at most one bounded page of resource templates.
@@ -30576,49 +30500,13 @@ impl Client {
         &mut self,
         params: ListPromptsParams,
     ) -> McpResult<Vec<Prompt>> {
-        self.ensure_initialized()?;
-        let include_tags = params.include_tags.clone();
-        let exclude_tags = params.exclude_tags.clone();
-        let mut restarts = 0;
-        let mut budget = PaginationBudget::for_request(self.timeout_policy);
-        'rebuild: loop {
-            let mut all = Vec::new();
-            let mut cursor = if restarts == 0 {
-                bounded_cursor_parameter(params.cursor.as_deref())?
-            } else {
-                None
-            };
-            let mut baseline = None;
-
-            loop {
-                budget.begin_page()?;
-                let (prompts, next_cursor) =
-                    convenience_prompts_page(self.request_paginated_catalog_page(
-                        FinalCacheResultSet::Prompts,
-                        cursor.as_deref(),
-                        include_tags.as_ref(),
-                        exclude_tags.as_ref(),
-                        &budget,
-                    )?)?;
-                budget.account_page(&prompts)?;
-                let next_cursor = budget.admit_next_cursor(next_cursor)?;
-                if self.final_list_restart_needed(&FinalCacheResultSet::Prompts, &mut baseline) {
-                    restarts += 1;
-                    if restarts > 1 {
-                        return Err(McpError::invalid_request(
-                            FINAL_CACHE_LIST_RESTART_LIMIT_ERROR,
-                        ));
-                    }
-                    continue 'rebuild;
-                }
-                all.extend(prompts);
-                cursor = next_cursor;
-                budget.check_deadline()?;
-                if cursor.is_none() {
-                    return Ok(all);
-                }
-            }
-        }
+        self.collect_projected_catalog(
+            FinalCacheResultSet::Prompts,
+            params.cursor.as_deref(),
+            params.include_tags.as_ref(),
+            params.exclude_tags.as_ref(),
+            convenience_prompts_page,
+        )
     }
 
     /// Acquires at most one bounded page of prompts.
@@ -70658,6 +70546,135 @@ while IFS= read -r unexpected; do exit 4; done
 
     #[cfg(unix)]
     #[test]
+    fn automatic_catalog_lists_restart_once_on_peer_cursor_rejection() {
+        for method in [
+            "tools/list",
+            "resources/list",
+            "resources/templates/list",
+            "prompts/list",
+        ] {
+            for reject_again in [false, true] {
+                let first = http_catalog_test_result(method, "discarded", Some(""), 0, "private");
+                let rebuilt = http_catalog_test_result(method, "rebuilt", Some(""), 0, "private");
+                let last = http_catalog_test_result(method, "last", None, 0, "private");
+                let refusal = serde_json::json!({"code":-32602, "message":"expired cursor"});
+                let response = if reject_again {
+                    serde_json::json!({"jsonrpc":"2.0", "id":5, "error":refusal})
+                } else {
+                    serde_json::json!({"jsonrpc":"2.0", "id":5, "result":last})
+                };
+                let script = format!(
+                    r#"
+                    for id in 2 3 4 5; do
+                        IFS= read -r request || exit 1
+                        case "$request" in *'"method":"{method}"'*) ;; *) exit 2 ;; esac
+                        case "$id" in
+                            2|4) case "$request" in *'"cursor":'*) exit 3 ;; esac ;;
+                            3|5) case "$request" in *'"cursor":""'*) ;; *) exit 4 ;; esac ;;
+                        esac
+                        case "$id" in
+                            2) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{first}}}' ;;
+                            3) printf '%s\n' '{{"jsonrpc":"2.0","id":3,"error":{refusal}}}' ;;
+                            4) printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{rebuilt}}}' ;;
+                            5) printf '%s\n' '{response}' ;;
+                        esac
+                    done
+                    while IFS= read -r unexpected; do exit 5; done
+                    "#
+                );
+                let mut client = make_shell_scripted_initialized_client_for_version(
+                    &script,
+                    Duration::from_secs(5),
+                    MODERN_PROTOCOL_VERSION,
+                );
+                let result = pagination_catalog_names(&mut client, method);
+                if reject_again {
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidParams);
+                    assert_eq!(client.final_result_cache_stats().invalidations, 2);
+                } else {
+                    assert_eq!(result.unwrap(), ["rebuilt", "last"]);
+                    assert_eq!(client.final_result_cache_stats().invalidations, 1);
+                }
+                assert_eq!(client.peek_next_request_id(), 6);
+                client.close().unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_catalog_lists_keep_initial_cursor_failures_and_filters() {
+        // Reject the same empty cursor once from the caller and once from
+        // the preceding page. Only the latter can restart the traversal.
+        let script = r#"
+            for id in 2 3 4 5; do
+                IFS= read -r request || exit 1
+                case "$request" in *'"method":"tools/list"'*) ;; *) exit 2 ;; esac
+                case "$request" in *'"includeTags":["keep"]'*) ;; *) exit 3 ;; esac
+                case "$request" in *'"excludeTags":["skip"]'*) ;; *) exit 4 ;; esac
+                case "$id" in
+                    2|4)
+                        case "$request" in *'"cursor":""'*) ;; *) exit 5 ;; esac
+                        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"expired"}}\n' "$id" ;;
+                    3)
+                        case "$request" in *'"cursor":"start"'*) ;; *) exit 6 ;; esac
+                        printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","tools":[],"nextCursor":"","ttlMs":0,"cacheScope":"private"}}' ;;
+                    5)
+                        case "$request" in *'"cursor":'*) exit 7 ;; esac
+                        printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}' ;;
+                esac
+            done
+            while IFS= read -r unexpected; do exit 8; done
+        "#;
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            script,
+            Duration::from_secs(5),
+            MODERN_PROTOCOL_VERSION,
+        );
+        let params = |cursor: &str| ListToolsParams {
+            cursor: Some(cursor.to_owned()),
+            include_tags: Some(vec!["keep".to_owned()]),
+            exclude_tags: Some(vec!["skip".to_owned()]),
+        };
+        let error = client.list_tools_with_params(params("")).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidParams);
+        assert_eq!(client.peek_next_request_id(), 3);
+        assert_eq!(client.final_result_cache_stats().invalidations, 0);
+        let tools = client.list_tools_with_params(params("start")).unwrap();
+        assert!(tools.is_empty());
+        assert_eq!(client.peek_next_request_id(), 6);
+        assert_eq!(client.final_result_cache_stats().invalidations, 1);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_catalog_lists_validate_cursor_before_deferred_discovery() {
+        let script = stdio_catalog_test_script(&[(
+            "tools/list",
+            None,
+            http_catalog_test_result("tools/list", "healthy", None, 0, "private").to_string(),
+        )]);
+        let mut client = deferred_stdio_catalog_test_client(&Cx::for_request(), &script);
+        let mut params = ListToolsParams {
+            cursor: Some("x".repeat(MAX_PAGINATION_CURSOR_BYTES + 1)),
+            include_tags: Some(vec!["visible".to_owned()]),
+            exclude_tags: Some(vec!["hidden".to_owned()]),
+        };
+        let error = client.list_tools_with_params(params.clone()).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidParams);
+        assert_eq!(client.peek_next_request_id(), 1);
+        assert!(!client.is_initialized());
+        params.cursor = None;
+        let tools = client.list_tools_with_params(params).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "healthy");
+        assert_eq!(client.peek_next_request_id(), 3);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn automatic_catalog_lists_preserve_repeated_empty_and_opaque_cursors() {
         for (method, field) in [
             ("tools/list", "tools"),
@@ -73064,6 +73081,7 @@ IFS= read -r second || exit 91
             .expect("the collector rebuilds a cached prefix from a cursorless request");
         assert_eq!(collection.pages().len(), 2);
         assert_eq!(collection.item_count(), 2);
+        assert_eq!(client.final_result_cache_stats().invalidations, 1);
         for (page, expected) in collection.pages().iter().zip(["fresh-first", "fresh-last"]) {
             let encoded = page.encode().unwrap();
             assert!(encoded.contains(expected));
@@ -73384,6 +73402,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","prompt
                 .unwrap();
         assert_eq!(collection.item_count(), 2);
         assert_eq!(collection.pages().len(), 2);
+        assert_eq!(client.final_result_cache_stats().invalidations, 1);
         for (page, expected) in collection.pages().iter().zip(["fresh-first", "fresh-last"]) {
             let encoded = page.encode().unwrap();
             assert!(encoded.contains(expected));
@@ -73434,6 +73453,11 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","prompt
         .unwrap_err();
         assert_eq!(error.message, FINAL_CACHE_LIST_RESTART_LIMIT_ERROR);
         assert_eq!(client.peek_next_request_id(), 6);
+        assert_eq!(
+            client.final_result_cache_stats().invalidations,
+            2,
+            "each scope change retires its generation exactly once"
+        );
         assert!(!client.transport_is_closed());
         client.close().unwrap();
     }
@@ -73734,7 +73758,7 @@ while IFS= read -r unexpected; do exit 34; done
     }
 
     #[cfg(unix)]
-    fn stdio_async_catalog_traversal_deadline_probe(include_discovery: bool) {
+    fn stdio_catalog_traversal_deadline_script(include_discovery: bool) -> (String, u64) {
         let discovery = modern_discovery_response("typed-catalog-peer", &[MODERN_PROTOCOL_VERSION]);
         let mut script = if include_discovery {
             format!(
@@ -73773,6 +73797,36 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":{recovery_id},"result":{{"resultType":"com
 while IFS= read -r unexpected; do exit 31; done
 "#,
         ));
+        (script, recovery_id)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_catalog_lists_bound_discovery_and_the_first_page_together() {
+        let (script, recovery_id) = stdio_catalog_traversal_deadline_script(true);
+        let mut client = deferred_stdio_catalog_test_client(&Cx::for_request(), &script);
+        let limit = Duration::from_millis(900);
+        client
+            .set_request_timeout_policy(RequestTimeoutPolicy::new(limit, limit).unwrap())
+            .unwrap();
+        // Discovery and the first page each fit the limit independently.
+        let error = client.list_tools().unwrap_err();
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({"timeoutSource":"absolute"}))
+        );
+        assert_eq!(client.peek_next_request_id(), recovery_id);
+        assert!(client.is_initialized());
+        let prompts = client.list_prompts().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].name, "reused");
+        assert_eq!(client.responses.pending_len(), 0);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn stdio_async_catalog_traversal_deadline_probe(include_discovery: bool) {
+        let (script, recovery_id) = stdio_catalog_traversal_deadline_script(include_discovery);
         let cx = Cx::for_request();
         let mut client = if include_discovery {
             deferred_stdio_catalog_test_client(&cx, &script)
@@ -85798,7 +85852,7 @@ while IFS= read -r unexpected; do exit 37; done
         });
         assert_ne!(original, refreshed);
         assert!(
-            client.final_list_restart_needed(&result_set, &mut baseline),
+            client.final_list_restart_needed(&result_set, &mut baseline, false),
             "a newly fetched page cannot be appended to pages from an earlier generation"
         );
         assert_ne!(
@@ -85818,7 +85872,7 @@ while IFS= read -r unexpected; do exit 37; done
             scope: fastmcp_protocol::CacheScope::Private,
             miss: Some(FinalCacheMiss::Absent),
         });
-        assert!(!client.final_list_restart_needed(&result_set, &mut baseline));
+        assert!(!client.final_list_restart_needed(&result_set, &mut baseline, false));
         assert_eq!(original, client.final_result_cache.begin_fetch(&result_set));
         assert_eq!(
             baseline,
@@ -85838,7 +85892,7 @@ while IFS= read -r unexpected; do exit 37; done
             miss: None,
         });
 
-        assert!(client.final_list_restart_needed(&result_set, &mut baseline));
+        assert!(client.final_list_restart_needed(&result_set, &mut baseline, false));
         assert_ne!(
             generation,
             client.final_result_cache.begin_fetch(&result_set),

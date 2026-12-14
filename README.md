@@ -1810,6 +1810,13 @@ a matching cached page to establish where the cursor came from. Progress
 tokens and log levels can change between requests. Filters, capabilities
 and application metadata still distinguish queries.
 
+The synchronous stdio convenience methods `list_tools`, `list_resources`,
+`list_resource_templates` and `list_prompts` share one deadline across
+discovery, pagination and a single rebuild. If the peer rejects a
+continuation, the client discards the partial list and starts again
+without a cursor, keeping the original filters. If the peer rejects
+the caller’s starting cursor, the client returns that error immediately.
+
 For modern catalogs and resource reads, a missing `ttlMs` or a negative
 integer gives the result zero freshness. The direct, `auto`, and `modern`
 WebSocket clients expose the last 64 such events in arrival order through
