@@ -42149,11 +42149,19 @@ exec sleep 2
                 assert!(client.take_final_cache_ttl_diagnostics().is_empty());
             }
             client.set_final_result_cache_enabled(true);
-            let replay = client.list_tools(&cx, None).await.unwrap();
-            crate::cache::assert_replay_preserves_everything_but_aged_ttl(
-                &original.encode().unwrap(),
-                &replay.encode().unwrap(),
-                "rejected hints leave the retained result intact",
+            let replay = client.list_tools(&cx, None).await.unwrap().encode().unwrap();
+            // The fixture also has a nested vendor TTL. Only the distinct
+            // top-level 60000 can age. Compare every other byte verbatim.
+            let original = original.encode().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&replay).unwrap();
+            let remaining = value["ttlMs"].as_u64().unwrap();
+            assert!(remaining <= 60_000);
+            assert_eq!(value["vendorHints"]["ttlMs"], 999);
+            assert_eq!(original.matches("\"ttlMs\":60000").count(), 1);
+            assert_eq!(
+                replay,
+                original.replacen("\"ttlMs\":60000", &format!("\"ttlMs\":{remaining}"), 1),
+                "rejected hints leave the retained result intact"
             );
             assert_eq!(client.next_id, 7);
             assert_eq!(client.final_result_cache_stats().fills, 1);
