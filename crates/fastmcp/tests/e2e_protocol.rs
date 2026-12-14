@@ -4135,6 +4135,48 @@ fn e2e_public_stdio_modern_resource_and_prompt_mrtr_are_typed_and_bounded() {
 
 #[cfg(unix)]
 #[test]
+fn e2e_public_stdio_ordinary_tool_variants_leave_task_slot_for_explicit_outcome() {
+    // Each shipped peer has one slot. A rejected call still runs the tool,
+    // so the explicit call must create the second invocation's Task.
+    let check_created = |outcome: modern::FinalToolCallOutcome| {
+        let modern::FinalToolCallOutcome::Task(created) = outcome else {
+            panic!("the explicit outcome must retain a Task handle");
+        };
+        assert!(matches!(created.task, modern::FinalTask::Working(_)));
+        assert_eq!(
+            created.task.base().status_message.as_deref(),
+            Some("durable stdio task call 2")
+        );
+        created.task.base().task_id.clone()
+    };
+    let mut client = connect_bounded_modern_stdio_to_shipped_echo_server("modern-only").unwrap();
+    let error = client
+        .call_tool_with_cancellation(
+            &Cx::for_request(),
+            &fastmcp_rust::McpRequestCancellation::new(),
+            "durable_task",
+            json!({}),
+        )
+        .unwrap_err();
+    assert_eq!(i32::from(error.code), -32_021);
+    let id = check_created(client.call_tool_outcome("durable_task", json!({})).unwrap());
+    client.cancel_task(id).unwrap();
+    client.close().unwrap();
+
+    let mut client = connect_auto_stdio_to_shipped_echo_server("modern-only");
+    let error = client
+        .call_tool_with_progress("durable_task", json!({}), &mut |_, _, _| {})
+        .unwrap_err();
+    assert_eq!(i32::from(error.code), -32_021);
+    let outcome = client
+        .call_tool_final_outcome("durable_task", json!({}))
+        .unwrap();
+    client.cancel_task_final(check_created(outcome)).unwrap();
+    client.close().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn e2e_public_stdio_modern_tasks_create_resume_cancel_and_reject_missing_capability() {
     let mut client = connect_bounded_modern_stdio_to_shipped_echo_server("modern-only")
         .expect("a ModernOnly facade client starts the shipped caller-owned Task service");

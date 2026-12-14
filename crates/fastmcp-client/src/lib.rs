@@ -2049,7 +2049,6 @@ fn insert_negotiated_tasks_client_extension(
     Ok(())
 }
 
-#[cfg(feature = "tasks")]
 fn remove_tasks_client_extension(parameters: &mut serde_json::Value) {
     let Some(metadata) = parameters
         .get_mut("_meta")
@@ -2069,7 +2068,9 @@ fn remove_tasks_client_extension(parameters: &mut serde_json::Value) {
     else {
         return;
     };
-    extensions.remove(fastmcp_protocol::TASKS_EXTENSION);
+    // ClientCapabilities can carry this wire key even in a build without
+    // the typed Tasks extension.
+    extensions.remove("io.modelcontextprotocol/tasks");
     if extensions.is_empty() {
         capabilities.remove("extensions");
     }
@@ -24421,24 +24422,18 @@ impl Client {
                 "Yielding Tasks require a Tasks-enabled tools/call",
             ));
         }
-        let parameters = self.prepare_request_parameters(parameters)?;
         #[cfg(feature = "tasks")]
-        let parameters = {
-            let mut parameters = parameters;
-            if allow_tasks {
-                let discovery = self.server_discovery().ok_or_else(|| {
-                    McpError::invalid_params("Modern Tasks requires retained server discovery")
-                })?;
-                admit_final_tasks_result_discriminator(
-                    discovery,
-                    OFFICIAL_TASKS_RESULT_DISCRIMINATOR,
-                )?;
-                parameters = self.with_final_tasks_client_capability(parameters)?;
-            } else {
-                remove_tasks_client_extension(&mut parameters);
-            }
-            parameters
+        let parameters = if allow_tasks {
+            let discovery = self.server_discovery().ok_or_else(|| {
+                McpError::invalid_params("Modern Tasks requires retained server discovery")
+            })?;
+            admit_final_tasks_result_discriminator(discovery, OFFICIAL_TASKS_RESULT_DISCRIMINATOR)?;
+            self.with_final_tasks_client_capability(parameters)?
+        } else {
+            self.prepare_ordinary_core_parameters(parameters)?
         };
+        #[cfg(not(feature = "tasks"))]
+        let parameters = self.prepare_ordinary_core_parameters(parameters)?;
         let request = self
             .prepared_core_request(method, &parameters)?
             .ok_or_else(|| McpError::invalid_params("Unsupported final core request"))?;
@@ -24552,16 +24547,7 @@ impl Client {
                 .is_ok()
             });
         #[cfg(feature = "tasks")]
-        if !tasks_admitted
-            && matches!(
-                result,
-                CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
-            )
-        {
-            return Err(self.terminate_connection(McpError::invalid_request(
-                "Undeclared tools/call peer task result rejected",
-            )));
-        }
+        self.check_task_result_admission(&result, tasks_admitted)?;
         if !cancelled {
             for notification in stream {
                 if let Err(error) = self.retain_stream_notification(&notification) {
@@ -25408,6 +25394,17 @@ impl Client {
         }
     }
 
+    /// Ordinary core verbs cannot deliver a durable Task handle. Remove the
+    /// opt-in after stamping both configured and discovery-derived settings.
+    fn prepare_ordinary_core_parameters(
+        &self,
+        params: serde_json::Value,
+    ) -> McpResult<serde_json::Value> {
+        let mut params = self.prepare_request_parameters(params)?;
+        remove_tasks_client_extension(&mut params);
+        Ok(params)
+    }
+
     /// Builds the exact final `_meta` object required by a Tasks request.
     ///
     /// Tasks has no legacy projection. The shared modern metadata builder
@@ -25483,6 +25480,26 @@ impl Client {
         };
         admit_final_tasks_result_discriminator(discovery, OFFICIAL_TASKS_RESULT_DISCRIMINATOR)
             .is_ok()
+    }
+
+    /// A Task is a valid terminal only for a request that opted into Tasks.
+    #[cfg(feature = "tasks")]
+    fn check_task_result_admission(
+        &mut self,
+        result: &CoreResult,
+        tasks_admitted: bool,
+    ) -> McpResult<()> {
+        if !tasks_admitted
+            && matches!(
+                result,
+                CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
+            )
+        {
+            return Err(self.terminate_connection(McpError::invalid_request(
+                "Undeclared tools/call peer task result rejected",
+            )));
+        }
+        Ok(())
     }
 
     /// Admits one official final Tasks method through bilateral empty-settings
@@ -26080,17 +26097,11 @@ impl Client {
             return Err(McpError::request_cancelled());
         }
         self.ensure_initialized()?;
-        let params_value = self.prepare_request_parameters(params_value)?;
-        #[cfg(feature = "tasks")]
-        let params_value = {
-            let mut params_value = params_value;
-            if !advertise_tasks {
-                remove_tasks_client_extension(&mut params_value);
-            }
-            params_value
+        let params_value = if advertise_tasks {
+            self.prepare_request_parameters(params_value)?
+        } else {
+            self.prepare_ordinary_core_parameters(params_value)?
         };
-        #[cfg(not(feature = "tasks"))]
-        let _ = advertise_tasks;
         let core_request = self
             .prepared_core_request(method, &params_value)?
             .ok_or_else(|| {
@@ -26130,16 +26141,7 @@ impl Client {
         )
         .map_err(|error| self.terminate_connection(error))?;
         #[cfg(feature = "tasks")]
-        if !tasks_declared
-            && matches!(
-                result,
-                CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
-            )
-        {
-            return Err(self.terminate_connection(McpError::invalid_request(
-                "Undeclared tools/call peer task result rejected",
-            )));
-        }
+        self.check_task_result_admission(&result, tasks_declared)?;
         self.last_core_result_receipt = Some(received.receipt);
         if let Some(diagnostic) = ttl_diagnostic {
             self.retain_final_cache_ttl_diagnostic(diagnostic);
@@ -26664,15 +26666,8 @@ impl Client {
         if cancellation.is_cancel_requested() {
             return Err(McpError::request_cancelled());
         }
-        let parameters = self.prepare_request_parameters(parameters)?;
-        #[cfg(feature = "tasks")]
-        let parameters = {
-            let mut parameters = parameters;
-            // This fallback has no Host effect policy that can authorize a
-            // durable Task. Freeze that refusal before request admission.
-            remove_tasks_client_extension(&mut parameters);
-            parameters
-        };
+        // This fallback has no Host effect policy that can authorize a durable Task.
+        let parameters = self.prepare_ordinary_core_parameters(parameters)?;
         let core_request = self
             .prepared_core_request(core_method, &parameters)?
             .ok_or_else(|| {
@@ -26750,19 +26745,12 @@ impl Client {
         let params_value = if declare_tasks {
             self.with_final_tasks_client_capability(params_value)?
         } else {
-            // An extension is negotiated per request and stays disabled unless
-            // this call opted in. The configured client extension settings
-            // would otherwise re-advertise Tasks here, letting a task-capable
-            // tool create a durable Task for a caller that cannot represent
-            // one. The cancellation-aware request path strips it the same way.
-            let mut params_value = self.prepare_request_parameters(params_value)?;
-            remove_tasks_client_extension(&mut params_value);
-            params_value
+            self.prepare_ordinary_core_parameters(params_value)?
         };
         #[cfg(not(feature = "tasks"))]
         let params_value = {
             let _ = declare_tasks;
-            self.prepare_request_parameters(params_value)?
+            self.prepare_ordinary_core_parameters(params_value)?
         };
         let core_request = self
             .prepared_core_request(method, &params_value)?
@@ -26794,16 +26782,7 @@ impl Client {
         )
         .map_err(|error| self.terminate_connection(error))?;
         #[cfg(feature = "tasks")]
-        if !tasks_declared
-            && matches!(
-                result,
-                CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
-            )
-        {
-            return Err(self.terminate_connection(McpError::invalid_request(
-                "Undeclared tools/call peer task result rejected",
-            )));
-        }
+        self.check_task_result_admission(&result, tasks_declared)?;
         self.last_core_result_receipt = Some(received.receipt);
         if let Some(diagnostic) = ttl_diagnostic {
             self.retain_final_cache_ttl_diagnostic(diagnostic);
@@ -26824,13 +26803,7 @@ impl Client {
         method: &str,
         params_value: serde_json::Value,
     ) -> McpResult<CoreResult> {
-        let params_value = self.prepare_request_parameters(params_value)?;
-        #[cfg(feature = "tasks")]
-        let params_value = {
-            let mut params_value = params_value;
-            remove_tasks_client_extension(&mut params_value);
-            params_value
-        };
+        let params_value = self.prepare_ordinary_core_parameters(params_value)?;
         let core_request = self
             .prepared_core_request(method, &params_value)?
             .ok_or_else(|| {
@@ -26860,14 +26833,7 @@ impl Client {
         )
         .map_err(|error| self.terminate_connection(error))?;
         #[cfg(feature = "tasks")]
-        if matches!(
-            result,
-            CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
-        ) {
-            return Err(self.terminate_connection(McpError::invalid_request(
-                "Undeclared tools/call peer task result rejected",
-            )));
-        }
+        self.check_task_result_admission(&result, false)?;
         self.last_core_result_receipt = Some(received.receipt);
         if let Some(diagnostic) = ttl_diagnostic {
             self.retain_final_cache_ttl_diagnostic(diagnostic);
@@ -29213,7 +29179,7 @@ impl Client {
         // Match the initial read key used by the yielding and handler-free
         // clients. Request metadata is added separately for the wire.
         let mut initial_read = (method == "resources/read").then(|| original_parameters.clone());
-        let original_parameters = self.prepare_request_parameters(original_parameters)?;
+        let original_parameters = self.prepare_ordinary_core_parameters(original_parameters)?;
         let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
         let mut parameters = original_parameters.clone();
 
@@ -29357,15 +29323,24 @@ impl Client {
                 "Client tools/call parameters could not serialize: {error}"
             ))
         })?;
-        self.request_core_with_cancellation(cx, cancellation, "tools/call", parameters, |_| {})
+        self.request_core_with_cancellation_policy(
+            cx,
+            cancellation,
+            "tools/call",
+            parameters,
+            false,
+            |_| {},
+        )
     }
 
     /// Calls a tool and follows bounded final MRTR continuations with
     /// caller-supplied responses.
     ///
     /// Each continuation receives a fresh request ID and rebuilds from the
-    /// original parameters. Exact MCP 2024-11-05 results and final complete or
-    /// Tasks results return without invoking `respond`. The operation shares
+    /// original parameters. Exact MCP 2024-11-05 and final complete results
+    /// return without invoking `respond`. This method omits Tasks on every
+    /// round. Use `call_tool_final_outcome` with the `tasks` feature to
+    /// request a durable Task handle. The operation shares
     /// one caller context, absolute deadline, continuation-round bound, and
     /// total input-response bound. The complete peer batch is validated
     /// against the original request's advertised capabilities and reserves
@@ -29713,7 +29688,7 @@ impl Client {
         let parameters = serde_json::to_value(&params).map_err(|_| {
             McpError::internal_error("Client tools/call parameters could not serialize")
         })?;
-        let parameters = self.prepare_request_parameters(parameters)?;
+        let parameters = self.prepare_ordinary_core_parameters(parameters)?;
         self.prepared_core_request("tools/call", &parameters)?
             .ok_or_else(|| McpError::invalid_params("Unsupported selected-era tools/call"))?;
         // Allocate the progress token only after parameter admission, so a
@@ -29805,7 +29780,7 @@ impl Client {
         timeout_policy.validate()?;
         let params_value = serde_json::to_value(params)
             .map_err(|e| McpError::internal_error(format!("Failed to serialize params: {e}")))?;
-        let params_value = self.prepare_request_parameters(params_value)?;
+        let params_value = self.prepare_ordinary_core_parameters(params_value)?;
         let core_request = self
             .prepared_core_request(method, &params_value)?
             .ok_or_else(|| {
@@ -29832,12 +29807,15 @@ impl Client {
             expected_marker,
             on_progress,
         )?;
-        decode_core_result_from_source(
+        let result = decode_core_result_from_source(
             &core_request,
             &received.result,
             received.raw_result.as_deref(),
         )
-        .map_err(|error| self.terminate_connection(error))
+        .map_err(|error| self.terminate_connection(error))?;
+        #[cfg(feature = "tasks")]
+        self.check_task_result_admission(&result, false)?;
+        Ok(result)
     }
 
     /// Sends an already-prepared request and waits for its response while
@@ -30691,7 +30669,14 @@ impl Client {
                 ))
             })?;
         }
-        self.request_core_with_cancellation(cx, cancellation, "prompts/get", parameters, |_| {})
+        self.request_core_with_cancellation_policy(
+            cx,
+            cancellation,
+            "prompts/get",
+            parameters,
+            false,
+            |_| {},
+        )
     }
 
     /// Gets a prompt and follows bounded final MRTR continuations with
@@ -30898,11 +30883,12 @@ impl Client {
                 ));
             }
         };
-        self.request_core_with_cancellation(
+        self.request_core_with_cancellation_policy(
             cx,
             cancellation,
             "completion/complete",
             parameters,
+            false,
             on_committed,
         )
     }
@@ -32340,7 +32326,7 @@ impl Client {
         }
         // Apply the same selected-era admission as a wire request before a hit
         // can suppress it. This helper only receives typed high-level inputs.
-        let prepared = self.prepare_request_parameters(parameters.clone())?;
+        let prepared = self.prepare_ordinary_core_parameters(parameters.clone())?;
         let request = self
             .prepared_core_request(method, &prepared)?
             .ok_or_else(|| McpError::invalid_params("Unsupported selected-era core request"))?;
@@ -32633,13 +32619,7 @@ impl Client {
         }
         self.ensure_initialized_with_cancellation_until(cx, Some(cancellation), operation_deadline)
             .await?;
-        let parameters = self.prepare_request_parameters(parameters)?;
-        #[cfg(feature = "tasks")]
-        let parameters = {
-            let mut parameters = parameters;
-            remove_tasks_client_extension(&mut parameters);
-            parameters
-        };
+        let parameters = self.prepare_ordinary_core_parameters(parameters)?;
         let mut request = self
             .prepared_core_request(method, &parameters)?
             .ok_or_else(|| McpError::invalid_params("Unsupported selected-era core request"))?;
@@ -32714,14 +32694,7 @@ impl Client {
         )
         .map_err(|error| self.terminate_connection(error))?;
         #[cfg(feature = "tasks")]
-        if matches!(
-            result,
-            CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
-        ) {
-            return Err(self.terminate_connection(McpError::invalid_request(
-                "Undeclared tools/call peer task result rejected",
-            )));
-        }
+        self.check_task_result_admission(&result, false)?;
         self.last_core_result_receipt = Some(received.receipt);
         if let Some(diagnostic) = diagnostic {
             self.retain_final_cache_ttl_diagnostic(diagnostic);
@@ -33328,7 +33301,7 @@ impl Client {
         let limits =
             MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?;
         let mut driver = MrtrDriver::new(cx, deadline, limits)?;
-        let mut original_parameters = self.prepare_request_parameters(original_parameters)?;
+        let mut original_parameters = self.prepare_ordinary_core_parameters(original_parameters)?;
         // These are the typed tool/read/prompt convenience entry points.
         // Normalize the historical tool API only after deferred negotiation
         // has selected its era; generic core requests retain strict admission.
@@ -33341,12 +33314,6 @@ impl Client {
         {
             parameters.remove("arguments");
         }
-        #[cfg(feature = "tasks")]
-        let original_parameters = {
-            let mut original_parameters = original_parameters;
-            remove_tasks_client_extension(&mut original_parameters);
-            original_parameters
-        };
         let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
         let operation = fastmcp_core::runtime::CallerContextFuture::new(cx, async {
             let mut parameters = original_parameters.clone();
@@ -36993,6 +36960,143 @@ exec sleep 2
             assert_eq!(observed["com.example/trace"]["retained"], true);
         }
         client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_ordinary_requests_omit_tasks_and_retain_other_metadata() {
+        let discovery = modern_discovery_response("ordinary-peer", &[MODERN_PROTOCOL_VERSION]);
+        let mut script = format!("IFS= read -r first || exit 1\nprintf '%s\\n' '{discovery}'\n");
+        let tool = serde_json::json!({"resultType":"complete", "content":[], "isError":false});
+        let prompt = serde_json::json!({"resultType":"complete", "messages":[]});
+        let completion = serde_json::json!({
+            "resultType":"complete", "completion":{"values":["staging"], "hasMore":false}
+        });
+        let catalog = http_catalog_test_result("tools/list", "visible", None, 0, "private");
+        let replies = [
+            ("tools/call", tool.clone()),
+            ("tools/call", tool.clone()),
+            ("tools/call", tool),
+            ("prompts/get", prompt),
+            ("completion/complete", completion),
+            ("tools/list", catalog),
+        ];
+        for (index, (method, result)) in replies.into_iter().enumerate() {
+            let id = index + 2;
+            script.push_str(&format!(
+                r#"
+                IFS= read -r request || exit 2
+                case "$request" in *'"method":"{method}"'*) ;; *) exit 3 ;; esac
+                case "$request" in *'"io.modelcontextprotocol/tasks":'*) exit 4 ;; esac
+                case "$request" in *'"com.example/retained":{{"keep":true}}'*) ;; *) exit 5 ;; esac
+                "#
+            ));
+            if id == 4 {
+                script.push_str(
+                    "case \"$request\" in *'\"progressToken\":4'*) ;; *) exit 6 ;; esac\n",
+                );
+            }
+            script.push_str(&format!(
+                "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}'\n"
+            ));
+        }
+        script.push_str("while IFS= read -r extra; do exit 7; done\n");
+        let cx = Cx::for_request();
+        let tasks = "io.modelcontextprotocol/tasks".to_owned();
+        let retained = "com.example/retained".to_owned();
+        let mut client = block_on(
+            ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly))
+                .max_retries(0)
+                .capabilities(ClientCapabilities {
+                    extensions: Some(BTreeMap::from([
+                        (tasks, serde_json::json!({})),
+                        (retained, serde_json::json!({"keep":true})),
+                    ])),
+                    ..ClientCapabilities::default()
+                })
+                .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()]),
+        )
+        .unwrap();
+        let token = McpRequestCancellation::new();
+        client
+            .call_tool_typed("echo", serde_json::json!({}))
+            .unwrap();
+        client
+            .call_tool_with_cancellation(&cx, &token, "echo", serde_json::json!({}))
+            .unwrap();
+        client
+            .call_tool_with_progress("echo", serde_json::json!({}), &mut |_, _, _| {})
+            .unwrap();
+        client
+            .get_prompt_with_cancellation(&cx, &token, "deploy", HashMap::new())
+            .unwrap();
+        let mut committed = None;
+        client
+            .complete_with_cancellation(&cx, &token, modern_completion_params(), |id| {
+                committed = Some(id.clone());
+            })
+            .unwrap();
+        assert_eq!(committed, Some(RequestId::Number(6)));
+        client
+            .list_tools_with_cancellation(&cx, &token, None)
+            .unwrap();
+        assert_eq!(client.peek_next_request_id(), 8);
+        client.close().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn stdio_ordinary_progress_and_cancellation_reject_unsolicited_task_results() {
+        for progress in [false, true] {
+            let discovery = modern_tasks_discovery_response("task-peer", serde_json::json!({}));
+            let task = serde_json::json!({
+                "resultType":"task", "taskId":"task-73", "status":"working",
+                "createdAt":"2026-07-28T12:00:00.000Z",
+                "lastUpdatedAt":"2026-07-28T12:00:00.000Z", "ttlMs":null
+            });
+            let script = format!(
+                r#"
+                IFS= read -r discovery || exit 1
+                printf '%s\n' '{discovery}'
+                IFS= read -r request || exit 2
+                case "$request" in *'"method":"tools/call"'*) ;; *) exit 3 ;; esac
+                case "$request" in *'"io.modelcontextprotocol/tasks":'*) exit 4 ;; esac
+                printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{task}}}'
+                while IFS= read -r extra; do exit 5; done
+                "#
+            );
+            let cx = Cx::for_request();
+            let mut client = Client::stdio_with_protocol_plan_with_cx(
+                cx.clone(),
+                "sh",
+                &["-c", script.as_str()],
+                ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+            )
+            .unwrap();
+            let arguments = serde_json::json!({"work":73});
+            let error = if progress {
+                client
+                    .call_tool_with_progress("durable-tool", arguments, &mut |_, _, _| {})
+                    .unwrap_err()
+            } else {
+                client
+                    .call_tool_with_cancellation(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        "durable-tool",
+                        arguments,
+                    )
+                    .unwrap_err()
+            };
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            assert_eq!(
+                error.message,
+                "Undeclared tools/call peer task result rejected"
+            );
+            assert!(!client.is_initialized());
+            assert!(client.responses.terminal_error().is_some());
+        }
     }
 
     #[cfg(all(unix, feature = "tasks"))]
