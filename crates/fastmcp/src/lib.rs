@@ -1650,6 +1650,12 @@ pub mod auto {
             self.inner.final_result_cache_stats()
         }
 
+        /// Drains the bounded TTL diagnostics from modern catalog and resource results.
+        #[must_use]
+        pub fn take_final_cache_ttl_diagnostics(&mut self) -> Vec<crate::FinalCacheTtlDiagnostic> {
+            self.inner.take_final_cache_ttl_diagnostics()
+        }
+
         /// Erases this connection's cached results and fences outstanding fills.
         pub fn clear_final_result_cache(&mut self) {
             self.inner.clear_final_result_cache();
@@ -5509,6 +5515,12 @@ pub mod modern {
         #[must_use]
         pub const fn final_result_cache_stats(&self) -> crate::FinalCacheStats {
             self.inner.final_result_cache_stats()
+        }
+
+        /// Drains the bounded TTL diagnostics from catalog and resource results.
+        #[must_use]
+        pub fn take_final_cache_ttl_diagnostics(&mut self) -> Vec<FinalCacheTtlDiagnostic> {
+            self.inner.take_final_cache_ttl_diagnostics()
         }
 
         /// Erases this connection's cached results and fences outstanding fills.

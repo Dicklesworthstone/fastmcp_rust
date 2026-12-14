@@ -40,10 +40,11 @@ use fastmcp_protocol::tasks_extension::{
 };
 use fastmcp_protocol::{
     CancellationSender, CancellationWireMessage, CancelledParams, CoreRequest, CoreResult,
-    CoreResultDiscriminatorPolicy, CorrelationKey, DecodedResult, FINAL_SUBSCRIPTION_ID_META_KEY,
-    FinalCancelledNotificationParams, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
-    ProgressMarker, RawJsonTopLevel, RequestId, ResultPeerDiagnostic, ResultPeerEra,
-    ServerNotification, admit_raw_json_for_value, decode_peer_result,
+    CoreResultDiscriminatorPolicy, CorrelationKey, DecodedResult, ExactJsonValue,
+    FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams, JsonRpcMessage,
+    JsonRpcRequest, JsonRpcResponse, PeerCacheTtlDeviation, ProgressMarker, RawJsonTopLevel,
+    RequestId, ResultPeerDiagnostic, ResultPeerEra, ServerNotification, admit_raw_json_for_value,
+    decode_peer_cache_ttl, decode_peer_result,
 };
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::{
@@ -96,7 +97,7 @@ impl PreparedExternalControl {
 pub enum FinalCacheTtlDiagnostic {
     /// A cacheable final complete result omitted its required `ttlMs` member.
     Missing,
-    /// A cacheable final complete result supplied a negative `ttlMs`.
+    /// A cacheable final complete result supplied a negative integer `ttlMs`.
     Negative,
 }
 
@@ -341,6 +342,17 @@ pub(crate) fn decode_core_result_from_source(
     result: &Value,
     result_source: Option<&str>,
 ) -> McpResult<CoreResult> {
+    decode_admitted_core_result(request, result, result_source, None)
+}
+
+fn decode_admitted_core_result(
+    request: &CoreRequest,
+    result: &Value,
+    result_source: Option<&str>,
+    diagnostic: Option<FinalCacheTtlDiagnostic>,
+) -> McpResult<CoreResult> {
+    // Compare the original values before repairing a TTL. Replacing the TTL
+    // on both sides first would hide a mismatched response source.
     let encoded = match result_source {
         Some(source) => {
             let admitted: Value = serde_json::from_str(source).map_err(|_| {
@@ -359,13 +371,14 @@ pub(crate) fn decode_core_result_from_source(
             )
         })?),
     };
+    let encoded = normalize_final_cache_ttl_source(&encoded, diagnostic)?;
     request
         .decode_result(&encoded)
         .map_err(|_| McpError::invalid_request("Peer core result failed protocol decoding"))
 }
 
 /// Decodes a core result while applying the final cache-TTL compatibility rule
-/// at the client ingress boundary. Missing or negative peer TTLs are
+/// at the client ingress boundary. Missing or negative integer peer TTLs are
 /// normalized to zero freshness and reported through a bounded local
 /// diagnostic. All other malformed shapes continue through strict protocol
 /// decoding unchanged.
@@ -374,12 +387,8 @@ pub(crate) fn decode_core_result_with_cache_ttl_from_source(
     result: &Value,
     result_source: Option<&str>,
 ) -> McpResult<(CoreResult, Option<FinalCacheTtlDiagnostic>)> {
-    let mut normalized = result.clone();
-    let diagnostic = tolerant_final_cache_ttl(request, &mut normalized);
-    let normalized_source = result_source
-        .map(|source| normalize_final_cache_ttl_source(source, diagnostic))
-        .transpose()?;
-    decode_core_result_from_source(request, &normalized, normalized_source.as_deref())
+    let diagnostic = tolerant_final_cache_ttl(request, result)?;
+    decode_admitted_core_result(request, result, result_source, diagnostic)
         .map(|result| (result, diagnostic))
 }
 
@@ -536,10 +545,10 @@ fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
 
 fn tolerant_final_cache_ttl(
     request: &CoreRequest,
-    result: &mut Value,
-) -> Option<FinalCacheTtlDiagnostic> {
+    result: &Value,
+) -> McpResult<Option<FinalCacheTtlDiagnostic>> {
     let CoreRequest::Final(request) = request else {
-        return None;
+        return Ok(None);
     };
     if !matches!(
         request,
@@ -549,27 +558,31 @@ fn tolerant_final_cache_ttl(
             | fastmcp_protocol::FinalCoreRequest::ResourcesRead(_)
             | fastmcp_protocol::FinalCoreRequest::PromptsList(_)
     ) {
-        return None;
+        return Ok(None);
     }
-    let members = result.as_object_mut()?;
+    let Some(members) = result.as_object() else {
+        return Ok(None);
+    };
     if members
         .get("resultType")
         .is_some_and(|result_type| result_type.as_str() != Some("complete"))
     {
-        return None;
+        return Ok(None);
     }
 
-    match members.get("ttlMs") {
-        None => {
-            members.insert("ttlMs".to_owned(), Value::Number(0_u64.into()));
-            Some(FinalCacheTtlDiagnostic::Missing)
-        }
-        Some(Value::Number(ttl)) if ttl.to_string().starts_with('-') => {
-            members.insert("ttlMs".to_owned(), Value::Number(0_u64.into()));
-            Some(FinalCacheTtlDiagnostic::Negative)
-        }
-        _ => None,
-    }
+    // The protocol classifies mathematical integers, including exponent
+    // spellings and signed zero. Only the top-level member is authoritative.
+    let invalid = || McpError::invalid_request("Invalid peer cache ttlMs");
+    let member = match members.get("ttlMs") {
+        None => None,
+        Some(Value::Number(ttl)) => Some(ExactJsonValue::Number(ttl.to_string())),
+        Some(_) => return Err(invalid()),
+    };
+    let (ttl, _) = decode_peer_cache_ttl(member.as_ref()).map_err(|_| invalid())?;
+    Ok(ttl.deviation().map(|reason| match reason {
+        PeerCacheTtlDeviation::Missing => FinalCacheTtlDiagnostic::Missing,
+        PeerCacheTtlDeviation::Negative => FinalCacheTtlDiagnostic::Negative,
+    }))
 }
 
 /// Public snapshot of one active correlation record.
@@ -5816,7 +5829,6 @@ impl<T> Drop for RequestExecution<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fastmcp_protocol::ExactJsonValue;
     use fastmcp_transport::CodecError;
 
     mod extension_notifications {
@@ -14616,16 +14628,83 @@ mod tests {
         assert!(executor.take_notifications().is_empty());
     }
 
-    #[test]
-    fn cache_03_tolerates_missing_and_negative_cache_ttl_as_immediately_stale() {
-        let request = CoreRequest::Final(fastmcp_protocol::FinalCoreRequest::ToolsList(
+    fn cache_tools_list_request() -> CoreRequest {
+        CoreRequest::Final(fastmcp_protocol::FinalCoreRequest::ToolsList(
             fastmcp_protocol::FinalListParams {
                 meta: fastmcp_protocol::common_types::OpenMetadata::default(),
                 cursor: None,
                 include_tags: None,
                 exclude_tags: None,
             },
-        ));
+        ))
+    }
+
+    #[test]
+    fn cache_03_peer_ttl_uses_exact_protocol_integer_rules() {
+        let request = cache_tools_list_request();
+        let decode = |ttl: &str| {
+            let source = format!(
+                r#"{{"resultType":"complete","tools":[],"ttlMs":{ttl},"cacheScope":"private"}}"#
+            );
+            let typed = serde_json::from_str(&source).unwrap();
+            decode_core_result_with_cache_ttl_from_source(&request, &typed, Some(&source))
+        };
+        for (ttl, millis) in [
+            ("-0", 0),
+            ("-0.00e+5", 0),
+            ("6.00e4", 60_000),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            let (result, diagnostic) = decode(ttl).unwrap();
+            assert_eq!(diagnostic, None, "{ttl}");
+            let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = result else {
+                panic!("expected tools/list");
+            };
+            assert_eq!(result.payload.ttl_ms.try_as_millis(), Ok(millis));
+        }
+        for ttl in ["-1", "-1.5e1", "-10e-1"] {
+            let (result, diagnostic) = decode(ttl).unwrap();
+            assert_eq!(diagnostic, Some(FinalCacheTtlDiagnostic::Negative));
+            assert!(result.encode().unwrap().contains("\"ttlMs\":0"));
+        }
+        for ttl in [
+            "-1.5",
+            "-15e-1",
+            "0.5",
+            "18446744073709551616",
+            "null",
+            "false",
+            r#""-1""#,
+            "[]",
+            "{}",
+        ] {
+            assert_eq!(decode(ttl).unwrap_err().code, McpErrorCode::InvalidRequest, "{ttl}");
+        }
+    }
+
+    #[test]
+    fn cache_03_ttl_compatibility_checks_original_source_before_rewriting() {
+        let request = cache_tools_list_request();
+        let source = r#"{"resultType":"complete","tools":[],"nested":{"ttlMs":42},"ttl\u004ds":-1,"cacheScope":"private"}"#;
+        let typed = serde_json::from_str(source).unwrap();
+        let (result, diagnostic) =
+            decode_core_result_with_cache_ttl_from_source(&request, &typed, Some(source)).unwrap();
+        assert_eq!(diagnostic, Some(FinalCacheTtlDiagnostic::Negative));
+        let encoded = result.encode().unwrap();
+        assert!(encoded.contains("\"nested\":{\"ttlMs\":42}"));
+        assert!(encoded.contains("\"ttlMs\":0"));
+        for other in ["-2", "0", "60000", "null"] {
+            let mismatch = source.replace("-1", other);
+            assert!(
+                decode_core_result_with_cache_ttl_from_source(&request, &typed, Some(&mismatch))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn cache_03_tolerates_missing_and_negative_cache_ttl_as_immediately_stale() {
+        let request = cache_tools_list_request();
 
         let (missing, missing_diagnostic) = decode_core_result_with_cache_ttl_from_source(
             &request,
@@ -14650,12 +14729,12 @@ mod tests {
             &serde_json::json!({
                 "resultType": "complete",
                 "tools": [],
-                "ttlMs": -1.5,
+                "ttlMs": -1,
                 "cacheScope": "private",
             }),
             None,
         )
-        .expect("a negative peer TTL is normalized to zero freshness");
+        .expect("a negative integer peer TTL is normalized to zero freshness");
         assert_eq!(negative_diagnostic, Some(FinalCacheTtlDiagnostic::Negative));
         assert!(matches!(
             negative,

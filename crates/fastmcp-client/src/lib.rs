@@ -7097,6 +7097,7 @@ where
     final_progress_notifications: VecDeque<FinalProgressNotificationParams>,
     /// Complete final results remain private to this exact connection.
     final_result_cache: FinalResultCache,
+    final_cache_ttl_diagnostics: VecDeque<FinalCacheTtlDiagnostic>,
     /// Provenance consumed by the immediate automatic catalog traversal.
     last_final_cache_page: Option<FinalCachePageState>,
     /// Catalog receipts remain observable if subscription cleanup drains queues.
@@ -7410,6 +7411,7 @@ where
                 final_server_notifications: VecDeque::new(),
                 final_progress_notifications: VecDeque::new(),
                 final_result_cache: FinalResultCache::default(),
+                final_cache_ttl_diagnostics: VecDeque::new(),
                 last_final_cache_page: None,
                 tools_list_generation: 0,
                 resources_list_generation: 0,
@@ -7641,6 +7643,13 @@ where
     pub fn clear_final_result_cache(&mut self) {
         self.final_result_cache.clear();
         self.last_final_cache_page = None;
+    }
+
+    /// Drains the last 64 missing or negative integer TTL diagnostics in
+    /// arrival order. These results are usable once with zero freshness.
+    #[must_use]
+    pub fn take_final_cache_ttl_diagnostics(&mut self) -> Vec<FinalCacheTtlDiagnostic> {
+        self.final_cache_ttl_diagnostics.drain(..).collect()
     }
 
     /// Drains non-progress final server notifications received during modern requests.
@@ -10867,7 +10876,8 @@ where
         let source = received.raw_result.as_deref().ok_or_else(|| {
             McpError::invalid_request("WebSocket response has no admitted result source")
         })?;
-        let result = decode_core_result_from_source(&request, result, Some(source))?;
+        let (result, diagnostic) =
+            decode_core_result_with_cache_ttl_from_source(&request, result, Some(source))?;
         if let (Some(key), Some(generation)) = (key, generation) {
             self.check_websocket_cache_lifetime(cx, cancellation, deadline)?;
             let scope = final_cache_hints(&result).map(|(_, scope)| scope);
@@ -10878,6 +10888,9 @@ where
                 scope,
                 miss,
             });
+        }
+        if let Some(diagnostic) = diagnostic {
+            record_cache_ttl_diagnostic(&mut self.final_cache_ttl_diagnostics, diagnostic);
         }
         Ok(result)
     }
@@ -18720,10 +18733,7 @@ impl HttpClient {
         )
         .map_err(HttpClientError::CoreResult)?;
         if let Some(diagnostic) = ttl_diagnostic {
-            if self.final_cache_ttl_diagnostics.len() >= MAX_FINAL_CACHE_TTL_DIAGNOSTICS {
-                self.final_cache_ttl_diagnostics.pop_front();
-            }
-            self.final_cache_ttl_diagnostics.push_back(diagnostic);
+            record_cache_ttl_diagnostic(&mut self.final_cache_ttl_diagnostics, diagnostic);
         }
         let mut page_state = None;
         if let (Some(key), Some(generation)) = (key, generation) {
@@ -20947,10 +20957,7 @@ fn final_cache_result_set(request: &CoreRequest) -> Option<FinalCacheResultSet> 
     }
 }
 
-/// An MCP client instance.
-///
-/// Clients are built using [`ClientBuilder`] and own a stdio subprocess
-/// transport. Use [`HttpClient`] for policy-bound HTTP composition.
+/// Maximum retained peer TTL deviations per stdio, HTTP or WebSocket client.
 const MAX_FINAL_CACHE_TTL_DIAGNOSTICS: usize = 64;
 #[cfg(unix)]
 const FINAL_CACHE_NOTIFICATION_DRAIN_WINDOW: Duration = Duration::from_millis(1);
@@ -20960,6 +20967,16 @@ const FINAL_CACHE_REPRESENTATION_POLICY_REVISION: u64 = 1;
 const FINAL_CACHE_LIMITS_POLICY_REVISION: u64 = 1;
 const FINAL_CACHE_LIST_RESTART_LIMIT_ERROR: &str =
     "Final list changed while rebuilding its cache-consistent page set";
+
+fn record_cache_ttl_diagnostic(
+    diagnostics: &mut VecDeque<FinalCacheTtlDiagnostic>,
+    diagnostic: FinalCacheTtlDiagnostic,
+) {
+    if diagnostics.len() >= MAX_FINAL_CACHE_TTL_DIAGNOSTICS {
+        diagnostics.pop_front();
+    }
+    diagnostics.push_back(diagnostic);
+}
 
 #[derive(Clone, Copy, Debug)]
 struct FinalCachePageState {
@@ -23742,10 +23759,7 @@ impl Client {
     }
 
     fn retain_final_cache_ttl_diagnostic(&mut self, diagnostic: FinalCacheTtlDiagnostic) {
-        if self.final_cache_ttl_diagnostics.len() >= MAX_FINAL_CACHE_TTL_DIAGNOSTICS {
-            self.final_cache_ttl_diagnostics.pop_front();
-        }
-        self.final_cache_ttl_diagnostics.push_back(diagnostic);
+        record_cache_ttl_diagnostic(&mut self.final_cache_ttl_diagnostics, diagnostic);
     }
 
     /// Returns the immutable transport policy and endpoint configuration.

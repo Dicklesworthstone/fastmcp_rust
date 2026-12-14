@@ -1801,6 +1801,12 @@ notifications are processed before a candidate hit; invalidation also fences
 responses already in flight. A full catalog traversal rebuilds a cached
 nonterminal prefix under its existing cumulative limits.
 
+For modern catalogs and resource reads, a missing `ttlMs` or a negative
+integer gives the result zero freshness. The direct, `auto`, and `modern`
+WebSocket clients expose the last 64 such events in arrival order through
+`take_final_cache_ttl_diagnostics()`. Reading them drains the queue.
+Fractional, nonnumeric, null, and out-of-range TTLs are protocol errors.
+
 The direct, `auto`, and `modern` WebSocket clients expose
 `final_result_cache_enabled`, `set_final_result_cache_enabled`,
 `final_result_cache_stats`, and `clear_final_result_cache`. Disabling the cache
