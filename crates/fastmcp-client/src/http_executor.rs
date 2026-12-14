@@ -7133,8 +7133,12 @@ impl ClientHttpConnection {
     /// `server/discover`, so they deliberately have no counterpart here.
     #[must_use]
     pub fn server_discovery(&self) -> Option<ServerDiscoverResult> {
+        self.server_discovery_ref().cloned()
+    }
+
+    pub(super) fn server_discovery_ref(&self) -> Option<&ServerDiscoverResult> {
         match self {
-            Self::Modern(client) => Some(client.server_discovery()),
+            Self::Modern(client) => Some(&client.discovery_state.server_discovery),
             #[cfg(feature = "legacy-2024-11-05")]
             Self::LegacySse(_) => None,
         }

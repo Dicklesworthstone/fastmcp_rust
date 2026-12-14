@@ -1881,6 +1881,9 @@ For a durable stdio Task handle, enable `tasks` and use
 `modern::Client::call_tool_outcome` or `Client::call_tool_final_outcome`.
 The lower-level stdio `Client::call_tool_with_cancellation` also accepts
 Tasks when negotiated. Its caller must handle the `ToolsCallTask` result.
+Typed core requests for `tools/call` on stdio, HTTP and WebSocket require
+both a discovery result that admits Tasks and a matching client declaration
+before accepting a Task. Configuring the extension alone is insufficient.
 
 With the `tasks` feature on Unix, `Client::call_tool_final_outcome_with_cx`
 creates tasks without blocking the runtime while waiting for the peer. It

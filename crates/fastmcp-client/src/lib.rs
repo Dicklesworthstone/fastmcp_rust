@@ -2103,6 +2103,46 @@ impl<'a> CoreMethod<'a> {
     const fn omits_tasks(self) -> bool {
         matches!(self, Self::OrdinaryToolCall)
     }
+
+    /// Resolve the typed result contract against the stamped request. A
+    /// configured extension alone does not establish bilateral negotiation.
+    fn apply_tool_policy(
+        self,
+        params: &mut serde_json::Value,
+        discovery: Option<&ServerDiscoverResult>,
+    ) -> Self {
+        if self.name() != "tools/call" {
+            return self;
+        }
+        if !self.omits_tasks() && tasks_declared_and_negotiated(params, discovery) {
+            return self;
+        }
+        remove_tasks_client_extension(params);
+        Self::OrdinaryToolCall
+    }
+}
+
+#[cfg(feature = "tasks")]
+fn tasks_declared_and_negotiated(
+    params: &serde_json::Value,
+    discovery: Option<&ServerDiscoverResult>,
+) -> bool {
+    params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
+        .get(fastmcp_protocol::TASKS_EXTENSION)
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(serde_json::Map::is_empty)
+        && discovery.is_some_and(|peer| {
+            admit_final_tasks_result_discriminator(peer, OFFICIAL_TASKS_RESULT_DISCRIMINATOR)
+                .is_ok()
+        })
+}
+
+#[cfg(not(feature = "tasks"))]
+const fn tasks_declared_and_negotiated(
+    _params: &serde_json::Value,
+    _discovery: Option<&ServerDiscoverResult>,
+) -> bool {
+    false
 }
 
 #[cfg(feature = "tasks")]
@@ -10859,14 +10899,13 @@ where
         }
         let method = operation.name();
         let era = self.selected_protocol_era();
-        let parameters = if era == ProtocolEra::Modern2026 {
+        let (operation, parameters) = if era == ProtocolEra::Modern2026 {
             let mut parameters = self.with_modern_request_metadata(parameters)?;
-            if operation.omits_tasks() {
-                remove_tasks_client_extension(&mut parameters);
-            }
-            parameters
+            let operation =
+                operation.apply_tool_policy(&mut parameters, self.session.server_discovery());
+            (operation, parameters)
         } else {
-            parameters
+            (operation, parameters)
         };
         let request = CoreRequest::decode(era, method, Some(&parameters)).map_err(|_| {
             McpError::invalid_params(
@@ -18736,19 +18775,21 @@ impl HttpClient {
         self.final_result_cache
             .synchronize_trace_uncacheable(trace_uncacheable);
         let method = operation.name();
+        let era = self.selected_protocol_era();
         let mut core_parameters = self.core_request_parameters(&parameters)?;
-        if operation.omits_tasks() {
-            remove_tasks_client_extension(&mut core_parameters);
-        }
-        let core_request =
-            CoreRequest::decode(self.selected_protocol_era(), method, Some(&core_parameters))
-                .map_err(|_| {
-                    HttpClientError::CoreResult(McpError::invalid_params(
-                        "HTTP core request parameters do not match the negotiated protocol era",
-                    ))
-                })?;
+        let operation = if era == ProtocolEra::Modern2026 {
+            let discovery = self.connection.server_discovery_ref();
+            operation.apply_tool_policy(&mut core_parameters, discovery)
+        } else {
+            operation
+        };
+        let core_request = CoreRequest::decode(era, method, Some(&core_parameters)).map_err(|_| {
+            HttpClientError::CoreResult(McpError::invalid_params(
+                "HTTP core request parameters do not match the negotiated protocol era",
+            ))
+        })?;
         let result_set = cache_policy.result_set(&core_request);
-        let key = if self.selected_protocol_era() == ProtocolEra::Modern2026 {
+        let key = if era == ProtocolEra::Modern2026 {
             result_set
                 .as_ref()
                 .map(|result_set| {
@@ -20926,7 +20967,7 @@ impl HttpClient {
         })?;
         if let Some(object) = metadata.as_object_mut() {
             #[cfg(feature = "tasks")]
-            insert_negotiated_tasks_client_extension(object, self.server_discovery().as_ref())
+            insert_negotiated_tasks_client_extension(object, self.connection.server_discovery_ref())
                 .map_err(HttpClientError::CoreResult)?;
             if let Some(caller) = parameters
                 .get("_meta")
@@ -20948,8 +20989,8 @@ impl HttpClient {
 
     #[cfg(feature = "tasks")]
     fn final_core_client_extensions(&self) -> Option<BTreeMap<String, serde_json::Value>> {
-        let discovery = self.server_discovery()?;
-        admit_final_tasks_result_discriminator(&discovery, OFFICIAL_TASKS_RESULT_DISCRIMINATOR)
+        let discovery = self.connection.server_discovery_ref()?;
+        admit_final_tasks_result_discriminator(discovery, OFFICIAL_TASKS_RESULT_DISCRIMINATOR)
             .ok()?;
         Some(BTreeMap::from([(
             fastmcp_protocol::TASKS_EXTENSION.to_owned(),
@@ -25529,30 +25570,6 @@ impl Client {
         Ok(params)
     }
 
-    /// Verifies whether the request parameters explicitly declare the Tasks
-    /// client extension and the retained server discovery admits the official
-    /// Tasks result discriminator.
-    #[cfg(feature = "tasks")]
-    fn is_tasks_declared_and_negotiated(&self, params: &serde_json::Value) -> bool {
-        let has_declaration = params
-            .get("_meta")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|meta| meta.get(FINAL_CLIENT_CAPABILITIES_META_KEY))
-            .and_then(serde_json::Value::as_object)
-            .and_then(|caps| caps.get("extensions"))
-            .and_then(serde_json::Value::as_object)
-            .and_then(|exts| exts.get(fastmcp_protocol::TASKS_EXTENSION))
-            .is_some_and(|value| value == &serde_json::json!({}));
-        if !has_declaration {
-            return false;
-        }
-        let Some(discovery) = self.server_discovery() else {
-            return false;
-        };
-        admit_final_tasks_result_discriminator(discovery, OFFICIAL_TASKS_RESULT_DISCRIMINATOR)
-            .is_ok()
-    }
-
     /// A Task is a valid terminal only for a request that opted into Tasks.
     #[cfg(feature = "tasks")]
     fn check_task_result_admission(
@@ -26173,7 +26190,7 @@ impl Client {
                     "Method is not a supported core request in the negotiated era",
                 )
             })?;
-        let params_value = core_request
+        let mut params_value = core_request
             .encode_params()
             .map_err(|_| {
                 McpError::invalid_params(
@@ -26186,8 +26203,16 @@ impl Client {
                 )
             })?;
 
+        // A prepared request is re-encoded before it reaches stdio. Base the
+        // cancellation election on the declaration in that outgoing object.
+        let operation = if matches!(core_request, CoreRequest::Final(_)) && advertise_tasks {
+            CoreMethod::Negotiated(method)
+                .apply_tool_policy(&mut params_value, self.server_discovery())
+        } else {
+            CoreMethod::ordinary(method)
+        };
         #[cfg(feature = "tasks")]
-        let tasks_declared = self.is_tasks_declared_and_negotiated(&params_value);
+        let tasks_declared = matches!(operation, CoreMethod::Negotiated("tools/call"));
         #[cfg(feature = "tasks")]
         let election =
             RequestCancellationTerminalElection::for_core_request(&core_request, tasks_declared);
@@ -26198,7 +26223,7 @@ impl Client {
         let received = self.send_prepared_request_with_request_cancellation(
             cx,
             cancellation,
-            method,
+            operation.name(),
             params_value,
             election,
             on_committed,
@@ -26841,7 +26866,7 @@ impl Client {
                 )
             })?;
         #[cfg(feature = "tasks")]
-        let tasks_declared = self.is_tasks_declared_and_negotiated(&params_value);
+        let tasks_declared = tasks_declared_and_negotiated(&params_value, self.server_discovery());
         self.last_core_result_receipt = None;
         let received = self.send_prepared_request(method, params_value)?;
         let (result, ttl_diagnostic) = decode_core_result_with_cache_ttl_from_source(
@@ -29395,21 +29420,7 @@ impl Client {
                 "Client tools/call parameters could not serialize: {error}"
             ))
         })?;
-        #[cfg(feature = "tasks")]
-        let advertise_tasks = self.server_discovery().is_some_and(|discovery| {
-            admit_final_tasks_result_discriminator(discovery, OFFICIAL_TASKS_RESULT_DISCRIMINATOR)
-                .is_ok()
-        });
-        #[cfg(not(feature = "tasks"))]
-        let advertise_tasks = false;
-        self.request_core_with_cancellation_policy(
-            cx,
-            cancellation,
-            "tools/call",
-            parameters,
-            advertise_tasks,
-            |_| {},
-        )
+        self.request_core_with_cancellation(cx, cancellation, "tools/call", parameters, |_| {})
     }
 
     /// Calls a tool and follows bounded final MRTR continuations with
@@ -37036,6 +37047,48 @@ exec sleep 2
             assert_eq!(observed["progressToken"], "gateway-probe");
             assert_eq!(observed["com.example/trace"]["retained"], true);
         }
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn configured_task_capabilities() -> ClientCapabilities {
+        ClientCapabilities {
+            extensions: Some(BTreeMap::from([
+                (
+                    "io.modelcontextprotocol/tasks".to_owned(),
+                    serde_json::json!({}),
+                ),
+                (
+                    "com.example/retained".to_owned(),
+                    serde_json::json!({"keep":true}),
+                ),
+            ])),
+            ..ClientCapabilities::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_stdio_core_omits_unnegotiated_configured_tasks() {
+        let discovery = modern_discovery_response("typed-stdio", &[MODERN_PROTOCOL_VERSION]);
+        let (cx, mut client) =
+            stdio_metadata_echo_client(&discovery, configured_task_capabilities());
+        let result = client
+            .request_core_with_cancellation(
+                &cx,
+                &McpRequestCancellation::new(),
+                "tools/call",
+                serde_json::json!({"name":"job", "arguments":{}}),
+                |_| {},
+            )
+            .unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+        let request = &wire["observed"];
+        assert_eq!(request["method"], "tools/call");
+        assert_eq!(
+            request["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"],
+            serde_json::json!({"com.example/retained":{"keep":true}})
+        );
         client.close().unwrap();
     }
 
@@ -45386,6 +45439,54 @@ exec sleep 2
                 .expect("valid JSON number"),
         );
         result
+    }
+
+    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[test]
+    fn websocket_typed_core_refuses_task_without_discovery_then_accepts_completion() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer) =
+                websocket_tasks_mrtr_fixture(&cx, false, ReverseRequestHandlers::new()).await;
+            let mut server = cx
+                .spawn(move |cx| async move {
+                    for id in 2..=3 {
+                        let request =
+                            websocket_tasks_mrtr_request(&cx, &mut peer, "tools/call", id).await;
+                        let params = request.params.unwrap();
+                        let caps = &params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY];
+                        assert!(caps["roots"].is_object());
+                        assert!(
+                            caps["extensions"]
+                                .get(fastmcp_protocol::TASKS_EXTENSION)
+                                .is_none()
+                        );
+                        let result = websocket_tasks_mrtr_terminal(id == 2);
+                        websocket_tasks_mrtr_reply(&cx, &mut peer, id, result).await;
+                    }
+                    assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
+                })
+                .unwrap();
+            let cancellation = McpRequestCancellation::new();
+            let params = serde_json::json!({"name":"job", "arguments":{}});
+            let error = client
+                .request_final_core_with_cancellation(
+                    &cx,
+                    &cancellation,
+                    "tools/call",
+                    params.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            let result = client
+                .request_final_core_with_cancellation(&cx, &cancellation, "tools/call", params)
+                .await
+                .unwrap();
+            assert!(matches!(result, FinalCoreResult::ToolsCall { .. }));
+            client.close(&cx).await.unwrap();
+            assert!(matches!(server.join(&cx).await, Ok(())));
+        });
     }
 
     #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
@@ -61331,6 +61432,91 @@ exec sleep 2
             }
         }))
         .expect("HTTP cache tools/list response serializes")
+    }
+
+    #[cfg(unix)]
+    fn typed_http_without_tasks_discovery(unsolicited_task: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let peer = http_catalog_test_server(listener, 3, move |index, request| {
+            assert_eq!(request["id"], index + 1);
+            if index == 0 {
+                assert_eq!(request["method"], "server/discover");
+                return (
+                    "application/json",
+                    modern_discovery_response("typed-peer", &[MODERN_PROTOCOL_VERSION]),
+                );
+            }
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(
+                request["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"],
+                serde_json::json!({"com.example/retained":{"keep":true}})
+            );
+            let result = if index == 1 && unsolicited_task {
+                serde_json::json!({
+                    "resultType":"task", "taskId":"task-73", "status":"working",
+                    "createdAt":"2026-07-28T12:00:00.000Z",
+                    "lastUpdatedAt":"2026-07-28T12:00:00.000Z", "ttlMs":null
+                })
+            } else {
+                serde_json::json!({"resultType":"complete", "content":[], "isError":false})
+            };
+            let response = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"], "result":result
+            });
+            ("application/json", response.to_string())
+        });
+        let cx = timer_test_caller();
+        let mut client = http_test_runtime_block_on(
+            ClientBuilder::new()
+                .protocol_plan(http_cache_test_plan(&target))
+                .capabilities(configured_task_capabilities())
+                .connect_http_client_with_cx(&cx),
+        )
+        .unwrap();
+        let params = serde_json::json!({"name":"job", "arguments":{}});
+        let first = http_test_runtime_block_on(client.request_final_core(
+            &cx,
+            "tools/call",
+            params.clone(),
+        ));
+        if unsolicited_task {
+            assert!(matches!(
+                first,
+                Err(HttpClientError::CoreResult(error))
+                    if error.code == McpErrorCode::InvalidRequest
+            ));
+        } else {
+            assert!(matches!(
+                first,
+                Ok(CoreResult::Final(FinalCoreResult::ToolsCall { .. }))
+            ));
+        }
+        let next = http_test_runtime_block_on(client.request_final_core_with_cancellation(
+            &cx,
+            &McpRequestCancellation::new(),
+            "tools/call",
+            params,
+        ))
+        .unwrap();
+        assert!(matches!(
+            next,
+            CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+        ));
+        assert_eq!(peer.join().unwrap().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_http_core_omits_unnegotiated_configured_tasks() {
+        typed_http_without_tasks_discovery(false);
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn typed_http_core_refuses_task_without_discovery_then_accepts_completion() {
+        typed_http_without_tasks_discovery(true);
     }
 
     #[cfg(all(unix, feature = "tasks"))]
