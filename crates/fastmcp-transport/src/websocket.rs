@@ -98,13 +98,11 @@
 
 #[cfg(test)]
 use std::io::{BufReader, Read, Write};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     task::Poll,
 };
@@ -467,8 +465,66 @@ fn terminal_unavailable(terminal: &AtomicU8) -> bool {
 /// retain an unfinished frame suffix for the next native writer to flush.
 type ClientWriteContext = Arc<std::sync::Mutex<Option<Arc<Cx>>>>;
 
+// The native reader owns all decoding and can prefetch part of the next
+// message in the same read. Track only unmasked server frame boundaries so
+// a pending socket read can distinguish idle ingress from a retained prefix.
+#[derive(Default)]
+struct ClientReadBoundary {
+    header: [u8; FASTMCP_WEBSOCKET_MAX_SERVER_FRAME_ENVELOPE_SIZE],
+    header_bytes: usize,
+    payload_left: usize,
+    fragmented: bool,
+}
+
+impl ClientReadBoundary {
+    fn at_message_boundary(&self) -> bool {
+        self.header_bytes == 0 && self.payload_left == 0 && !self.fragmented
+    }
+
+    fn observe(&mut self, mut bytes: &[u8]) {
+        while let Some((&byte, rest)) = bytes.split_first() {
+            if self.payload_left != 0 {
+                let skip = self.payload_left.min(bytes.len());
+                self.payload_left -= skip;
+                bytes = &bytes[skip..];
+                continue;
+            }
+            bytes = rest;
+            self.header[self.header_bytes] = byte;
+            self.header_bytes += 1;
+            if self.header_bytes < 2 {
+                continue;
+            }
+            let code = self.header[1] & 0x7f;
+            let end = match code {
+                126 => 4,
+                127 => 10,
+                _ => 2,
+            };
+            if self.header_bytes < end {
+                continue;
+            }
+            self.payload_left = if end == 2 {
+                usize::from(code)
+            } else {
+                self.header[2..end].iter().fold(0_usize, |size, &octet| {
+                    size.saturating_mul(256).saturating_add(usize::from(octet))
+                })
+            };
+            // A control frame between fragments cannot complete the message.
+            // Invalid frames remain the native codec's responsibility.
+            if self.header[0] & 0x08 == 0 {
+                self.fragmented = self.header[0] & 0x80 == 0;
+            }
+            self.header_bytes = 0;
+        }
+    }
+}
+
 struct ClientWriteFence<IO> {
     io: IO,
+    boundary: ClientReadBoundary,
+    idle_read: Arc<AtomicBool>,
     terminal: Arc<AtomicU8>,
     active_write: ClientWriteContext,
 }
@@ -561,7 +617,17 @@ impl<IO: AsyncRead + Unpin> AsyncRead for ClientWriteFence<IO> {
         cx: &mut std::task::Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.io).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            this.boundary.observe(&buf.filled()[before..]);
+        }
+        this.idle_read.store(
+            result.is_pending() && this.boundary.at_message_boundary(),
+            Ordering::Release,
+        );
+        result
     }
 }
 
@@ -892,6 +958,7 @@ async fn terminate_split_connection<IO>(
 
 pub struct AsyncWsClientTransport<IO> {
     websocket: WebSocket<ClientWriteFence<IO>>,
+    idle_read: Arc<AtomicBool>,
     codec: Codec,
     terminal: Arc<AtomicU8>,
     active_write: ClientWriteContext,
@@ -913,16 +980,20 @@ where
     ) -> Self {
         let terminal = Arc::new(AtomicU8::new(WebSocketTerminalState::Open.as_u8()));
         let active_write = Arc::new(std::sync::Mutex::new(None));
+        let idle_read = Arc::new(AtomicBool::new(false));
         Self {
             websocket: WebSocket::from_upgraded_with_entropy(
                 ClientWriteFence {
                     io,
+                    boundary: ClientReadBoundary::default(),
+                    idle_read: Arc::clone(&idle_read),
                     terminal: Arc::clone(&terminal),
                     active_write: Arc::clone(&active_write),
                 },
                 fastmcp_websocket_config(),
                 entropy,
             ),
+            idle_read,
             codec: Codec::new(),
             terminal,
             active_write,
@@ -1082,6 +1153,7 @@ where
         (
             AsyncWsClientRecvHalf {
                 reader,
+                idle_read: self.idle_read,
                 writer: Arc::clone(&writer),
                 terminal: Arc::clone(&terminal),
                 active_write: Arc::clone(&self.active_write),
@@ -1104,6 +1176,7 @@ where
 /// prevents two independent tasks from consuming and misrouting peer frames.
 pub struct AsyncWsClientRecvHalf<IO> {
     reader: WebSocketRead<ClientWriteFence<IO>>,
+    idle_read: Arc<AtomicBool>,
     writer: Arc<Mutex<WebSocketWrite<ClientWriteFence<IO>>>>,
     terminal: Arc<AtomicU8>,
     active_write: ClientWriteContext,
@@ -1115,6 +1188,16 @@ impl<IO> AsyncWsClientRecvHalf<IO>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    /// After dropping a pending receive, reports whether the socket was
+    /// pending between complete messages. New bytes may arrive at any time.
+    #[must_use]
+    pub fn last_read_was_idle(&self) -> bool {
+        self.idle_read.load(Ordering::Acquire)
+            && self.pending_error.is_none()
+            && !terminal_unavailable(&self.terminal)
+            && self.reader.is_open()
+    }
+
     /// Receives one JSON-RPC message and discards its retained wire source.
     pub async fn recv(&mut self, cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
         self.recv_with_source(cx)
@@ -1130,6 +1213,8 @@ where
         &mut self,
         cx: &Cx,
     ) -> Result<ReceivedTransportFrame, TransportError> {
+        // A native yield or a pending control write may never poll the socket.
+        self.idle_read.store(false, Ordering::Release);
         // A caller may drop this future while the failure Close is pending.
         // The admitted error belongs to this sole reader, not to that dropped
         // drive future; return it once without starting another Close.
@@ -6394,6 +6479,82 @@ mod tests {
                 receive.join(&cx).await,
                 Ok(Err(TransportError::Cancelled))
             ));
+        });
+    }
+
+    #[test]
+    fn client_read_boundary_handles_extended_lengths_and_fragmented_controls() {
+        let mut boundary = ClientReadBoundary::default();
+        for size in [125_usize, 126, 65_535, 65_536] {
+            let mut header = vec![0x81];
+            if let Ok(short @ 0..=125) = u8::try_from(size) {
+                header.push(short);
+            } else if let Ok(medium) = u16::try_from(size) {
+                header.push(126);
+                header.extend_from_slice(&medium.to_be_bytes());
+            } else {
+                header.push(127);
+                header.extend_from_slice(&u64::try_from(size).unwrap().to_be_bytes());
+            }
+            assert!(boundary.at_message_boundary());
+            for byte in header {
+                boundary.observe(&[byte]);
+                assert!(!boundary.at_message_boundary());
+            }
+            boundary.observe(&vec![0x81; size - 1]);
+            assert!(!boundary.at_message_boundary());
+            boundary.observe(&[0]);
+            assert!(boundary.at_message_boundary());
+        }
+        // An empty first fragment and a complete Ping still need a continuation.
+        boundary.observe(&[0x01, 0, 0x89, 1, b'p']);
+        assert!(!boundary.at_message_boundary());
+        boundary.observe(&[0x00, 1, b'a', 0x8a, 0]);
+        assert!(!boundary.at_message_boundary());
+        boundary.observe(&[0x80, 1, b'b']);
+        assert!(boundary.at_message_boundary());
+    }
+
+    #[test]
+    fn async_client_split_idle_requires_a_complete_message_boundary() {
+        async fn probe(
+            cx: &Cx,
+            reader: &mut AsyncWsClientRecvHalf<asupersync::net::tcp::VirtualTcpStream>,
+        ) -> bool {
+            {
+                let mut read = std::pin::pin!(reader.recv(cx));
+                let polled = std::future::poll_fn(|task| Poll::Ready(read.as_mut().poll(task)));
+                assert!(polled.await.is_pending());
+            }
+            reader.last_read_was_idle()
+        }
+
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (io, mut peer) = virtual_socket_pair();
+            let (mut reader, _writer) = AsyncWsClientTransport::from_upgraded(io).into_split();
+            let source = br#"{"jsonrpc":"2.0","method":"test/idle"}"#;
+            let len = u8::try_from(source.len()).unwrap();
+            assert!(!reader.last_read_was_idle());
+            assert!(probe(&cx, &mut reader).await);
+
+            // Deliver a message and prefetch the next header in one socket read.
+            let mut bytes = vec![0x81, len];
+            bytes.extend_from_slice(source);
+            bytes.push(0x81);
+            peer.write_all(&bytes).await.unwrap();
+            let frame = reader.recv_with_source(&cx).await.unwrap();
+            assert_eq!(frame.source(), source);
+            assert!(!reader.last_read_was_idle());
+            assert!(!probe(&cx, &mut reader).await);
+            peer.write_all(&[len]).await.unwrap();
+            assert!(!probe(&cx, &mut reader).await);
+            peer.write_all(&source[..7]).await.unwrap();
+            assert!(!probe(&cx, &mut reader).await);
+            peer.write_all(&source[7..]).await.unwrap();
+            let frame = reader.recv_with_source(&cx).await.unwrap();
+            assert_eq!(frame.source(), source);
+            assert!(probe(&cx, &mut reader).await);
         });
     }
 

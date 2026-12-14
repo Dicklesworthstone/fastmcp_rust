@@ -10671,10 +10671,9 @@ where
         ))
     }
 
-    /// Replays only after a receive turn has no complete frame ready. Native
-    /// framing stays in its owned half when one poll is pending, including an
-    /// incomplete frame.
-    /// A busy peer forces a real request after the bounded drain.
+    /// Replay requires a pending socket read between complete messages.
+    /// A partial invalidation, a stalled control reply or a busy peer forces
+    /// a fresh request while the native reader retains its framing state.
     async fn drain_ready_websocket_cache_frames(
         &mut self,
         cx: &Cx,
@@ -10693,16 +10692,16 @@ where
                 return Err(self.terminal_callback_error(cx, error).await);
             }
             let connection_cx = self.connection_cx.clone();
+            let receiver = self.receiver.as_mut().ok_or_else(|| {
+                McpError::internal_error("WebSocket client receive half is closed")
+            })?;
             let received = {
-                let receiver = self.receiver.as_mut().ok_or_else(|| {
-                    McpError::internal_error("WebSocket client receive half is closed")
-                })?;
                 let mut receive = std::pin::pin!(receiver.recv_with_source(&connection_cx));
                 std::future::poll_fn(|task| std::task::Poll::Ready(receive.as_mut().poll(task)))
                     .await
             };
             let frame = match received {
-                std::task::Poll::Pending => return Ok(true),
+                std::task::Poll::Pending => return Ok(receiver.last_read_was_idle()),
                 std::task::Poll::Ready(Ok(frame)) => frame,
                 std::task::Poll::Ready(Err(error)) => {
                     return Err(self.terminal_transport_error(cx, error).await);
@@ -42202,6 +42201,73 @@ exec sleep 2
             client.list_tools(&cx, None).await.unwrap();
             assert_eq!(client.final_result_cache_stats().hits, 1);
             client.close(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn cache_03_websocket_partial_change_bypasses_replay_until_message_completion() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let change =
+                br#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}"#;
+            let len = u8::try_from(change.len()).unwrap();
+            for fragmented in [false, true] {
+                let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+                let page = |id, name| {
+                    websocket_cache_test_response(id, "tools/list", name, None, "private")
+                };
+                write_server_text_frame(&mut peer, &page(2, "before")).await;
+                for _ in 0..2 {
+                    let result = client.list_tools(&cx, None).await.unwrap();
+                    assert!(result.encode().unwrap().contains("before"));
+                }
+                assert_eq!(client.final_result_cache_stats().hits, 1);
+                assert_eq!(client.next_id, 3);
+
+                // Both prefixes require exactly the same remaining JSON bytes.
+                let mut prefix = if fragmented {
+                    vec![0x01, 12]
+                } else {
+                    vec![0x81, len]
+                };
+                prefix.extend_from_slice(&change[..12]);
+                if fragmented {
+                    prefix.extend_from_slice(&[0x89, 0]);
+                }
+                peer.write_all(&prefix).await.unwrap();
+                {
+                    let mut waiting = Box::pin(client.list_tools(&cx, None));
+                    let polled =
+                        std::future::poll_fn(|task| Poll::Ready(waiting.as_mut().poll(task)));
+                    assert!(polled.await.is_pending());
+                    if fragmented {
+                        peer.write_all(&[0x80, len - 12]).await.unwrap();
+                    }
+                    peer.write_all(&change[12..]).await.unwrap();
+                    write_server_text_frame(&mut peer, &page(3, "during")).await;
+                    assert!(waiting.await.unwrap().encode().unwrap().contains("during"));
+                }
+                let stats = client.final_result_cache_stats();
+                assert_eq!(stats.hits, 1);
+                assert_eq!(stats.invalidations, 1);
+                assert_eq!(stats.fills, 1);
+                assert!(matches!(
+                    client.take_final_server_notifications().as_slice(),
+                    [ServerNotification::ToolsListChanged(_)]
+                ));
+
+                write_server_text_frame(&mut peer, &page(4, "after")).await;
+                for _ in 0..2 {
+                    let result = client.list_tools(&cx, None).await.unwrap();
+                    assert!(result.encode().unwrap().contains("after"));
+                }
+                assert_eq!(client.next_id, 5);
+                assert_eq!(client.final_result_cache_stats().hits, 2);
+                assert_eq!(client.final_result_cache_stats().fills, 2);
+                assert!(client.take_final_server_notifications().is_empty());
+                client.close(&cx).await.unwrap();
+            }
         });
     }
 
