@@ -11269,7 +11269,9 @@ impl ModernHttpClient {
     /// projecting them through a legacy `f64` callback; live iteration does
     /// not retain a hidden duplicate queue. Although its request retains the
     /// standard JSON-or-SSE `Accept` contract, this SSE-only API rejects a
-    /// server response on the JSON body lane.
+    /// server response on the JSON body lane. Ordinary tool streams omit
+    /// Tasks even when configured on the client. Use
+    /// `open_final_tasks_tool_call_listener` with the `tasks` feature for Task results.
     pub async fn open_final_core_listener(
         &self,
         cx: &Cx,
@@ -11289,7 +11291,7 @@ impl ModernHttpClient {
                 parameters,
                 Some(request_id.clone()),
                 None,
-                false,
+                CoreMethod::ordinary(method).omits_tasks(),
             )
             .map_err(ModernHttpFinalCoreListenError::Request)?;
         let wire_request: JsonRpcRequest = serde_json::from_slice(&request.body).map_err(|_| {
@@ -23755,6 +23757,126 @@ mod tests {
             "server cancellation refusal must release the parser"
         );
         server.join().expect("final core cancellation peer joins");
+    }
+
+    #[test]
+    fn ordinary_sse_tool_listeners_omit_configured_tasks_and_preserve_other_extensions() {
+        const TASKS: &str = "io.modelcontextprotocol/tasks";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let peer = thread::spawn(move || {
+            let mut probe = accept_notification_test_peer(&listener);
+            let discovery: serde_json::Value =
+                serde_json::from_slice(&read_request(&mut probe).body).unwrap();
+            assert_eq!(discovery["method"], SERVER_DISCOVER);
+            #[cfg(feature = "tasks")]
+            let body = modern_tasks_discovery_body();
+            #[cfg(not(feature = "tasks"))]
+            let body = modern_discovery_body().to_vec();
+            write_response(&mut probe, 200, "application/json", &body);
+            drop(probe);
+
+            for id in 2..=4 {
+                if id == 3 && !cfg!(feature = "tasks") {
+                    continue;
+                }
+                let mut stream = accept_notification_test_peer(&listener);
+                let request: serde_json::Value =
+                    serde_json::from_slice(&read_request(&mut stream).body).unwrap();
+                assert_eq!(request["id"], id);
+                assert_eq!(request["method"], TOOLS_CALL);
+                let meta = &request["params"]["_meta"];
+                let extensions = &meta[FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"];
+                assert_eq!(extensions["com.example/retain"], serde_json::json!({"v":1}));
+                assert_eq!(
+                    extensions.get(TASKS),
+                    (id == 3).then_some(&serde_json::json!({}))
+                );
+                if id == 4 {
+                    assert_eq!(meta["progressToken"], "work");
+                }
+                let result = if id == 3 {
+                    serde_json::json!({
+                        "resultType":"task", "taskId":"job-3", "status":"working",
+                        "createdAt":"2026-07-28T12:00:00Z",
+                        "lastUpdatedAt":"2026-07-28T12:00:00Z", "ttlMs":null
+                    })
+                } else {
+                    serde_json::json!({"resultType":"complete","content":[],"isError":false})
+                };
+                let response = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result});
+                begin_chunked_sse(&mut stream);
+                write_chunked_sse_event(&mut stream, &format!("data: {response}\n\n"));
+                assert_sse_peer_closed(&mut stream);
+            }
+        });
+        let cx = Cx::for_request();
+        let connection = runtime_block_on(
+            ClientBuilder::new()
+                .protocol_plan(plan(
+                    &target,
+                    "http://127.0.0.1:9/legacy-sse",
+                    "http://127.0.0.1:9/legacy-message",
+                    ProtocolPolicy::ModernOnly,
+                ))
+                .capabilities(ClientCapabilities {
+                    extensions: Some(BTreeMap::from([
+                        (TASKS.to_owned(), serde_json::json!({})),
+                        ("com.example/retain".to_owned(), serde_json::json!({"v":1})),
+                    ])),
+                    ..ClientCapabilities::default()
+                })
+                .connect_http_with_cx(&cx),
+        )
+        .unwrap();
+        let limits = SseLimits::new(4_096, 65_536, 8).unwrap();
+        let mut first = runtime_block_on(connection.open_final_tool_call_listener(
+            &cx,
+            RequestId::Number(2),
+            "job",
+            serde_json::json!({}),
+            limits,
+        ))
+        .unwrap();
+        assert!(matches!(
+            runtime_block_on(first.next_event(&cx)).unwrap(),
+            Some(ModernHttpFinalCoreEvent::Terminal(
+                FinalCoreResult::ToolsCall { .. }
+            ))
+        ));
+        #[cfg(feature = "tasks")]
+        {
+            let mut explicit = runtime_block_on(connection.open_final_tasks_tool_call_listener(
+                &cx,
+                RequestId::Number(3),
+                "job",
+                serde_json::json!({}),
+                limits,
+            ))
+            .unwrap();
+            assert!(matches!(
+                runtime_block_on(explicit.next_event(&cx)).unwrap(),
+                Some(ModernHttpFinalCoreEvent::Terminal(
+                    FinalCoreResult::ToolsCallTask { result }
+                )) if result.task.base().task_id.as_str() == "job-3"
+            ));
+        }
+        let mut last = runtime_block_on(connection.open_final_core_listener(
+            &cx,
+            TOOLS_CALL,
+            serde_json::json!({"name":"job","arguments":{},"_meta":{"progressToken":"work"}}),
+            RequestId::Number(4),
+            limits,
+        ))
+        .unwrap();
+        assert!(matches!(
+            runtime_block_on(last.next_event(&cx)).unwrap(),
+            Some(ModernHttpFinalCoreEvent::Terminal(
+                FinalCoreResult::ToolsCall { .. }
+            ))
+        ));
+        peer.join().unwrap();
     }
 
     #[test]
