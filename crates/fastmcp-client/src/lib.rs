@@ -18735,6 +18735,27 @@ impl HttpClient {
         .await
     }
 
+    /// Sends one core request, including any caller-provided continuation,
+    /// without automatically answering input requests. For `tools/call` this
+    /// withholds Tasks and rejects a Task result even on a capable peer.
+    /// Other methods follow [`Self::request_final_core_with_cancellation`].
+    pub async fn request_ordinary_core_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        parameters: serde_json::Value,
+    ) -> Result<CoreResult, HttpClientError> {
+        self.request_final_core_with_optional_cancellation(
+            cx,
+            Some(cancellation),
+            CoreMethod::ordinary(method),
+            parameters,
+            None,
+        )
+        .await
+    }
+
     async fn request_final_core_with_optional_cancellation(
         &mut self,
         cx: &Cx,

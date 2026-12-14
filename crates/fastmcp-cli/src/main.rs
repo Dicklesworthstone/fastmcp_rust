@@ -7918,12 +7918,12 @@ async fn http_operation(
     }
     #[cfg(not(feature = "tasks"))]
     debug_assert!(mode == CallTaskMode::Core);
-    // One core dispatch; no MRTR retry, authentication retry, or fallback after
-    // this action starts. Recompute from the original deadline after connect.
+    // Keep saved continuation fields on the single dispatch. Only the
+    // explicit Task modes above may advertise Tasks on a tool call.
     let result = asupersync::time::timeout(
         cx.now(),
         remaining,
-        Box::pin(client.request_final_core_with_cancellation(
+        Box::pin(client.request_ordinary_core_with_cancellation(
             cx,
             &cancellation,
             method,

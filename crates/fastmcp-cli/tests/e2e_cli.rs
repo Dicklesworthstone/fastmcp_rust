@@ -5983,10 +5983,13 @@ def respond(request):
         params = request["params"]
         assert params["name"] == "background"
         assert params["arguments"] == {"work": task_id}
-        assert params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] == {}
+        # Plain calls always receive the selected response. The binary test
+        # checks their wire metadata independently of the peer's reply.
+        if not mode.startswith("plain_"):
+            assert params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] == {}
         assert "task" not in params and "ttlMs" not in params
         called_at = time.monotonic()
-        if mode in ("sync", "accept_sync", "accept_tool_error"):
+        if mode in ("sync", "accept_sync", "accept_tool_error", "plain_sync"):
             result = json.dumps({"resultType":"complete","content":[{"type":"text","text":"immediate"}],
                                  "isError": mode == "accept_tool_error"})
         else:
@@ -6165,10 +6168,15 @@ else:
             };
             command.args(["tasks", "watch", task_id, "--max-events", bound, "--timeout", timeout]);
         } else {
+            command.args(["call", "background"]);
+            if !mode.starts_with("plain_") {
+                command.arg(if mode.starts_with("accept_") {
+                    "--accept-task"
+                } else {
+                    "--wait"
+                });
+            }
             command.args([
-                "call",
-                "background",
-                if mode.starts_with("accept_") { "--accept-task" } else { "--wait" },
                 "--protocol-policy",
                 "modern-only",
                 "--timeout",
@@ -6667,6 +6675,41 @@ else:
             assert_eq!(documents[0]["taskId"], documents[1]["taskId"]);
             assert_eq!(documents[1]["status"], "working");
             assert!(stderr_str(&output).contains("no action was retried"));
+        }
+    }
+
+    #[test]
+    fn plain_call_withholds_tasks_and_rejects_unsolicited_receipts() {
+        for http in [false, true] {
+            for mode in ["plain_sync", "plain_unsolicited"] {
+                let (output, events) = call(mode, http, true, &[]);
+                assert_eq!(events.len(), 2, "{mode} http={http}: {events:?}");
+                assert_eq!(events[0]["request"]["method"], "server/discover");
+                let request = &events[1]["request"];
+                assert_eq!(request["method"], "tools/call");
+                let meta = &request["params"]["_meta"];
+                let caps = &meta["io.modelcontextprotocol/clientCapabilities"];
+                assert!(caps.is_object());
+                assert!(
+                    caps["extensions"]
+                        .get("io.modelcontextprotocol/tasks")
+                        .is_none()
+                );
+                let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+                if mode == "plain_sync" {
+                    assert!(output.status.success(), "{}", stderr_str(&output));
+                    assert_eq!(result["resultType"], "complete");
+                    assert_eq!(result["content"][0]["text"], "immediate");
+                } else {
+                    assert!(!output.status.success());
+                    assert_eq!(result["command"], "call");
+                    assert_eq!(result["success"], false);
+                    assert_eq!(result["error"]["category"], "commandFailed");
+                    assert!(result.get("taskId").is_none());
+                    assert!(result.get("resultType").is_none());
+                    assert!(stderr_str(&output).contains("no action was retried"));
+                }
+            }
         }
     }
 

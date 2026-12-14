@@ -2325,11 +2325,15 @@ pipe writes retain their synchronous limits.
 
 ### Calling a tool and waiting for its Task (current source tree, optional)
 
-On Unix, build the CLI with `--features tasks` and use `call --wait` to keep
-the originating stdio process, HTTP client, or WebSocket connection alive while
-an accepted Task finishes. WebSocket also requires `websocket-experimental`.
-The peer must support the Tasks extension, and the protocol policy must be
-explicitly `modern-only`:
+Plain `fastmcp call` withholds Tasks on the tool request, even when the
+server supports them. For a Task-capable call, build with `--features tasks`,
+choose a peer that advertises Tasks and pass `--protocol-policy modern-only`.
+
+- `call --accept-task` prints the first result, including a Task receipt if
+  the server returns one, without polling.
+- On Unix, `call --wait` keeps the originating stdio process, HTTP client or
+  WebSocket connection alive while an accepted Task finishes. WebSocket also
+  requires `websocket-experimental`.
 
 ```bash
 fastmcp call generate-report --wait --protocol-policy modern-only \
