@@ -936,7 +936,10 @@ impl FileFinalTaskStore {
         Ok((snapshot, live_tool_names))
     }
 
-    fn restore_uncommitted_state(&self, backup: InMemoryFinalTaskState) {
+    fn restore_uncommitted_state(&self, backup: InMemoryFinalTaskState) -> McpResult<()> {
+        // Snapshot preparation also calls application clocks. If custody was
+        // lost there, rollback must refuse before touching an inherited lock.
+        self.inner.process.verify()?;
         let failed_state = {
             let mut state = self
                 .inner
@@ -947,6 +950,7 @@ impl FileFinalTaskStore {
         };
         // Permit drops must not run under the state lock.
         drop(failed_state);
+        Ok(())
     }
 
     /// Commits a mutation, rolling back only when replacement was never attempted.
@@ -967,10 +971,13 @@ impl FileFinalTaskStore {
         };
 
         let result = op(&self.inner);
+        // Match the read-side boundary: a callback can lose process custody
+        // on either outcome, before fingerprinting or rollback reacquires state.
+        self.inner.process.verify()?;
         let outcome = match result {
             Ok(value) => value,
             Err(error) => {
-                self.restore_uncommitted_state(backup_state);
+                self.restore_uncommitted_state(backup_state)?;
                 return Err(error);
             }
         };
@@ -991,7 +998,7 @@ impl FileFinalTaskStore {
         let maybe_snapshot = match prepared {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                self.restore_uncommitted_state(backup_state);
+                self.restore_uncommitted_state(backup_state)?;
                 return Err(error);
             }
         };
@@ -1000,7 +1007,7 @@ impl FileFinalTaskStore {
             if let Err(persist_error) = self.write_snapshot_atomically(&snapshot) {
                 return match persist_error {
                     SnapshotCommitFailure::Uncommitted(error) => {
-                        self.restore_uncommitted_state(backup_state);
+                        self.restore_uncommitted_state(backup_state)?;
                         Err(error)
                     }
                     SnapshotCommitFailure::Indeterminate(error) => {
@@ -3062,6 +3069,111 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_mutation_error_rolls_back_and_preserves_later_commits() {
+        let dir = temp_store_dir("mutation-error-rollback");
+        let store = FileFinalTaskStore::open(&dir).unwrap();
+        let (retained, retained_notification) = make_working_task("retained", None);
+        let retained_id = retained.base().task_id.clone();
+        store.create_task(retained, retained_notification).unwrap();
+        let before_disk = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let before_generation = store.inner.state.lock().unwrap().next_generation;
+        let before_writes = store.write_seq.load(AtomicOrdering::Relaxed);
+        let (staged, staged_notification) = make_working_task("staged", None);
+        let staged_id = staged.base().task_id.clone();
+
+        let error = store
+            .run_durable_mutation::<()>(|inner| {
+                inner.create_task(staged.clone(), staged_notification.clone())?;
+                Err(McpError::internal_error("mutation callback refused"))
+            })
+            .unwrap_err();
+        assert_eq!(error.message, "mutation callback refused");
+        assert!(store.get_task(&retained_id).unwrap().is_some());
+        assert!(store.get_task(&staged_id).unwrap().is_none());
+        assert_eq!(store.task_count(), 1);
+        assert_eq!(
+            store.inner.state.lock().unwrap().next_generation,
+            before_generation
+        );
+        assert_eq!(store.write_seq.load(AtomicOrdering::Relaxed), before_writes);
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_disk);
+        assert!(!*store.tx_lock.lock().unwrap());
+
+        // A refusal in the current process rolls back normally; it must not
+        // quarantine the store or leave a phantom generation behind.
+        store.create_task(staged, staged_notification).unwrap();
+        drop(store);
+        let reopened = FileFinalTaskStore::open(&dir).unwrap();
+        assert!(reopened.get_task(&retained_id).unwrap().is_some());
+        assert!(reopened.get_task(&staged_id).unwrap().is_some());
+        assert_eq!(reopened.task_count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_rollback_rejects_inherited_process_before_state_lock() {
+        let dir = temp_store_dir("rollback-process-custody");
+        let mut store = FileFinalTaskStore::open(&dir).unwrap();
+        let (retained, retained_notification) = make_working_task("retained", None);
+        let retained_id = retained.base().task_id.clone();
+        store.create_task(retained, retained_notification).unwrap();
+        let before_disk = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+        let backup = store.inner.state.lock().unwrap().clone();
+        let valid_process_backup = backup.clone();
+        let (staged, staged_notification) = make_working_task("staged", None);
+        let staged_id = staged.base().task_id.clone();
+        store.inner.create_task(staged, staged_notification).unwrap();
+
+        let original_process = store.inner.process;
+        let generation = original_process.generation;
+        store.inner.process.generation = super::super::ProcessGeneration::observed(
+            generation.pid() ^ 1,
+            *generation.nonce(),
+            generation.generation(),
+        );
+        let store = Arc::new(store);
+        let worker_store = Arc::clone(&store);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let transaction = store.tx_lock.lock().unwrap();
+        let state = store.inner.state.lock().unwrap();
+        let worker = std::thread::spawn(move || {
+            sender
+                .send(worker_store.restore_uncommitted_state(backup))
+                .unwrap();
+        });
+        let refused = receiver.recv_timeout(StdDuration::from_secs(2));
+        // Release both locks before joining even if the guard is removed, so
+        // the negative case fails within its bound instead of hanging a suite.
+        drop(state);
+        drop(transaction);
+        worker.join().unwrap();
+        assert_eq!(
+            refused
+                .expect("rollback process rejection must not wait on inherited locks")
+                .unwrap_err()
+                .message,
+            super::super::TASK_PROCESS_UNAVAILABLE,
+        );
+        let mut store = Arc::try_unwrap(store)
+            .ok()
+            .expect("rollback worker released the store");
+        store.inner.process = original_process;
+        assert!(store.get_task(&staged_id).unwrap().is_some());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_disk);
+
+        // The same backup remains usable when only the recorded process
+        // identity is restored. The denied attempt never rewrote retained state.
+        let transaction = store.healthy_transaction().unwrap();
+        store.restore_uncommitted_state(valid_process_backup).unwrap();
+        drop(transaction);
+        assert!(store.get_task(&retained_id).unwrap().is_some());
+        assert!(store.get_task(&staged_id).unwrap().is_none());
+        assert_eq!(store.task_count(), 1);
+        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_disk);
     }
 
     #[test]
