@@ -23853,9 +23853,10 @@ impl Client {
         self.final_progress_notifications.drain(..).collect()
     }
 
-    /// Returns whether final complete-result caching is enabled for this client.
+    /// Returns the configured caching policy for final complete results.
     ///
-    /// Exact MCP 2024-11-05 requests bypass this cache unconditionally.
+    /// Exact MCP 2024-11-05 requests bypass this cache. Stdio also bypasses
+    /// storage and replay on platforms without a nonblocking ingress probe.
     #[must_use]
     pub const fn final_result_cache_enabled(&self) -> bool {
         self.final_result_cache.is_enabled()
@@ -26972,12 +26973,16 @@ impl Client {
                     .take()
                     .unwrap_or_else(Instant::now);
                 let page_result_set = key.result_set().clone();
-                let _ = self.final_result_cache.insert_if_current_at(
-                    key,
-                    generation,
-                    result.clone(),
-                    receipt,
-                );
+                // A blocking pipe cannot prove that no change notification
+                // is queued. Avoid retaining a result we could never replay.
+                if cfg!(unix) && self.final_result_cache.is_enabled() {
+                    let _ = self.final_result_cache.insert_if_current_at(
+                        key,
+                        generation,
+                        result.clone(),
+                        receipt,
+                    );
+                }
                 let invalidated_during_fetch =
                     generation != self.final_result_cache.begin_fetch(&page_result_set);
                 let miss = if invalidated_during_fetch {
@@ -27031,7 +27036,8 @@ impl Client {
             if let Some(pagination) = pagination {
                 pagination.check_deadline()?;
             }
-            self.final_result_cache.clear();
+            // Skip replay without advancing the generation. The blocking
+            // receive path still routes real changes while awaiting a page.
             Ok(false)
         }
     }
@@ -74476,7 +74482,7 @@ while IFS= read -r unexpected; do exit 31; done
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn modern_discovery_response(server_name: &str, supported_versions: &[&str]) -> String {
         let capabilities = fastmcp_protocol::ServerDiscoverCapabilities::from_registry(
             &fastmcp_protocol::ServerBehaviorRegistry::default(),
@@ -84683,6 +84689,100 @@ exec sleep 2
                 client.close().unwrap();
             }
         });
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cache_03_stdio_unprobed_catalog_preserves_generation_until_matching_change() {
+        for enabled in [true, false] {
+            for changed in [false, true] {
+                let page = |id: u64, name: &str, cursor: Option<&str>| {
+                    let result =
+                        http_catalog_test_result("tools/list", name, cursor, 60_000, "private");
+                    serde_json::json!({"jsonrpc":"2.0", "id":id, "result":result}).to_string()
+                };
+                let method = if changed {
+                    NOTIFICATIONS_TOOLS_LIST_CHANGED
+                } else {
+                    NOTIFICATIONS_RESOURCES_LIST_CHANGED
+                };
+                let notification = serde_json::json!({"jsonrpc":"2.0", "method":method});
+                let mut replies = vec![
+                    modern_discovery_response("stdio-catalog", &[MODERN_PROTOCOL_VERSION]),
+                    page(2, "head", Some("")),
+                    format!("{notification}\n{}", page(3, "tail", None)),
+                ];
+                if changed {
+                    replies.push(page(4, "rebuilt", None));
+                }
+                let next_id = if changed { 5 } else { 4 };
+                replies.push(page(next_id, "wire", None));
+
+                // One request releases each reply. Keep the pipe open after
+                // the final reply so EOF cannot force a cache miss.
+                let mut script = String::new();
+                for reply in replies {
+                    assert!(!reply.contains('\''));
+                    #[cfg(unix)]
+                    script.push_str(&format!(
+                        "IFS= read -r request || exit 1\nprintf '%s\\n' '{reply}'\n"
+                    ));
+                    #[cfg(windows)]
+                    script.push_str(&format!(
+                        "if ($null -eq [Console]::ReadLine()) {{ exit 1 }}\n\
+                         [Console]::WriteLine('{reply}')\n"
+                    ));
+                }
+                #[cfg(unix)]
+                let (command, args) = {
+                    script.push_str("while IFS= read -r unexpected; do exit 2; done\n");
+                    ("sh", vec!["-c", script.as_str()])
+                };
+                #[cfg(windows)]
+                let (command, args) = {
+                    script.push_str("$null = [Console]::ReadLine()\n");
+                    (
+                        "powershell.exe",
+                        vec!["-NoProfile", "-NonInteractive", "-Command", script.as_str()],
+                    )
+                };
+                let mut client = Client::stdio_with_protocol_plan_with_cx(
+                    Cx::for_request(),
+                    command,
+                    &args,
+                    ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+                )
+                .unwrap();
+                client.set_final_result_cache_enabled(enabled);
+                let catalog = client.list_all_tools(ListToolsParams::default()).unwrap();
+                let name = |page: &CoreResult| {
+                    let value: serde_json::Value =
+                        serde_json::from_str(&page.encode().unwrap()).unwrap();
+                    value["tools"][0]["name"].as_str().unwrap().to_owned()
+                };
+                let names: Vec<_> = catalog.pages().iter().map(name).collect();
+                if changed {
+                    assert_eq!(names, ["rebuilt"]);
+                } else {
+                    assert_eq!(names, ["head", "tail"]);
+                }
+                assert_eq!(catalog.item_count(), names.len());
+                assert_eq!(client.peek_next_request_id(), next_id);
+                let first = client.list_tools_typed(None).unwrap();
+                let stats = client.final_result_cache_stats();
+                if cfg!(unix) && enabled {
+                    assert_eq!(name(&first), names[0]);
+                    assert_eq!(stats.hits, 1);
+                    assert_eq!(client.peek_next_request_id(), next_id);
+                } else {
+                    assert_eq!(name(&first), "wire");
+                    assert_eq!(stats.hits, 0);
+                    assert_eq!(stats.fills, 0);
+                    assert_eq!(client.peek_next_request_id(), next_id + 1);
+                }
+                client.close().unwrap();
+            }
+        }
     }
 
     #[cfg(unix)]

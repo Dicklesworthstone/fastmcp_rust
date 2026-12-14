@@ -1803,9 +1803,13 @@ notifications before replaying a cached result. Invalidation also prevents
 an in-flight response from restoring an outdated entry. A full catalog
 traversal rebuilds a cached nonterminal prefix under its existing limits.
 
-The native modern clients cache catalog pages separately. During a full
-traversal, a rejected continuation invalidates the catalog even if the
-page that supplied the cursor had zero TTL. A standalone request needs
+The native modern clients cache catalog pages separately. Non-Unix stdio
+always fetches pages from the peer because a blocking pipe cannot report
+whether an invalidation is waiting. It still checks for catalog changes
+while receiving each page.
+
+During a full traversal, a rejected continuation invalidates the catalog
+even if the page that supplied the cursor had zero TTL. A standalone request needs
 a matching cached page to establish where the cursor came from. Progress
 tokens and log levels can change between requests. Filters, capabilities
 and application metadata still distinguish queries.
