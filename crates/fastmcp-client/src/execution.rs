@@ -1290,6 +1290,8 @@ enum ExecutionOutcome {
 struct DecodedFinalResponse {
     response: JsonRpcResponse,
     raw_result: Option<String>,
+    // Delivery to the waiter can be delayed by progress or a pending flush.
+    received_at: Instant,
     decoded: Option<AdmittedFinalResult>,
 }
 
@@ -1346,6 +1348,7 @@ impl DecodedFinalResponse {
     fn admit(
         response: JsonRpcResponse,
         raw_result: Option<ResultSource>,
+        received_at: Instant,
         peer_era: ResultPeerEra,
         accepts_task_result: bool,
         retain_subscription_listen: bool,
@@ -1398,6 +1401,7 @@ impl DecodedFinalResponse {
         Ok(Self {
             response,
             raw_result,
+            received_at,
             decoded,
         })
     }
@@ -3355,7 +3359,12 @@ where
         };
         match message {
             JsonRpcMessage::Response(response) => {
-                self.route_response_with_raw_result_locked(state, response, raw_result)?;
+                self.route_response_with_raw_result_locked(
+                    state,
+                    response,
+                    raw_result,
+                    received_at,
+                )?;
             }
             JsonRpcMessage::Request(request) if request.is_notification() => {
                 if !state.retain_notification(request) {
@@ -3404,7 +3413,8 @@ where
         let cx = &turn;
         let mut state = self.state.borrow_mut();
         self.drain_abandoned_locked(cx, &mut state)?;
-        self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
+        let received_at = Instant::now();
+        self.expire_timeouts_locked(cx, &mut state, received_at)?;
         if state.shutdown {
             return Err(McpError::internal_error(
                 "Client request executor is shut down",
@@ -3422,6 +3432,7 @@ where
             &mut state,
             response,
             raw_result.map(ResultSource::Supplied),
+            received_at,
         )?;
         Ok(())
     }
@@ -3479,14 +3490,28 @@ where
         &self,
         execution: &mut RequestExecution<T>,
     ) -> McpResult<Option<(JsonRpcResponse, Option<String>, Vec<JsonRpcRequest>)>> {
+        Ok(self
+            .try_take_received_response(execution)?
+            .map(|(response, source, stream, _)| (response, source, stream)))
+    }
+
+    /// Takes the same terminal outcome and its original ingress time together,
+    /// so delayed consumers cannot restart cache freshness at dequeue.
+    pub(super) fn try_take_received_response(
+        &self,
+        execution: &mut RequestExecution<T>,
+    ) -> McpResult<Option<(JsonRpcResponse, Option<String>, Vec<JsonRpcRequest>, Instant)>> {
         execution.ensure_owner(&self.state)?;
         let Some((outcome, stream)) = execution.take_terminal_outcome()? else {
             return Ok(None);
         };
         match outcome {
-            ExecutionOutcome::Response(response) => {
-                Ok(Some((response.response, response.raw_result, stream)))
-            }
+            ExecutionOutcome::Response(response) => Ok(Some((
+                response.response,
+                response.raw_result,
+                stream,
+                response.received_at,
+            ))),
             ExecutionOutcome::Failure(error) => Err(error),
         }
     }
@@ -4371,6 +4396,7 @@ where
         state: &mut ExecutorState<T>,
         response: JsonRpcResponse,
         raw_result: Option<ResultSource>,
+        received_at: Instant,
     ) -> McpResult<()> {
         let Some(response_id) = response.id.clone() else {
             let error = McpError::invalid_request("Peer response omitted a request ID");
@@ -4446,6 +4472,7 @@ where
         let decoded = match DecodedFinalResponse::admit(
             response,
             raw_result,
+            received_at,
             state.result_peer_era,
             accepts_task_result,
             retain_subscription_listen,
@@ -12193,6 +12220,40 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn responses_keep_their_own_ingress_times_when_consumed_out_of_order() {
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::with_result_peer_era(
+            ScriptedTransport::new(std::iter::empty()),
+            ResultPeerEra::Modern,
+        );
+        let mut first = executor.execute(&cx, request(84)).unwrap();
+        let mut second = executor.execute(&cx, request(85)).unwrap();
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_millis(1);
+        let raw = r#"{"resultType":"complete","opaque":1.20e+4}"#;
+        for (id, instant) in [(84, earlier), (85, later)] {
+            let frame = ReceivedTransportFrame::admit(
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{raw}}}"#)
+                    .into_bytes()
+                    .into_boxed_slice(),
+            )
+            .unwrap();
+            executor
+                .drive_frame_observed(&cx, frame, Some(instant))
+                .unwrap();
+        }
+        for (owner, id, expected) in [(&mut second, 85, later), (&mut first, 84, earlier)] {
+            let (response, source, stream, received_at) =
+                executor.try_take_received_response(owner).unwrap().unwrap();
+            assert_eq!(response.id, Some(RequestId::Number(id)));
+            assert_eq!(source.as_deref(), Some(raw));
+            assert!(stream.is_empty());
+            assert_eq!(received_at, expected);
+            assert!(executor.try_take_response(owner).is_err());
         }
     }
 

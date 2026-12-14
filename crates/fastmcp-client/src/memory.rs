@@ -137,6 +137,7 @@ pub struct MemoryRequestExecution {
     request: CoreRequest,
     notifications: VecDeque<JsonRpcRequest>,
     allow_tasks: bool,
+    received_at: Option<Instant>,
     finished: bool,
 }
 
@@ -1022,6 +1023,7 @@ impl MemoryClient {
             request,
             notifications: VecDeque::new(),
             allow_tasks,
+            received_at: None,
             finished: false,
         })
     }
@@ -1335,11 +1337,12 @@ impl MemoryClient {
             if let Some(notification) = execution.notifications.pop_front() {
                 return Ok(Some(MemoryRequestEvent::Notification(notification)));
             }
-            if let Some((response, source)) = self
+            if let Some((response, source, _, received_at)) = self
                 .executor
-                .try_take_response_with_raw_result(&mut execution.inner)?
+                .try_take_received_response(&mut execution.inner)?
             {
                 execution.finished = true;
+                execution.received_at = Some(received_at);
                 let result = decode_response(
                     &execution.request,
                     response,
@@ -1510,12 +1513,29 @@ impl MemoryClient {
         method: &str,
         parameters: Value,
     ) -> McpResult<CoreResult> {
+        self.request_core_with_receipt(cx, cancellation, method, parameters)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    async fn request_core_with_receipt(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        parameters: Value,
+    ) -> McpResult<(CoreResult, Instant)> {
         let mut execution = self
             .execute_core(cx, cancellation, method, parameters)
             .await?;
         loop {
             match self.next_event(cx, cancellation, &mut execution).await? {
-                Some(MemoryRequestEvent::Result(result)) => return Ok(*result),
+                Some(MemoryRequestEvent::Result(result)) => {
+                    let receipt = execution.received_at.ok_or_else(|| {
+                        McpError::internal_error("Memory result lost its ingress time")
+                    })?;
+                    return Ok((*result, receipt));
+                }
                 Some(MemoryRequestEvent::Notification(_)) => {}
                 None => {
                     return Err(McpError::internal_error(
@@ -1789,8 +1809,8 @@ impl MemoryClient {
             .subscriptions
             .final_result_cache
             .begin_fetch(&result_set);
-        let result = match self
-            .request_core(cx, cancellation, method, parameters)
+        let (result, receipt) = match self
+            .request_core_with_receipt(cx, cancellation, method, parameters)
             .await
         {
             Ok(result) => result,
@@ -1805,7 +1825,6 @@ impl MemoryClient {
                 return Err(error);
             }
         };
-        let receipt = Instant::now();
         checkpoint(cx, cancellation)?;
         let scope = final_cache_hints(&result).map(|(_, scope)| scope);
         self.subscriptions.final_result_cache.insert_if_current_at(

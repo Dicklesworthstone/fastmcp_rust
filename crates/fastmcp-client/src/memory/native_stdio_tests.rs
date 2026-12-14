@@ -447,6 +447,58 @@ fn async_stdio_client_dropped_receive_retains_partial_exact_response() {
 }
 
 #[test]
+fn async_stdio_client_cache_lifetime_starts_at_response_ingress_during_flush() {
+    run(|cx| async move {
+        for ttl in [5, 60_000] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let executor = client.executor.clone();
+            peer.0.lock().unwrap().hold_flush = true;
+            {
+                let mut first = pin!(client.list_tools(&cx, &live, None));
+                assert!(poll_once(first.as_mut()).await.is_pending());
+                let mut page = tools();
+                page["ttlMs"] = serde_json::json!(ttl);
+                peer.result(2, page.clone());
+                assert!(poll_once(first.as_mut()).await.is_pending());
+                assert!(executor.pending_records().is_empty());
+                // The response has won, but the send is still waiting to flush.
+                asupersync::time::sleep(cx.now(), Duration::from_millis(30)).await;
+                peer.resume();
+                let result = first.await.unwrap();
+                let value: Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+                assert_eq!(value, page, "the original peer response stays intact");
+            }
+
+            {
+                let mut next = pin!(client.list_tools(&cx, &live, None));
+                let polled = poll_once(next.as_mut()).await;
+                if ttl == 5 {
+                    assert!(polled.is_pending());
+                    assert!(matches!(
+                        &peer.messages()[2],
+                        JsonRpcMessage::Request(request)
+                            if request.method == "tools/list"
+                                && request.id == Some(RequestId::Number(3))
+                    ));
+                    peer.result(3, tools());
+                    let fresh = next.await.unwrap();
+                    let value: Value = serde_json::from_str(&fresh.encode().unwrap()).unwrap();
+                    assert_eq!(value, tools());
+                } else {
+                    assert!(matches!(polled, Poll::Ready(Ok(_))));
+                    assert_eq!(peer.messages().len(), 2);
+                }
+            }
+            let stats = client.final_result_cache_stats();
+            assert_eq!(stats.hits, u64::from(ttl != 5));
+            assert_eq!(stats.stale, u64::from(ttl == 5));
+            client.close(&cx).unwrap();
+        }
+    });
+}
+
+#[test]
 fn async_stdio_client_early_result_and_progress_survive_uncommitted_flush() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;
