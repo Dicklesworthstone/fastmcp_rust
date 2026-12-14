@@ -1432,6 +1432,9 @@ pub enum ResultPeerDiagnostic {
     /// compatibility rule, but locally authored modern results always emit the
     /// discriminator explicitly.
     ModernMissingResultType,
+    /// A modern complete result omitted `resultType` and also carried an
+    /// unusable cache hint. Both deviations belong to the same result.
+    ModernMissingResultTypeWithCacheTtlDeviation(PeerCacheTtlDeviation),
     /// A peer sent a mathematically negative `ttlMs` on a result family that
     /// requires cache hints. The dated caching prose says a client SHOULD
     /// treat it as zero; the generated schema requires a nonnegative value, so

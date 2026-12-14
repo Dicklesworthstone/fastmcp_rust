@@ -23,8 +23,6 @@ use fastmcp_core::{
     OperatorRequestCapacity, OperatorSnapshot, OperatorSnapshotError, OperatorSnapshotSource,
     Sha256Digest, sha256_bounded,
 };
-#[cfg(any(feature = "tasks", test))]
-use fastmcp_protocol::FinalCoreResult;
 use fastmcp_protocol::common_types::ExactNonNegativeJsonNumber;
 use fastmcp_protocol::methods::{
     FINAL_2026_07_28_METHODS, Final2026EnvelopeKind, Final2026Peer, INITIALIZE,
@@ -39,11 +37,11 @@ use fastmcp_protocol::tasks_extension::{
     UpdateTaskResult, task_subscription_ids,
 };
 use fastmcp_protocol::{
-    CancellationSender, CancellationWireMessage, CancelledParams, CoreRequest, CoreResult,
-    CoreResultDiscriminatorPolicy, CorrelationKey, DecodedResult, ExactJsonValue,
-    FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams, JsonRpcMessage,
-    JsonRpcRequest, JsonRpcResponse, PeerCacheTtlDeviation, ProgressMarker, RawJsonTopLevel,
-    RequestId, ResultPeerDiagnostic, ResultPeerEra, ServerNotification, admit_raw_json_for_value,
+    CancellationSender, CancellationWireMessage, CancelledParams, CoreDispatchError, CoreRequest,
+    CoreResult, CoreResultDiscriminatorPolicy, CorrelationKey, DecodedResult, ExactJsonValue,
+    FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams, FinalCoreResult,
+    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, ProgressMarker, RawJsonTopLevel, RequestId,
+    ResultPeerDiagnostic, ResultPeerEra, ServerNotification, admit_raw_json_for_value,
     decode_peer_cache_ttl, decode_peer_result,
 };
 #[cfg(feature = "tasks")]
@@ -93,13 +91,7 @@ impl PreparedExternalControl {
 }
 
 /// Bounded compatibility diagnostic for a peer's final cache TTL.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FinalCacheTtlDiagnostic {
-    /// A cacheable final complete result omitted its required `ttlMs` member.
-    Missing,
-    /// A cacheable final complete result supplied a negative integer `ttlMs`.
-    Negative,
-}
+pub use fastmcp_protocol::PeerCacheTtlDeviation as FinalCacheTtlDiagnostic;
 
 /// Default maximum number of active request owners.
 pub const DEFAULT_MAX_IN_FLIGHT_EXECUTIONS: usize = 1_024;
@@ -392,6 +384,48 @@ pub(crate) fn decode_core_result_with_cache_ttl_from_source(
         .map(|result| (result, diagnostic))
 }
 
+/// Decode an already correlated success for a caller that owns its result
+/// and has no shared cache diagnostic queue. Keep the response-aware decoder
+/// for ordinary results, including ID-bound subscription terminals.
+pub(crate) fn decode_core_response_with_cache_ttl(
+    request: &CoreRequest,
+    response: &JsonRpcResponse,
+    source: &str,
+) -> Result<CoreResult, CoreDispatchError> {
+    let invalid = || CoreDispatchError::InvalidResult {
+        era: request.era(),
+        method: request.method(),
+    };
+    if response.id.is_none() || response.error.is_some() {
+        return Err(invalid());
+    }
+    let result = response.result.as_ref().ok_or_else(invalid)?;
+    let Some(reason) = tolerant_final_cache_ttl(request, result).map_err(|_| invalid())? else {
+        return request.decode_response_result(response, source);
+    };
+    let mut decoded = decode_admitted_core_result(request, result, Some(source), Some(reason))
+        .map_err(|_| invalid())?;
+    let CoreResult::Final(
+        FinalCoreResult::ToolsList { diagnostic, .. }
+        | FinalCoreResult::ResourcesList { diagnostic, .. }
+        | FinalCoreResult::ResourceTemplatesList { diagnostic, .. }
+        | FinalCoreResult::ResourcesRead { diagnostic, .. }
+        | FinalCoreResult::PromptsList { diagnostic, .. },
+    ) = &mut decoded
+    else {
+        return Err(invalid());
+    };
+    *diagnostic = Some(match (*diagnostic, reason) {
+        (None, FinalCacheTtlDiagnostic::Missing) => ResultPeerDiagnostic::PeerMissingCacheTtl,
+        (None, FinalCacheTtlDiagnostic::Negative) => ResultPeerDiagnostic::PeerNegativeCacheTtl,
+        (Some(ResultPeerDiagnostic::ModernMissingResultType), reason) => {
+            ResultPeerDiagnostic::ModernMissingResultTypeWithCacheTtlDeviation(reason)
+        }
+        _ => return Err(invalid()),
+    });
+    Ok(decoded)
+}
+
 fn normalize_final_cache_ttl_source(
     source: &str,
     diagnostic: Option<FinalCacheTtlDiagnostic>,
@@ -579,10 +613,7 @@ fn tolerant_final_cache_ttl(
         Some(_) => return Err(invalid()),
     };
     let (ttl, _) = decode_peer_cache_ttl(member.as_ref()).map_err(|_| invalid())?;
-    Ok(ttl.deviation().map(|reason| match reason {
-        PeerCacheTtlDeviation::Missing => FinalCacheTtlDiagnostic::Missing,
-        PeerCacheTtlDeviation::Negative => FinalCacheTtlDiagnostic::Negative,
-    }))
+    Ok(ttl.deviation())
 }
 
 /// Public snapshot of one active correlation record.
@@ -14684,6 +14715,46 @@ mod tests {
                 "{ttl}"
             );
         }
+    }
+
+    #[test]
+    fn cache_03_correlated_ttl_requires_the_original_response() {
+        let request = cache_tools_list_request();
+        for (source, reason) in [
+            (
+                r#"{"tools":[],"cacheScope":"private"}"#,
+                FinalCacheTtlDiagnostic::Missing,
+            ),
+            (
+                r#"{"tools":[],"ttlMs":-1,"cacheScope":"private"}"#,
+                FinalCacheTtlDiagnostic::Negative,
+            ),
+        ] {
+            let id = RequestId::Number(2);
+            let mut response =
+                JsonRpcResponse::success_with_raw_result(id, source.into(), 4_096).unwrap();
+            assert!(request.decode_response_result(&response, source).is_err());
+            let decoded = decode_core_response_with_cache_ttl(&request, &response, source).unwrap();
+            let CoreResult::Final(FinalCoreResult::ToolsList { result, diagnostic }) = decoded
+            else {
+                panic!("expected a complete tools/list");
+            };
+            assert_eq!(result.payload.ttl_ms.as_str(), "0");
+            assert_eq!(
+                diagnostic,
+                Some(ResultPeerDiagnostic::ModernMissingResultTypeWithCacheTtlDeviation(reason))
+            );
+            let different = r#"{"tools":[],"ttlMs":-2,"cacheScope":"private"}"#;
+            assert!(decode_core_response_with_cache_ttl(&request, &response, different).is_err());
+            response.id = None;
+            assert!(decode_core_response_with_cache_ttl(&request, &response, source).is_err());
+        }
+
+        // Missing TTL is the only permitted cache-hint omission.
+        let source = r#"{"resultType":"complete","tools":[]}"#;
+        let typed = serde_json::from_str(source).unwrap();
+        let response = JsonRpcResponse::success(RequestId::Number(2), typed);
+        assert!(decode_core_response_with_cache_ttl(&request, &response, source).is_err());
     }
 
     #[test]

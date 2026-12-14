@@ -76,6 +76,7 @@ use fastmcp_protocol::{
 use crate::FinalToolCallOutcome;
 use crate::execution::{
     CancellationRequested, ExecutionTerminalReason, MrtrDriver, MrtrDriverLimits,
+    decode_core_response_with_cache_ttl,
 };
 use crate::session::{
     ClientExtensionResultAdmission, ClientExtensionRuntime, mcp_apps_activation_receipt,
@@ -3904,9 +3905,9 @@ fn decode_final_core_terminal(
             method: core_request.method(),
         })
     })?;
-    let CoreResult::Final(result) = core_request
-        .decode_response_result(&response, result_source)
-        .map_err(ModernHttpFinalCoreListenError::TerminalResult)?
+    let CoreResult::Final(result) =
+        decode_core_response_with_cache_ttl(core_request, &response, result_source)
+            .map_err(ModernHttpFinalCoreListenError::TerminalResult)?
     else {
         return Err(ModernHttpFinalCoreListenError::UnexpectedTerminalResult);
     };
@@ -15450,9 +15451,9 @@ fn decode_mrtr_json_response(
         });
     }
     let result_source = result_source.ok_or(ModernHttpMrtrError::MissingResult)?;
-    let CoreResult::Final(result) = core_request
-        .decode_response_result(&response, result_source)
-        .map_err(ModernHttpMrtrError::TypedResult)?
+    let CoreResult::Final(result) =
+        decode_core_response_with_cache_ttl(core_request, &response, result_source)
+            .map_err(ModernHttpMrtrError::TypedResult)?
     else {
         return Err(ModernHttpMrtrError::UnexpectedCoreResult);
     };
@@ -19260,6 +19261,241 @@ mod tests {
 
     fn modern_discovery_body() -> &'static [u8] {
         br#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private"}}"#
+    }
+
+    fn cache_ttl_http_peer(
+        serve: impl FnOnce(&TcpListener) + Send + 'static,
+    ) -> (ClientBuilder, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let target = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let peer = thread::spawn(move || {
+            let mut probe = accept_notification_test_peer(&listener);
+            let request: serde_json::Value =
+                serde_json::from_slice(&read_request(&mut probe).body).unwrap();
+            assert_eq!(request["method"], SERVER_DISCOVER);
+            assert_eq!(request["id"], 1);
+            write_response(&mut probe, 200, "application/json", modern_discovery_body());
+            drop(probe);
+            serve(&listener);
+        });
+        let builder = ClientBuilder::new().protocol_plan(plan(
+            &target,
+            "http://127.0.0.1:9/legacy-sse",
+            "http://127.0.0.1:9/legacy-message",
+            ProtocolPolicy::ModernOnly,
+        ));
+        (builder, peer)
+    }
+
+    fn serve_cache_ttl_round(
+        listener: &TcpListener,
+        id: i64,
+        method: &str,
+        state: Option<&str>,
+        sse: bool,
+        result: &str,
+    ) {
+        let mut stream = accept_notification_test_peer(listener);
+        let request: serde_json::Value =
+            serde_json::from_slice(&read_request(&mut stream).body).unwrap();
+        assert_eq!(request["id"], id);
+        assert_eq!(request["method"], method);
+        assert_eq!(
+            request["params"].get("requestState"),
+            state.map(serde_json::Value::from).as_ref()
+        );
+        if method == RESOURCES_READ {
+            assert_eq!(request["params"]["uri"], "file:///ttl.txt");
+        }
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+        if sse {
+            let event = format!("data: {body}\n\n");
+            write_response(&mut stream, 200, "text/event-stream", event.as_bytes());
+        } else {
+            write_response(&mut stream, 200, "application/json", body.as_bytes());
+        }
+    }
+
+    #[test]
+    fn cache_03_owned_http_catalog_ttl_matches_json_and_sse() {
+        use fastmcp_protocol::ResultPeerDiagnostic::{PeerMissingCacheTtl, PeerNegativeCacheTtl};
+
+        let cases = [
+            ("", Some((0, Some(PeerMissingCacheTtl)))),
+            (r#","ttlMs":-1.2e1"#, Some((0, Some(PeerNegativeCacheTtl)))),
+            (r#","ttlMs":6.00e4"#, Some((60_000, None))),
+            (r#","ttlMs":-1.2"#, None),
+            (r#","ttlMs":null"#, None),
+            (r#","ttlMs":18446744073709551616"#, None),
+        ];
+        let (builder, peer) = cache_ttl_http_peer(move |listener| {
+            let mut id = 2;
+            for sse in [false, true] {
+                for (member, _) in cases {
+                    let result = format!(
+                        r#"{{"resultType":"complete","tools":[],"nested":{{"ttlMs":7}},"cacheScope":"private"{member},"amount":1.20e+4}}"#
+                    );
+                    serve_cache_ttl_round(listener, id, "tools/list", None, sse, &result);
+                    id += 1;
+                }
+            }
+        });
+        runtime_block_on(async {
+            let cx = Cx::current().unwrap();
+            let mut client = builder.connect_http_client_with_cx(&cx).await.unwrap();
+            let stats = client.final_result_cache_stats();
+            let limits = SseLimits::new(4_096, 4_096, 8).unwrap();
+            for sse in [false, true] {
+                for (member, expected) in cases {
+                    let mut execution = client
+                        .execute_core(&cx, "tools/list", serde_json::json!({}), limits)
+                        .unwrap();
+                    let event = execution.next_event(&cx).await;
+                    assert!(execution.next_event(&cx).await.unwrap().is_none());
+                    assert_eq!(client.final_result_cache_stats(), stats);
+                    assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+                    let Some((millis, reason)) = expected else {
+                        assert!(
+                            matches!(event, Err(ModernHttpFinalCoreListenError::TerminalResult(_))),
+                            "SSE={sse}, {member}"
+                        );
+                        continue;
+                    };
+                    let Some(ModernHttpFinalCoreEvent::Terminal(FinalCoreResult::ToolsList {
+                        result,
+                        diagnostic,
+                    })) = event.unwrap()
+                    else {
+                        panic!("expected tools/list terminal for SSE={sse}, {member}");
+                    };
+                    assert_eq!(result.payload.ttl_ms.try_as_millis(), Ok(millis));
+                    assert_eq!(diagnostic, reason);
+                    let extras = result.extras.members();
+                    assert_eq!(extras.len(), 2);
+                    assert_eq!(extras[0].name, "nested");
+                    assert_eq!(
+                        extras[0].value,
+                        fastmcp_protocol::parse_exact_json(r#"{"ttlMs":7}"#).unwrap()
+                    );
+                    assert_eq!(extras[1].name, "amount");
+                    assert_eq!(
+                        extras[1].value,
+                        fastmcp_protocol::ExactJsonValue::Number("1.20e+4".to_owned())
+                    );
+                }
+            }
+        });
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn cache_03_http_mrtr_resource_ttl_survives_the_retry() {
+        use fastmcp_core::McpRequestCancellation;
+        use fastmcp_protocol::ResultPeerDiagnostic::{PeerMissingCacheTtl, PeerNegativeCacheTtl};
+
+        let cases = [
+            (2, false, r#","ttlMs":-1.2e1"#, Some(PeerNegativeCacheTtl)),
+            (4, false, r#","ttlMs":-1.2"#, None),
+            (6, true, "", Some(PeerMissingCacheTtl)),
+            (8, true, r#","ttlMs":null"#, None),
+        ];
+        let (builder, peer) = cache_ttl_http_peer(move |listener| {
+            for (id, sse, member, _) in cases {
+                serve_cache_ttl_round(
+                    listener,
+                    id,
+                    RESOURCES_READ,
+                    None,
+                    false,
+                    r#"{"resultType":"input_required","requestState":"continue"}"#,
+                );
+                let result = format!(
+                    r#"{{"resultType":"complete","contents":[],"cacheScope":"private"{member}}}"#
+                );
+                serve_cache_ttl_round(
+                    listener,
+                    id + 1,
+                    RESOURCES_READ,
+                    Some("continue"),
+                    sse,
+                    &result,
+                );
+            }
+        });
+        runtime_block_on(async {
+            let cx = Cx::current().unwrap();
+            let mut client = builder.connect_http_client_with_cx(&cx).await.unwrap();
+            let stats = client.final_result_cache_stats();
+            let limits = SseLimits::new(4_096, 4_096, 8).unwrap();
+            for (_, sse, _, expected) in cases {
+                let mut calls = 0;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let terminal = if sse {
+                    let cancellation = McpRequestCancellation::new();
+                    Box::pin(client.read_resource_with_async_mrtr_retry(
+                        &cx,
+                        &cancellation,
+                        deadline,
+                        "file:///ttl.txt",
+                        limits,
+                        4_096,
+                        |caller, challenge| {
+                            calls += 1;
+                            Box::pin(async move {
+                                asupersync::runtime::yield_now().await;
+                                caller.checkpoint().unwrap();
+                                assert_eq!(challenge.request_state(), Some("continue"));
+                                Ok(BTreeMap::new())
+                            })
+                        },
+                    ))
+                    .await
+                } else {
+                    Box::pin(client.read_resource_with_mrtr_retry(
+                        &cx,
+                        deadline,
+                        "file:///ttl.txt",
+                        limits,
+                        4_096,
+                        |challenge| {
+                            calls += 1;
+                            assert_eq!(challenge.request_state(), Some("continue"));
+                            Ok(BTreeMap::new())
+                        },
+                    ))
+                    .await
+                };
+                assert_eq!(calls, 1);
+                assert_eq!(client.final_result_cache_stats(), stats);
+                assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+                if expected.is_none() {
+                    let Err(crate::HttpClientError::Connection(ClientHttpConnectionError::Mrtr(
+                        error,
+                    ))) = terminal
+                    else {
+                        panic!("malformed TTL must fail the resource round");
+                    };
+                    if sse {
+                        assert!(matches!(
+                            error,
+                            ModernHttpMrtrError::Listener(
+                                ModernHttpFinalCoreListenError::TerminalResult(_)
+                            )
+                        ));
+                    } else {
+                        assert!(matches!(error, ModernHttpMrtrError::TypedResult(_)));
+                    }
+                    continue;
+                }
+                let FinalCoreResult::ResourcesRead { result, diagnostic } = terminal.unwrap() else {
+                    panic!("expected complete resource after retry");
+                };
+                assert_eq!(result.payload.ttl_ms.as_str(), "0");
+                assert_eq!(diagnostic, expected);
+            }
+        });
+        peer.join().unwrap();
     }
 
     mod extension_response_notifications {

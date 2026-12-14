@@ -2435,6 +2435,13 @@ On HTTP, even an empty `requestState` string or `inputResponses` object
 bypasses cache lookup and storage. A continuation leaves an existing
 initial result for the same URI subject to its original expiry and updates.
 
+Owned HTTP requests (`HttpClient::execute_core`), final core SSE listeners,
+and explicit HTTP resource retries report a missing or negative integer
+`ttlMs` in the terminal result's `diagnostic` field and return zero freshness.
+If the peer also omitted `resultType`, `ModernMissingResultTypeWithCacheTtlDeviation`
+reports both issues. These paths leave the shared cache and diagnostic queue
+unchanged.
+
 The memory client offers `call_tool_with_async_mrtr_retry`,
 `read_resource_with_async_mrtr_retry`, and
 `get_prompt_with_async_mrtr_retry` for operation-local responders that need
