@@ -1795,7 +1795,9 @@ logs. Filtered logs are consumed without being retained.
 
 With `websocket-experimental`, high-level modern WebSocket catalog calls and
 initial resource reads reuse complete results while their peer TTL remains
-fresh. Entries belong to one connection, retain exact result metadata and
+fresh. Freshness starts when the receive loop matches the response ID, so
+response processing consumes part of that lifetime. Entries belong to one
+connection, retain exact result metadata and
 unknown members, and report only their remaining TTL. Queued catalog/resource
 notifications are processed before a candidate hit; invalidation also fences
 responses already in flight. A full catalog traversal rebuilds a cached
@@ -1806,6 +1808,12 @@ integer gives the result zero freshness. The direct, `auto`, and `modern`
 WebSocket clients expose the last 64 such events in arrival order through
 `take_final_cache_ttl_diagnostics()`. Reading them drains the queue.
 Fractional, nonnumeric, null, and out-of-range TTLs are protocol errors.
+
+With `apps` enabled, the WebSocket Apps Host applies the same TTL rules
+to resource reads, catalog pages, and tool lookups. Each View request
+fetches its own results without reading or filling the shared cache.
+After releasing the Host, drain the connection's TTL diagnostics with
+`take_final_cache_ttl_diagnostics()`.
 
 The direct, `auto`, and `modern` WebSocket clients expose
 `final_result_cache_enabled`, `set_final_result_cache_enabled`,

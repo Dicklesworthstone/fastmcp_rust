@@ -157,17 +157,11 @@ where
             )
             .await?;
         crate::check_mrtr_operation(cx, Some(cancellation), deadline)?;
-        if let Some(error) = received.response.error {
-            return Err(crate::json_rpc_error_to_mcp(error));
+        let (result, diagnostic, _) = received.decode_websocket_core(&request)?;
+        if let Some(diagnostic) = diagnostic {
+            crate::record_cache_ttl_diagnostic(&mut self.final_cache_ttl_diagnostics, diagnostic);
         }
-        let result =
-            received.response.result.as_ref().ok_or_else(|| {
-                McpError::invalid_request("Apps WebSocket response has no result")
-            })?;
-        let source = received.raw_result.as_deref().ok_or_else(|| {
-            McpError::invalid_request("Apps WebSocket response has no admitted result source")
-        })?;
-        crate::decode_core_result_from_source(&request, result, Some(source))
+        Ok(result)
     }
 
     async fn settle_apps_transport(&mut self) -> Result<(), McpAppsHostError>

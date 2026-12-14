@@ -8045,6 +8045,7 @@ where
             },
         )
         .await
+        .map(ReceivedJsonRpcResponse::into_websocket_response)
     }
 
     async fn request_admitted_with_raw_result(
@@ -8058,6 +8059,7 @@ where
     {
         self.request_admitted_with_raw_result_with_deadline(cx, request, cancellation, None)
             .await
+            .map(ReceivedJsonRpcResponse::into_websocket_response)
     }
 
     async fn request_admitted_with_raw_result_with_deadline(
@@ -8066,7 +8068,7 @@ where
         request: JsonRpcRequest,
         cancellation: Option<&McpRequestCancellation>,
         operation_deadline: Option<Instant>,
-    ) -> McpResult<WebSocketResponse>
+    ) -> McpResult<ReceivedJsonRpcResponse>
     where
         IO: Send + 'static,
     {
@@ -8087,7 +8089,7 @@ where
         cancellation: Option<&McpRequestCancellation>,
         operation_deadline: Option<Instant>,
         mut callbacks: WebSocketRequestCallbacks<'_>,
-    ) -> McpResult<WebSocketResponse>
+    ) -> McpResult<ReceivedJsonRpcResponse>
     where
         IO: Send + 'static,
     {
@@ -8349,6 +8351,9 @@ where
                     .as_ref()
                     .is_some_and(|response_id| response_id.correlates_with(&id))
             {
+                // Cloning the frame, extracting its source and draining callbacks
+                // must all count against the lifetime of a cacheable result.
+                let receipt = Instant::now();
                 // The receive owner already has its final response. Preserve
                 // it (including durable Tasks handles) before unrelated
                 // listener cleanup can await or fail its control send.
@@ -8386,9 +8391,10 @@ where
                 if let Err(error) = self.drain_completed_reverse_callbacks() {
                     return Err(self.terminal_callback_error(cx, error).await);
                 }
-                return Ok(WebSocketResponse {
+                return Ok(ReceivedJsonRpcResponse {
                     response,
                     raw_result,
+                    receipt,
                 });
             }
             self.expire_live_websocket_subscriptions_at(received_at)
@@ -10860,24 +10866,17 @@ where
                 deadline,
             )
             .await?;
-        let receipt = Instant::now();
-        if let Some(error) = received.response.error {
-            let error = json_rpc_error_to_mcp(error);
-            if error.code == McpErrorCode::InvalidParams
-                && let Some(origin) = origin
-            {
-                self.final_result_cache.invalidate_rejected_cursor(origin);
+        let (result, diagnostic, receipt) = match received.decode_websocket_core(&request) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                if error.code == McpErrorCode::InvalidParams
+                    && let Some(origin) = origin
+                {
+                    self.final_result_cache.invalidate_rejected_cursor(origin);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-        let result = received.response.result.as_ref().ok_or_else(|| {
-            McpError::invalid_request("WebSocket successful response has no result")
-        })?;
-        let source = received.raw_result.as_deref().ok_or_else(|| {
-            McpError::invalid_request("WebSocket response has no admitted result source")
-        })?;
-        let (result, diagnostic) =
-            decode_core_result_with_cache_ttl_from_source(&request, result, Some(source))?;
+        };
         if let (Some(key), Some(generation)) = (key, generation) {
             self.check_websocket_cache_lifetime(cx, cancellation, deadline)?;
             let scope = final_cache_hints(&result).map(|(_, scope)| scope);
@@ -15897,6 +15896,36 @@ struct ReceivedJsonRpcResponse {
     response: JsonRpcResponse,
     raw_result: Option<String>,
     receipt: Instant,
+}
+
+#[cfg(feature = "websocket-experimental")]
+impl ReceivedJsonRpcResponse {
+    fn into_websocket_response(self) -> WebSocketResponse {
+        WebSocketResponse {
+            response: self.response,
+            raw_result: self.raw_result,
+        }
+    }
+
+    /// Native requests and Apps share peer admission. Only the native cache
+    /// owner may use this receipt to retain a page.
+    fn decode_websocket_core(
+        self,
+        request: &CoreRequest,
+    ) -> McpResult<(CoreResult, Option<FinalCacheTtlDiagnostic>, Instant)> {
+        if let Some(error) = self.response.error {
+            return Err(json_rpc_error_to_mcp(error));
+        }
+        let result = self.response.result.as_ref().ok_or_else(|| {
+            McpError::invalid_request("WebSocket successful response has no result")
+        })?;
+        let source = self.raw_result.as_deref().ok_or_else(|| {
+            McpError::invalid_request("WebSocket response has no admitted result source")
+        })?;
+        let (result, diagnostic) =
+            decode_core_result_with_cache_ttl_from_source(request, result, Some(source))?;
+        Ok((result, diagnostic, self.receipt))
+    }
 }
 
 /// Selects the cancellation election used after a final response has already
@@ -42072,6 +42101,63 @@ exec sleep 2
         let result = websocket_catalog_test_result(method, Some(name), cursor, scope, false)
             .replacen("\"ttlMs\":0", "\"ttlMs\":60000", 1);
         format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}")
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn cache_03_websocket_ttl_starts_at_correlated_ingress() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+            let method = "tools/list";
+            let params = client
+                .with_modern_request_metadata(serde_json::json!({}))
+                .unwrap();
+            let core = CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&params)).unwrap();
+            let key = client
+                .websocket_final_cache_key(method, &params, FinalCacheResultSet::Tools)
+                .unwrap();
+            let generation = client.final_result_cache.begin_fetch(key.result_set());
+            let id = client.allocate_request_id().await.unwrap();
+            assert_eq!(id, RequestId::Number(2));
+            write_server_text_frame(
+                &mut peer,
+                &websocket_cache_test_response(2, method, "timed", None, "private"),
+            )
+            .await;
+            let started = Instant::now();
+            let received = client
+                .request_admitted_with_raw_result_with_deadline(
+                    &cx,
+                    JsonRpcRequest::new(method, Some(params), id),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let ingress = received.receipt;
+            assert!((started..=Instant::now()).contains(&ingress));
+            asupersync::runtime::yield_now().await;
+            let (result, diagnostic, receipt) = received.decode_websocket_core(&core).unwrap();
+            assert_eq!(receipt, ingress);
+            assert_eq!(diagnostic, None);
+            assert!(result.encode().unwrap().contains("1.2300e+42"));
+            let cache = &mut client.final_result_cache;
+            assert_eq!(
+                cache.insert_if_current_at(key.clone(), generation, result, receipt),
+                FinalCacheInsert::Stored
+            );
+            let expiry = ingress + Duration::from_secs(60);
+            assert!(matches!(
+                cache.lookup_at(&key, expiry - Duration::from_millis(1)),
+                FinalCacheLookup::Fresh(_)
+            ));
+            assert!(matches!(
+                cache.lookup_at(&key, expiry),
+                FinalCacheLookup::Miss(FinalCacheMiss::Stale)
+            ));
+            client.close(&cx).await.unwrap();
+        });
     }
 
     #[cfg(feature = "websocket-experimental")]

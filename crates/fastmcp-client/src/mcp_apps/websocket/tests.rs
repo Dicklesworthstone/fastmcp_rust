@@ -399,6 +399,151 @@ fn public_websocket_apps_forwards_reused_methods_with_fresh_core_ids() {
 }
 
 #[test]
+fn public_websocket_apps_peer_ttls_preserve_fresh_requests_and_diagnostics() {
+    use crate::FinalCacheTtlDiagnostic::{Missing, Negative};
+
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        let (stream, server) = streams();
+        let mut peer = Peer::from_upgraded(server);
+        let mut client = connect(&cx, stream, &mut peer, Options::default()).await;
+        let stats = client.final_result_cache_stats();
+        let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+        let mut host = client
+            .mcp_apps_wire_host(transport, configuration())
+            .unwrap();
+        host.bind_server_catalogs(
+            McpAppsCatalogBinding {
+                view_id: "view".into(),
+                resource_uri: "ui://view".into(),
+                origin: "https://view.example".into(),
+                principal_id: "owner".into(),
+                server_id: "peer".into(),
+                revision: "one".into(),
+            },
+            true,
+        )
+        .unwrap();
+        activate(&mut host, &mut view, &cx).await;
+        let mut id = 2;
+        for (method, field) in [
+            ("resources/read", "contents"),
+            ("resources/list", "resources"),
+            ("resources/templates/list", "resourceTemplates"),
+            ("prompts/list", "prompts"),
+        ] {
+            let params = if method == "resources/read" {
+                json!({"uri":"test://entry"})
+            } else {
+                json!({})
+            };
+            for (ttl, expected) in [
+                (Some(json!(60_000)), Some(60_000)),
+                (None, Some(0)),
+                (Some(json!(-12)), Some(0)),
+                (Some(json!(-1.2)), None),
+                (Some(Value::Null), None),
+                (Some(serde_json::from_str("18446744073709551616").unwrap()), None),
+                (Some(json!(0)), Some(0)),
+            ] {
+                let mut result = json!({"resultType":"complete","cacheScope":"private"});
+                result[field] = json!([]);
+                if let Some(ttl) = ttl {
+                    result["ttlMs"] = ttl;
+                }
+                respond(&mut peer, &cx, id, result).await;
+                let response =
+                    request(&mut host, &mut view, &cx, "ttl", method, params.clone()).await;
+                if let Some(millis) = expected {
+                    assert_eq!(response["result"][field], json!([]));
+                    assert_eq!(response["result"]["ttlMs"], millis);
+                    assert_eq!(response["result"]["cacheScope"], "private");
+                    assert!(response["result"].get("resultType").is_none());
+                } else {
+                    assert!(response.get("error").is_some());
+                    assert!(response.get("result").is_none());
+                }
+                assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                let forwarded = next_request(&mut peer, &cx).await;
+                assert_eq!(forwarded.id, Some(RequestId::Number(id)));
+                assert_eq!(forwarded.method, method);
+                id += 1;
+            }
+        }
+        drop(host);
+        assert_eq!(client.final_result_cache_stats(), stats);
+        assert_eq!(
+            client.take_final_cache_ttl_diagnostics(),
+            [Missing, Negative].repeat(4)
+        );
+        assert!(client.take_final_cache_ttl_diagnostics().is_empty());
+        client.close(&cx).await.unwrap();
+    });
+}
+
+#[test]
+fn public_websocket_apps_tool_catalog_ttl_never_replaces_a_fresh_lookup() {
+    use crate::FinalCacheTtlDiagnostic::Negative;
+
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        let (stream, server) = streams();
+        let mut peer = Peer::from_upgraded(server);
+        let mut client = connect(&cx, stream, &mut peer, Options::default()).await;
+        let mut cached = callable_tools(&["cached"]);
+        cached["ttlMs"] = json!(60_000);
+        respond(&mut peer, &cx, 2, cached).await;
+        client.list_tools(&cx, None).await.unwrap();
+        assert_eq!(next_request(&mut peer, &cx).await.method, "tools/list");
+        let stats = client.final_result_cache_stats();
+        assert_eq!(stats.fills, 1);
+
+        let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+        let mut host = client
+            .mcp_apps_wire_host(transport, configuration())
+            .unwrap();
+        activate(&mut host, &mut view, &cx).await;
+        for (id, ttl, allowed) in [(3, json!(-12), true), (5, json!(-1.2), false)] {
+            let mut page = callable_tools(&["selected"]);
+            page["ttlMs"] = ttl;
+            respond(&mut peer, &cx, id, page).await;
+            if allowed {
+                respond(&mut peer, &cx, id + 1, complete("selected")).await;
+            }
+            let response = request(
+                &mut host,
+                &mut view,
+                &cx,
+                "ttl",
+                "tools/call",
+                json!({"name":"selected"}),
+            )
+            .await;
+            let catalog = next_request(&mut peer, &cx).await;
+            assert_eq!(catalog.id, Some(RequestId::Number(id)));
+            assert_eq!(catalog.method, "tools/list");
+            if allowed {
+                assert_eq!(response["result"]["content"][0]["text"], "selected");
+                let invocation = next_request(&mut peer, &cx).await;
+                assert_eq!(invocation.id, Some(RequestId::Number(id + 1)));
+                assert_eq!(invocation.method, "tools/call");
+            } else {
+                assert!(response.get("error").is_some());
+                assert!(response.get("result").is_none());
+            }
+        }
+        drop(host);
+        assert_eq!(client.take_final_cache_ttl_diagnostics(), vec![Negative]);
+        assert_eq!(client.final_result_cache_stats(), stats);
+        let replay = client.list_tools(&cx, None).await.unwrap();
+        assert!(replay.encode().unwrap().contains("cached"));
+        assert_eq!(client.final_result_cache_stats().hits, stats.hits + 1);
+        client.close(&cx).await.unwrap();
+        assert!(peer.recv(&cx).await.is_err(), "unexpected additional RPC");
+    });
+}
+
+#[test]
 fn public_websocket_apps_tool_visibility_rechecks_before_every_call() {
     run_test(|| async {
         let cx = Cx::current().unwrap();
