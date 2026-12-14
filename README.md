@@ -1803,6 +1803,12 @@ notifications are processed before a candidate hit; invalidation also fences
 responses already in flight. A full catalog traversal rebuilds a cached
 nonterminal prefix under its existing cumulative limits.
 
+The native modern HTTP and WebSocket clients cache each catalog page
+separately. If the peer rejects a cursor supplied by a cached page, the
+client invalidates the catalog even when the progress token or log level
+changed between requests. Filters, capabilities and application metadata
+still distinguish queries.
+
 For modern catalogs and resource reads, a missing `ttlMs` or a negative
 integer gives the result zero freshness. The direct, `auto`, and `modern`
 WebSocket clients expose the last 64 such events in arrival order through

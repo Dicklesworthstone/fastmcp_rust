@@ -10651,15 +10651,14 @@ where
         result_set: FinalCacheResultSet,
     ) -> McpResult<FinalCacheKey> {
         let mut projection = parameters.clone();
-        trace::apply_parameters(&mut projection, None);
+        strip_final_cache_observations(&mut projection);
         let object = projection.as_object_mut().ok_or_else(|| {
             McpError::invalid_params("WebSocket cache parameters must be an object")
         })?;
         let cursor = object
             .remove("cursor")
             .and_then(|cursor| cursor.as_str().map(str::to_owned));
-        // list_catalog_page also admits caller-owned open metadata. Preserve
-        // it in the projection instead of assuming it is observational only.
+        // Caller-supplied capabilities can vary per page.
         let capabilities = parameters
             .get("_meta")
             .and_then(|meta| meta.get(FINAL_CLIENT_CAPABILITIES_META_KEY));
@@ -20868,7 +20867,7 @@ impl HttpClient {
         mut semantic_parameters: serde_json::Value,
         result_set: FinalCacheResultSet,
     ) -> Result<FinalCacheKey, HttpClientError> {
-        trace::apply_parameters(&mut semantic_parameters, None);
+        strip_final_cache_observations(&mut semantic_parameters);
         // Cursor bytes have their own presence-aware identity below. Keep the
         // query projection independent of the page so a rejected continuation
         // can be tied to the exact cached query that supplied it.
@@ -20970,6 +20969,37 @@ impl HttpClient {
     }
 }
 
+/// Only edit the cache key's copy. A continuation can change its observers
+/// without changing which query supplied the cursor. Keep open metadata
+/// because extensions may use it to select different results.
+fn strip_final_cache_observations(parameters: &mut serde_json::Value) {
+    let Some(object) = parameters.as_object_mut() else {
+        return;
+    };
+    let Some(serde_json::Value::Object(metadata)) = object.get_mut("_meta") else {
+        return;
+    };
+    trace::apply_metadata(metadata, None);
+    metadata.remove(FINAL_CLIENT_INFO_META_KEY);
+    metadata.remove(fastmcp_protocol::FINAL_SERVER_INFO_META_KEY);
+    metadata.remove(FINAL_LOG_LEVEL_META_KEY);
+    // Unlike log level and implementation metadata, a progress token is
+    // open at core decode. Never turn a malformed token into a cache hit.
+    let valid_marker = match metadata.get("progressToken") {
+        Some(serde_json::Value::String(_)) => true,
+        Some(serde_json::Value::Number(number)) => {
+            JsonInteger::try_from_number(number.clone()).is_ok()
+        }
+        _ => false,
+    };
+    if valid_marker {
+        metadata.remove("progressToken");
+    }
+    if metadata.is_empty() {
+        object.remove("_meta");
+    }
+}
+
 fn final_cache_result_set(request: &CoreRequest) -> Option<FinalCacheResultSet> {
     let CoreRequest::Final(request) = request else {
         return None;
@@ -20995,7 +21025,7 @@ fn final_cache_result_set(request: &CoreRequest) -> Option<FinalCacheResultSet> 
 const MAX_FINAL_CACHE_TTL_DIAGNOSTICS: usize = 64;
 #[cfg(unix)]
 const FINAL_CACHE_NOTIFICATION_DRAIN_WINDOW: Duration = Duration::from_millis(1);
-const FINAL_CACHE_POLICY_REVISION: u64 = 1;
+const FINAL_CACHE_POLICY_REVISION: u64 = 2;
 const FINAL_CACHE_EXTENSION_REVISION: u64 = 1;
 const FINAL_CACHE_REPRESENTATION_POLICY_REVISION: u64 = 1;
 const FINAL_CACHE_LIMITS_POLICY_REVISION: u64 = 1;
@@ -26758,7 +26788,7 @@ impl Client {
         cursor: Option<&str>,
         result_set: FinalCacheResultSet,
     ) -> McpResult<FinalCacheKey> {
-        trace::apply_parameters(&mut semantic_parameters, None);
+        strip_final_cache_observations(&mut semantic_parameters);
         let normalized_capabilities = serde_json::to_string(self.session.client_capabilities())
             .map_err(|_| {
                 McpError::internal_error("Client capabilities could not form a cache key")
@@ -42343,6 +42373,79 @@ exec sleep 2
                     client.close(&cx).await.unwrap();
                 }
             }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn cache_03_websocket_changed_observations_keep_cursor_provenance() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let (mut client, mut peer_io) = websocket_catalog_test_fixture(&cx, false).await;
+            let method = "tools/list";
+            write_server_text_frame(
+                &mut peer_io,
+                &websocket_cache_test_response(2, method, "old", Some("page-2"), "private"),
+            )
+            .await;
+            client
+                .list_catalog_page(&cx, method, serde_json::json!({}))
+                .await
+                .unwrap();
+            client.set_log_level_typed(LoggingLevel::Warning).unwrap();
+            let observed = serde_json::json!({"_meta":{"progressToken":"observing"}});
+            let replay = client
+                .list_catalog_page(&cx, method, observed)
+                .await
+                .unwrap();
+            let (_, cursor) = catalog_page(method, &replay).unwrap();
+            assert_eq!(cursor.as_deref(), Some("page-2"));
+            assert_eq!(client.next_id, 3);
+            assert_eq!(client.final_result_cache_stats().hits, 1);
+
+            write_server_text_frame(
+                &mut peer_io,
+                r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"invalid cursor"}}"#,
+            )
+            .await;
+            let page = serde_json::json!({"cursor":"page-2","_meta":{"progressToken":7}});
+            let error = client
+                .list_catalog_page(&cx, method, page)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(client.final_result_cache_stats().invalidations, 1);
+            write_server_text_frame(
+                &mut peer_io,
+                &websocket_cache_test_response(4, method, "new", None, "private"),
+            )
+            .await;
+            let refreshed = client
+                .list_catalog_page(&cx, method, serde_json::json!({}))
+                .await
+                .unwrap();
+            assert!(refreshed.encode().unwrap().contains("\"name\":\"new\""));
+            assert_eq!(client.next_id, 5);
+
+            let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+            receive_websocket_catalog_test_handshake(&mut peer, &cx, false).await;
+            for id in 2..=4 {
+                let JsonRpcMessage::Request(request) = peer.recv(&cx).await.unwrap() else {
+                    panic!("expected a catalog page request");
+                };
+                assert_eq!(request.method, method);
+                assert!(request.id.unwrap().correlates_with(&RequestId::Number(id)));
+                let params = request.params.unwrap();
+                if id == 3 {
+                    assert_eq!(params["cursor"], "page-2");
+                    assert_eq!(params["_meta"]["progressToken"], 7);
+                    assert_eq!(params["_meta"][FINAL_LOG_LEVEL_META_KEY], "warning");
+                } else {
+                    assert!(params.get("cursor").is_none());
+                    assert!(params["_meta"].get("progressToken").is_none());
+                }
+            }
+            client.close(&cx).await.unwrap();
         });
     }
 
@@ -64141,6 +64244,112 @@ exec sleep 2
             assert_eq!(server.join().unwrap().len(), 4);
             assert_eq!(client.next_id.load(Ordering::Relaxed), 6);
         }
+    }
+
+    #[test]
+    fn cache_03_observation_projection_preserves_semantic_and_invalid_metadata() {
+        let mut params = serde_json::json!({
+            "cursor":"", "includeTags":["visible"],
+            "_meta":{
+                FINAL_CLIENT_INFO_META_KEY:{"name":"client","version":"1"},
+                "io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1"},
+                FINAL_LOG_LEVEL_META_KEY:"warning",
+                "traceparent":trace::TEST_TRACEPARENT, "tracestate":"vendor=one", "baggage":"a=b",
+                "progressToken":42,
+                FINAL_CLIENT_CAPABILITIES_META_KEY:{"roots":{}},
+                "com.example/view":{"progressToken":42, "traceparent":"keep"}
+            }
+        });
+        strip_final_cache_observations(&mut params);
+        assert_eq!(
+            params,
+            serde_json::json!({
+                "cursor":"", "includeTags":["visible"],
+                "_meta":{
+                    FINAL_CLIENT_CAPABILITIES_META_KEY:{"roots":{}},
+                    "com.example/view":{"progressToken":42, "traceparent":"keep"}
+                }
+            })
+        );
+        let valid = r#"["","query",-0,4.2e1,922337203685477580812345]"#;
+        for marker in serde_json::from_str::<Vec<serde_json::Value>>(valid).unwrap() {
+            let mut params = serde_json::json!({"_meta":{"progressToken":marker}});
+            strip_final_cache_observations(&mut params);
+            assert_eq!(params, serde_json::json!({}));
+        }
+        for marker in ["null", "true", "4.2", "[]", "{}"] {
+            let marker: serde_json::Value = serde_json::from_str(marker).unwrap();
+            let mut params = serde_json::json!({"_meta":{"progressToken":marker}});
+            let original = params.clone();
+            strip_final_cache_observations(&mut params);
+            assert_eq!(params, original);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_http_changed_observations_keep_cursor_provenance() {
+        let (mut client, listener) = http_owned_execution_fixture();
+        let server = http_catalog_test_server(listener, 4, |index, request| {
+            assert_eq!(request["method"], "tools/list");
+            let params = &request["params"];
+            let response = if index == 1 || index == 2 {
+                assert_eq!(params["cursor"], "page-2");
+                assert_eq!(params["_meta"]["progressToken"], "changed");
+                assert_eq!(params["_meta"][FINAL_LOG_LEVEL_META_KEY], "warning");
+                let other_view = params["_meta"].get("com.example/view").is_some();
+                assert_eq!(other_view, index == 1);
+                serde_json::json!({"jsonrpc":"2.0", "id":request["id"],
+                    "error":{"code":-32602,"message":"invalid cursor"}})
+            } else {
+                assert!(params.get("cursor").is_none());
+                assert!(params["_meta"].get("progressToken").is_none());
+                let name = if index == 0 { "old" } else { "new" };
+                let cursor = (index == 0).then_some("page-2");
+                let result =
+                    http_catalog_test_result("tools/list", name, cursor, 60_000, "private");
+                serde_json::json!({"jsonrpc":"2.0", "id":request["id"], "result":result})
+            };
+            ("application/json", response.to_string())
+        });
+        let cx = timer_test_caller();
+        let fetch = |client: &mut HttpClient, params| {
+            http_test_runtime_block_on(client.request_final_core(&cx, "tools/list", params))
+        };
+        let first = fetch(&mut client, serde_json::json!({})).unwrap();
+        let before = client.final_result_cache_stats();
+        let page = serde_json::json!({
+            "cursor":"page-2",
+            "_meta":{"progressToken":"changed", FINAL_LOG_LEVEL_META_KEY:"warning"}
+        });
+        let mut unrelated = page.clone();
+        unrelated["_meta"]["com.example/view"] = serde_json::json!("other");
+        assert!(matches!(fetch(&mut client, unrelated),
+            Err(HttpClientError::CoreResult(error)) if error.code == McpErrorCode::InvalidParams));
+        assert_eq!(
+            client.final_result_cache_stats().invalidations,
+            before.invalidations
+        );
+        let next_id = client.next_id.load(Ordering::Relaxed);
+        let observed = serde_json::json!({"_meta":{"progressToken":1}});
+        let replay = fetch(&mut client, observed).unwrap();
+        crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+            &first.encode().unwrap(),
+            &replay.encode().unwrap(),
+            "changed progress token",
+        );
+        assert_eq!(client.next_id.load(Ordering::Relaxed), next_id);
+        assert_eq!(client.final_result_cache_stats().hits, before.hits + 1);
+
+        assert!(matches!(fetch(&mut client, page),
+            Err(HttpClientError::CoreResult(error)) if error.code == McpErrorCode::InvalidParams));
+        assert_eq!(
+            client.final_result_cache_stats().invalidations,
+            before.invalidations + 1
+        );
+        let refreshed = fetch(&mut client, serde_json::json!({})).unwrap();
+        assert!(refreshed.encode().unwrap().contains("\"name\":\"new\""));
+        assert_eq!(server.join().unwrap().len(), 4);
     }
 
     #[cfg(unix)]
