@@ -1808,11 +1808,16 @@ always fetches pages from the peer because a blocking pipe cannot report
 whether an invalidation is waiting. It still checks for catalog changes
 while receiving each page.
 
+On Unix, synchronous stdio catalog pages and initial resource reads share
+cached results across the typed methods with and without cancellation
+tokens. A pre-cancelled call returns before discovery or cache lookup.
+Raw requests and `list_catalog_page_uncached` still contact the peer.
+
 During a full traversal, a rejected continuation invalidates the catalog
-even if the page that supplied the cursor had zero TTL. A standalone request needs
-a matching cached page to establish where the cursor came from. Progress
-tokens and log levels can change between requests. Filters, capabilities
-and application metadata still distinguish queries.
+even if the page that supplied the cursor had zero TTL. A standalone
+request needs a matching cached page to establish where the cursor came
+from. Progress tokens and log levels can change between requests. Filters,
+capabilities and application metadata still distinguish queries.
 
 The synchronous stdio convenience methods `list_tools`, `list_resources`,
 `list_resource_templates` and `list_prompts` share one deadline across

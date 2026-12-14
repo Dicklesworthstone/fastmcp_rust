@@ -1386,10 +1386,9 @@ fn mrtr_operation_deadline(cx: &Cx, policy: RequestTimeoutPolicy) -> McpResult<I
         .ok_or_else(|| McpError::internal_error("MRTR operation deadline exceeds the clock range"))
 }
 
-fn check_mrtr_operation(
+fn check_request_cancellation(
     cx: &Cx,
     cancellation: Option<&McpRequestCancellation>,
-    deadline: Instant,
 ) -> McpResult<()> {
     if cancellation.is_some_and(McpRequestCancellation::is_cancel_requested)
         || cx.checkpoint().is_err()
@@ -1400,6 +1399,15 @@ fn check_mrtr_operation(
     {
         return Err(McpError::request_cancelled());
     }
+    Ok(())
+}
+
+fn check_mrtr_operation(
+    cx: &Cx,
+    cancellation: Option<&McpRequestCancellation>,
+    deadline: Instant,
+) -> McpResult<()> {
+    check_request_cancellation(cx, cancellation)?;
     if Instant::now() >= deadline {
         return Err(McpError::with_data(
             McpErrorCode::InternalError,
@@ -21107,6 +21115,26 @@ impl FinalCachePolicy {
     }
 }
 
+/// A synchronous cache lookup must respect the same lifetime as its wire request.
+#[derive(Clone, Copy)]
+enum StdioCacheOperation<'a> {
+    Single,
+    Traversal(&'a PaginationBudget),
+    Cancellable(&'a Cx, &'a McpRequestCancellation),
+}
+
+impl StdioCacheOperation<'_> {
+    fn check(self) -> McpResult<()> {
+        match self {
+            Self::Single => Ok(()),
+            Self::Traversal(budget) => budget.check_deadline(),
+            Self::Cancellable(cx, cancellation) => {
+                check_request_cancellation(cx, Some(cancellation))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FinalCachePageState {
     generation: FinalCacheGeneration,
@@ -26905,24 +26933,27 @@ impl Client {
         semantic_parameters: serde_json::Value,
         cursor: Option<&str>,
         result_set: FinalCacheResultSet,
-        pagination: Option<&PaginationBudget>,
+        operation: StdioCacheOperation<'_>,
         fetch: F,
     ) -> McpResult<CoreResult>
     where
         F: FnOnce(&mut Self) -> McpResult<CoreResult>,
     {
-        if let Some(pagination) = pagination {
-            pagination.check_deadline()?;
-        }
+        operation.check()?;
         self.last_final_cache_page = None;
         if self.session.selected_era() != Some(ProtocolEra::Modern2026) {
             return fetch(self);
         }
 
+        let pagination = match operation {
+            StdioCacheOperation::Traversal(budget) => Some(budget),
+            StdioCacheOperation::Single | StdioCacheOperation::Cancellable(..) => None,
+        };
         let cache_idle = self.drain_final_cache_invalidations(pagination)?;
         let key = self.final_cache_key(method, semantic_parameters, cursor, result_set)?;
         let policy = pagination.map_or(FinalCachePolicy::Reuse, FinalCachePolicy::for_page);
         let cursor_origin = policy.cursor_origin(&self.final_result_cache, &key);
+        operation.check()?;
         // A present nextCursor requires another peer page even when its opaque
         // token repeats. Reusing a prior page here can trap a stateful cursor
         // in a cached loop. Only the first page of an automatic traversal may
@@ -26935,9 +26966,7 @@ impl Client {
                 if self.cx.checkpoint().is_err() {
                     return Err(McpError::request_cancelled());
                 }
-                if let Some(pagination) = pagination {
-                    pagination.check_deadline()?;
-                }
+                operation.check()?;
                 self.last_final_cache_page = Some(FinalCachePageState {
                     generation: page.generation,
                     scope: page.scope,
@@ -26964,9 +26993,7 @@ impl Client {
                         return Err(error);
                     }
                 };
-                if let Some(pagination) = pagination {
-                    pagination.check_deadline()?;
-                }
+                operation.check()?;
                 let scope = final_cache_hints(&result).map(|(_, scope)| scope);
                 let receipt = self
                     .last_core_result_receipt
@@ -27000,6 +27027,45 @@ impl Client {
                 Ok(result)
             }
         }
+    }
+
+    /// Typed catalog pages and initial resource reads share cached results.
+    /// Raw callers retain their commit callback and a distinct wire request.
+    fn cached_core_with_cancellation(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        method: &str,
+        semantic_parameters: serde_json::Value,
+        cursor: Option<&str>,
+        result_set: FinalCacheResultSet,
+    ) -> McpResult<CoreResult> {
+        let operation = StdioCacheOperation::Cancellable(cx, cancellation);
+        operation.check()?;
+        self.ensure_initialized()?;
+        let mut parameters = semantic_parameters.clone();
+        if let Some(cursor) = cursor {
+            parameters["cursor"] = serde_json::json!(cursor);
+        }
+        self.cached_final_core_request(
+            method,
+            semantic_parameters,
+            cursor,
+            result_set,
+            operation,
+            move |client| {
+                // Match send_typed_core_request: ordinary verbs do not opt
+                // into Tasks just because the connection negotiated them.
+                client.request_core_with_cancellation_policy(
+                    cx,
+                    cancellation,
+                    method,
+                    parameters,
+                    false,
+                    |_| {},
+                )
+            },
+        )
     }
 
     fn drain_final_cache_invalidations(
@@ -27219,7 +27285,7 @@ impl Client {
             semantic_parameters,
             cursor,
             result_set,
-            Some(budget),
+            StdioCacheOperation::Traversal(budget),
             move |client| {
                 client.send_typed_core_request_with_cx_until(&cx, deadline, method, parameters)
             },
@@ -28717,7 +28783,7 @@ impl Client {
             semantic_parameters,
             cursor.as_deref(),
             FinalCacheResultSet::Tools,
-            None,
+            StdioCacheOperation::Single,
             move |client| client.send_typed_core_request("tools/list", params),
         )
     }
@@ -28749,12 +28815,14 @@ impl Client {
         cancellation: &McpRequestCancellation,
         params: ListToolsParams,
     ) -> McpResult<CoreResult> {
-        let parameters = serde_json::to_value(params).map_err(|error| {
-            McpError::internal_error(format!(
-                "Client tools/list parameters could not serialize: {error}"
-            ))
-        })?;
-        self.request_core_with_cancellation(cx, cancellation, "tools/list", parameters, |_| {})
+        self.cached_core_with_cancellation(
+            cx,
+            cancellation,
+            "tools/list",
+            list_tools_semantic_parameters(&params),
+            params.cursor.as_deref(),
+            FinalCacheResultSet::Tools,
+        )
     }
 
     /// Lists one page of resources under a request-local cancellation domain.
@@ -28784,12 +28852,14 @@ impl Client {
         cancellation: &McpRequestCancellation,
         params: ListResourcesParams,
     ) -> McpResult<CoreResult> {
-        let parameters = serde_json::to_value(params).map_err(|error| {
-            McpError::internal_error(format!(
-                "Client resources/list parameters could not serialize: {error}"
-            ))
-        })?;
-        self.request_core_with_cancellation(cx, cancellation, "resources/list", parameters, |_| {})
+        self.cached_core_with_cancellation(
+            cx,
+            cancellation,
+            "resources/list",
+            list_resources_semantic_parameters(&params),
+            params.cursor.as_deref(),
+            FinalCacheResultSet::Resources,
+        )
     }
 
     /// Lists one page of resource templates under a request-local cancellation
@@ -28817,17 +28887,13 @@ impl Client {
         cancellation: &McpRequestCancellation,
         params: ListResourceTemplatesParams,
     ) -> McpResult<CoreResult> {
-        let parameters = serde_json::to_value(params).map_err(|error| {
-            McpError::internal_error(format!(
-                "Client resources/templates/list parameters could not serialize: {error}"
-            ))
-        })?;
-        self.request_core_with_cancellation(
+        self.cached_core_with_cancellation(
             cx,
             cancellation,
             "resources/templates/list",
-            parameters,
-            |_| {},
+            list_resource_templates_semantic_parameters(&params),
+            params.cursor.as_deref(),
+            FinalCacheResultSet::ResourceTemplates,
         )
     }
 
@@ -28855,12 +28921,14 @@ impl Client {
         cancellation: &McpRequestCancellation,
         params: ListPromptsParams,
     ) -> McpResult<CoreResult> {
-        let parameters = serde_json::to_value(params).map_err(|error| {
-            McpError::internal_error(format!(
-                "Client prompts/list parameters could not serialize: {error}"
-            ))
-        })?;
-        self.request_core_with_cancellation(cx, cancellation, "prompts/list", parameters, |_| {})
+        self.cached_core_with_cancellation(
+            cx,
+            cancellation,
+            "prompts/list",
+            list_prompts_semantic_parameters(&params),
+            params.cursor.as_deref(),
+            FinalCacheResultSet::Prompts,
+        )
     }
 
     /// Collects every tools page while preserving exact selected-era results.
@@ -29165,7 +29233,7 @@ impl Client {
                     semantic,
                     None,
                     result_set,
-                    None,
+                    StdioCacheOperation::Single,
                     |client| {
                         let result = send(client)?;
                         driver.before_request()?;
@@ -30083,7 +30151,7 @@ impl Client {
             semantic_parameters,
             cursor.as_deref(),
             FinalCacheResultSet::Resources,
-            None,
+            StdioCacheOperation::Single,
             move |client| client.send_typed_core_request("resources/list", params),
         )
     }
@@ -30184,7 +30252,7 @@ impl Client {
             semantic_parameters,
             cursor.as_deref(),
             FinalCacheResultSet::ResourceTemplates,
-            None,
+            StdioCacheOperation::Single,
             move |client| client.send_typed_core_request("resources/templates/list", params),
         )
     }
@@ -30333,7 +30401,7 @@ impl Client {
             serde_json::json!({"uri": uri}),
             None,
             FinalCacheResultSet::Resource(params.uri.clone()),
-            None,
+            StdioCacheOperation::Single,
             move |client| client.send_typed_core_request("resources/read", params),
         )
     }
@@ -30345,8 +30413,14 @@ impl Client {
         cancellation: &McpRequestCancellation,
         uri: &str,
     ) -> McpResult<CoreResult> {
-        let parameters = serde_json::json!({ "uri": uri });
-        self.request_core_with_cancellation(cx, cancellation, "resources/read", parameters, |_| {})
+        self.cached_core_with_cancellation(
+            cx,
+            cancellation,
+            "resources/read",
+            serde_json::json!({ "uri": uri }),
+            None,
+            FinalCacheResultSet::Resource(uri.to_owned()),
+        )
     }
 
     /// Reads a resource and follows bounded final MRTR continuations with
@@ -30485,7 +30559,7 @@ impl Client {
             semantic_parameters,
             cursor.as_deref(),
             FinalCacheResultSet::Prompts,
-            None,
+            StdioCacheOperation::Single,
             move |client| client.send_typed_core_request("prompts/list", params),
         )
     }
@@ -36918,6 +36992,48 @@ exec sleep 2
             assert_eq!(observed["progressToken"], "gateway-probe");
             assert_eq!(observed["com.example/trace"]["retained"], true);
         }
+        client.close().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn cache_03_stdio_cancellable_catalog_matches_typed_tasks_advertisement() {
+        let discovery = modern_tasks_discovery_response("metadata-peer", serde_json::json!({}));
+        let (cx, mut client) = stdio_metadata_echo_client(
+            &discovery,
+            ClientCapabilities {
+                extensions: Some(BTreeMap::from([(
+                    fastmcp_protocol::TASKS_EXTENSION.to_owned(),
+                    serde_json::json!({}),
+                )])),
+                ..ClientCapabilities::default()
+            },
+        );
+        let token = McpRequestCancellation::new();
+        let advertised = |result: CoreResult| {
+            let encoded = result.encode().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            let params = &value["observed"]["params"];
+            assert_eq!(value["observed"]["method"], "tools/list");
+            let capabilities = &params["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY];
+            assert!(capabilities.is_object());
+            capabilities["extensions"]
+                .get(fastmcp_protocol::TASKS_EXTENSION)
+                .is_some()
+        };
+        let parameters = serde_json::json!({});
+        let raw = client
+            .request_core_with_cancellation(&cx, &token, "tools/list", parameters, |_| {})
+            .unwrap();
+        assert!(advertised(raw));
+        assert!(!advertised(client.list_tools_typed(None).unwrap()));
+        let page = client
+            .list_tools_with_cancellation(&cx, &token, None)
+            .unwrap();
+        assert!(!advertised(page));
+        // The echo peer grants zero TTL, so both typed requests reach it.
+        assert_eq!(client.peek_next_request_id(), 5);
+        assert_eq!(client.final_result_cache_stats().fills, 0);
         client.close().unwrap();
     }
 
@@ -84576,6 +84692,142 @@ exec sleep 2
 
     #[cfg(unix)]
     #[test]
+    fn cache_03_stdio_cancellable_catalogs_share_pages_and_retire_proven_cursors() {
+        type Page = fn(&mut Client, Option<&str>) -> McpResult<CoreResult>;
+        type CancellablePage =
+            fn(&mut Client, &Cx, &McpRequestCancellation, Option<&str>) -> McpResult<CoreResult>;
+        let catalogs: [(&str, Page, CancellablePage); 4] = [
+            (
+                "tools/list",
+                Client::list_tools_typed,
+                Client::list_tools_with_cancellation,
+            ),
+            (
+                "resources/list",
+                Client::list_resources_typed,
+                Client::list_resources_with_cancellation,
+            ),
+            (
+                "resources/templates/list",
+                Client::list_resource_templates_typed,
+                Client::list_resource_templates_with_cancellation,
+            ),
+            (
+                "prompts/list",
+                Client::list_prompts_typed,
+                Client::list_prompts_with_cancellation,
+            ),
+        ];
+        for (method, typed, cancellable) in catalogs {
+            for cursor in ["", "foreign"] {
+                let head = http_catalog_test_result(method, "old", Some(""), 60_000, "private");
+                let fresh = http_catalog_test_result(method, "new", None, 60_000, "private");
+                let mut script = stdio_catalog_test_discovery_script();
+                script.push_str(&format!(
+                    r#"
+                    IFS= read -r first || exit 1
+                    case "$first" in *'"method":"{method}"'*) ;; *) exit 2 ;; esac
+                    printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{head}}}'
+                    IFS= read -r page || exit 3
+                    case "$page" in *'"method":"{method}"'*) ;; *) exit 4 ;; esac
+                    case "$page" in *'"cursor":"{cursor}"'*) ;; *) exit 5 ;; esac
+                    printf '%s\n' '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32602,"message":"invalid cursor"}}}}'
+                    IFS= read -r next || exit 6
+                    case "$next" in *'"cursor":'*) exit 7 ;; esac
+                    printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{fresh}}}'
+                    while IFS= read -r unexpected; do exit 8; done
+                    "#
+                ));
+                let mut client = connect_stdio_catalog_test_client(&script);
+                let cx = Cx::for_request();
+                let token = McpRequestCancellation::new();
+                let original = typed(&mut client, None).unwrap().encode().unwrap();
+                let replay = cancellable(&mut client, &cx, &token, None).unwrap();
+                crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+                    &original,
+                    &replay.encode().unwrap(),
+                    method,
+                );
+                assert_eq!(client.peek_next_request_id(), 3);
+                let error = cancellable(&mut client, &cx, &token, Some(cursor)).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(client.peek_next_request_id(), 4);
+                let after = cancellable(&mut client, &cx, &token, None).unwrap();
+                let stats = client.final_result_cache_stats();
+                if cursor.is_empty() {
+                    assert!(after.encode().unwrap().contains(r#""name":"new""#));
+                    assert_eq!(stats.invalidations, 1);
+                    assert_eq!(stats.fills, 2);
+                    assert_eq!(client.peek_next_request_id(), 5);
+                } else {
+                    assert!(after.encode().unwrap().contains(r#""name":"old""#));
+                    assert_eq!(stats.invalidations, 0);
+                    assert_eq!(stats.fills, 1);
+                    assert_eq!(client.peek_next_request_id(), 4);
+                }
+                let ordinary = typed(&mut client, None).unwrap();
+                crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+                    &after.encode().unwrap(),
+                    &ordinary.encode().unwrap(),
+                    method,
+                );
+                assert_eq!(client.final_result_cache_stats().hits, stats.hits + 1);
+                client.close().unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_stdio_cancellable_page_keeps_filters_and_checks_before_discovery() {
+        let mut script = stdio_catalog_test_discovery_script();
+        for (id, tag) in [(2, "visible"), (3, "other")] {
+            let result = http_catalog_test_result("tools/list", tag, None, 60_000, "private");
+            script.push_str(&format!(
+                r#"
+                IFS= read -r request || exit 1
+                case "$request" in *'"includeTags":["{tag}"]'*) ;; *) exit 2 ;; esac
+                case "$request" in *'"excludeTags":["hidden"]'*) ;; *) exit 3 ;; esac
+                printf '%s\n' '{{"jsonrpc":"2.0","id":{id},"result":{result}}}'
+                "#
+            ));
+        }
+        script.push_str("while IFS= read -r unexpected; do exit 4; done\n");
+        let cx = Cx::for_request();
+        let mut client = deferred_stdio_catalog_test_client(&cx, &script);
+        let live = McpRequestCancellation::new();
+        let cancelled = McpRequestCancellation::new();
+        cancelled.cancel();
+        let params = |tag: &str| ListToolsParams {
+            cursor: None,
+            include_tags: Some(vec![tag.to_owned()]),
+            exclude_tags: Some(vec!["hidden".to_owned()]),
+        };
+        for (expected_id, tag) in [(1, "visible"), (3, "other")] {
+            let before = client.final_result_cache_stats();
+            let error = client
+                .list_tools_with_params_and_cancellation(&cx, &cancelled, params("visible"))
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            assert_eq!(client.peek_next_request_id(), expected_id);
+            assert_eq!(client.final_result_cache_stats(), before);
+            let page = client
+                .list_tools_with_params_and_cancellation(&cx, &live, params(tag))
+                .unwrap();
+            let encoded = page.encode().unwrap();
+            assert!(encoded.contains(&format!(r#""name":"{tag}""#)));
+        }
+        let replay = client
+            .list_tools_typed_with_params(params("visible"))
+            .unwrap();
+        assert!(replay.encode().unwrap().contains(r#""name":"visible""#));
+        assert_eq!(client.final_result_cache_stats().hits, 1);
+        assert_eq!(client.peek_next_request_id(), 4);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cache_03_stdio_async_catalog_pages_keep_cursor_and_tag_cache_identity() {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -84951,6 +85203,73 @@ exec sleep 2
              case \"$request\" in *'\"uri\":\"{uri}\"'*) ;; *) exit 23 ;; esac\n\
              printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}'\n"
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_stdio_cancellable_reads_share_only_complete_typed_results() {
+        let mut script = stdio_catalog_test_discovery_script();
+        for (id, uri, text) in [
+            (2, "file:///one", "first"),
+            (3, "file:///two", "second"),
+            (4, "file:///one", "raw"),
+        ] {
+            let result = serde_json::json!({
+                "resultType": "complete", "ttlMs": 60_000, "cacheScope": "private",
+                "contents": [{"uri": uri, "text": text}], "vendor": {"source": text}
+            });
+            script.push_str(&stdio_cache_resource_exchange(id, uri, &result.to_string()));
+        }
+        script.push_str("while IFS= read -r unexpected; do exit 24; done\n");
+        let mut client = connect_stdio_catalog_test_client(&script);
+        let cx = Cx::for_request();
+        let token = McpRequestCancellation::new();
+        let first = client
+            .read_resource_with_cancellation(&cx, &token, "file:///one")
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(first.contains(r#""text":"first""#));
+        let second = client.read_resource_typed("file:///two").unwrap();
+        let cancelled = Cx::for_request();
+        cancelled.set_cancel_requested(true);
+        let before = client.final_result_cache_stats();
+        let error = client
+            .read_resource_with_cancellation(&cancelled, &token, "file:///two")
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert_eq!(client.final_result_cache_stats(), before);
+        let replay = client
+            .read_resource_with_cancellation(&cx, &token, "file:///two")
+            .unwrap();
+        crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+            &second.encode().unwrap(),
+            &replay.encode().unwrap(),
+            "typed to cancellable resource",
+        );
+        assert_eq!(client.peek_next_request_id(), 4);
+        let mut committed = None;
+        let raw = client
+            .request_core_with_cancellation(
+                &cx,
+                &token,
+                "resources/read",
+                serde_json::json!({"uri":"file:///one"}),
+                |id| committed = Some(id.clone()),
+            )
+            .unwrap();
+        assert_eq!(committed, Some(RequestId::Number(4)));
+        assert!(raw.encode().unwrap().contains(r#""text":"raw""#));
+        let ordinary = client.read_resource_typed("file:///one").unwrap();
+        crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+            &first,
+            &ordinary.encode().unwrap(),
+            "raw read leaves the cancellable fill intact",
+        );
+        assert_eq!(client.peek_next_request_id(), 5);
+        assert_eq!(client.final_result_cache_stats().fills, 2);
+        assert_eq!(client.final_result_cache_stats().hits, 2);
+        client.close().unwrap();
     }
 
     #[cfg(unix)]
