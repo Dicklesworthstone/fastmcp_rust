@@ -12056,7 +12056,16 @@ fn final_result_retains_task(
 }
 
 fn admit_ordinary_proxy_result(result: CoreResult) -> McpResult<CoreResult> {
-    if final_result_retains_task(&result) {
+    // Cargo can enable the protocol's Task decoder through another dependency
+    // without enabling this server's Tasks relay. Check the ordinary outcomes
+    // directly so the policy is independent of the local feature set.
+    if let CoreResult::Final(outcome) = &result
+        && outcome.method() == fastmcp_protocol::methods::TOOLS_CALL
+        && !matches!(
+            outcome,
+            FinalCoreResult::ToolsCall { .. } | FinalCoreResult::ToolsCallInputRequired { .. }
+        )
+    {
         return Err(McpError::invalid_request(
             "Proxy upstream returned a Task on an ordinary tool call",
         ));
@@ -15622,10 +15631,15 @@ impl ProxyClient {
             if let Some(result) =
                 self.with_backend(|backend| backend.poll_final_stdio_request(ctx, &mut request))?
             {
-                if !final_result_retains_task(&result) {
+                if !allow_tasks || !final_result_retains_task(&result) {
                     ctx.ensure_live()?;
                     self.authorize_route(ctx)?;
                 }
+                let result = if allow_tasks {
+                    result
+                } else {
+                    admit_ordinary_proxy_result(result)?
+                };
                 return self.admit_upstream_result(method, result).map(Some);
             }
             asupersync::runtime::yield_now().await;
@@ -15764,12 +15778,13 @@ impl ProxyClient {
         }?;
         ctx.ensure_live()?;
         self.authorize_route(ctx)?;
-        if result.era() != era || final_result_retains_task(&result) {
+        if result.era() != era {
             return Err(McpError::invalid_request(
-                "Proxy async core backend returned a different era or an unnegotiated Task",
+                "Proxy async core backend returned a different era",
             ));
         }
-        self.admit_upstream_result(method, result).map(Some)
+        self.admit_upstream_result(method, admit_ordinary_proxy_result(result)?)
+            .map(Some)
     }
 
     /// Awaits an owned custom or native HTTP request outside the route lock,
@@ -22329,6 +22344,10 @@ IFS= read -r end
         }
     }
 
+    // Two JSON and two SSE replies for each of the sync, async and direct
+    // backend entry points. Each refusal is followed by a normal completion.
+    const ORDINARY_HTTP_ROUNDS: u32 = 12;
+
     fn ordinary_http_proxy_peer(listener: &TcpListener, unsolicited: bool) {
         let deadline = Instant::now() + Duration::from_secs(15);
         let accept = || loop {
@@ -22362,7 +22381,7 @@ IFS= read -r end
         write_http_discovery_response(&mut discovery, response.to_string().as_bytes());
         drop(discovery);
 
-        for round in 0..8_u32 {
+        for round in 0..ORDINARY_HTTP_ROUNDS {
             let mut stream = accept();
             let request: serde_json::Value =
                 serde_json::from_slice(&read_http_request(&mut stream).body).unwrap();
@@ -22433,19 +22452,26 @@ IFS= read -r end
             ),
         )
         .unwrap();
-        // Each API gets two JSON replies and two SSE replies. A completion
-        // after every refusal proves the route remains usable without replay.
-        for round in 0..8_u32 {
+        for round in 0..ORDINARY_HTTP_ROUNDS {
             let ctx = McpContext::new(cx.clone(), u64::from(round) + 1);
             let arguments = serde_json::json!({"round":round});
-            let result = if round < 4 {
-                proxy.call_tool_typed(&ctx, "job", arguments)
-            } else {
-                poll_on_cx(&cx, proxy.call_tool_typed_async(&ctx, "job", arguments))
+            let result = match round {
+                0..=3 => proxy.call_tool_typed(&ctx, "job", arguments),
+                4..=7 => poll_on_cx(&cx, proxy.call_tool_typed_async(&ctx, "job", arguments)),
+                _ => proxy.with_backend(|backend| backend.call_tool_result("job", arguments)),
             };
             if unsolicited && round.is_multiple_of(2) {
                 let error = result.unwrap_err();
                 assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                #[cfg(not(feature = "tasks"))]
+                if error
+                    .message
+                    .ends_with("the \"tasks\" protocol feature is unavailable")
+                {
+                    // Without a unified Tasks decoder the protocol itself
+                    // refuses this receipt before proxy result admission.
+                    continue;
+                }
                 assert!(error.message.contains("ordinary tool call"));
             } else {
                 let result = result.unwrap();
@@ -22466,7 +22492,6 @@ IFS= read -r end
         ordinary_http_proxy_probe(false);
     }
 
-    #[cfg(feature = "tasks")]
     #[test]
     fn ordinary_http_proxy_rejects_unrequested_tasks_and_reuses_route() {
         ordinary_http_proxy_probe(true);
