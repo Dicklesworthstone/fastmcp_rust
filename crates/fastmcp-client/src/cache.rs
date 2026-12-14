@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use fastmcp_protocol::{CacheScope, CacheTtl, CoreResult, FinalCoreResult, ServerNotification};
+use fastmcp_protocol::{
+    CacheScope, CacheTtl, CoreResult, FinalCoreResult, ServerNotification, methods,
+};
 
 /// Default maximum number of retained final complete results per client.
 pub const DEFAULT_FINAL_CACHE_CAPACITY: usize = 128;
@@ -55,6 +57,19 @@ pub enum FinalCacheResultSet {
     Prompts,
     /// One exact `resources/read` URI.
     Resource(String),
+}
+
+impl FinalCacheResultSet {
+    const fn method(&self) -> &'static str {
+        match self {
+            Self::ServerDiscovery => methods::SERVER_DISCOVER,
+            Self::Tools => methods::TOOLS_LIST,
+            Self::Resources => methods::RESOURCES_LIST,
+            Self::ResourceTemplates => methods::RESOURCES_TEMPLATES_LIST,
+            Self::Prompts => methods::PROMPTS_LIST,
+            Self::Resource(_) => methods::RESOURCES_READ,
+        }
+    }
 }
 
 /// The complete client-side identity for one cacheable final request.
@@ -540,7 +555,9 @@ impl FinalResultCache {
         let remaining_ms = expires_at
             .saturating_duration_since(now.max(entry.receipt))
             .as_millis();
-        cap_final_cache_ttl_ms(&mut result, u64::try_from(remaining_ms).unwrap_or(0));
+        if let CoreResult::Final(result) = &mut result {
+            result.cap_cache_ttl_ms(u64::try_from(remaining_ms).unwrap_or(0));
+        }
         let scope = entry.scope;
         self.stats.hits = self.stats.hits.saturating_add(1);
         FinalCachePageLookup::Fresh(Box::new(FinalCachePage {
@@ -557,11 +574,11 @@ impl FinalResultCache {
 
     /// Retains a fetched result only when its captured generation is current.
     ///
-    /// A current, non-cacheable result supersedes any retained result for the
-    /// exact key. In particular, input-required and zero-TTL responses must not
-    /// leave an earlier complete result available as a later cache hit. This
-    /// does not invalidate other keys or advance the captured generation.
-    /// Invalidated fetches and failed TTL/size admission leave entries intact.
+    /// Only a final result matching both the key's method and its result set
+    /// can supersede an entry. A matching input-required or zero-TTL response
+    /// retires the previous result for that exact key without advancing its
+    /// generation. Mismatched results, invalidated fetches and failed TTL/size
+    /// admission leave entries intact.
     pub fn insert_if_current_at(
         &mut self,
         key: FinalCacheKey,
@@ -572,12 +589,17 @@ impl FinalResultCache {
         if !self.is_enabled() || captured_generation != self.begin_fetch(key.result_set()) {
             return FinalCacheInsert::InvalidatedDuringFetch;
         }
+        let CoreResult::Final(value) = &result else {
+            return FinalCacheInsert::NotCacheable;
+        };
+        let method = value.method();
+        if key.method != method || key.result_set.method() != method {
+            return FinalCacheInsert::NotCacheable;
+        }
 
         // Effective peer telemetry belongs to one response. Keep its typed
         // scope visible to catalog traversal, but never store or replay it.
-        let hints = final_cache_hints(&result).filter(|_| {
-            matches!(&result, CoreResult::Final(result) if result.trace_context().is_empty())
-        });
+        let hints = final_cache_hints(&result).filter(|_| value.trace_context().is_empty());
         let Some((ttl, scope)) = hints else {
             if let Some(previous) = self.entries.remove(&key) {
                 self.retained_bytes = self.retained_bytes.saturating_sub(previous.encoded_bytes);
@@ -823,38 +845,6 @@ fn final_catalog_proves_cursor(
         _ => return false,
     };
     accepted_cursor == Some(cursor) || next_cursor == Some(cursor)
-}
-
-fn cap_final_cache_ttl_ms(result: &mut CoreResult, remaining_ttl_ms: u64) {
-    let CoreResult::Final(result) = result else {
-        return;
-    };
-    let ttl = match result {
-        FinalCoreResult::Discover(result) => {
-            result.cap_cache_ttl_ms(remaining_ttl_ms);
-            return;
-        }
-        FinalCoreResult::ToolsList { result, .. } => &mut result.payload.ttl_ms,
-        FinalCoreResult::ResourcesList { result, .. } => &mut result.payload.ttl_ms,
-        FinalCoreResult::ResourceTemplatesList { result, .. } => &mut result.payload.ttl_ms,
-        FinalCoreResult::ResourcesRead { result, .. } => &mut result.payload.ttl_ms,
-        FinalCoreResult::PromptsList { result, .. } => &mut result.payload.ttl_ms,
-        FinalCoreResult::Completion { .. }
-        | FinalCoreResult::ToolsCall { .. }
-        | FinalCoreResult::ToolsCallInputRequired { .. }
-        | FinalCoreResult::ResourcesReadInputRequired { .. }
-        | FinalCoreResult::PromptsGet { .. }
-        | FinalCoreResult::PromptsGetInputRequired { .. }
-        | FinalCoreResult::SubscriptionsListen { .. } => return,
-        #[cfg(feature = "tasks")]
-        FinalCoreResult::ToolsCallTask { .. } => return,
-    };
-    if !ttl
-        .try_as_millis()
-        .is_ok_and(|current| current <= remaining_ttl_ms)
-    {
-        *ttl = CacheTtl::milliseconds(remaining_ttl_ms);
-    }
 }
 
 /// Returns typed hints for a complete result, including traced pages. These
@@ -1745,6 +1735,91 @@ mod tests {
             )
             .expect("input-required result retains inert cache lookalikes");
         (cache_key, complete, input_required)
+    }
+
+    #[test]
+    fn mismatched_cache_result_or_key_cannot_replace_retire_or_evict() {
+        use fastmcp_protocol::{LegacyCoreResult, ListToolsResult};
+
+        let mut cache = FinalResultCache::new(1);
+        let receipt = Instant::now();
+        let tools = key("credential-a", None);
+        let generation = cache.begin_fetch(tools.result_set());
+        let original = tools_result(100, "private", Some(r#""retained":1.200e+03"#));
+        let expected = original.encode().unwrap();
+        assert_eq!(
+            cache.insert_if_current_at(tools.clone(), generation, original, receipt),
+            FinalCacheInsert::Stored
+        );
+        let retained = cache.retained_bytes;
+        let stats = cache.stats();
+        let (resource, complete, input_required) = resource_revalidation_fixture();
+        let mut wrong_method = resource.clone();
+        wrong_method.method.clone_from(&tools.method);
+        let mut wrong_set = resource.clone();
+        wrong_set.result_set = FinalCacheResultSet::Tools;
+        let legacy = CoreResult::Legacy(LegacyCoreResult::ToolsList(ListToolsResult {
+            tools: vec![],
+            next_cursor: None,
+        }));
+
+        // A full one-slot cache catches evictions even if the mismatched key
+        // differs from the retained key. Use a current token in every case.
+        let later = receipt + Duration::from_millis(20);
+        for (candidate, result) in [
+            (tools.clone(), complete.clone()),
+            (tools.clone(), input_required.clone()),
+            (tools.clone(), legacy),
+            (wrong_method, complete.clone()),
+            (wrong_set, complete.clone()),
+        ] {
+            let current = cache.begin_fetch(candidate.result_set());
+            assert_eq!(
+                cache.insert_if_current_at(candidate.clone(), current, result, later),
+                FinalCacheInsert::NotCacheable
+            );
+            assert_eq!(cache.begin_fetch(candidate.result_set()), current);
+            assert_eq!(cache.begin_fetch(tools.result_set()), generation);
+            assert_eq!(cache.stats(), stats);
+            assert_eq!(cache.retained_bytes, retained);
+            assert_eq!(cache.entries.len(), 1);
+            let entry = &cache.entries[&tools];
+            assert_eq!(entry.result.encode().unwrap(), expected);
+            assert_eq!(entry.expires_at, receipt + Duration::from_millis(100));
+        }
+
+        let expected = complete.encode().unwrap();
+        let current = cache.begin_fetch(resource.result_set());
+        assert_eq!(
+            cache.insert_if_current_at(resource.clone(), current, complete, receipt),
+            FinalCacheInsert::Stored
+        );
+        assert_eq!(cache.stats().evictions, 1);
+        let stats = cache.stats();
+        let retained = cache.retained_bytes;
+        let zero = tools_result(0, "private", None);
+        assert_eq!(
+            cache.insert_if_current_at(resource.clone(), current, zero, later),
+            FinalCacheInsert::NotCacheable
+        );
+        assert_eq!(cache.stats(), stats);
+        assert_eq!(cache.retained_bytes, retained);
+        assert_eq!(cache.begin_fetch(resource.result_set()), current);
+        let entry = &cache.entries[&resource];
+        assert_eq!(entry.result.encode().unwrap(), expected);
+        assert_eq!(entry.expires_at, receipt + Duration::from_millis(100));
+        assert!(matches!(
+            cache.lookup_at(&resource, later),
+            FinalCacheLookup::Fresh(_)
+        ));
+        assert_eq!(
+            cache.insert_if_current_at(resource.clone(), current, input_required, later),
+            FinalCacheInsert::NotCacheable
+        );
+        assert!(matches!(
+            cache.lookup_at(&resource, later),
+            FinalCacheLookup::Miss(FinalCacheMiss::Absent)
+        ));
     }
 
     #[test]
