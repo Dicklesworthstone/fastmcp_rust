@@ -1911,7 +1911,6 @@ pub trait ProxyBackend: Send {
     /// Backends without a request-local extension surface fall back to their
     /// ordinary call. Native stdio overrides this so a downstream caller that
     /// did not negotiate Tasks cannot cause an unowned upstream Task commit.
-    #[cfg(feature = "tasks")]
     fn call_tool_result_without_tasks_with_context_and_final_progress(
         &mut self,
         ctx: &McpContext,
@@ -4151,7 +4150,6 @@ impl ProxyBackend for Client {
         Ok(result)
     }
 
-    #[cfg(feature = "tasks")]
     fn call_tool_result_without_tasks_with_context_and_final_progress(
         &mut self,
         ctx: &McpContext,
@@ -9721,11 +9719,12 @@ impl ProxyHttpClient {
             }
             ProtocolEra::Legacy2024 => request.decode_response(&response),
         };
-        decoded.map_err(|error| {
+        let result = decoded.map_err(|error| {
             McpError::invalid_request(format!(
                 "Proxy HTTP upstream response is invalid for the selected era: {error}"
             ))
-        })
+        })?;
+        admit_ordinary_proxy_result(result)
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
@@ -11466,6 +11465,30 @@ impl ProxyHttpResponse {
     }
 }
 
+/// The synchronous proxy uses the same per-request Task policy as its
+/// yielding counterpart. Strip configured Tasks at the last metadata merge.
+async fn send_ordinary_modern_request(
+    cx: &Cx,
+    client: &ModernHttpClient,
+    method: &str,
+    parameters: serde_json::Value,
+    request_id: &RequestId,
+) -> McpResult<ModernHttpResponseStream> {
+    let response = if method == fastmcp_protocol::methods::TOOLS_CALL {
+        client
+            .request_mrtr(cx, method, request_id.clone(), parameters, false)
+            .await
+            .map(|(_, response)| response)
+    } else {
+        client
+            .request(cx, method, parameters, Some(request_id.clone()))
+            .await
+    };
+    response.map_err(|error| {
+        McpError::internal_error(format!("Proxy HTTP modern request failed: {error}"))
+    })
+}
+
 fn receive_modern_response(
     client: &ModernHttpClient,
     cx: &Cx,
@@ -11476,11 +11499,8 @@ fn receive_modern_response(
 ) -> McpResult<ProxyHttpResponse> {
     let response = poll_on_cx(
         cx,
-        client.request(cx, method, parameters, Some(request_id.clone())),
-    )
-    .map_err(|error| {
-        McpError::internal_error(format!("Proxy HTTP modern request failed: {error}"))
-    })?;
+        send_ordinary_modern_request(cx, client, method, parameters, request_id),
+    )?;
     match response.metadata().kind() {
         ModernHttpResponseKind::Json => {
             let body = poll_on_cx(
@@ -11595,7 +11615,9 @@ async fn await_proxy_final_tool_body_or_cancellation(
     }
     #[cfg(not(feature = "tasks"))]
     let _ = allow_tasks;
-    await_proxy_request_or_cancellation(ctx, operation).await
+    await_proxy_request_or_cancellation(ctx, operation)
+        .await
+        .and_then(admit_ordinary_proxy_result)
 }
 
 /// Awaits an upstream operation or a request-owned cancellation token when no
@@ -11821,14 +11843,13 @@ async fn receive_modern_response_with_cancellation(
 ) -> McpResult<ProxyHttpResponse> {
     let response = await_proxy_request_or_cancellation(
         ctx,
-        Box::pin(async {
-            client
-                .request(ctx.cx(), method, parameters, Some(request_id.clone()))
-                .await
-                .map_err(|error| {
-                    McpError::internal_error(format!("Proxy HTTP modern request failed: {error}"))
-                })
-        }),
+        Box::pin(send_ordinary_modern_request(
+            ctx.cx(),
+            client,
+            method,
+            parameters,
+            request_id,
+        )),
     )
     .await?;
     await_proxy_request_or_cancellation(
@@ -12032,6 +12053,15 @@ fn final_result_retains_task(
     {
         false
     }
+}
+
+fn admit_ordinary_proxy_result(result: CoreResult) -> McpResult<CoreResult> {
+    if final_result_retains_task(&result) {
+        return Err(McpError::invalid_request(
+            "Proxy upstream returned a Task on an ordinary tool call",
+        ));
+    }
+    Ok(result)
 }
 
 fn unexpected_proxy_result(method: &str) -> McpError {
@@ -14390,6 +14420,8 @@ impl ProxyClient {
     }
 
     /// Calls a tool without erasing exact legacy fields or final result state.
+    /// This ordinary call never requests a Task. Task creation requires the
+    /// negotiated relay with a downstream owner.
     /// Over an exact-2024 HTTP upstream, the proxy must be connected on a runtime-backed caller `Cx`.
     pub fn call_tool_typed(
         &self,
@@ -14442,7 +14474,7 @@ impl ProxyClient {
             }
         };
         let result = self.with_request_backend(ctx, |backend| {
-            backend.call_tool_result_with_context_and_final_progress(
+            backend.call_tool_result_without_tasks_with_context_and_final_progress(
                 ctx,
                 name,
                 arguments,
@@ -14451,7 +14483,7 @@ impl ProxyClient {
         })?;
         ctx.checkpoint()?;
         self.relay_resource_updated_notifications(ctx)?;
-        self.admit_upstream_result("tools/call", result)
+        self.admit_upstream_result("tools/call", admit_ordinary_proxy_result(result)?)
     }
 
     /// Calls a tool while retaining its selected protocol-era result and
@@ -22295,6 +22327,149 @@ IFS= read -r end
                 "session projection must retain the same admitted sampling leaves",
             );
         }
+    }
+
+    fn ordinary_http_proxy_peer(listener: &TcpListener, unsolicited: bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let accept = || loop {
+            assert!(Instant::now() < deadline, "missing proxy request");
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let timeout = Some(Duration::from_secs(5));
+                    stream.set_read_timeout(timeout).unwrap();
+                    stream.set_write_timeout(timeout).unwrap();
+                    break stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("accept proxy request: {error}"),
+            }
+        };
+        let mut discovery = accept();
+        let opening: serde_json::Value =
+            serde_json::from_slice(&read_http_request(&mut discovery).body).unwrap();
+        assert_eq!(opening["method"], "server/discover");
+        let response = serde_json::json!({
+            "jsonrpc":"2.0", "id":opening["id"], "result":{
+                "resultType":"complete", "supportedVersions":["2026-07-28"],
+                "capabilities":{"tools":{}, "extensions":{"io.modelcontextprotocol/tasks":{}}},
+                "ttlMs":0, "cacheScope":"private",
+                "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"proxy-peer","version":"1"}}
+            }
+        });
+        write_http_discovery_response(&mut discovery, response.to_string().as_bytes());
+        drop(discovery);
+
+        for round in 0..8_u32 {
+            let mut stream = accept();
+            let request: serde_json::Value =
+                serde_json::from_slice(&read_http_request(&mut stream).body).unwrap();
+            assert_eq!(request["method"], "tools/call");
+            let params = &request["params"];
+            assert_eq!(params["arguments"]["round"], round);
+            assert_eq!(
+                params["_meta"][fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"],
+                serde_json::json!({"com.example/retained":{"keep":true}})
+            );
+            let result = if unsolicited && round.is_multiple_of(2) {
+                serde_json::json!({
+                    "resultType":"task", "taskId":"unrequested", "status":"working",
+                    "createdAt":"2026-07-28T12:00:00Z", "lastUpdatedAt":"2026-07-28T12:00:00Z",
+                    "ttlMs":null
+                })
+            } else {
+                serde_json::json!({
+                    "resultType":"complete", "content":[], "isError":false, "peerRound":round
+                })
+            };
+            let response = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"], "result":result
+            });
+            if round % 4 < 2 {
+                let body = response.to_string();
+                write_http_response(&mut stream, 200, "application/json", body.as_bytes());
+            } else {
+                let body = format!("event: message\ndata: {response}\n\n");
+                write_http_response(&mut stream, 200, "text/event-stream", body.as_bytes());
+            }
+        }
+    }
+
+    fn ordinary_http_proxy_probe(unsolicited: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || ordinary_http_proxy_peer(&listener, unsolicited));
+        let plan = ClientProtocolPlan::http(
+            ProtocolPolicy::ModernOnly,
+            Some(CanonicalHttpUrl::parse(&format!("http://{address}/mcp")).unwrap()),
+            None,
+            None,
+            "ordinary-proxy".to_owned(),
+            "ordinary-proxy".to_owned(),
+            "ordinary-proxy".to_owned(),
+            1,
+            1,
+            0,
+        )
+        .unwrap();
+        let cx = caller_runtime_cx();
+        let mut bindings = ProxyClient::upstream_binding_registry();
+        let proxy = poll_on_cx(
+            &cx,
+            bindings.connect_http_with_protocol_plan(
+                &cx,
+                "ordinary-proxy",
+                "ordinary-proxy",
+                1,
+                plan,
+                proxy_http_client_info(),
+                serde_json::from_value(serde_json::json!({"extensions":{
+                    "io.modelcontextprotocol/tasks":{}, "com.example/retained":{"keep":true}
+                }}))
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        // Each API gets two JSON replies and two SSE replies. A completion
+        // after every refusal proves the route remains usable without replay.
+        for round in 0..8_u32 {
+            let ctx = McpContext::new(cx.clone(), u64::from(round) + 1);
+            let arguments = serde_json::json!({"round":round});
+            let result = if round < 4 {
+                proxy.call_tool_typed(&ctx, "job", arguments)
+            } else {
+                poll_on_cx(&cx, proxy.call_tool_typed_async(&ctx, "job", arguments))
+            };
+            if unsolicited && round.is_multiple_of(2) {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert!(error.message.contains("ordinary tool call"));
+            } else {
+                let result = result.unwrap();
+                assert!(matches!(
+                    result,
+                    CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+                ));
+                let wire: serde_json::Value =
+                    serde_json::from_str(&result.encode().unwrap()).unwrap();
+                assert_eq!(wire["peerRound"], round);
+            }
+        }
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn ordinary_http_proxy_omits_configured_tasks_on_sync_and_async_calls() {
+        ordinary_http_proxy_probe(false);
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn ordinary_http_proxy_rejects_unrequested_tasks_and_reuses_route() {
+        ordinary_http_proxy_probe(true);
     }
 
     #[test]
@@ -30475,6 +30650,51 @@ IFS= read -r end
 
     #[cfg(feature = "tasks")]
     #[test]
+    fn ordinary_sync_proxy_uses_the_no_tasks_backend_and_refuses_task_results() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let proxy = ProxyClient::from_backend_with_upstream_binding(
+            FinalTaskRelayBackend {
+                calls: Arc::clone(&calls),
+                task: final_task_relay_result(),
+                listener_events: None,
+                cancel_after_task_commit: None,
+                final_progress: None,
+            },
+            final_task_relay_binding(ProtocolEra::Modern2026),
+            "2026-07-28",
+        )
+        .unwrap();
+        let ctx = McpContext::new(Cx::for_testing(), 743)
+            .with_client_capabilities(fastmcp_core::ClientCapabilityInfo::new().with_tasks());
+        let result = proxy
+            .call_tool_typed(&ctx, "job", serde_json::json!({}))
+            .unwrap();
+        assert!(matches!(
+            result,
+            CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+        ));
+        assert_eq!(calls.lock().unwrap().as_slice(), &["ordinary-tools/call"]);
+
+        let unsolicited = ProxyClient::from_backend_with_upstream_binding(
+            TypedToolBackend {
+                result: CoreResult::Final(FinalCoreResult::ToolsCallTask {
+                    result: final_task_relay_result(),
+                }),
+                final_progress: None,
+            },
+            proxy_binding(ProtocolEra::Modern2026),
+            "2026-07-28",
+        )
+        .unwrap();
+        let error = unsolicited
+            .call_tool_typed(&ctx, "job", serde_json::json!({}))
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert!(error.message.contains("ordinary tool call"));
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
     fn proxy_final_task_handler_uses_ordinary_call_without_an_owning_identity() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let proxy = ProxyClient::from_backend_with_upstream_binding(
@@ -37522,6 +37742,52 @@ expect_request notifications/initialized '' absent
         assert!(probe.head.starts_with("POST /mcp HTTP/1.1\r\n"));
         assert!(probe.head.contains("MCP-Protocol-Version: 2026-07-28\r\n"));
         assert!(probe.head.contains("Mcp-Method: server/discover\r\n"));
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn ordinary_stdio_proxy_withholds_tasks_on_a_capable_peer() {
+        let opening = modern_discovery_response_line("ordinary-stdio", &["2026-07-28"]);
+        let mut discovery: serde_json::Value = serde_json::from_str(&opening).unwrap();
+        discovery["result"]["capabilities"] = serde_json::json!({
+            "tools":{}, "extensions":{"io.modelcontextprotocol/tasks":{}}
+        });
+        let script = format!(
+            r#"
+IFS= read -r opening || exit 1
+printf '%s\n' '{discovery}'
+IFS= read -r call || exit 2
+printf '{{"jsonrpc":"2.0","id":2,"result":{{"resultType":"complete","content":[],"observed":%s}}}}\n' "$call"
+IFS= read -r end || exit 0
+"#
+        );
+        let mut bindings = ProxyClient::upstream_binding_registry();
+        let proxy = block_on(bindings.connect_stdio_with_protocol_plan(
+            &Cx::for_testing(),
+            "ordinary-stdio",
+            "stdio:ordinary-stdio",
+            1,
+            "sh",
+            &["-c", script.as_str()],
+            ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+        ))
+        .unwrap();
+        let ctx = McpContext::new(Cx::for_testing(), 741);
+        let result = proxy
+            .call_tool_typed(&ctx, "job", serde_json::json!({}))
+            .unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+        let observed = &wire["observed"];
+        assert_eq!(observed["method"], "tools/call");
+        assert_eq!(observed["params"]["name"], "job");
+        let meta = &observed["params"]["_meta"];
+        let caps = &meta[fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY];
+        assert!(caps.is_object());
+        assert!(
+            caps["extensions"]
+                .get(fastmcp_protocol::TASKS_EXTENSION)
+                .is_none()
+        );
     }
 
     #[cfg(unix)]

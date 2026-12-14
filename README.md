@@ -1593,6 +1593,10 @@ requests and long-lived observations independently. Continue to apply the
 gateway's explicit proxy consent and route admission; this connection factory
 configures upstream transport security within those existing boundaries.
 
+Ordinary proxy tool calls (`call_tool_typed`, `call_tool_typed_with_final_progress`
+and `call_tool_typed_async`) omit Tasks and reject unsolicited Task receipts.
+Use the Tasks relay when a downstream caller needs to own a Task.
+
 Use `ProxyClient::catalog_typed_with_cx` or `catalog_with_cx` to fetch HTTP or stdio
 catalogs on that runtime, including every page and its modern cache hints.
 These methods release the route lock while awaiting HTTP I/O or between bounded
