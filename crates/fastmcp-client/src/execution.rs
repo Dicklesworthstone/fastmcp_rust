@@ -1540,6 +1540,9 @@ struct ExecutorState<T> {
     receive_frame: Option<fn(&mut T, &Cx) -> Result<ReceivedTransportFrame, TransportError>>,
     ingress_owner: IngressOwner,
     pending: HashMap<CorrelationKey, PendingExecution>,
+    // A blocking stdio call receives its own progress through Client. It
+    // shares token admission with executor clones, but no executor waiter.
+    sequential_progress: Weak<CorrelationKey>,
     completed: HashMap<(RequestId, u64), ExecutionOutcome>,
     tombstones: HashMap<CorrelationKey, Tombstone>,
     notifications: VecDeque<JsonRpcRequest>,
@@ -1606,6 +1609,20 @@ enum ExecutorTerminalDisposition {
 }
 
 impl<T> ExecutorState<T> {
+    fn check_progress_available(&self, key: &CorrelationKey) -> McpResult<()> {
+        if self.sequential_progress.upgrade().as_deref() == Some(key)
+            || self
+                .pending
+                .values()
+                .any(|pending| pending.advertised_progress_key.as_ref() == Some(key))
+        {
+            return Err(McpError::invalid_request(
+                "Duplicate in-flight progress token",
+            ));
+        }
+        Ok(())
+    }
+
     fn admission_capacity(
         &self,
         max_in_flight: usize,
@@ -1984,6 +2001,7 @@ where
                 receive_frame,
                 ingress_owner: IngressOwner::Unclaimed,
                 pending: HashMap::new(),
+                sequential_progress: Weak::new(),
                 completed: HashMap::new(),
                 tombstones: HashMap::new(),
                 notifications: VecDeque::new(),
@@ -2507,7 +2525,74 @@ where
             .is_retired_subscription_id(subscription_id)
     }
 
-    /// Returns whether a progress notification names one live request owner.
+    /// Reserve a blocking stdio call's token before publication. The sole
+    /// Client reader holds the strong reference through its response wait,
+    /// so every return path releases ownership without reacquiring a lock.
+    pub(super) fn reserve_sequential_progress(
+        &self,
+        connection_cx: &Cx,
+        params: &Value,
+        caller: &Cx,
+        cancellation: Option<&McpRequestCancellation>,
+        operation_deadline: Option<Instant>,
+    ) -> McpResult<Option<Arc<CorrelationKey>>> {
+        let Some(marker) = advertised_progress_marker(Some(params)) else {
+            return Ok(None);
+        };
+        let key = progress_marker_key(&marker)
+            .ok_or_else(|| McpError::invalid_params("Invalid progress token"))?;
+        // A clone may be holding the state lock through a pipe write.
+        // Keep cancellation and operation deadlines effective while waiting.
+        let started = Instant::now();
+        let check_caller = || {
+            crate::check_request_cancellation(caller, cancellation)?;
+            if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(request_timeout_error(RequestTimeoutSource::Absolute));
+            }
+            if started.elapsed() >= crate::CHILD_STDIO_COMMIT_TIMEOUT {
+                return Err(McpError::internal_error("Progress admission timed out"));
+            }
+            Ok(())
+        };
+        let mut state = loop {
+            check_caller()?;
+            match self.state.0.try_lock() {
+                Ok(state) => break state,
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(McpError::internal_error("Request executor state poisoned"));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+            }
+        };
+        // As for executor admission, retire stopped owners before deciding
+        // whether the token is live. The connection owns their control writes.
+        let turn = ExecutionTurn::new(connection_cx);
+        self.drain_abandoned_locked(&turn, &mut state)?;
+        self.expire_timeouts_locked(&turn, &mut state, Instant::now())?;
+        check_caller()?;
+        if let Some(error) = &state.terminal_error {
+            return Err(error.clone());
+        }
+        if state.shutdown || !state.deferred_cancellations.is_empty() {
+            return Err(McpError::internal_error(
+                "Cannot publish progress while executor controls are unavailable",
+            ));
+        }
+        state.check_progress_available(&key)?;
+        // Only one blocking call can hold the mutable Client borrow.
+        if state.sequential_progress.strong_count() != 0 {
+            return Err(McpError::internal_error(
+                "Blocking stdio progress already has an owner",
+            ));
+        }
+        let owner = Arc::new(key);
+        state.sequential_progress = Arc::downgrade(&owner);
+        Ok(Some(owner))
+    }
+
+    /// Returns whether a progress notification names one live executor owner.
     ///
     /// The caller must still pass the full admitted frame to [`Self::drive_frame`]
     /// so semantic validation, stream retention, and idle-deadline policy
@@ -2864,15 +2949,8 @@ where
         if state.pending.contains_key(&correlation_key) {
             return Err(McpError::invalid_request("Duplicate in-flight request ID"));
         }
-        if let Some(progress_key) = advertised_progress_key.as_ref()
-            && state
-                .pending
-                .values()
-                .any(|pending| pending.advertised_progress_key.as_ref() == Some(progress_key))
-        {
-            return Err(McpError::invalid_request(
-                "Duplicate in-flight progress token",
-            ));
+        if let Some(progress_key) = advertised_progress_key.as_ref() {
+            state.check_progress_available(progress_key)?;
         }
         if state.tombstones.contains_key(&correlation_key) {
             return Err(McpError::invalid_request(
@@ -9324,6 +9402,69 @@ mod tests {
             .drive(&cx)
             .expect("the same rejected value is accepted after capacity returns");
         assert_eq!(execution.take_stream_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sequential_progress_reservation_joins_executor_admission_without_owning_ingress() {
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::new(ScriptedTransport::new(std::iter::empty()));
+        let params = serde_json::json!({"_meta":{"progressToken":42}});
+        let cancelled = McpRequestCancellation::new();
+        cancelled.cancel();
+        let error = executor
+            .reserve_sequential_progress(&cx, &params, &cx, Some(&cancelled), None)
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        let error = executor
+            .reserve_sequential_progress(&cx, &params, &cx, None, Some(Instant::now()))
+            .unwrap_err();
+        assert_eq!(error.data, Some(serde_json::json!({"timeoutSource":"absolute"})));
+        let owner = executor
+            .reserve_sequential_progress(&cx, &params, &cx, None, None)
+            .unwrap()
+            .unwrap();
+        let clone = executor.clone();
+        let notification = JsonRpcRequest::notification(
+            "notifications/progress",
+            Some(serde_json::json!({"progressToken":42.0, "progress":1})),
+        );
+        assert!(!clone.owns_progress_notification(&notification));
+        let mut alias = request(7);
+        alias.params.as_mut().unwrap()["_meta"]["progressToken"] =
+            serde_json::from_str("4.2e1").unwrap();
+        let generation = executor.state.borrow().next_generation;
+        let error = clone.execute(&cx, alias.clone()).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert!(executor.pending_records().is_empty());
+        assert_eq!(executor.state.borrow().next_generation, generation);
+        assert!(executor.state.borrow().transport.sent.is_empty());
+        let mut string = request(8);
+        string.params.as_mut().unwrap()["_meta"]["progressToken"] = serde_json::json!("42");
+        let _sibling = clone.execute(&cx, string).unwrap();
+        assert!(!clone.owns_progress_notification(&notification));
+        drop(owner);
+        let successor = clone.execute(&cx, alias).unwrap();
+        assert!(clone.owns_progress_notification(&notification));
+        let error = executor
+            .reserve_sequential_progress(&cx, &params, &cx, None, None)
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert_eq!(executor.pending_records().len(), 2);
+        assert_eq!(executor.state.borrow().transport.sent.len(), 2);
+        drop(successor);
+        let _reuse = executor
+            .reserve_sequential_progress(&cx, &params, &cx, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(executor.pending_records().len(), 1);
+        assert!(!clone.owns_progress_notification(&notification));
+        let state = executor.state.borrow();
+        assert_eq!(state.transport.sent.len(), 3);
+        let JsonRpcMessage::Request(control) = &state.transport.sent[2] else {
+            panic!("expected a cancellation control");
+        };
+        assert_eq!(control.method, "notifications/cancelled");
+        assert_eq!(control.params.as_ref().unwrap()["requestId"], 7);
     }
 
     #[test]

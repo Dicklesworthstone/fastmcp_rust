@@ -21522,6 +21522,8 @@ impl StdioRequestExecutor {
     /// A Modern2026 executor stamps the configured protocol version, client
     /// identity and capabilities. Caller metadata cannot replace those fields;
     /// other metadata, including progress tokens, remains request-local.
+    /// A progress token already in use by a blocking call or another executor
+    /// request is rejected before publication. Numeric aliases share one token.
     pub fn execute(
         &self,
         cx: &Cx,
@@ -25393,6 +25395,27 @@ impl Client {
         Ok(())
     }
 
+    /// Claim the token before taking the writer. Executor clones acquire
+    /// their state lock before writing, so the reverse order can deadlock.
+    fn reserve_stdio_progress(
+        &self,
+        cx: &Cx,
+        params: &serde_json::Value,
+        cancellation: Option<&McpRequestCancellation>,
+        operation_deadline: Option<Instant>,
+    ) -> McpResult<Option<Arc<CorrelationKey>>> {
+        match &self.multiplexed_executor {
+            Some(executor) => executor.executor.reserve_sequential_progress(
+                &self.cx,
+                params,
+                cx,
+                cancellation,
+                operation_deadline,
+            ),
+            None => Ok(None),
+        }
+    }
+
     /// Generates the next request ID.
     fn next_request_id(&self) -> McpResult<u64> {
         next_stdio_request_id(&self.next_id)
@@ -26328,6 +26351,8 @@ impl Client {
         timeout_policy.validate()?;
         check_request_cancellation(cx, Some(cancellation))?;
         trace::apply_parameters(&mut params_value, self.session.outbound_trace_context.as_ref());
+        let _progress_owner =
+            self.reserve_stdio_progress(cx, &params_value, Some(cancellation), None)?;
         // Acquire the writer before spending an ID. A caller can expire
         // behind another write without making that writer's pipe terminal.
         let sender = Arc::clone(&self.response_sender);
@@ -26435,6 +26460,8 @@ impl Client {
         if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(request_timeout_error(RequestTimeoutSource::Absolute));
         }
+        let _progress_owner =
+            self.reserve_stdio_progress(cx, &params_value, None, operation_deadline)?;
         let id = self.next_request_id()?;
 
         let (request_id, request) = {
@@ -29814,7 +29841,9 @@ impl Client {
     /// Calls a tool with progress callback support.
     ///
     /// This method allows you to receive progress notifications during tool execution.
-    /// The callback is invoked for each progress notification received from the server.
+    /// The callback receives matching updates for this call. Its numeric token
+    /// is the allocated request ID. If a multiplexed request already owns that
+    /// token, the call fails before sending and the allocated ID stays spent.
     ///
     /// # Arguments
     ///
@@ -29848,8 +29877,7 @@ impl Client {
         let parameters = self.prepare_ordinary_core_parameters(parameters)?;
         self.prepared_core_request("tools/call", &parameters)?
             .ok_or_else(|| McpError::invalid_params("Unsupported selected-era tools/call"))?;
-        // Allocate the progress token only after parameter admission, so a
-        // rejected tool call cannot consume either a token or a request ID.
+        // Validate parameters before allocating the ID used as the token.
         let request_id = self.next_request_id()?;
         let progress_marker = ProgressMarker::Number(JsonInteger::from(
             i64::try_from(request_id).expect("request ID allocator enforces the i64 bound"),
@@ -29987,6 +30015,7 @@ impl Client {
     ) -> McpResult<ReceivedPreparedResult> {
         let timeout_policy = self.timeout_policy;
         timeout_policy.validate()?;
+        let _progress_owner = self.reserve_stdio_progress(&self.cx, &params_value, None, None)?;
 
         let request_id = RequestId::Number(
             i64::try_from(request_id).expect("request ID allocator enforces the i64 bound"),
@@ -31140,6 +31169,7 @@ impl Client {
                 )
             })?;
 
+        let _progress_owner = self.reserve_stdio_progress(&self.cx, &params_value, None, None)?;
         let id = self.next_request_id()?;
         let id_i64 = i64::try_from(id).expect("request ID allocator enforces the i64 bound");
         let request_id = RequestId::Number(id_i64);
@@ -70050,6 +70080,224 @@ exec sleep 30
         assert!(client.is_initialized());
         assert!(!client.transport_is_closed());
         client.close().expect("client cleanup");
+    }
+
+    #[cfg(unix)]
+    fn check_sync_stdio_progress_collision(version: &str, result: &str) {
+        // Do not release the owner until a distinct string token is on the
+        // wire. Any of the rejected calls reaching the peer fails the probe.
+        let script = format!(
+            r#"IFS= read -r owner || exit 1
+case "$owner" in *'"name":"owner"'*) ;; *) exit 2 ;; esac
+IFS= read -r sibling || exit 3
+case "$sibling" in *'"progressToken":"3"'*) ;; *) exit 4 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":3e0,"progress":7}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{result}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{result}}}'
+IFS= read -r retiring || exit 5
+case "$retiring" in *'"progressToken":3'*) ;; *) exit 6 ;; esac
+IFS= read -r control || exit 7
+case "$control" in *'"method":"notifications/cancelled"'*'"requestId":5'*) ;; *) exit 8 ;; esac
+IFS= read -r reuse || exit 9
+case "$reuse" in *'"progressToken":3'*) ;; *) exit 10 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":6,"result":{result}}}'
+while IFS= read -r unexpected; do exit 11; done
+"#
+        );
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            &script,
+            Duration::from_secs(5),
+            version,
+        );
+        let cx = client.cx.clone();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let mut owner = executor
+            .execute(
+                &cx,
+                "tools/call",
+                Some(serde_json::json!({"name":"owner","_meta":{"progressToken":3.0}})),
+            )
+            .unwrap();
+        let marker = ProgressMarker::from(3_i64);
+        let error = client
+            .call_tool_with_progress_marker("duplicate", serde_json::json!({}), marker.clone())
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        let mut committed = false;
+        let error = client
+            .request_core_with_cancellation(
+                &cx,
+                &McpRequestCancellation::new(),
+                "tools/call",
+                serde_json::json!({"name":"duplicate","arguments":{},"_meta":{"progressToken":3}}),
+                |_| committed = true,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert!(!committed);
+        assert_eq!(client.peek_next_request_id(), 3);
+        let mut delivered = false;
+        let error = client
+            .call_tool_with_progress("duplicate", serde_json::json!({}), &mut |_, _, _| {
+                delivered = true;
+            })
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert!(!delivered);
+        assert_eq!(client.peek_next_request_id(), 4);
+        assert_eq!(client.responses.pending_len(), 0);
+        assert_eq!(client.responses.tombstone_len(), 0);
+        client
+            .call_tool_with_progress_marker("sibling", serde_json::json!({}), "3".into())
+            .unwrap();
+        let (_, _, stream) = executor
+            .try_take_response_with_raw_result_and_stream(&mut owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.len(), 1);
+        assert_eq!(stream[0].params.as_ref().unwrap()["progress"], 7);
+        let cancellation = McpRequestCancellation::new();
+        let mut retiring = executor
+            .execute_with_cancellation(
+                &cx,
+                &cancellation,
+                "tools/call",
+                Some(serde_json::json!({"name":"retiring","_meta":{"progressToken":3}})),
+            )
+            .unwrap();
+        cancellation.cancel();
+        client
+            .call_tool_with_progress_marker("reuse", serde_json::json!({}), marker)
+            .unwrap();
+        let error = executor.try_take_response(&mut retiring).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert_eq!(client.responses.uncorrelated_diagnostics(), 0);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_progress_rejects_live_multiplexed_alias_before_send() {
+        check_sync_stdio_progress_collision(
+            MODERN_PROTOCOL_VERSION,
+            r#"{"resultType":"complete","content":[]}"#,
+        );
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn sync_stdio_legacy_progress_rejects_live_multiplexed_alias_before_send() {
+        check_sync_stdio_progress_collision(PROTOCOL_VERSION, r#"{"content":[]}"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_progress_reservation_blocks_clone_until_terminal() {
+        let script = r#"IFS= read -r outer || exit 1
+case "$outer" in *'"progressToken":2'*) ;; *) exit 2 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2.0,"progress":1}}'
+IFS= read -r sibling || exit 3
+case "$sibling" in *'"progressToken":"2"'*) ;; *) exit 4 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"2","progress":7}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","content":[]}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2e0,"progress":2}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[]}}'
+IFS= read -r reuse || exit 5
+case "$reuse" in *'"progressToken":2'*) ;; *) exit 6 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"resultType":"complete","content":[]}}'
+while IFS= read -r unexpected; do exit 7; done
+"#;
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            script,
+            Duration::from_secs(5),
+            MODERN_PROTOCOL_VERSION,
+        );
+        let cx = client.cx.clone();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let start = |token: serde_json::Value| {
+            executor.execute(
+                &cx,
+                "tools/call",
+                Some(serde_json::json!({"name":"nested","_meta":{"progressToken":token}})),
+            )
+        };
+        let mut values = Vec::new();
+        let mut rejected = None;
+        let mut sibling = None;
+        client
+            .call_tool_with_progress("outer", serde_json::json!({}), &mut |value, _, _| {
+                values.push(value);
+                if values.len() == 1 {
+                    rejected = start(serde_json::json!(2.0)).err().map(|error| error.code);
+                    sibling = Some(start(serde_json::json!("2")));
+                }
+            })
+            .unwrap();
+        assert_eq!(values, [1.0, 2.0]);
+        assert_eq!(rejected, Some(McpErrorCode::InvalidRequest));
+        let mut sibling = sibling.unwrap().unwrap();
+        let (_, _, stream) = executor
+            .try_take_response_with_raw_result_and_stream(&mut sibling)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.len(), 1);
+        let params = stream[0].params.as_ref().unwrap();
+        assert_eq!(params["progressToken"], "2");
+        assert_eq!(params["progress"], 7);
+        let mut reuse = start(serde_json::json!(2)).unwrap();
+        client.wait_multiplexed_request(&cx, &mut reuse).unwrap();
+        assert_eq!(client.responses.uncorrelated_diagnostics(), 0);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_commit_panic_releases_progress_reservation() {
+        let script = r#"IFS= read -r first || exit 1
+case "$first" in *'"progressToken":42'*) ;; *) exit 2 ;; esac
+IFS= read -r control || exit 3
+case "$control" in *'"method":"notifications/cancelled"'*'"requestId":2'*) ;; *) exit 4 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[]}}'
+IFS= read -r reuse || exit 5
+case "$reuse" in *'"progressToken":42'*) ;; *) exit 6 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","content":[]}}'
+while IFS= read -r unexpected; do exit 7; done
+"#;
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            script,
+            Duration::from_secs(5),
+            MODERN_PROTOCOL_VERSION,
+        );
+        let cx = client.cx.clone();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let params = serde_json::json!({
+            "name": "outer", "arguments": {}, "_meta": {"progressToken": 42}
+        });
+        let mut rejected = None;
+        let error = client
+            .request_core_with_cancellation(
+                &cx,
+                &McpRequestCancellation::new(),
+                "tools/call",
+                params.clone(),
+                |_| {
+                    rejected = executor
+                        .execute(&cx, "tools/call", Some(params.clone()))
+                        .err()
+                        .map(|error| error.code);
+                    panic!("commit callback panic canary");
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.message, COMMIT_CALLBACK_PANIC_ERROR);
+        assert_eq!(rejected, Some(McpErrorCode::InvalidRequest));
+        assert_eq!(client.responses.pending_len(), 0);
+        assert_eq!(client.responses.tombstone_len(), 1);
+        let mut reuse = executor.execute(&cx, "tools/call", Some(params)).unwrap();
+        client.wait_multiplexed_request(&cx, &mut reuse).unwrap();
+        assert_eq!(client.responses.tombstone_len(), 0);
+        assert_eq!(client.responses.uncorrelated_diagnostics(), 0);
+        client.close().unwrap();
     }
 
     #[cfg(unix)]
