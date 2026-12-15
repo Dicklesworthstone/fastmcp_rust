@@ -15160,12 +15160,27 @@ type ChildStdioSenderGuard<'a> = std::sync::MutexGuard<'a, StdioSendHalf<ChildSt
 fn lock_child_sender(
     sender: &Mutex<StdioSendHalf<ChildStdin>>,
 ) -> Result<(ChildStdioSenderGuard<'_>, Instant), TransportError> {
+    lock_child_sender_cancellable(sender, None)
+}
+
+/// A cancellation here always precedes reservation of the pipe. Once the
+/// guard is handed off, only the connection owns the actual frame write.
+fn lock_child_sender_cancellable<'a>(
+    sender: &'a Mutex<StdioSendHalf<ChildStdin>>,
+    caller: Option<(&Cx, &McpRequestCancellation)>,
+) -> Result<(ChildStdioSenderGuard<'a>, Instant), TransportError> {
+    let cancelled = || {
+        caller.is_some_and(|(cx, token)| check_request_cancellation(cx, Some(token)).is_err())
+    };
     let deadline = Instant::now()
         .checked_add(CHILD_STDIO_COMMIT_TIMEOUT)
         .ok_or(TransportError::Timeout)?;
     #[cfg(unix)]
     {
         loop {
+            if cancelled() {
+                return Err(TransportError::Cancelled);
+            }
             if Instant::now() >= deadline {
                 return Err(TransportError::Timeout);
             }
@@ -15184,6 +15199,9 @@ fn lock_child_sender(
     }
     #[cfg(not(unix))]
     {
+        if cancelled() {
+            return Err(TransportError::Cancelled);
+        }
         sender
             .lock()
             .map(|guard| (guard, deadline))
@@ -15405,6 +15423,7 @@ const PAGINATION_MEASUREMENT_ERROR: &str =
     "Automatic pagination response could not be measured safely";
 const LIST_PAGE_BYTE_LIMIT_ERROR: &str = "List page serialized-byte limit must be at least 2 bytes";
 const PROGRESS_CALLBACK_PANIC_ERROR: &str = "Client progress callback failed";
+const COMMIT_CALLBACK_PANIC_ERROR: &str = "Client request commit callback failed";
 #[cfg(unix)]
 const EXTENSION_NOTIFICATION_CALLBACK_PANIC_ERROR: &str =
     "Client extension notification callback failed";
@@ -26164,6 +26183,8 @@ impl Client {
     /// the request is removed locally without sending a frame. Once committed,
     /// cancellation sends this client's one protocol-correct
     /// `notifications/cancelled` control and retires the correlated response.
+    /// Callback time counts against the response deadline. A callback panic
+    /// retires the committed request and returns a fixed internal error.
     pub fn request_core_with_cancellation<F>(
         &mut self,
         cx: &Cx,
@@ -26296,7 +26317,7 @@ impl Client {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         method: &str,
-        params_value: serde_json::Value,
+        mut params_value: serde_json::Value,
         terminal_election: RequestCancellationTerminalElection,
         on_committed: F,
     ) -> McpResult<ReceivedPreparedResult>
@@ -26305,9 +26326,18 @@ impl Client {
     {
         let timeout_policy = self.timeout_policy;
         timeout_policy.validate()?;
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
+        check_request_cancellation(cx, Some(cancellation))?;
+        trace::apply_parameters(&mut params_value, self.session.outbound_trace_context.as_ref());
+        // Acquire the writer before spending an ID. A caller can expire
+        // behind another write without making that writer's pipe terminal.
+        let sender = Arc::clone(&self.response_sender);
+        let caller = Some((cx, cancellation));
+        let (mut guard, write_deadline) = match lock_child_sender_cancellable(&sender, caller) {
+            Ok(locked) => locked,
+            Err(TransportError::Cancelled) => return Err(McpError::request_cancelled()),
+            Err(error) => return Err(self.record_send_failure(None, error)),
+        };
+        check_request_cancellation(cx, Some(cancellation))?;
         let id = self.next_request_id()?;
         let request_id = RequestId::Number(
             i64::try_from(id).expect("request ID allocator enforces the i64 bound"),
@@ -26315,24 +26345,29 @@ impl Client {
         let request = JsonRpcRequest::new(method, Some(params_value), request_id.clone());
         let waiter = self.responses.register(request_id.clone())?;
 
-        // This second check covers cancellation which arrived after ID
+        // This final check covers cancellation which arrived after ID
         // reservation but before the transport commit. No tombstone is kept:
         // no upstream frame can exist on this branch.
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
+        if let Err(error) = check_request_cancellation(cx, Some(cancellation)) {
             let _ = self.responses.abandon_before_commit(&request_id);
-            return Err(McpError::request_cancelled());
-        }
-        if let Err(error) = self.send_to_server_with_cx(cx, &JsonRpcMessage::Request(request)) {
-            let error = self.record_send_failure(Some(&request_id), error);
             return Err(error);
         }
-        on_committed(&request_id);
-        if cancellation.is_cancel_requested() {
-            self.cancel_request(request_id, None)?;
-            return Err(McpError::request_cancelled());
+        let connection_cx = self.cx.clone();
+        let sent = send_child_frame(
+            &mut guard,
+            &connection_cx,
+            &JsonRpcMessage::Request(request),
+            write_deadline,
+        );
+        drop(guard);
+        if let Err(error) = sent {
+            return Err(self.record_send_failure(Some(&request_id), error));
         }
-
         let committed_at = Instant::now();
+        if catch_client_callback_unwind(|| on_committed(&request_id)).is_err() {
+            let error = McpError::internal_error(COMMIT_CALLBACK_PANIC_ERROR);
+            return Err(self.finish_committed_request_locally(&request_id, error));
+        }
         let deadlines = RequestDeadlines::start_at(timeout_policy, committed_at)
             .map_err(|error| self.finish_committed_request_locally(&request_id, error))?;
         let ReceivedJsonRpcResponse {
@@ -26340,10 +26375,10 @@ impl Client {
             raw_result,
             receipt,
         } = self.recv_response_with_request_cancellation(
-            cx,
+            &connection_cx,
             waiter,
             deadlines,
-            cancellation,
+            caller,
             terminal_election,
         )?;
         if let Some(error) = response.error.take() {
@@ -28105,12 +28140,11 @@ impl Client {
         waiter: ResponseWaiter,
         deadlines: RequestDeadlines,
     ) -> McpResult<ReceivedJsonRpcResponse> {
-        let no_request_cancellation = McpRequestCancellation::new();
         self.recv_response_with_request_cancellation(
             cx,
             waiter,
             deadlines,
-            &no_request_cancellation,
+            None,
             RequestCancellationTerminalElection::CancelFirst,
         )
     }
@@ -28120,7 +28154,7 @@ impl Client {
         cx: &Cx,
         mut waiter: ResponseWaiter,
         deadlines: RequestDeadlines,
-        cancellation: &McpRequestCancellation,
+        caller: Option<(&Cx, &McpRequestCancellation)>,
         terminal_election: RequestCancellationTerminalElection,
     ) -> McpResult<ReceivedJsonRpcResponse> {
         let expected_id = waiter.id.clone();
@@ -28131,15 +28165,21 @@ impl Client {
                     .service(cx)
                     .map_err(|error| self.terminate_connection(error))?;
             }
-            if let Some(response) = waiter.try_response()? {
+            // Service and receive on the connection context. Interrupting
+            // either with the caller's Cx would also retire unrelated waiters
+            // and could destroy a partial frame belonging to a sibling.
+            let response = waiter.try_response()?;
+            let cancelled = caller.is_some_and(|(request_cx, cancellation)| {
+                check_request_cancellation(request_cx, Some(cancellation)).is_err()
+            });
+            if let Some(response) = response {
                 debug_assert!(
                     response
                         .id
                         .as_ref()
                         .is_some_and(|response_id| response_id.correlates_with(&expected_id))
                 );
-                if cancellation.is_cancel_requested() && !terminal_election.response_wins(&response)
-                {
+                if cancelled && !terminal_election.response_wins(&response) {
                     // The peer has already committed its terminal response, so
                     // there is no longer a live request on which to send a
                     // cancellation control. Ordinary terminals remain
@@ -28150,7 +28190,13 @@ impl Client {
                 return Ok(response);
             }
 
-            if cancellation.is_cancel_requested() {
+            if cancelled {
+                if cx.checkpoint().is_err() {
+                    return Err(self.finish_open_context_interruption(
+                        &expected_id,
+                        McpError::request_cancelled(),
+                    ));
+                }
                 self.cancel_request(expected_id.clone(), None)?;
                 return Err(McpError::request_cancelled());
             }
@@ -74405,6 +74451,201 @@ while IFS= read -r unexpected; do exit 34; done
     }
 
     #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StdioCommitCase {
+        Live,
+        CancelCaller,
+        CallerDeadline,
+        Panic,
+        SlowCallback,
+    }
+
+    #[cfg(unix)]
+    fn sync_stdio_commit_probe(case: StdioCommitCase) {
+        let discovery = modern_discovery_response("commit-peer", &[MODERN_PROTOCOL_VERSION]);
+        let reuse_result = http_catalog_test_result("tools/list", "reused", None, 0, "private");
+        let ready = matches!(case, StdioCommitCase::Live | StdioCommitCase::SlowCallback);
+        let interrupted = case != StdioCommitCase::Live;
+        // The sibling's reply straddles the control frame. Echo the actual
+        // wire messages in it, then require a fresh request after the late
+        // target response. A duplicate control cannot pass as that request.
+        let script = format!(
+            r#"
+IFS= read -r opening || exit 1
+printf '%s\n' '{discovery}'
+IFS= read -r sibling || exit 2
+IFS= read -r target || exit 3
+reply='{{"jsonrpc":"2.0","id":3,"result":{{"resultType":"complete","content":[]}}}}'
+if [ '{ready}' = true ]; then printf '%s\n' "$reply"; fi
+printf '%s' '{{"jsonrpc":"2.0","id":2,"result":{{"target":'
+control=null
+if [ '{interrupted}' = true ]; then IFS= read -r control || exit 4; fi
+printf '%s,"control":%s}}}}\n' "$target" "$control"
+if [ '{ready}' = false ]; then printf '%s\n' "$reply"; fi
+IFS= read -r reuse || exit 5
+case "$reuse" in *'"method":"tools/list"'*) ;; *) exit 6 ;; esac
+case "$reuse" in *'"id":4'*) ;; *) exit 7 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{reuse_result}}}'
+IFS= read -r end || exit 0
+"#
+        );
+        let cx = Cx::for_request();
+        let mut client = deferred_stdio_catalog_test_client(&cx, &script);
+        client.ensure_initialized().unwrap();
+        let mut sibling = client
+            .start_multiplexed_request(&cx, "tools/list", None)
+            .unwrap();
+        let policy = client.timeout_policy;
+        if case == StdioCommitCase::SlowCallback {
+            let timeout = Duration::from_millis(80);
+            client
+                .set_request_timeout_policy(RequestTimeoutPolicy::new(timeout, timeout).unwrap())
+                .unwrap();
+        }
+        let caller = if case == StdioCommitCase::CallerDeadline {
+            let deadline = Cx::for_testing().now().saturating_add_nanos(500_000_000);
+            Cx::for_testing_with_budget(asupersync::Budget::new().with_deadline(deadline))
+        } else {
+            Cx::for_testing()
+        };
+        let mut committed = None;
+        let outcome = client.request_core_with_cancellation(
+            &caller,
+            &McpRequestCancellation::new(),
+            "tools/call",
+            serde_json::json!({"name":"echo","arguments":{}}),
+            |id| {
+                committed = Some(id.clone());
+                match case {
+                    StdioCommitCase::CancelCaller => caller.set_cancel_requested(true),
+                    StdioCommitCase::Panic => panic!("private commit callback canary"),
+                    StdioCommitCase::SlowCallback => {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    StdioCommitCase::Live | StdioCommitCase::CallerDeadline => {}
+                }
+            },
+        );
+        assert_eq!(committed, Some(RequestId::Number(3)));
+        match case {
+            StdioCommitCase::Live => assert_eq!(outcome.unwrap().method(), "tools/call"),
+            StdioCommitCase::CancelCaller | StdioCommitCase::CallerDeadline => {
+                assert_eq!(outcome.unwrap_err().code, McpErrorCode::RequestCancelled);
+            }
+            StdioCommitCase::Panic => {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.message, COMMIT_CALLBACK_PANIC_ERROR);
+                assert!(error.data.is_none());
+            }
+            StdioCommitCase::SlowCallback => {
+                assert_eq!(
+                    outcome.unwrap_err().data,
+                    Some(serde_json::json!({"timeoutSource":"absolute"}))
+                );
+                client.set_request_timeout_policy(policy).unwrap();
+            }
+        }
+        if case == StdioCommitCase::CallerDeadline {
+            assert!(client.transport.lock().unwrap().has_buffered_input());
+        }
+        assert_eq!(client.responses.pending_len(), 0);
+        assert_eq!(client.responses.tombstone_len(), usize::from(interrupted));
+        assert!(client.responses.terminal_error().is_none());
+        assert!(!cx.is_cancel_requested());
+        let response = client.wait_multiplexed_request(&cx, &mut sibling).unwrap();
+        let wire = response.result.unwrap();
+        assert_eq!(wire["target"]["id"], 3);
+        assert_eq!(wire["target"]["method"], "tools/call");
+        if interrupted {
+            assert_eq!(wire["control"]["method"], "notifications/cancelled");
+            assert_eq!(wire["control"]["params"]["requestId"], 3);
+        } else {
+            assert_eq!(wire["control"], serde_json::Value::Null);
+        }
+        let reused = client
+            .list_tools_with_cancellation(&cx, &McpRequestCancellation::new(), None)
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_str(&reused.encode().unwrap()).unwrap();
+        assert_eq!(page["tools"][0]["name"], "reused");
+        assert_eq!(client.peek_next_request_id(), 5);
+        assert_eq!(client.responses.tombstone_len(), 0);
+        assert_eq!(client.responses.uncorrelated_diagnostics(), 0);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_live_request_and_sibling_complete() {
+        sync_stdio_commit_probe(StdioCommitCase::Live);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_cancelled_caller_retires_only_committed_request() {
+        sync_stdio_commit_probe(StdioCommitCase::CancelCaller);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_caller_deadline_preserves_partial_sibling() {
+        sync_stdio_commit_probe(StdioCommitCase::CallerDeadline);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_commit_callback_panic_preserves_sibling() {
+        sync_stdio_commit_probe(StdioCommitCase::Panic);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_commit_callback_cannot_restart_deadline() {
+        sync_stdio_commit_probe(StdioCommitCase::SlowCallback);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_writer_wait_observes_caller_deadline() {
+        let cx = Cx::for_request();
+        let script = stdio_catalog_test_script(&[(
+            "tools/list",
+            None,
+            http_catalog_test_result("tools/list", "first", None, 0, "private").to_string(),
+        )]);
+        let mut client = deferred_stdio_catalog_test_client(&cx, &script);
+        client.ensure_initialized().unwrap();
+        let sender = Arc::clone(&client.response_sender);
+        let guard = sender.lock().unwrap();
+        let deadline = Cx::for_testing().now().saturating_add_nanos(100_000_000);
+        let caller = Cx::for_testing_with_budget(asupersync::Budget::new().with_deadline(deadline));
+        let token = McpRequestCancellation::new();
+        let started = Instant::now();
+        let result = lock_child_sender_cancellable(&sender, Some((&caller, &token)));
+        assert!(matches!(result, Err(TransportError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(guard);
+        assert_eq!(client.peek_next_request_id(), 2);
+        assert_eq!(client.responses.pending_len(), 0);
+        assert_eq!(client.responses.tombstone_len(), 0);
+        let page = client
+            .list_tools_with_params_and_cancellation(
+                &cx,
+                &token,
+                ListToolsParams {
+                    cursor: None,
+                    include_tags: Some(vec!["visible".to_owned()]),
+                    exclude_tags: Some(vec!["hidden".to_owned()]),
+                },
+            )
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&page.encode().unwrap()).unwrap();
+        assert_eq!(result["tools"][0]["name"], "first");
+        assert_eq!(client.peek_next_request_id(), 3);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
     fn sync_stdio_discovery_retry(retained: bool) {
         let script = stdio_catalog_test_script(&[(
             "tools/list",
@@ -81592,6 +81833,13 @@ IFS= read -r end
 
     #[cfg(all(unix, feature = "tasks"))]
     fn assert_forced_stdio_task_terminal_cancellation_election(source: &str, response_wins: bool) {
+        for cancel_context in [false, true] {
+            check_stdio_task_terminal_race(source, response_wins, cancel_context);
+        }
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    fn check_stdio_task_terminal_race(source: &str, response_wins: bool, cancel_context: bool) {
         let script = modern_final_tool_task_client_script(
             r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"task","taskId":"task-73","status":"working","createdAt":"2026-07-28T12:00:00.000Z","lastUpdatedAt":"2026-07-28T12:00:00.000Z","ttlMs":null}}"#,
         );
@@ -81623,18 +81871,21 @@ IFS= read -r end
                 .expect("the stdio reader routes the committed terminal response"),
             ResponseRoute::Delivered
         );
+        let caller = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
-        assert!(
-            cancellation.cancel(),
-            "the forced race observes cancellation after response routing"
-        );
+        if cancel_context {
+            caller.set_cancel_requested(true);
+        } else {
+            assert!(cancellation.cancel());
+        }
         let deadlines = RequestDeadlines::start_at(client.timeout_policy, Instant::now())
             .expect("the already-routed response does not depend on a deadline");
+        let connection_cx = client.cx.clone();
         let received = client.recv_response_with_request_cancellation(
-            &Cx::for_request(),
+            &connection_cx,
             waiter,
             deadlines,
-            &cancellation,
+            Some((&caller, &cancellation)),
             RequestCancellationTerminalElection::FinalToolsCallTask {
                 request: Box::new(request),
             },
@@ -81648,6 +81899,9 @@ IFS= read -r end
             let error = received.expect_err("a non-Task terminal remains cancellation-first");
             assert_eq!(error.code, McpErrorCode::RequestCancelled);
         }
+        assert!(client.responses.terminal_error().is_none());
+        assert_eq!(client.responses.pending_len(), 0);
+        assert_eq!(client.responses.tombstone_len(), 0);
         client.close().expect("forced-race client cleanup");
     }
 
