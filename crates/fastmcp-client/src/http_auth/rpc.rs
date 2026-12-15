@@ -685,11 +685,8 @@ pub(crate) fn admit_http_notification(
     if request.id.is_some() || crate::http_executor::has_http_subscription_id(request) {
         return Err(ManagedCoreError::UnexpectedNotification);
     }
-    let notification = match raw_params {
-        Some(params) => ServerNotification::decode_with_raw_params(request, params),
-        None => ServerNotification::decode(request),
-    }
-    .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
+    let notification = crate::http_executor::decode_http_notification(request, raw_params)
+        .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
     match &notification {
         ServerNotification::Cancelled(_) | ServerNotification::SubscriptionsAcknowledged(_) => {
             return Err(ManagedCoreError::UnexpectedNotification);
@@ -1086,6 +1083,70 @@ mod tests {
             Ok(ManagedCoreEvent::Notification(_))
         ));
         assert_eq!(state.last_progress.as_ref().unwrap().as_str(), "12001");
+        assert_eq!(
+            (state.bytes, state.notifications),
+            (first.len() + next.len(), 2)
+        );
+    }
+
+    #[test]
+    fn managed_http_null_progress_does_not_spend_budget_or_advance_history() {
+        let first = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":1}}"#;
+        let next = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":2.00,"total":4000,"message":"ok","_meta":{"com.example/data":{"value":null}}}}"#;
+        // The valid pair fills both quotas. Each replacement below fits
+        // the remaining frame budget, so only admission can refuse it.
+        let limits = ManagedCoreLimits::new(
+            4_096,
+            next.len(),
+            first.len() + next.len(),
+            2,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut params = request("tools/call", json!({"name":"echo"}))
+            .encode_params()
+            .unwrap()
+            .unwrap();
+        params["_meta"]["progressToken"] = json!("owned");
+        let core =
+            CoreRequest::decode(ProtocolEra::Modern2026, "tools/call", Some(&params)).unwrap();
+        let (_, mut state) = prepare(
+            "https://mcp.example/mcp",
+            core,
+            RequestId::Number(7),
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(
+            state.admit(first, true),
+            Ok(ManagedCoreEvent::Notification(_))
+        ));
+        let before = (state.bytes, state.notifications, state.last_progress.clone());
+        for member in ["total", "message", "_meta"] {
+            let mut invalid: serde_json::Value = serde_json::from_slice(next).unwrap();
+            invalid["params"][member] = serde_json::Value::Null;
+            assert!(matches!(
+                state.admit(&serde_json::to_vec(&invalid).unwrap(), true),
+                Err(ManagedCoreError::UnexpectedNotification)
+            ));
+            assert_eq!(
+                (state.bytes, state.notifications, state.last_progress.clone()),
+                before
+            );
+        }
+        let ManagedCoreEvent::Notification(notification) = state.admit(next, true).unwrap() else {
+            panic!("expected a notification after refused frames");
+        };
+        let ServerNotification::Progress(update) = *notification else {
+            panic!("expected the second progress update");
+        };
+        assert_eq!(update.progress.as_str(), "2.00");
+        assert_eq!(update.message.as_deref(), Some("ok"));
+        assert_eq!(update.total.unwrap().as_str(), "4000");
+        assert_eq!(
+            update.meta.unwrap().get("com.example/data"),
+            Some(&json!({"value": null}))
+        );
         assert_eq!(
             (state.bytes, state.notifications),
             (first.len() + next.len(), 2)

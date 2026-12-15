@@ -273,17 +273,27 @@ fn classify_modern_http_request_scoped_notification(
     decode_http_notification(request, raw_params).map(Some)
 }
 
-fn decode_http_notification(
+/// Decode progress before either the SSE receipt clock or a notification
+/// consumer can advance. The typed view alone folds explicit null into
+/// omission, so inspect the received object while both views are available.
+pub(crate) fn decode_http_notification(
     request: &JsonRpcRequest,
     raw_params: Option<&str>,
 ) -> Result<ServerNotification, FinalNotificationError> {
     if request.method != NOTIFICATIONS_PROGRESS {
         return ServerNotification::decode(request);
     }
-    let params = raw_params.ok_or(FinalNotificationError::InvalidParams {
+    let invalid = || FinalNotificationError::InvalidParams {
         method: NOTIFICATIONS_PROGRESS,
-    })?;
-    ServerNotification::decode_with_raw_params(request, params)
+    };
+    let params = request.params.as_ref().ok_or_else(invalid)?;
+    if ["total", "message", "_meta"]
+        .iter()
+        .any(|key| params.get(*key).is_some_and(serde_json::Value::is_null))
+    {
+        return Err(invalid());
+    }
+    ServerNotification::decode_with_raw_params(request, raw_params.ok_or_else(invalid)?)
 }
 
 /// Maximum bytes admitted when digesting one HTTP-03 evaluator manifest.
@@ -23423,22 +23433,14 @@ mod tests {
         assert_ready_task_watch_is_cooperative(Some(CancelKind::Deadline));
     }
 
-    fn read_one_frame_final_progress(
-        payloads: Vec<String>,
+    fn open_one_frame_progress_listener(
         limits: SseLimits,
-    ) -> (
-        Result<Option<ModernHttpFinalCoreEvent>, ModernHttpFinalCoreListenError>,
-        bool,
-        bool,
-        usize,
-        usize,
-    ) {
+    ) -> (Cx, super::ModernHttpFinalCoreListener) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind one-frame SSE peer");
         let address = listener
             .local_addr()
             .expect("read one-frame SSE peer address");
         let modern_target = format!("http://{address}/mcp");
-        let body = one_frame_sse_body(&payloads);
         let server = thread::spawn(move || {
             let (mut probe, _) = listener.accept().expect("accept one-frame discovery probe");
             let _ = read_request(&mut probe);
@@ -23466,7 +23468,7 @@ mod tests {
             ClientCapabilities::default(),
         ))
         .expect("one-frame discovery selects modern HTTP");
-        let mut listener = runtime_block_on(connection.open_final_core_listener(
+        let listener = runtime_block_on(connection.open_final_core_listener(
             &cx,
             "tools/call",
             serde_json::json!({
@@ -23476,6 +23478,22 @@ mod tests {
             limits,
         ))
         .expect("open one-frame final core listener");
+        server.join().expect("one-frame SSE peer joins");
+        (cx, listener)
+    }
+
+    fn read_one_frame_final_progress(
+        payloads: Vec<String>,
+        limits: SseLimits,
+    ) -> (
+        Result<Option<ModernHttpFinalCoreEvent>, ModernHttpFinalCoreListenError>,
+        bool,
+        bool,
+        usize,
+        usize,
+    ) {
+        let body = one_frame_sse_body(&payloads);
+        let (cx, mut listener) = open_one_frame_progress_listener(limits);
         // A chunked-transfer chunk is not guaranteed to remain one native
         // response-body frame: the HTTP decoder may segment it according to
         // its own read buffer. Feed the exact parser frame through the same
@@ -23485,15 +23503,71 @@ mod tests {
             Ok(()) => runtime_block_on(listener.next_event(&cx)),
             Err(error) => Err(ModernHttpFinalCoreListenError::Executor(error)),
         };
-        let snapshot = (
+        (
+            result,
             listener.stream.response.is_some(),
             listener.stream.parser.is_some(),
             listener.stream.pending_events.len(),
             listener.stream.pending_event_bytes,
-        );
-        drop(listener);
-        server.join().expect("one-frame SSE peer joins");
-        (result, snapshot.0, snapshot.1, snapshot.2, snapshot.3)
+        )
+    }
+
+    #[test]
+    fn one_frame_http_null_progress_cannot_renew_idle_or_reach_listener() {
+        for extra in [
+            "",
+            r#","total":null"#,
+            r#","message":null"#,
+            r#","_meta":null"#,
+            r#","t\u006ftal":null"#,
+        ] {
+            let limits = SseLimits::new(4_096, 65_536, 8).unwrap();
+            let (cx, mut listener) = open_one_frame_progress_listener(limits);
+            listener.stream.check_deadline().unwrap();
+            let deadline = &listener.stream.response.as_ref().unwrap().body.deadline;
+            let before = deadline.response_deadlines.unwrap();
+            assert!(deadline.last_progress.is_none());
+            // Queue a terminal in the same frame. A refusal must release it
+            // without allowing a later read to turn the exchange into success.
+            let body = one_frame_sse_body(&[
+                format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":2,"progress":1.20E+4{extra}}}}}"#
+                ),
+                r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[]}}"#
+                    .to_owned(),
+            ]);
+            listener.stream.push_body_frame(body.as_bytes()).unwrap();
+            let deadline = &listener.stream.response.as_ref().unwrap().body.deadline;
+            assert_eq!(deadline.response_deadlines.unwrap().1, before.1);
+            if extra.is_empty() {
+                assert_eq!(deadline.last_progress.as_ref().unwrap().as_str(), "1.20E+4");
+                assert!(matches!(
+                    runtime_block_on(listener.next_event(&cx)),
+                    Ok(Some(ModernHttpFinalCoreEvent::Progress(update)))
+                        if update.progress.as_str() == "1.20E+4"
+                ));
+                assert!(matches!(
+                    runtime_block_on(listener.next_event(&cx)),
+                    Ok(Some(ModernHttpFinalCoreEvent::Terminal(_)))
+                ));
+            } else {
+                assert_eq!(deadline.response_deadlines, Some(before));
+                assert!(deadline.last_progress.is_none());
+                assert!(matches!(
+                    runtime_block_on(listener.next_event(&cx)),
+                    Err(ModernHttpFinalCoreListenError::NotificationAdmission(
+                        fastmcp_protocol::FinalNotificationError::InvalidParams {
+                            method: "notifications/progress"
+                        }
+                    ))
+                ));
+                assert!(listener.stream.notification_policy.last_progress.is_none());
+            }
+            assert!(listener.stream.response.is_none());
+            assert!(listener.stream.parser.is_none());
+            assert!(listener.stream.pending_events.is_empty());
+            assert_eq!(listener.stream.pending_event_bytes, 0);
+        }
     }
 
     #[test]
@@ -24427,6 +24501,7 @@ mod tests {
     enum InterleavedSseCase {
         ForbiddenRpc,
         ValidNotification,
+        NullProgressMember(&'static str),
     }
 
     fn run_modern_request_json_interleaved_sse_case(
@@ -24498,6 +24573,23 @@ mod tests {
                     // Assert that the client immediately closes the SSE stream upon receiving the forbidden RPC
                     // rather than dispatching a callback or initiating a reverse-response POST.
                     assert_sse_peer_closed(&mut listed);
+                }
+                InterleavedSseCase::NullProgressMember(member) => {
+                    let mut notification = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": 2, "progress": 0.5,
+                            "total": 1.0, "message": "processing"
+                        }
+                    });
+                    notification["params"][member] = serde_json::Value::Null;
+                    let terminal = r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}"#;
+                    write_chunked_sse_event(
+                        &mut listed,
+                        &format!("data: {notification}\n\ndata: {terminal}\n\n"),
+                    );
+                    finish_chunked_sse_allowing_closed_peer(&mut listed);
                 }
                 InterleavedSseCase::ValidNotification => {
                     // Server emits a valid request-scoped progress notification.
@@ -24587,6 +24679,25 @@ mod tests {
             progress.is_empty(),
             "no progress notifications should be recorded on forbidden RPC rejection"
         );
+    }
+
+    #[test]
+    fn modern_http_rejects_null_progress_before_retention_on_sse() {
+        for member in ["total", "message", "_meta"] {
+            let (result, callbacks, progress) = run_modern_request_json_interleaved_sse_case(
+                InterleavedSseCase::NullProgressMember(member),
+            );
+            assert!(matches!(
+                result,
+                Err(crate::HttpClientError::Connection(
+                    ClientHttpConnectionError::UnexpectedResponseMessage {
+                        request_id: RequestId::Number(2)
+                    }
+                ))
+            ));
+            assert_eq!(callbacks, 0);
+            assert!(progress.is_empty());
+        }
     }
 
     #[test]
