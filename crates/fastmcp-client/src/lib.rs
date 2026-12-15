@@ -23216,12 +23216,29 @@ impl Client {
     ///
     /// Returns an error if initialization fails.
     pub fn ensure_initialized(&mut self) -> McpResult<()> {
-        self.ensure_initialized_until(None)
+        self.ensure_initialized_until(None, None)
     }
 
-    /// Includes a fresh or retained handshake in the caller's original
-    /// operation deadline without changing the connection timeout policy.
-    fn ensure_initialized_until(&mut self, operation_deadline: Option<Instant>) -> McpResult<()> {
+    fn ensure_initialized_for_request(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+    ) -> McpResult<()> {
+        // A caller already cancelled on entry must not claim a retained
+        // handshake or start a new one. Recheck before using the session if
+        // cancellation raced the successful discovery response.
+        check_request_cancellation(cx, Some(cancellation))?;
+        self.ensure_initialized_until(None, Some((cx, cancellation)))?;
+        check_request_cancellation(cx, Some(cancellation))
+    }
+
+    /// Includes a fresh or retained handshake in the synchronous operation's
+    /// lifetime without changing the connection timeout policy.
+    fn ensure_initialized_until(
+        &mut self,
+        operation_deadline: Option<Instant>,
+        caller: Option<(&Cx, &McpRequestCancellation)>,
+    ) -> McpResult<()> {
         if let Err(error) = self.drain_completed_reverse_callbacks() {
             return Err(self.terminate_connection(error));
         }
@@ -23236,20 +23253,28 @@ impl Client {
             return Err(error.clone());
         }
 
+        // Keep the connection context on the pipe. A caller deadline is a
+        // request cancellation, distinct from a transport timeout.
         let cx = self.cx.clone();
-        if let Some(deadline) = operation_deadline {
-            if self.pending_initialization.is_none() {
-                if Instant::now() >= deadline {
-                    return Err(request_timeout_error(RequestTimeoutSource::Absolute));
-                }
-                self.pending_initialization = Some(
-                    self.start_initialization(&cx, Some(deadline))
-                        .map_err(|error| self.record_initialization_failure(error))?,
-                );
+        if self.pending_initialization.is_none()
+            && (operation_deadline.is_some() || caller.is_some())
+        {
+            if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(request_timeout_error(RequestTimeoutSource::Absolute));
             }
-            if let Some(pending) = self.pending_initialization.as_mut() {
-                pending.deadlines.cap_absolute_at(deadline);
+            if let Some((request_cx, cancellation)) = caller {
+                check_request_cancellation(request_cx, Some(cancellation))?;
+                cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
             }
+            self.pending_initialization = Some(
+                self.start_initialization(&cx, operation_deadline)
+                    .map_err(|error| self.record_initialization_failure(error))?,
+            );
+        }
+        if let (Some(pending), Some(deadline)) =
+            (self.pending_initialization.as_mut(), operation_deadline)
+        {
+            pending.deadlines.cap_absolute_at(deadline);
         }
 
         // An async first-use future may have been dropped after committing
@@ -23257,7 +23282,16 @@ impl Client {
         // deadline, rather than issuing a second initialize/discover request.
         if self.pending_initialization.is_some() {
             loop {
-                match self.poll_pending_initialization(&cx, false, false) {
+                // Unix soft receive slices preserve partial frames and let
+                // both cancellation domains interrupt a silent peer. Once
+                // committed, a failed handshake cannot be safely retried.
+                if let Some((request_cx, cancellation)) = caller
+                    && let Err(error) = check_request_cancellation(request_cx, Some(cancellation))
+                {
+                    self.pending_initialization = None;
+                    return Err(self.record_initialization_failure(error));
+                }
+                match self.poll_pending_initialization(&cx, false, caller.is_some()) {
                     Ok(std::task::Poll::Ready(None)) => return Ok(()),
                     Ok(std::task::Poll::Pending) => {}
                     Ok(std::task::Poll::Ready(Some(_))) => unreachable!("fallback is disabled"),
@@ -23583,8 +23617,7 @@ impl Client {
     /// The selected era is immutable after initialization. Check it before
     /// constructing request parameters or allocating a request ID so a legacy
     /// session remains completely untouched by modern-only conveniences.
-    fn require_modern_final_result_session(&mut self, method: &str) -> McpResult<()> {
-        self.ensure_initialized()?;
+    fn require_modern_final_result_session(&self, method: &str) -> McpResult<()> {
         if self.session.selected_era() == Some(ProtocolEra::Modern2026) {
             return Ok(());
         }
@@ -24735,6 +24768,7 @@ impl Client {
         {
             return Err(McpError::request_cancelled());
         }
+        self.ensure_initialized()?;
         self.admit_final_tasks_method(method)?;
         let parameters = self.with_final_tasks_client_capability(parameters)?;
         let invalid = || McpError::invalid_params("Invalid final Tasks control parameters");
@@ -25324,10 +25358,7 @@ impl Client {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<()> {
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
-        self.ensure_initialized()?;
+        self.ensure_initialized_for_request(cx, cancellation)?;
         let params = self.prepare_request_parameters(serde_json::json!({}))?;
         let method = self.liveness_probe_method();
         let _: serde_json::Value = self
@@ -25608,17 +25639,16 @@ impl Client {
     /// Admits one official final Tasks method through bilateral empty-settings
     /// negotiation before allocating a request ID or writing to the peer.
     #[cfg(feature = "tasks")]
-    fn admit_final_tasks_method(&mut self, method: &str) -> McpResult<()> {
+    fn admit_final_tasks_method(&self, method: &str) -> McpResult<()> {
         self.admit_final_tasks_direction(method, ExtensionDirection::ClientToServer)
     }
 
     #[cfg(feature = "tasks")]
     fn admit_final_tasks_direction(
-        &mut self,
+        &self,
         method: &str,
         direction: ExtensionDirection,
     ) -> McpResult<()> {
-        self.ensure_initialized()?;
         if self.session.selected_era() != Some(ProtocolEra::Modern2026) {
             return Err(McpError::invalid_params(
                 "io.modelcontextprotocol/tasks is unavailable in exact MCP 2024-11-05",
@@ -26195,10 +26225,7 @@ impl Client {
     where
         F: FnOnce(&RequestId),
     {
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
-        self.ensure_initialized()?;
+        self.ensure_initialized_for_request(cx, cancellation)?;
         let params_value = if advertise_tasks {
             self.prepare_request_parameters(params_value)?
         } else {
@@ -27088,8 +27115,7 @@ impl Client {
         result_set: FinalCacheResultSet,
     ) -> McpResult<CoreResult> {
         let operation = StdioCacheOperation::Cancellable(cx, cancellation);
-        operation.check()?;
-        self.ensure_initialized()?;
+        self.ensure_initialized_for_request(cx, cancellation)?;
         let mut parameters = semantic_parameters.clone();
         if let Some(cursor) = cursor {
             parameters["cursor"] = serde_json::json!(cursor);
@@ -27246,7 +27272,7 @@ impl Client {
             budget.deadline = budget.deadline.min(wall_now + remaining);
         }
         budget.check_deadline()?;
-        self.ensure_initialized_until(Some(budget.deadline))?;
+        self.ensure_initialized_until(Some(budget.deadline), None)?;
 
         let mut rebuilds = 0;
         'rebuild: loop {
@@ -29393,10 +29419,7 @@ impl Client {
         name: &str,
         arguments: serde_json::Value,
     ) -> McpResult<CoreResult> {
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
-        self.ensure_initialized()?;
+        self.ensure_initialized_for_request(cx, cancellation)?;
         let params = CallToolParams {
             name: name.to_string(),
             arguments: self.tool_call_arguments(arguments),
@@ -29460,6 +29483,7 @@ impl Client {
         name: &str,
         arguments: serde_json::Value,
     ) -> McpResult<FinalToolCallOutcome> {
+        self.ensure_initialized()?;
         self.require_modern_final_result_session("tools/call")?;
         let discovery = self.server_discovery().ok_or_else(|| {
             McpError::invalid_params(
@@ -29501,9 +29525,7 @@ impl Client {
         inbound_log_level: Option<LoggingLevel>,
         inbound_capabilities: Option<ClientCapabilities>,
     ) -> McpResult<FinalToolCallOutcome> {
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
+        self.ensure_initialized_for_request(cx, cancellation)?;
         self.require_modern_final_result_session("tools/call")?;
         let discovery = self.server_discovery().ok_or_else(|| {
             McpError::invalid_params(
@@ -29623,6 +29645,7 @@ impl Client {
         name: &str,
         arguments: serde_json::Value,
     ) -> McpResult<FinalCallToolResult> {
+        self.ensure_initialized()?;
         self.require_modern_final_result_session("tools/call")?;
         match self.call_tool_typed(name, arguments)? {
             CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) => Ok(result.payload),
@@ -30526,6 +30549,7 @@ impl Client {
     /// is MCP 2026-07-28. It also returns an error when the request fails or
     /// the peer contradicts the final `resources/read` result contract.
     pub fn read_resource_final(&mut self, uri: &str) -> McpResult<FinalReadResourceResult> {
+        self.ensure_initialized()?;
         self.require_modern_final_result_session("resources/read")?;
         match self.read_resource_typed(uri)? {
             CoreResult::Final(FinalCoreResult::ResourcesRead { result, .. }) => Ok(result.payload),
@@ -30822,6 +30846,7 @@ impl Client {
         name: &str,
         arguments: std::collections::HashMap<String, String>,
     ) -> McpResult<FinalGetPromptResult> {
+        self.ensure_initialized()?;
         self.require_modern_final_result_session("prompts/get")?;
         match self.get_prompt_typed(name, arguments)? {
             CoreResult::Final(FinalCoreResult::PromptsGet { result, .. }) => Ok(result.payload),
@@ -30948,10 +30973,7 @@ impl Client {
     where
         F: FnOnce(&RequestId),
     {
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
-        self.ensure_initialized()?;
+        self.ensure_initialized_for_request(cx, cancellation)?;
         let parameters = match self.session.selected_era() {
             Some(ProtocolEra::Modern2026) => serde_json::to_value(params).map_err(|error| {
                 McpError::invalid_params(format!(
@@ -31945,6 +31967,7 @@ impl Client {
     /// exactly empty settings in the retained discovery response.
     #[cfg(feature = "tasks")]
     pub fn get_task_final(&mut self, task_id: FinalTaskId) -> McpResult<FinalGetTaskResult> {
+        self.ensure_initialized()?;
         self.admit_final_tasks_method(TASK_GET)?;
         let params = FinalGetTaskParams {
             request: self.final_task_request_meta()?,
@@ -31967,6 +31990,7 @@ impl Client {
         cancellation: &McpRequestCancellation,
         task_id: FinalTaskId,
     ) -> McpResult<FinalGetTaskResult> {
+        self.ensure_initialized_for_request(cx, cancellation)?;
         self.admit_final_tasks_method(TASK_GET)?;
         let params = FinalGetTaskParams {
             request: self.final_task_request_meta()?,
@@ -32002,6 +32026,7 @@ impl Client {
         input_responses: FinalTaskInputResponses,
     ) -> McpResult<FinalUpdateTaskResult> {
         task_wait::admit_task_input(task, &input_responses)?;
+        self.ensure_initialized()?;
         self.admit_final_tasks_method(TASK_UPDATE)?;
         let params = FinalUpdateTaskParams {
             request: self.final_task_request_meta()?,
@@ -32021,10 +32046,9 @@ impl Client {
         task: &FinalTask,
         input_responses: FinalTaskInputResponses,
     ) -> McpResult<FinalUpdateTaskResult> {
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
+        check_request_cancellation(cx, Some(cancellation))?;
         task_wait::admit_task_input(task, &input_responses)?;
+        self.ensure_initialized_for_request(cx, cancellation)?;
         self.admit_final_tasks_method(TASK_UPDATE)?;
         self.send_final_task_request_with_cancellation(
             cx,
@@ -32045,6 +32069,7 @@ impl Client {
     /// stale custom task API, it must not invent a projected task snapshot.
     #[cfg(feature = "tasks")]
     pub fn cancel_task_final(&mut self, task_id: FinalTaskId) -> McpResult<FinalCancelTaskResult> {
+        self.ensure_initialized()?;
         self.admit_final_tasks_method(TASK_CANCEL)?;
         let params = FinalCancelTaskParams {
             request: self.final_task_request_meta()?,
@@ -32061,6 +32086,7 @@ impl Client {
         cancellation: &McpRequestCancellation,
         task_id: FinalTaskId,
     ) -> McpResult<FinalCancelTaskResult> {
+        self.ensure_initialized_for_request(cx, cancellation)?;
         self.admit_final_tasks_method(TASK_CANCEL)?;
         self.send_final_task_request_with_cancellation(
             cx,
@@ -74379,6 +74405,143 @@ while IFS= read -r unexpected; do exit 34; done
     }
 
     #[cfg(unix)]
+    fn sync_stdio_discovery_retry(retained: bool) {
+        let script = stdio_catalog_test_script(&[(
+            "tools/list",
+            None,
+            http_catalog_test_result("tools/list", "recovered", None, 0, "private").to_string(),
+        )]);
+        let cx = Cx::for_request();
+        let mut client = deferred_stdio_catalog_test_client(&cx, &script);
+        if retained {
+            // Commit the real handshake without racing the peer's reply
+            // against an async first poll. The waiter still owns ID 1.
+            client.pending_initialization = Some(client.start_initialization(&cx, None).unwrap());
+        }
+        let cancelled = McpRequestCancellation::new();
+        cancelled.cancel();
+        let expired = Cx::for_testing_with_budget(
+            asupersync::Budget::new().with_deadline(Cx::for_testing().now()),
+        );
+        let live = McpRequestCancellation::new();
+        let params = ListToolsParams {
+            cursor: None,
+            include_tags: Some(vec!["visible".to_owned()]),
+            exclude_tags: Some(vec!["hidden".to_owned()]),
+        };
+        for (caller, token) in [(&cx, &cancelled), (&expired, &live)] {
+            let error = client
+                .list_tools_with_params_and_cancellation(caller, token, params.clone())
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            assert_eq!(client.peek_next_request_id(), if retained { 2 } else { 1 });
+            assert_eq!(client.pending_initialization.is_some(), retained);
+            assert_eq!(client.responses.pending_len(), usize::from(retained));
+            assert!(!client.is_initialized());
+            assert!(client.responses.terminal_error().is_none());
+            assert!(!client.transport_is_closed());
+        }
+        let result = client
+            .list_tools_with_params_and_cancellation(&cx, &live, params)
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+        assert_eq!(page["tools"][0]["name"], "recovered");
+        assert!(client.is_initialized());
+        assert!(client.pending_initialization.is_none());
+        assert_eq!(client.peek_next_request_id(), 3);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_cancelled_discovery_leaves_client_reusable() {
+        sync_stdio_discovery_retry(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_retained_discovery_resumes_once() {
+        sync_stdio_discovery_retry(true);
+    }
+
+    #[cfg(unix)]
+    fn sync_stdio_discovery_deadline(
+        retain_handshake: bool,
+        request: impl FnOnce(&mut Client, &Cx, &McpRequestCancellation) -> McpResult<()>,
+    ) {
+        let cx = Cx::for_request();
+        let script = "IFS= read -r request || exit 1; \
+            case \"$request\" in *server/discover*) ;; *) exit 2 ;; esac; \
+            exec sleep 3";
+        let mut client = deferred_stdio_catalog_test_client(&cx, script);
+        if retain_handshake {
+            http_test_runtime_block_on(async {
+                let mut initializing = Box::pin(client.ensure_initialized_with_cx(&cx));
+                let first_poll = std::future::poll_fn(|task_cx| {
+                    std::task::Poll::Ready(initializing.as_mut().poll(task_cx))
+                })
+                .await;
+                assert!(first_poll.is_pending());
+            });
+            assert!(client.pending_initialization.is_some());
+            assert_eq!(client.peek_next_request_id(), 2);
+        }
+        let deadline = Cx::for_testing().now().saturating_add_nanos(250_000_000);
+        let caller = Cx::for_testing_with_budget(asupersync::Budget::new().with_deadline(deadline));
+        let started = Instant::now();
+        let error = request(&mut client, &caller, &McpRequestCancellation::new()).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(client.peek_next_request_id(), 2, "only discovery committed");
+        assert!(!client.is_initialized());
+        assert!(client.pending_initialization.is_none());
+        assert_eq!(client.responses.pending_len(), 0);
+        assert!(client.child_cleanup_complete());
+        assert_eq!(client.ensure_initialized().unwrap_err().code, error.code);
+        assert_eq!(client.peek_next_request_id(), 2);
+        assert!(!cx.is_cancel_requested());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_fresh_discovery_observes_caller_deadline() {
+        sync_stdio_discovery_deadline(false, Client::ping_with_cancellation);
+        sync_stdio_discovery_deadline(false, |client, cx, token| {
+            client
+                .list_tools_with_cancellation(cx, token, None)
+                .map(drop)
+        });
+        sync_stdio_discovery_deadline(false, |client, cx, token| {
+            client
+                .call_tool_with_cancellation(cx, token, "echo", serde_json::json!({}))
+                .map(drop)
+        });
+        sync_stdio_discovery_deadline(false, |client, cx, token| {
+            client
+                .complete_with_cancellation(cx, token, modern_completion_params(), |_| {
+                    panic!("completion must not commit during discovery")
+                })
+                .map(drop)
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_retained_discovery_observes_caller_deadline() {
+        sync_stdio_discovery_deadline(true, |client, cx, token| {
+            client
+                .request_core_with_cancellation(
+                    cx,
+                    token,
+                    "tools/list",
+                    serde_json::json!({}),
+                    |_| panic!("no application request may follow interrupted discovery"),
+                )
+                .map(drop)
+        });
+    }
+
+    #[cfg(unix)]
     fn stdio_async_catalog_initialization_deadline_probe(retain_handshake: bool) {
         let cx = Cx::for_request();
         let script = "IFS= read -r request || exit 1; \
@@ -74680,7 +74843,7 @@ while IFS= read -r unexpected; do exit 31; done
         let cx = Cx::for_request();
         let mut client = deferred_stdio_catalog_test_client(&cx, &script);
         let error = client
-            .ensure_initialized_until(Some(Instant::now() - Duration::from_millis(1)))
+            .ensure_initialized_until(Some(Instant::now() - Duration::from_millis(1)), None)
             .expect_err("an expired operation cannot commit its first handshake");
         assert_eq!(
             error.data,
@@ -76877,6 +77040,84 @@ while IFS= read -r unexpected; do exit 20; done
             "the original number lexeme reaches exact result decoding",
         );
         client.close().expect("exact-source client cleanup");
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn sync_stdio_cancelled_task_methods_defer_discovery_until_retry() {
+        let mut result = serde_json::json!({
+            "taskId": "task-1", "status": "input_required",
+            "createdAt": "2026-07-28T00:00:00Z", "lastUpdatedAt": "2026-07-28T00:00:00Z",
+            "ttlMs": null, "inputRequests": {}
+        });
+        let task: FinalTask = serde_json::from_value(result.clone()).unwrap();
+        result["resultType"] = serde_json::json!("complete");
+        let script = modern_final_tasks_client_script(
+            &serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": result}).to_string(),
+        );
+        let cx = Cx::for_request();
+        let mut client = deferred_stdio_catalog_test_client(&cx, &script);
+        let id = task.base().task_id.clone();
+        let cancelled = McpRequestCancellation::new();
+        cancelled.cancel();
+        let live = McpRequestCancellation::new();
+        let expired = Cx::for_testing_with_budget(
+            asupersync::Budget::new().with_deadline(Cx::for_testing().now()),
+        );
+        for (caller, token) in [(&cx, &cancelled), (&expired, &live)] {
+            for error in [
+                client
+                    .get_task_final_with_cancellation(caller, token, id.clone())
+                    .unwrap_err(),
+                client
+                    .update_task_final_with_cancellation(caller, token, &task, BTreeMap::new())
+                    .unwrap_err(),
+                client
+                    .cancel_task_final_with_cancellation(caller, token, id.clone())
+                    .unwrap_err(),
+            ] {
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            }
+            assert_eq!(client.peek_next_request_id(), 1);
+            assert!(!client.is_initialized());
+            assert!(client.pending_initialization.is_none());
+            assert_eq!(client.responses.pending_len(), 0);
+            assert!(client.responses.terminal_error().is_none());
+            assert!(!client.transport_is_closed());
+        }
+        let fetched = client
+            .get_task_final_with_cancellation(&cx, &live, id.clone())
+            .unwrap();
+        assert_eq!(fetched.task.base().task_id, id);
+        let updated = client
+            .update_task_final_with_cancellation(&cx, &live, &fetched.task, BTreeMap::new())
+            .unwrap();
+        assert!(updated.additional.is_empty());
+        let acknowledgement = client
+            .cancel_task_final_with_cancellation(&cx, &live, id)
+            .unwrap();
+        assert!(acknowledgement.additional.is_empty());
+        assert_eq!(client.peek_next_request_id(), 5);
+        client.close().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn sync_stdio_task_call_discovery_observes_caller_deadline() {
+        sync_stdio_discovery_deadline(false, |client, cx, token| {
+            client
+                .call_tool_final_outcome_with_cancellation(
+                    cx,
+                    token,
+                    "durable-tool",
+                    serde_json::json!({}),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .map(drop)
+        });
     }
 
     #[cfg(unix)]
