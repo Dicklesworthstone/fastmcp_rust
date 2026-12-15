@@ -48,10 +48,13 @@
 //! Project files in `.mcp/config.json` and `.vscode/mcp.json` are searched
 //! first. User locations require an absolute base directory.
 //!
-//! - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-//! - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
-//! - Linux and other non-macOS Unix: `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json`
-//!   (falling back to `~/.config/Claude/claude_desktop_config.json`)
+//! - macOS searches `~/Library/Application Support/Claude/claude_desktop_config.json`
+//!   then `~/.config/mcp/config.json`.
+//! - Windows searches `%APPDATA%\Claude\claude_desktop_config.json` then
+//!   `%USERPROFILE%\.mcp\config.json`.
+//! - Other Unix platforms search `mcp/config.json` then
+//!   `Claude/claude_desktop_config.json` under an absolute `$XDG_CONFIG_HOME`,
+//!   falling back to `~/.config`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1197,6 +1200,7 @@ struct ConfigLocations {
 
 impl ConfigLocations {
     fn from_environment() -> Self {
+        #[cfg(any(unix, windows))]
         let home = dirs::home_dir();
         #[cfg(all(unix, not(target_os = "macos")))]
         let unix_config = unix_config_home(
@@ -1211,6 +1215,25 @@ impl ConfigLocations {
             unix_config,
             #[cfg(target_os = "windows")]
             windows_data: dirs::data_dir().filter(|path| path.is_absolute()),
+        }
+    }
+
+    fn native_user_config_path(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            Some(self.home.as_ref()?.join(".config/mcp/config.json"))
+        }
+        #[cfg(windows)]
+        {
+            Some(self.home.as_ref()?.join(".mcp/config.json"))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Some(self.unix_config.as_ref()?.join("mcp/config.json"))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
         }
     }
 }
@@ -1264,32 +1287,14 @@ fn claude_desktop_config_path_from(locations: &ConfigLocations) -> Option<PathBu
 
 fn default_config_paths_from(locations: &ConfigLocations) -> Vec<PathBuf> {
     let mut paths = Vec::from(PROJECT_CONFIG_PATHS.map(PathBuf::from));
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if let Some(claude_path) = claude_desktop_config_path_from(locations) {
-        paths.push(claude_path);
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Some(home) = &locations.home {
-        paths.push(home.join(".config/mcp/config.json"));
-    }
-
-    #[cfg(target_os = "windows")]
-    if let Some(home) = &locations.home {
-        paths.push(home.join(".mcp/config.json"));
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if let Some(config) = &locations.unix_config {
-        paths.push(config.join("mcp/config.json"));
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if let Some(claude_path) = claude_desktop_config_path_from(locations) {
-        paths.push(claude_path);
-    }
-
+    let native = locations.native_user_config_path();
+    let claude = claude_desktop_config_path_from(locations);
+    let user_paths = if cfg!(any(target_os = "macos", windows)) {
+        [claude, native]
+    } else {
+        [native, claude]
+    };
+    paths.extend(user_paths.into_iter().flatten());
     paths
 }
 
@@ -1297,6 +1302,13 @@ fn default_config_paths_from(locations: &ConfigLocations) -> Vec<PathBuf> {
 #[must_use]
 pub fn default_config_paths() -> Vec<PathBuf> {
     default_config_paths_from(&ConfigLocations::from_environment())
+}
+
+/// Returns the native user registry searched by [`ConfigLoader`] and
+/// `fastmcp list`. A missing absolute base directory disables this location.
+#[must_use]
+pub fn native_user_config_path() -> Option<PathBuf> {
+    ConfigLocations::from_environment().native_user_config_path()
 }
 
 /// Returns the Claude Desktop configuration path for the current platform.
@@ -1991,6 +2003,44 @@ mod tests {
     }
 
     #[test]
+    fn native_user_path_matches_loader_order() {
+        if let Some(path) = native_user_config_path() {
+            assert!(ConfigLoader::new().search_paths().contains(&path));
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            let home = std::env::current_dir().unwrap().join("isolated");
+            let locations = ConfigLocations {
+                #[cfg(any(target_os = "macos", windows))]
+                home: Some(home.clone()),
+                #[cfg(windows)]
+                windows_data: Some(home.join("AppData/Roaming")),
+                #[cfg(all(unix, not(target_os = "macos")))]
+                unix_config: Some(home.join(".config")),
+            };
+            #[cfg(windows)]
+            let native = home.join(".mcp/config.json");
+            #[cfg(unix)]
+            let native = home.join(".config/mcp/config.json");
+            assert_eq!(locations.native_user_config_path().as_ref(), Some(&native));
+            let paths = default_config_paths_from(&locations);
+            let user_paths = &paths[PROJECT_CONFIG_PATHS.len()..];
+            #[cfg(target_os = "macos")]
+            let base = home.join("Library/Application Support");
+            #[cfg(windows)]
+            let base = home.join("AppData/Roaming");
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let base = home.join(".config");
+            let claude = base.join("Claude/claude_desktop_config.json");
+            #[cfg(any(target_os = "macos", windows))]
+            assert_eq!(user_paths, [claude, native]);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            assert_eq!(user_paths, [native, claude]);
+        }
+    }
+
+    #[test]
     fn default_loader_includes_the_authoritative_claude_desktop_path() {
         let Some(claude_path) = claude_desktop_config_path() else {
             return;
@@ -2010,6 +2060,10 @@ mod tests {
         };
         let expected = PathBuf::from("/isolated/xdg/Claude/claude_desktop_config.json");
 
+        assert_eq!(
+            locations.native_user_config_path(),
+            Some(PathBuf::from("/isolated/xdg/mcp/config.json"))
+        );
         assert_eq!(
             claude_desktop_config_path_from(&locations),
             Some(expected.clone())

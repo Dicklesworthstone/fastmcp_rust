@@ -861,8 +861,9 @@ enum Commands {
 
     /// List configured MCP servers.
     ///
-    /// By default, scans Claude Desktop, Cursor, Cline and four project files
-    /// (mcp.json, mcp.toml, .mcp/config.json and .vscode/mcp.json).
+    /// By default, scans Claude Desktop, Cursor, Cline, four project files
+    /// (mcp.json, mcp.toml, .mcp/config.json and .vscode/mcp.json) and the
+    /// FastMCP user registry. Each source retains its own server names.
     /// Use --target to list just one client.
     /// Native FastMCP bundles list each configured transport separately.
     /// Auto shows both HTTP candidates without contacting the server.
@@ -3920,7 +3921,7 @@ fn cmd_list(
         }
 
         if !explicit_target {
-            load_project_local_servers(&mut servers);
+            load_discovered_registries(&mut servers);
         }
     }
 
@@ -4785,7 +4786,7 @@ fn parse_server_config(
     Ok(())
 }
 
-fn client_project_servers(path: &Path, source: &str) -> McpResult<Vec<ServerEntry>> {
+fn client_registry_servers(path: &Path, source: &str) -> McpResult<Vec<ServerEntry>> {
     use fastmcp_client::mcp_config::{ConfigError, McpConfig};
 
     let config = match McpConfig::from_file_with_limit(path, CONFIG_INPUT_MAX_BYTES) {
@@ -4822,8 +4823,11 @@ fn client_project_servers(path: &Path, source: &str) -> McpResult<Vec<ServerEntr
     Ok(entries)
 }
 
-/// Load servers from project-local config files.
-fn load_project_local_servers(servers: &mut Vec<ServerEntry>) {
+/// Keep inventory rows separate even when the loader would merge two
+/// identically named servers. Isolate errors to the file that caused them.
+fn load_discovered_registries(servers: &mut Vec<ServerEntry>) {
+    use fastmcp_client::mcp_config::{PROJECT_CONFIG_PATHS, native_user_config_path};
+
     for (path, source) in [
         (Path::new("./mcp.json"), "Project (mcp.json)"),
         (Path::new("./mcp.toml"), "Project (mcp.toml)"),
@@ -4839,15 +4843,26 @@ fn load_project_local_servers(servers: &mut Vec<ServerEntry>) {
             ));
         }
     }
-    for file in fastmcp_client::mcp_config::PROJECT_CONFIG_PATHS {
-        let path = Path::new(file);
-        match client_project_servers(path, &format!("Project ({file})")) {
+    let mut load = |path: &Path, source: &str, scope: &str| {
+        match client_registry_servers(path, source) {
             Ok(entries) => servers.extend(entries),
             Err(error) => write_cli_warning(&format!(
-                "failed to load project config at {}: {error}",
+                "failed to load {scope} config at {}: {error}",
                 sanitize_config_path(path)
             )),
         }
+    };
+    for file in PROJECT_CONFIG_PATHS {
+        load(Path::new(file), &format!("Project ({file})"), "project");
+    }
+    if let Some(path) = native_user_config_path() {
+        // On Windows the project file at the profile root is the user
+        // registry itself. Avoid a second read of the same directory entry.
+        #[cfg(windows)]
+        if env::current_dir().is_ok_and(|cwd| path == cwd.join(".mcp/config.json")) {
+            return;
+        }
+        load(&path, "FastMCP (user)", "user");
     }
 }
 

@@ -2141,6 +2141,140 @@ fn install_cline_merges_disjoint_environment_and_refuses_conflicts() {
 }
 
 #[test]
+fn list_discovers_native_user_registry_without_changing_explicit_selection() {
+    let home = mktemp_home("user-registry");
+    let user = home.join(".config/mcp/config.json");
+    let project = home.join("mcp.json");
+    create_secure_fixture_directory(&home, user.parent().unwrap());
+    let mut registry = native_registry();
+    let local = &mut registry["mcpServers"]["local"];
+    local["command"] = "/bin/sh".into();
+    local["args"] = serde_json::json!(["-c", "printf ran > unexpected-user-launch"]);
+    write_secure_config_fixture(&user, registry.to_string());
+    write_secure_config_fixture(
+        &project,
+        r#"{"servers":{"local":{"command":"project-command"}}}"#,
+    );
+    let before = registry_snapshot(&user);
+    for format in ["json", "yaml", "table"] {
+        let output = run_cli_with_home(&home, &["list", "-v", "-f", format]);
+        assert!(output.status.success());
+        assert!(!stdout_str(&output).contains("private-canary"));
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(!stderr_str(&output).contains("failed to load"));
+        if format == "table" {
+            assert!(stdout_str(&output).contains("FastMCP (user)"));
+            assert!(stdout_str(&output).contains("modern.example"));
+            continue;
+        }
+        let document: serde_json::Value = if format == "json" {
+            serde_json::from_slice(&output.stdout).unwrap()
+        } else {
+            serde_yaml::from_slice(&output.stdout).unwrap()
+        };
+        let rows = document["servers"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0]["source"], "Project (mcp.json)");
+        assert_eq!(rows[0]["name"], "local");
+        assert_eq!(rows[0]["command"], "project-command");
+        let expected = [
+            ("both", "stdio"),
+            ("both", "streamable-http"),
+            ("both", "sse"),
+            ("local", "stdio"),
+            ("remote", "streamable-http"),
+        ];
+        for (row, (name, transport)) in rows[1..].iter().zip(expected) {
+            assert_eq!(row["source"], "FastMCP (user)");
+            assert_eq!(row["name"], name);
+            assert_eq!(row["transport"], transport);
+            assert_eq!(row["enabled"], name != "both");
+        }
+        assert_eq!(rows[4]["env"]["TOKEN"], "<redacted>");
+        assert_eq!(rows[4]["command"], "/bin/sh");
+        assert_eq!(document["redacted"], true);
+        assert_eq!(document["truncated"], false);
+    }
+    for (flag, value, count) in [
+        ("--target", "cursor", 0),
+        ("--config", project.to_str().unwrap(), 1),
+    ] {
+        let output = run_cli_with_home(&home, &["list", flag, value, "-f", "json"]);
+        assert!(output.status.success());
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), count);
+        assert!(!stdout_str(&output).contains("FastMCP (user)"));
+    }
+    assert!(!home.join("unexpected-user-launch").exists());
+    assert!(registry_snapshot(&user) == before);
+}
+
+#[test]
+fn list_isolates_a_rejected_user_registry_and_keeps_project_rows() {
+    let home = mktemp_home("invalid-user-registry");
+    let user = home.join(".config/mcp/config.json");
+    create_secure_fixture_directory(&home, user.parent().unwrap());
+    write_secure_config_fixture(
+        &home.join("mcp.json"),
+        r#"{"servers":{"project":{"command":"/bin/echo"}}}"#,
+    );
+    let list = || run_cli_with_home(&home, &["list", "-f", "json"]);
+    let absent = list();
+    assert!(absent.status.success());
+    assert!(!stderr_str(&absent).contains("failed to load user config"));
+    let mut bytes = br#"{"mcpServers":{"first":{"command":"/bin/echo"}}}"#.to_vec();
+    bytes.resize(1024 * 1024, b' ');
+    write_secure_config_fixture(&user, &bytes);
+    let exact = list();
+    assert!(exact.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&exact.stdout).unwrap();
+    assert_eq!(result["servers"].as_array().unwrap().len(), 2);
+    assert_eq!(result["servers"][1]["name"], "first");
+    bytes.push(b' ');
+    for invalid in [
+        bytes,
+        br#"{"mcpServers":{"first":{"command":"ok"},"private-canary":{"command":" "}}}"#.to_vec(),
+    ] {
+        write_secure_config_fixture(&user, invalid);
+        let before = registry_snapshot(&user);
+        let output = list();
+        assert!(output.status.success());
+        assert!(stderr_str(&output).contains("failed to load user config"));
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(!stdout_str(&output).contains("private-canary"));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["servers"][0]["name"], "project");
+        let explicit = run_cli_with_home(&home, &["list", "--target", "cursor"]);
+        assert!(explicit.status.success());
+        assert!(!stderr_str(&explicit).contains("failed to load user config"));
+        assert!(registry_snapshot(&user) == before);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn list_prefers_absolute_xdg_for_the_native_user_registry() {
+    let home = mktemp_home("user-registry-xdg");
+    let xdg = home.join("alternate");
+    for (base, name) in [(home.join(".config"), "fallback"), (xdg.clone(), "xdg")] {
+        let path = base.join("mcp/config.json");
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let document = serde_json::json!({"mcpServers":{(name):{"command":"/bin/echo"}}});
+        write_secure_config_fixture(&path, document.to_string());
+    }
+    let relative = Path::new("alternate");
+    for (base, name) in [(xdg.as_path(), "xdg"), (relative, "fallback")] {
+        let output = run_cli_with_config_home(&home, base, &["list", "-f", "json"]);
+        assert!(output.status.success());
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["servers"][0]["name"], name);
+        assert_eq!(result["servers"][0]["source"], "FastMCP (user)");
+    }
+}
+
+#[test]
 fn list_discovers_client_project_registries_without_changing_explicit_selection() {
     let (home, cursor) = private_registry("cursor", cursor_path);
     let installed = run_cli_with_home(&home, &install_args("cursor"));
