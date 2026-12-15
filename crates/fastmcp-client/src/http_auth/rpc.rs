@@ -682,7 +682,7 @@ pub(crate) fn admit_http_notification(
     progress_marker: Option<&ProgressMarker>,
     last_progress: Option<&ExactNonNegativeJsonNumber>,
 ) -> Result<ServerNotification, ManagedCoreError> {
-    if request.id.is_some() {
+    if request.id.is_some() || crate::http_executor::has_http_subscription_id(request) {
         return Err(ManagedCoreError::UnexpectedNotification);
     }
     let notification = match raw_params {
@@ -695,7 +695,7 @@ pub(crate) fn admit_http_notification(
             return Err(ManagedCoreError::UnexpectedNotification);
         }
         ServerNotification::Progress(progress)
-            if progress_marker.is_none_or(|marker| !marker.correlates_with(&progress.progress_token))
+            if progress_marker != Some(&progress.progress_token)
                 || last_progress
                     .is_some_and(|previous| progress.progress.cmp(previous).is_le()) =>
         {
@@ -1095,7 +1095,7 @@ mod tests {
     #[test]
     fn numeric_progress_aliases_preserve_wire_and_order() {
         let mut state = decoder("tools/call", json!({"name":"echo"}));
-        state.progress_marker = Some(serde_json::from_str("42").unwrap());
+        state.progress_marker = Some(serde_json::from_str("4.2e1").unwrap());
         let first = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":4.2e1,"progress":1.00}}"#;
         assert!(matches!(
             state.admit(first, true),
@@ -1103,7 +1103,13 @@ mod tests {
                 if matches!(&*notification, ServerNotification::Progress(update)
                     if update.progress_token.to_string() == "4.2e1")
         ));
-        for (token, value) in [("42", 1), ("43", 7), (r#""42""#, 7)] {
+        for (token, value) in [
+            ("4.2e1", 1),
+            ("4.2e+1", 7),
+            ("42", 7),
+            ("43", 7),
+            (r#""42""#, 7),
+        ] {
             let frame = format!(
                 r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":{value}}}}}"#
             );
@@ -1114,8 +1120,43 @@ mod tests {
             assert_eq!((state.bytes, state.notifications), (first.len(), 1));
             assert_eq!(state.last_progress.as_ref().unwrap().as_str(), "1.00");
         }
-        let next = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":42.0,"progress":2}}"#;
+        let next = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":4.2e1,"progress":2}}"#;
         assert!(state.admit(next, true).is_ok());
+        assert_eq!(state.notifications, 2);
+    }
+
+    #[test]
+    fn subscription_notifications_cannot_advance_ordinary_http_state() {
+        let mut state = decoder("tools/call", json!({"name":"echo"}));
+        state.progress_marker = Some(serde_json::from_str("42").unwrap());
+        for method in ["notifications/progress", "notifications/tools/list_changed"] {
+            let mut params = if method == "notifications/progress" {
+                json!({"progressToken":42, "progress":1})
+            } else {
+                json!({})
+            };
+            let frame = |params: &serde_json::Value| {
+                serde_json::to_vec(&json!({
+                    "jsonrpc":"2.0", "method":method, "params":params
+                }))
+                .unwrap()
+            };
+            let ordinary = frame(&params);
+            params["_meta"] = json!({"io.modelcontextprotocol/subscriptionId":8});
+            let before = (state.bytes, state.notifications, state.last_progress.clone());
+            assert!(matches!(
+                state.admit(&frame(&params), true),
+                Err(ManagedCoreError::UnexpectedNotification)
+            ));
+            assert_eq!(
+                (state.bytes, state.notifications, state.last_progress.clone()),
+                before
+            );
+            assert!(matches!(
+                state.admit(&ordinary, true),
+                Ok(ManagedCoreEvent::Notification(_))
+            ));
+        }
         assert_eq!(state.notifications, 2);
     }
 

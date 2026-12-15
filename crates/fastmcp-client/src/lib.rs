@@ -30059,7 +30059,12 @@ impl Client {
                     .map_err(|error| self.terminate_connection(error))?;
             }
             if let Some(response) = waiter.try_response()? {
-                debug_assert_eq!(response.id.as_ref(), Some(&expected_id));
+                debug_assert!(
+                    response
+                        .id
+                        .as_ref()
+                        .is_some_and(|response_id| response_id.correlates_with(&expected_id))
+                );
                 return Ok(response);
             }
 
@@ -56175,7 +56180,14 @@ exec sleep 2
     #[cfg(unix)]
     #[test]
     fn http_numeric_progress_aliases_retain_only_the_owned_stream() {
-        for (token, accepted) in [("4.2e1", true), (r#""42""#, false), ("43", false)] {
+        // This POST owns a private response. Unlike a shared stream it
+        // requires an exact echo of the token as sent, including spelling.
+        for (token, accepted) in [
+            ("42", true),
+            ("4.2e1", false),
+            (r#""42""#, false),
+            ("43", false),
+        ] {
             let (mut client, listener) = http_owned_execution_fixture();
             let peer = http_catalog_test_server(listener, 1, move |_, request| {
                 assert_eq!(request["params"]["_meta"]["progressToken"], 42);
@@ -70050,7 +70062,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"p
 printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":2,"progress":1}}}}'
 printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":3,"progress":9}}}}'
 printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":2e0,"progress":2}}}}'
-printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{result}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":"2","result":{result}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":2e0,"result":{result}}}'
 while IFS= read -r unexpected; do exit 3; done
 "#
         );
@@ -70067,6 +70080,7 @@ while IFS= read -r unexpected; do exit 3; done
             .unwrap();
         assert!(content.is_empty());
         assert_eq!(values, [1.0, 2.0]);
+        assert_eq!(client.responses.uncorrelated_diagnostics(), 1);
         assert_eq!(client.responses.pending_len(), 0);
         client.close().unwrap();
     }

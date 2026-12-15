@@ -315,6 +315,64 @@ fn live_tool_limits_are_exact_and_fail_before_the_unadmitted_callback() {
 }
 
 #[test]
+fn live_tool_numeric_marker_uses_exact_post_echo_and_typed_caller_identity() {
+    for exact_echo in [true, false] {
+        run(async {
+            let cx = Cx::current().unwrap();
+            let peer = Peer::new().await;
+            let session = peer.login(&cx).await;
+            let mut client = peer.client(session).with_tasks();
+            let marker: ProgressMarker = serde_json::from_str("4.2e1").unwrap();
+            let mut seen = Vec::new();
+            let mut observer = |notification: &ServerNotification| {
+                let ServerNotification::Progress(update) = notification else {
+                    panic!("expected only tool progress");
+                };
+                seen.push((
+                    update.progress_token.to_string(),
+                    update.progress.as_str().to_owned(),
+                ));
+                Ok(())
+            };
+            let (result, ()) = Box::pin(pair(
+                client.call_tool_final_outcome_with_events(
+                    &cx,
+                    "build",
+                    json!({"input":7}),
+                    Some(&marker),
+                    1,
+                    EVENT_BYTES,
+                    &mut observer,
+                ),
+                async {
+                    peer.discovery("access-one", true).await;
+                    let (mut stream, request) = peer.request("tools/call", "access-one").await;
+                    let sent = &request["params"]["_meta"]["progressToken"];
+                    assert_eq!(sent.to_string(), "4.2e+1");
+                    let mut event = progress(1);
+                    event["params"]["progressToken"] = if exact_echo {
+                        sent.clone()
+                    } else {
+                        json!(42)
+                    };
+                    frames(&mut stream, &[event, terminal(&request, 0)]).await;
+                },
+            ))
+            .await;
+            if exact_echo {
+                assert_outcome(result.unwrap(), 0);
+                assert_eq!(seen, [("4.2e+1".to_owned(), "1".to_owned())]);
+            } else {
+                assert!(result.is_err());
+                assert!(seen.is_empty());
+            }
+            assert_eq!(marker.to_string(), "4.2e1");
+            peer.no_more(&cx).await;
+        });
+    }
+}
+
+#[test]
 fn live_tool_rejects_foreign_or_regressing_progress_and_uncorrelated_terminals() {
     for case in 0..5 {
         run(async {

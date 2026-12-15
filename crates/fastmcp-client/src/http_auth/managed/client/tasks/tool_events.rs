@@ -66,12 +66,13 @@ impl EventBudget {
         if self.remaining == 0 {
             return Err(refused("Managed tool notification limit exceeded"));
         }
-        // The low-level listener validates the notification's wire shape. Like
-        // the ordinary owned executor, this caller boundary also binds progress
-        // to the requested token and enforces strict, exact numeric increase.
+        // The listener already required an exact echo of the POST token.
+        // Match the caller's typed marker by identity here, since encoding
+        // through Value can change the spelling of an integer exponent.
         let next_progress = match notification {
             ServerNotification::Progress(progress) => {
-                if marker.is_none_or(|expected| !expected.correlates_with(&progress.progress_token))
+                if marker
+                    .is_none_or(|expected| !expected.correlates_with(&progress.progress_token))
                     || self
                         .last_progress
                         .as_ref()
@@ -322,7 +323,7 @@ mod tests {
 
     #[test]
     fn numeric_aliases_cannot_bypass_event_budget_or_order() {
-        let marker = serde_json::from_str("42").unwrap();
+        let marker = serde_json::from_str("4.2e1").unwrap();
         let mut budget = budget();
         budget.remaining = 2;
         let alias = serde_json::from_str("4.2e1").unwrap();
@@ -337,7 +338,11 @@ mod tests {
             .admit(Some(&marker), &progress(json!(42), "2"))
             .unwrap();
         let bytes = budget.bytes;
-        assert!(budget.admit(Some(&marker), &progress(json!(42.0), "3")).is_err());
+        assert!(
+            budget
+                .admit(Some(&marker), &progress(json!(42.0), "3"))
+                .is_err()
+        );
         assert_eq!((budget.remaining, budget.bytes), (0, bytes));
         assert_eq!(budget.last_progress.as_ref().unwrap().as_str(), "2");
     }

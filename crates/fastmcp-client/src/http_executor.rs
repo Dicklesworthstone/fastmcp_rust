@@ -210,12 +210,7 @@ impl ModernHttpNotificationPolicy {
         let invalid = || FinalNotificationError::InvalidParams {
             method: notification.method(),
         };
-        if request
-            .params
-            .as_ref()
-            .and_then(|params| params.get("_meta"))
-            .is_some_and(|meta| meta.get(FINAL_SUBSCRIPTION_ID_META_KEY).is_some())
-        {
+        if has_http_subscription_id(request) {
             // A different subscriptions/listen POST owns these records. Never
             // disclose them or mutate this client's cache from an ordinary body.
             return Err(invalid());
@@ -255,6 +250,14 @@ impl ModernHttpNotificationPolicy {
         }
         Ok(())
     }
+}
+
+pub(crate) fn has_http_subscription_id(request: &JsonRpcRequest) -> bool {
+    request
+        .params
+        .as_ref()
+        .and_then(|params| params.get("_meta"))
+        .is_some_and(|meta| meta.get(FINAL_SUBSCRIPTION_ID_META_KEY).is_some())
 }
 
 fn classify_modern_http_request_scoped_notification(
@@ -1256,7 +1259,13 @@ impl HttpResponseDeadline {
         let HttpResponseTimeoutPolicy::Ordinary(policy) = self.policy else {
             return Ok(());
         };
+        // This check runs at receipt, before the ordinary POST listener
+        // rejects notifications belonging to a separate subscription.
         if self.progress_marker.as_ref() != Some(&progress.progress_token)
+            || progress
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.get(FINAL_SUBSCRIPTION_ID_META_KEY).is_some())
             || self
                 .last_progress
                 .as_ref()
@@ -12324,7 +12333,12 @@ impl LegacyHttpRequestDeadline {
         {
             return false;
         }
-        if self.response.progress_marker.as_ref() != Some(&progress.marker) {
+        if self
+            .response
+            .progress_marker
+            .as_ref()
+            .is_none_or(|expected| !expected.correlates_with(&progress.marker))
+        {
             return false;
         }
         self.last_progress = Some(progress.progress);
@@ -12643,14 +12657,19 @@ fn route_legacy_persistent_progress(
         let mut state = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.retired_progress_markers.values().any(|retired| {
-            retired.captured && retired.marker == marker
-        }) {
+        if state
+            .retired_progress_markers
+            .values()
+            .any(|retired| retired.captured && retired.marker.correlates_with(&marker))
+        {
             return None;
         }
         let owner = state.pending.iter().find_map(|(key, waiter)| {
             waiter.progress.as_ref().and_then(|progress| {
-                (progress.marker == marker).then(|| (key.clone(), Arc::clone(progress)))
+                progress
+                    .marker
+                    .correlates_with(&marker)
+                    .then(|| (key.clone(), Arc::clone(progress)))
             })
         });
         let Some((key, owner)) = owner else {
@@ -13694,7 +13713,8 @@ impl LegacySsePersistentReceiver {
             }
             if let Some(marker) = &marker
                 && (state.retired_progress_markers.values().any(|retired| {
-                        &retired.marker == marker && (progress.is_some() || retired.captured)
+                        (progress.is_some() || retired.captured)
+                            && retired.marker.correlates_with(marker)
                     })
                     || state.pending.values().any(|waiter| {
                         (progress.is_some() || waiter.progress.is_some())
@@ -13705,7 +13725,7 @@ impl LegacySsePersistentReceiver {
                                 .response
                                 .progress_marker
                                 .as_ref()
-                                == Some(marker)
+                                .is_some_and(|active| active.correlates_with(marker))
                     }))
             {
                 return Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse);
@@ -16660,6 +16680,34 @@ mod tests {
                 last_progress: None,
                 live_credential: None,
             }
+        }
+
+        #[test]
+        fn http_deadline_refreshes_only_for_matching_numeric_progress() {
+            let (_runtime, owner, clock, _timer) = virtual_owner();
+            let mut deadline = response_deadline(&owner);
+            deadline.progress_marker = Some(serde_json::from_str("42").unwrap());
+            deadline.check().unwrap();
+            let (idle, absolute) = deadline.response_deadlines.unwrap();
+            clock.advance(100);
+            for source in [
+                r#"{"progressToken":"42","progress":9}"#,
+                r#"{"progressToken":4.2e1,"progress":9}"#,
+                r#"{"progressToken":42,"progress":9,"_meta":{"io.modelcontextprotocol/subscriptionId":8}}"#,
+            ] {
+                let progress = serde_json::from_str(source).unwrap();
+                deadline.observe_progress(&progress).unwrap();
+                assert_eq!(deadline.response_deadlines, Some((idle, absolute)));
+                assert!(deadline.last_progress.is_none());
+            }
+            let owned = serde_json::from_str(r#"{"progressToken":42,"progress":1}"#).unwrap();
+            deadline.observe_progress(&owned).unwrap();
+            let refreshed = idle.saturating_add_nanos(100);
+            assert_eq!(deadline.response_deadlines, Some((refreshed, absolute)));
+            clock.advance(100);
+            deadline.observe_progress(&owned).unwrap();
+            assert_eq!(deadline.response_deadlines, Some((refreshed, absolute)));
+            assert_eq!(deadline.last_progress.unwrap().as_str(), "1");
         }
 
         #[test]
@@ -28879,6 +28927,103 @@ mod tests {
                 let state = receiver.state.lock().unwrap();
                 assert!(!state.stopped);
                 assert!(state.retired_progress_markers.is_empty());
+            });
+            done.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn numeric_aliases_share_live_and_retired_progress_ownership() {
+            let (release, wait_release) = mpsc::sync_channel(1);
+            let (done, wait_done) = mpsc::sync_channel(1);
+            let (sse, messages, _stop, server) = peer(move |listener, stream, stop, deadline| {
+                assert_eq!(post(listener, stop, deadline)["id"], 91);
+                assert_eq!(post(listener, stop, deadline)["id"], 92);
+                progress(stream, serde_json::json!("42"), 7);
+                progress(stream, serde_json::from_str("4.2e1").unwrap(), 1);
+                progress(stream, serde_json::json!(42), 1);
+                progress(stream, serde_json::json!(42.0), 2);
+                terminal(stream, 91);
+                assert_eq!(post(listener, stop, deadline)["id"], 93);
+                let cancelled = post(listener, stop, deadline);
+                assert_eq!(cancelled["method"], "notifications/cancelled");
+                assert_eq!(cancelled["params"]["requestId"], 93);
+                wait_release.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                progress(stream, serde_json::json!(42), 9);
+                terminal(stream, 93);
+                terminal(stream, 92);
+                wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                finish_chunked_sse(stream);
+            });
+            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
+                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
+            });
+            let mut connection = connection(&cx, &sse, &messages);
+            runtime_block_on(async {
+                let number = serde_json::json!({"_meta":{"progressToken":42}});
+                let alias = serde_json::json!({"_meta":{"progressToken":42.0}});
+                let string = serde_json::json!({"_meta":{"progressToken":"42"}});
+                let mut first = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        number.clone(),
+                        RequestId::Number(91),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    connection
+                        .start_legacy_request(&cx, "ping", alias.clone(), RequestId::Number(99))
+                        .await,
+                    Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)
+                ));
+                let mut sibling = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        string,
+                        RequestId::Number(92),
+                    )
+                    .await
+                    .unwrap();
+                let mut seen = Vec::new();
+                first
+                    .wait_with_progress(&cx, |notification| {
+                        seen.push(notification.params.unwrap()["progress"].clone());
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(seen, [serde_json::json!(1), serde_json::json!(2)]);
+
+                // A terminal releases the token. Cancellation retains it
+                // until the reader drains that request's late terminal.
+                let mut next = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        alias,
+                        RequestId::Number(93),
+                    )
+                    .await
+                    .unwrap();
+                next.cancel(&cx, None).await.unwrap();
+                assert!(matches!(
+                    connection
+                        .start_legacy_request(&cx, "ping", number, RequestId::Number(94))
+                        .await,
+                    Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)
+                ));
+                release.send(()).unwrap();
+                seen.clear();
+                sibling
+                    .wait_with_progress(&cx, |notification| {
+                        seen.push(notification.params.unwrap()["progress"].clone());
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(seen, [serde_json::json!(7)]);
+                assert!(connection.take_legacy_notification().is_none());
             });
             done.send(()).unwrap();
             server.join().unwrap();
