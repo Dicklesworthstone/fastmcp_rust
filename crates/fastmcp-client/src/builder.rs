@@ -490,6 +490,8 @@ impl ClientBuilder {
     /// Adds an environment variable for the subprocess.
     ///
     /// Multiple calls to this method accumulate environment variables.
+    /// Stdio connection rejects empty names, names containing `=`, and
+    /// embedded NULs in either names or values before starting a process.
     #[must_use]
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env_vars.insert(key.into(), value.into());
@@ -973,9 +975,9 @@ impl ClientBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the timeout or retry policy is invalid, the caller
-    /// is cancelled, the subprocess fails to spawn, initialization fails, or
-    /// all bounded retry attempts are exhausted.
+    /// Returns an error if the environment, timeout or retry policy is invalid,
+    /// the caller is cancelled, the subprocess fails to spawn, initialization
+    /// fails, or all bounded retry attempts are exhausted.
     pub async fn connect_stdio_with_cx(
         self,
         cx: &Cx,
@@ -1090,7 +1092,7 @@ impl ClientBuilder {
             ));
         }
         for (key, value) in &environment {
-            if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
+            if !crate::mcp_config::is_valid_stdio_environment_entry(key, value) {
                 return Err(McpError::invalid_params(
                     "Invalid supervised stdio environment entry",
                 ));
@@ -1207,7 +1209,7 @@ impl ClientBuilder {
         }
     }
 
-/// Performs the one bounded stdio attempt used by fixed-plan constructors.
+    /// Performs the one bounded stdio attempt used by fixed-plan constructors.
     ///
     /// This deliberately does not implement retry waiting. Public configurable
     /// retry users go through [`Self::connect_stdio_with_cx`] so every delay is
@@ -1354,6 +1356,8 @@ impl ClientBuilder {
     ) -> McpResult<(ConnectionRetryPolicy, ConnectionRetryDeadline)> {
         self.validate_feature_configuration()?;
         self.timeout_policy.validate()?;
+        crate::mcp_config::validate_stdio_environment(&self.env_vars)
+            .map_err(McpError::invalid_params)?;
         let retry_policy = self.effective_connection_retry_policy()?;
         let retry_deadline = retry_policy
             .total_elapsed
@@ -5130,6 +5134,39 @@ exit 73
         ))
         .expect_err("a cancelled context must not begin a retry wait");
         assert_eq!(error.code, McpErrorCode::RequestCancelled);
+    }
+
+    #[test]
+    fn stdio_environment_admission_precedes_connection_attempts() {
+        // A cancelled caller makes the order observable without launching a
+        // process. Valid settings reach cancellation. Invalid ones fail first.
+        let cx = Cx::for_request();
+        cx.set_cancel_requested(true);
+        let connection_errors = |key: &str, value: &str| {
+            let builder = ClientBuilder::new().inherit_env(false).env(key, value);
+            let command = "workspace-server";
+            [
+                builder.clone().connect_stdio_once_with_cx(command, &[], &cx),
+                block_on(builder.connect_stdio_with_cx(&cx, command, &[])),
+            ]
+            .map(|result| result.err().expect("no connection is admitted"))
+        };
+        for value in ["", "Montréal office/phase=2"] {
+            for error in connection_errors("MCP_PROJECT", value) {
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            }
+        }
+        for (key, value) in [
+            ("", "private-value"),
+            ("MCP_PROJECT=private-key", "private-value"),
+            ("MCP_PROJECT\0private-key", "private-value"),
+            ("MCP_PROJECT", "private-value\0suffix"),
+        ] {
+            for error in connection_errors(key, value) {
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(error.message, "Invalid stdio environment entry");
+            }
+        }
     }
 
     #[test]

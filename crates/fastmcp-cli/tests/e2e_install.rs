@@ -1519,6 +1519,66 @@ fn install_environment_limit_is_checked_after_policy_merge() {
 }
 
 #[test]
+fn install_and_list_require_process_representable_environment_entries() {
+    use serde_json::json;
+
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let seed = |key: &str, value: &str| {
+            let transport = json!({
+                "type": "stdio", "command": "/bin/echo", "env": {(key): value}
+            });
+            let entry = if target == "cline" {
+                json!({"transport": transport})
+            } else {
+                transport
+            };
+            write_secure_config_fixture(
+                &path,
+                json!({"mcpServers": {"probe": entry}}).to_string(),
+            );
+        };
+        let list = ["list", "--target", target, "--format", "json", "--verbose"];
+        let install = install_args(target);
+        for (key, value) in [
+            ("", "private-value"),
+            ("MCP_PROJECT=private-key", "private-value"),
+            ("MCP_PROJECT\0private-key", "private-value"),
+            ("MCP_PROJECT", "private-value\0suffix"),
+            ("FASTMCP_PROTOCOL_POLICY", "private-value\0suffix"),
+        ] {
+            seed(key, value);
+            let before = registry_snapshot(&path);
+            for args in [&list[..], &install[..]] {
+                let output = run_cli_with_home(&home, args);
+                assert!(!output.status.success(), "{target} {}", args[0]);
+                assert!(output.stdout.is_empty(), "{target} {}", args[0]);
+                let error = stderr_str(&output);
+                assert!(!error.contains("private-"));
+                assert!(error.contains("invalid stdio environment entry"), "{target}");
+                assert!(registry_snapshot(&path) == before, "{target} {}", args[0]);
+            }
+        }
+
+        let value = "Montréal office/phase=2";
+        seed("MCP_PROJECT", value);
+        let installed = run_cli_with_home(&home, &install);
+        assert!(installed.status.success(), "{}", stderr_str(&installed));
+        let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+        let entry = &saved["mcpServers"]["probe"];
+        let env = &entry.get("transport").unwrap_or(entry)["env"];
+        assert_eq!(env["MCP_PROJECT"], value);
+        assert_eq!(env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+        let output = run_cli_with_home(&home, &list);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let listed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(listed["servers"][0]["env"]["MCP_PROJECT"], "<redacted>");
+        assert!(!stdout_str(&output).contains(value));
+    }
+}
+
+#[test]
 fn install_rejects_malformed_environment_without_mutation() {
     for (target, client_path) in CLIENTS {
         let (home, path) = private_registry(target, client_path);

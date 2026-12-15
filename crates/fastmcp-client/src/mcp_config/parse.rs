@@ -78,7 +78,12 @@ fn environment<'de, D>(deserializer: D) -> Result<Option<HashMap<String, String>
 where
     D: Deserializer<'de>,
 {
-    unique_map(deserializer, "duplicate environment variable in server configuration").map(Some)
+    let env = unique_map(
+        deserializer,
+        "duplicate environment variable in server configuration",
+    )?;
+    super::validate_stdio_environment(&env).map_err(D::Error::custom)?;
+    Ok(Some(env))
 }
 
 #[derive(Deserialize)]
@@ -474,6 +479,70 @@ mod tests {
             assert!(McpConfig::from_json(&invalid).is_err(), "{registry}");
             assert!(McpConfig::from_jsonc(&invalid).is_err(), "{registry}");
         }
+    }
+
+    #[test]
+    fn stdio_environment_round_trips_only_process_representable_entries() {
+        let mut valid = McpConfig::new();
+        valid.add_server(
+            "workspace",
+            ServerConfig::new("workspace-server")
+                .with_env("MCP_PROJECT", "Montréal office/phase=2")
+                .with_env("MCP_LABEL", ""),
+        );
+        for loaded in [
+            McpConfig::from_json(&valid.to_json().expect("encode JSON")),
+            McpConfig::from_toml(&valid.to_toml().expect("encode TOML")),
+        ] {
+            let loaded = loaded.expect("reload valid launch settings");
+            assert_eq!(
+                loaded.get_server("workspace").unwrap().env,
+                valid.get_server("workspace").unwrap().env
+            );
+        }
+
+        let registries = ["mcpServers", "mcp_servers", "servers"];
+        let entry = serde_json::json!({
+            "command": "workspace-server",
+            "env": {"MCP_PROJECT": "Montréal office/phase=2", "MCP_LABEL": ""}
+        });
+        for registry in registries {
+            let wire = serde_json::json!({(registry): {"workspace": entry}}).to_string();
+            for loaded in [McpConfig::from_json(&wire), McpConfig::from_jsonc(&wire)] {
+                let loaded = loaded.expect("admit the same environment in every registry");
+                assert_eq!(
+                    loaded.get_server("workspace").unwrap().env,
+                    valid.get_server("workspace").unwrap().env
+                );
+            }
+        }
+        for (key, value) in [
+            ("", "private-value"),
+            ("MCP_PROJECT=private-key", "private-value"),
+            ("MCP_PROJECT\0private-key", "private-value"),
+            ("MCP_PROJECT", "private-value\0suffix"),
+        ] {
+            let entry = serde_json::json!({"command": "workspace-server", "env": {(key): value}});
+            let error = serde_json::from_value::<ServerConfig>(entry.clone()).unwrap_err();
+            assert!(error.to_string().contains("Invalid stdio environment entry"));
+            assert!(!error.to_string().contains("private-"));
+            for registry in registries {
+                let wire = serde_json::json!({(registry): {"workspace": entry}}).to_string();
+                for loaded in [McpConfig::from_json(&wire), McpConfig::from_jsonc(&wire)] {
+                    let error = loaded.unwrap_err();
+                    assert!(!error.to_string().contains("private-"));
+                }
+            }
+            let mut invalid = valid.clone();
+            let server = invalid.mcp_servers.get_mut("workspace").unwrap();
+            server.env.insert(key.to_owned(), value.to_owned());
+            assert!(invalid.to_json().is_err());
+            assert!(invalid.to_toml().is_err());
+        }
+        let toml = "[mcp_servers.workspace]\ncommand = 'workspace-server'\n\
+                    [mcp_servers.workspace.env]\n'MCP_PROJECT=private-key' = 'private-value'";
+        let error = McpConfig::from_toml(toml).unwrap_err();
+        assert!(!error.to_string().contains("private-"));
     }
 
     #[test]

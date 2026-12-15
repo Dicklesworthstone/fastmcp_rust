@@ -78,6 +78,27 @@ pub use parse::jsonc_source_for_path;
 /// smaller bound. This is a configuration-file bound, not an MCP wire limit.
 pub const DEFAULT_MAX_CONFIG_FILE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Whether a stdio launch can represent this setting as a single `name=value`
+/// entry. Values may be empty and may contain additional equals signs.
+#[must_use]
+pub fn is_valid_stdio_environment_entry(name: &str, value: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0']) && !value.contains('\0')
+}
+
+pub(crate) fn validate_stdio_environment(
+    env: &HashMap<String, String>,
+) -> Result<(), &'static str> {
+    if env
+        .iter()
+        .all(|(name, value)| is_valid_stdio_environment_entry(name, value))
+    {
+        Ok(())
+    } else {
+        // Both names and values can contain credentials.
+        Err("Invalid stdio environment entry")
+    }
+}
+
 // ============================================================================
 // Configuration Types
 // ============================================================================
@@ -153,13 +174,14 @@ impl Serialize for ServerConfig {
     where
         S: Serializer,
     {
-        use serde::ser::SerializeStruct as _;
+        use serde::ser::{Error as _, SerializeStruct as _};
 
         if self.has_conflicting_stdio_settings() {
             return Err(serde::ser::Error::custom(
                 "HTTP-only server configuration contains stdio settings",
             ));
         }
+        validate_stdio_environment(&self.env).map_err(S::Error::custom)?;
         let mut state = serializer
             .serialize_struct("ServerConfig", if self.stdio_configured { 6 } else { 2 })?;
         if self.stdio_configured {
@@ -2248,7 +2270,7 @@ mod tests {
                 .expect("test workspace path is valid UTF-8")
                 .to_owned();
             let script = r#"test "$PWD" = "$FASTMCP_CONFIG_EXPECTED_CWD" || exit 91;
-            test "$FASTMCP_CONFIG_CANARY" = "config-modern-env" || exit 92;
+            test "$FASTMCP_CONFIG_CANARY" = "Montréal office/phase=2" || exit 92;
             IFS= read -r discover || exit 93;
             case "$discover" in *server/discover*) ;; *) exit 94 ;; esac;
             case "$discover" in *fastmcp-client:modern*) ;; *) exit 95 ;; esac;
@@ -2266,7 +2288,7 @@ mod tests {
                     .with_args(["-c", script])
                     .with_cwd(cwd.as_str())
                     .with_env("FASTMCP_CONFIG_EXPECTED_CWD", cwd.as_str())
-                    .with_env("FASTMCP_CONFIG_CANARY", "config-modern-env"),
+                    .with_env("FASTMCP_CONFIG_CANARY", "Montréal office/phase=2"),
             );
             let config_before = config.to_json().unwrap();
 
