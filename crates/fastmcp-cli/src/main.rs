@@ -13440,7 +13440,13 @@ fn preview_install(
             } else {
                 #[cfg(unix)]
                 if let Some(existing) = snapshot.existing() {
-                    validate_unix_replacement(existing, config_path, "installation config")?;
+                    // Apply the same metadata policy as the selected writer.
+                    // Portable installs retain extended attributes on a backup.
+                    #[cfg(target_os = "linux")]
+                    let validate = validate_snapshot_for_replacement;
+                    #[cfg(not(target_os = "linux"))]
+                    let validate = validate_unix_replacement;
+                    validate(existing, config_path, "installation config")?;
                 }
                 "proposed update to"
             }

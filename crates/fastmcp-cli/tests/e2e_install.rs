@@ -2771,23 +2771,47 @@ fn e2e_install_rejects_unprotected_shared_parent_without_mutation() {
 #[cfg(target_os = "linux")]
 #[test]
 fn e2e_read_and_semantic_noop_accept_xattrs_but_replacement_fails_closed() {
+    const VALUE: &[u8] = b"preserve-me";
+
     let home = mktemp_home("install-xattr");
     let path = claude_path(&home);
     create_secure_fixture_directory(&home, path.parent().unwrap());
+    #[cfg(feature = "legacy-2024-11-05")]
     let original = br#"{"mcpServers":{"my-server":{"env":{"FASTMCP_PROTOCOL_POLICY":"auto"},"command":"/bin/echo"}}}"#;
+    #[cfg(not(feature = "legacy-2024-11-05"))]
+    let original = br#"{"mcpServers":{"my-server":{"env":{"FASTMCP_PROTOCOL_POLICY":"modern-only"},"command":"/bin/echo"}}}"#;
     write_secure_config_fixture(&path, original);
-    if let Err(error) = rustix::fs::setxattr(
-        &path,
-        "user.fastmcp-test",
-        b"preserve-me",
-        rustix::fs::XattrFlags::CREATE,
-    ) {
-        let error = std::io::Error::from(error);
-        if error.kind() == std::io::ErrorKind::Unsupported || error.raw_os_error() == Some(95) {
-            return;
-        }
-        panic!("failed to create test xattr: {error}");
-    }
+    let before = registry_snapshot(&path);
+    let change = ["install", "other-server", "/bin/echo", "--target", "claude"];
+    let noop = ["install", "my-server", "/bin/echo", "--target", "claude"];
+    let preview = |install: &[&str]| {
+        let mut args = install.to_vec();
+        args.push("--dry-run");
+        run_cli_with_home(&home, &args)
+    };
+    let proposed = preview(&change);
+    assert!(proposed.status.success(), "{}", stderr_str(&proposed));
+    assert!(stdout_str(&proposed).contains("proposed update to"));
+    assert!(registry_snapshot(&path) == before);
+
+    // The same update must be refused once the file carries an attribute.
+    // A host without user xattrs cannot exercise this case.
+    let attribute = "user.fastmcp-test";
+    rustix::fs::setxattr(&path, attribute, VALUE, rustix::fs::XattrFlags::CREATE)
+        .expect("the Linux test filesystem must support user extended attributes");
+    let assert_preserved = || {
+        assert!(registry_snapshot(&path) == before);
+        let mut buffer = [0_u8; VALUE.len()];
+        let size = rustix::fs::getxattr(&path, attribute, &mut buffer).unwrap();
+        assert_eq!(size, VALUE.len());
+        assert_eq!(buffer.as_slice(), VALUE);
+    };
+    assert_preserved();
+    let rejected = preview(&change);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert!(stderr_str(&rejected).contains("extended attributes"));
+    assert_preserved();
 
     let list_output = run_cli_with_home(&home, &["list", "--target", "claude", "--format", "json"]);
     assert!(
@@ -2795,22 +2819,22 @@ fn e2e_read_and_semantic_noop_accept_xattrs_but_replacement_fails_closed() {
         "read-only list stderr: {}",
         stderr_str(&list_output)
     );
+    assert_preserved();
 
-    let noop_output = run_cli_with_home(
-        &home,
-        &["install", "my-server", "/bin/echo", "--target", "claude"],
-    );
+    let unchanged = preview(&noop);
+    assert!(unchanged.status.success(), "{}", stderr_str(&unchanged));
+    assert!(stdout_str(&unchanged).contains("already configured"));
+    assert_preserved();
+    let noop_output = run_cli_with_home(&home, &noop);
     assert!(
         noop_output.status.success(),
         "semantic no-op stderr: {}",
         stderr_str(&noop_output)
     );
     assert!(stdout_str(&noop_output).contains("no changes or backup were needed"));
+    assert_preserved();
 
-    let mutation_output = run_cli_with_home(
-        &home,
-        &["install", "other-server", "/bin/echo", "--target", "claude"],
-    );
+    let mutation_output = run_cli_with_home(&home, &change);
     let xattr_names_after = {
         let mut names = vec![0_u8; 4096];
         rustix::fs::listxattr(&path, &mut names)
@@ -2823,6 +2847,9 @@ fn e2e_read_and_semantic_noop_accept_xattrs_but_replacement_fails_closed() {
         stderr_str(&mutation_output)
     );
     assert!(stderr_str(&mutation_output).contains("extended attributes"));
+    assert_eq!(mutation_output.status.code(), Some(1));
+    assert!(mutation_output.stdout.is_empty());
+    assert_preserved();
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
