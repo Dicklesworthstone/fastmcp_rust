@@ -317,6 +317,7 @@ fn no_extra(listener: &TcpListener) {
 enum Case {
     Json,
     Sse,
+    Log(Option<&'static str>),
     ForeignId,
     ForeignResult,
     UnknownResult,
@@ -380,6 +381,7 @@ async fn exercise(case: Case) {
     let cancellation = McpRequestCancellation::new();
     let observed = McpRequestCancellation::new();
     let mut calls = 0;
+    let mut logs = 0;
     let mut proofs = BTreeSet::new();
     let selected = if matches!(case, Case::FrameLimit) {
         DpopStreamLimits::new(
@@ -394,15 +396,26 @@ async fn exercise(case: Case) {
             8
         })
     };
+    let mut invocation = operation(1);
+    if let Case::Log(Some(level)) = case {
+        invocation.parameters["_meta"][fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY] = json!(level);
+    }
     let application = client.request_final_extension_with_events(
         &cx,
         &cancellation,
         &credential,
         &configuration,
         metadata(),
-        operation(1),
+        invocation,
         selected,
         |notification| {
+            if let ServerNotification::Message(message) = notification {
+                assert!(matches!(case, Case::Log(Some("notice"))));
+                assert_eq!(message.data, "entry");
+                assert_eq!(calls, 1);
+                logs += 1;
+                return true;
+            }
             assert!(matches!(notification, ServerNotification::Progress(_)));
             calls += 1;
             observed.cancel();
@@ -427,6 +440,11 @@ async fn exercise(case: Case) {
             "server/discover",
             &RequestId::Number(1),
             &mut proofs,
+        );
+        assert!(
+            body["params"]["_meta"]
+                .get(fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY)
+                .is_none()
         );
         let mut offer = discovery();
         if matches!(
@@ -462,6 +480,10 @@ async fn exercise(case: Case) {
         let (head, body) = read(&mut socket).await;
         let operation_id = RequestId::String("2".to_owned());
         inspect(&head, &body, &target, METHOD, &operation_id, &mut proofs);
+        if let Case::Log(floor) = case {
+            let sent = body["params"]["_meta"].get(fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY);
+            assert_eq!(sent, floor.map(|level| json!(level)).as_ref());
+        }
         if matches!(case, Case::NonceChallenge) {
             // Refusal must retire this socket without waiting for its absent
             // advertised body or replaying the request with a new proof.
@@ -521,6 +543,10 @@ async fn exercise(case: Case) {
                 socket.flush().await.unwrap();
             } else {
                 let mut tail = Vec::new();
+                if matches!(case, Case::Log(_)) {
+                    let message = br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notice","data":"entry"}}"#;
+                    tail.extend_from_slice(&event_chunk(message));
+                }
                 if !matches!(case, Case::MissingTerminal) {
                     let payload = if matches!(case, Case::RemoteError) {
                         br#"{"jsonrpc":"2.0","id":"2","error":{"code":-32603,"message":"peer-private-canary","data":"peer-data-canary"}}"#.to_vec()
@@ -572,7 +598,7 @@ async fn exercise(case: Case) {
         );
     };
     let (outcome, ()) = pair(application, peer).await;
-    if matches!(case, Case::Json | Case::Sse) {
+    if matches!(case, Case::Json | Case::Sse | Case::Log(Some("notice"))) {
         assert_result(outcome.unwrap(), &RequestId::String("2".to_owned()));
     } else if matches!(case, Case::MissingDiscriminator) {
         // The pinned peer-compatibility rule admits an absent marker as
@@ -647,7 +673,7 @@ async fn exercise(case: Case) {
                 DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::InvalidProgress)),
             )
             | (
-                Case::ReverseRequest | Case::UnknownNotification,
+                Case::ReverseRequest | Case::UnknownNotification | Case::Log(_),
                 DpopStreamError::Core(DpopCoreError::Protocol(
                     ManagedCoreError::UnexpectedNotification,
                 )),
@@ -664,6 +690,7 @@ async fn exercise(case: Case) {
         assert!(expected, "unexpected disposition for {case:?}: {error:?}");
     }
     assert_eq!(calls, usize::from(case.has_progress()));
+    assert_eq!(logs, usize::from(matches!(case, Case::Log(Some("notice")))));
     assert_eq!(proofs.len(), if case.ends_at_discovery() { 1 } else { 2 });
     assert_eq!(
         factories.load(Ordering::SeqCst),
@@ -724,6 +751,13 @@ async fn exercise(case: Case) {
     );
     assert!(!follow_cancel.is_cancel_requested());
     no_extra(&listener);
+}
+
+#[test]
+fn public_extension_logs_require_the_merged_operation_floor() {
+    for level in [None, Some("warning"), Some("notice")] {
+        run(exercise(Case::Log(level)));
+    }
 }
 
 #[test]

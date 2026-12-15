@@ -20,8 +20,8 @@ use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
     CoreRequest, CoreResult, ExtensionId, FINAL_CLIENT_CAPABILITIES_META_KEY,
     FINAL_CLIENT_INFO_META_KEY, FINAL_PROTOCOL_VERSION, FINAL_PROTOCOL_VERSION_META_KEY,
-    FinalCoreResult, FinalRequestMeta, JsonRpcMessage, ProgressMarker, RequestId,
-    ServerDiscoverResult, ServerNotification,
+    FinalCoreResult, FinalRequestMeta, JsonRpcMessage, RequestId, ServerDiscoverResult,
+    ServerNotification,
 };
 use serde_json::{Value, json};
 
@@ -34,7 +34,7 @@ use super::{
     decode_response,
 };
 use crate::http_auth::caller::with_caller;
-use crate::http_auth::rpc::admit_http_notification;
+use crate::http_auth::rpc::{HttpNotificationOptions, admit_http_notification};
 use crate::session::{ClientExtensionResultAdmission, ClientExtensionRuntime};
 
 /// One-way, proof-bound extension notifications over authenticated DPoP HTTPS.
@@ -260,7 +260,7 @@ struct Prepared {
     discovery: PreparedDiscovery,
     operation_wire: ModernHttpRequest,
     operation_id: RequestId,
-    progress: Option<ProgressMarker>,
+    options: HttpNotificationOptions,
     limits: ManagedCoreLimits,
 }
 
@@ -336,13 +336,8 @@ impl Prepared {
             Some(&json!({"_meta":metadata})),
         )
         .map_err(|_| ManagedCoreError::InvalidRequest)?;
-        let progress = metadata
-            .get("progressToken")
-            .map(|value| {
-                serde_json::from_value(value.clone()).map_err(|_| ManagedCoreError::InvalidRequest)
-            })
-            .transpose()?;
         object.insert("_meta".to_owned(), metadata);
+        let options = HttpNotificationOptions::from_params(&parameters)?;
         let operation_wire = wire(
             target,
             &operation.method,
@@ -357,7 +352,7 @@ impl Prepared {
             discovery,
             operation_wire,
             operation_id: operation.operation_id,
-            progress,
+            options,
             limits,
         })
     }
@@ -386,7 +381,7 @@ impl Prepared {
                 limits: self.limits,
                 bytes,
                 notifications,
-                progress: self.progress,
+                options: self.options,
                 last_progress: None,
                 terminal: false,
             },
@@ -402,7 +397,7 @@ struct ExtensionDecoder {
     limits: ManagedCoreLimits,
     bytes: usize,
     notifications: usize,
-    progress: Option<ProgressMarker>,
+    options: HttpNotificationOptions,
     last_progress: Option<ExactNonNegativeJsonNumber>,
     terminal: bool,
 }
@@ -461,7 +456,7 @@ impl StreamDecoder for ExtensionDecoder {
                 let notification = admit_http_notification(
                     source,
                     &request,
-                    self.progress.as_ref(),
+                    &self.options,
                     self.last_progress.as_ref(),
                 )?;
                 if let ServerNotification::Progress(progress) = &notification {

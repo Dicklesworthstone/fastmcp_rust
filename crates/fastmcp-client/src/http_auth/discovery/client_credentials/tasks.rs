@@ -30,7 +30,7 @@ use fastmcp_protocol::tasks_extension::{
 };
 use fastmcp_protocol::{
     CoreRequest, ExtensionDirection, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION,
-    FinalRequestMeta, ProgressMarker, RequestId, ServerDiscoverResult,
+    FinalRequestMeta, RequestId, ServerDiscoverResult,
 };
 use serde_json::{Value, json};
 
@@ -47,6 +47,7 @@ use crate::http_auth::managed::tasks::{
     TaskDecoder as Decoder, decode_result, decode_stream_record as decode_record,
     prepare_task_update,
 };
+use crate::http_auth::rpc::HttpNotificationOptions;
 use crate::http_executor::{
     ModernHttpExecutorError, ModernHttpRequest, ModernHttpResponseKind, ModernHttpResponseStream,
     ModernHttpSseResponseStream,
@@ -312,7 +313,7 @@ impl ClientCredentialsTasksClient {
                 ClientCredentialsTaskCall::new(
                     response,
                     prepared.decoder,
-                    prepared.progress,
+                    prepared.options,
                     snapshot,
                     owner.clone(),
                     cancellation.clone(),
@@ -340,7 +341,7 @@ fn require_success(response: &ModernHttpResponseStream) -> Result<(), ManagedTas
 struct Prepared {
     wire: ModernHttpRequest,
     decoder: Decoder,
-    progress: Option<ProgressMarker>,
+    options: HttpNotificationOptions,
 }
 struct PreparedRound {
     discovery_id: RequestId,
@@ -365,7 +366,7 @@ pub struct ClientCredentialsTaskCall {
     owner: McpRequestCancellation,
     cancellation: McpRequestCancellation,
     request_id: RequestId,
-    progress: Option<ProgressMarker>,
+    options: HttpNotificationOptions,
     last_progress: Option<ExactNonNegativeJsonNumber>,
     deadline: Time,
     limits: ClientCredentialsTasksLimits,
@@ -377,7 +378,7 @@ impl ClientCredentialsTaskCall {
     fn new(
         response: ModernHttpResponseStream,
         decoder: Decoder,
-        progress: Option<ProgressMarker>,
+        options: HttpNotificationOptions,
         snapshot: ClientCredentialsSnapshot,
         owner: McpRequestCancellation,
         cancellation: McpRequestCancellation,
@@ -407,7 +408,7 @@ impl ClientCredentialsTaskCall {
             owner,
             cancellation,
             request_id,
-            progress,
+            options,
             last_progress: None,
             deadline,
             limits,
@@ -493,7 +494,7 @@ impl ClientCredentialsTaskCall {
                                 frame.as_bytes(),
                                 &self.request_id,
                                 self.limits.frame_bytes,
-                                self.progress.as_ref(),
+                                &self.options,
                                 &mut progress,
                             )?;
                             if !matches!(&event, ManagedTaskEvent::Notification(_)) {
@@ -596,12 +597,6 @@ fn prepare(
         meta: serde_json::from_value(metadata.clone())
             .map_err(|_| ManagedTasksError::InvalidRequest)?,
     };
-    let progress = metadata
-        .get("progressToken")
-        .map(|value| {
-            serde_json::from_value(value.clone()).map_err(|_| ManagedTasksError::InvalidRequest)
-        })
-        .transpose()?;
     let (method, params, name, decoder) = match request {
         ManagedTaskRequest::CallTool { name, arguments } => {
             let mut params = json!({"_meta":metadata, "name":name});
@@ -673,10 +668,12 @@ fn prepare(
             )
         }
     };
+    let options = HttpNotificationOptions::from_params(&params)
+        .map_err(|_| ManagedTasksError::InvalidRequest)?;
     Ok(Prepared {
         wire: encode(target, method, id, params, name, limits.request_bytes)?,
         decoder,
-        progress,
+        options,
     })
 }
 
@@ -775,7 +772,7 @@ mod tests {
     use super::*;
     use crate::http_auth::managed::tasks::response_source;
     use fastmcp_protocol::tasks_extension::{Task, TaskId};
-    use fastmcp_protocol::{ClientCapabilities, FinalCoreResult};
+    use fastmcp_protocol::{ClientCapabilities, FinalCoreResult, ServerNotification};
 
     fn metadata() -> Value {
         task_metadata(FinalRequestMeta::new(ClientCapabilities::default())).unwrap()
@@ -964,7 +961,7 @@ mod tests {
                 payload.as_bytes(),
                 &RequestId::Number(2),
                 payload.len(),
-                None,
+                &HttpNotificationOptions::default(),
                 &mut None,
             )
             .is_ok()
@@ -975,7 +972,7 @@ mod tests {
                 payload.as_bytes(),
                 &RequestId::Number(2),
                 payload.len() - 1,
-                None,
+                &HttpNotificationOptions::default(),
                 &mut None,
             ),
             Err(ManagedTasksError::InvalidResponse)
@@ -1196,7 +1193,8 @@ mod tests {
             name: "compute".to_owned(),
             arguments: None,
         });
-        let token = ProgressMarker::String("owned".to_owned());
+        let params = json!({"_meta":{"progressToken":"owned"}});
+        let options = HttpNotificationOptions::from_params(&params).unwrap();
         let mut last = None;
         let frame = |token, number| {
             serde_json::to_vec(&json!({"jsonrpc":"2.0", "method":"notifications/progress", "params":{"progressToken":token,"progress":number}})).unwrap()
@@ -1207,7 +1205,7 @@ mod tests {
                 &frame("owned", 1),
                 &RequestId::Number(2),
                 4096,
-                Some(&token),
+                &options,
                 &mut last
             )
             .is_ok()
@@ -1220,7 +1218,7 @@ mod tests {
                     &bytes,
                     &RequestId::Number(2),
                     4096,
-                    Some(&token),
+                    &options,
                     &mut last
                 ),
                 Err(ManagedTasksError::InvalidProgress)
@@ -1619,9 +1617,13 @@ mod tests {
         body: &str,
         end: NativeEnd,
         records: usize,
+        log_level: Option<&str>,
     ) -> (ClientCredentialsTaskCall, std::thread::JoinHandle<()>) {
         let mut meta = metadata();
         meta["progressToken"] = json!("owned-progress");
+        if let Some(level) = log_level {
+            meta[fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY] = json!(level);
+        }
         let prepared = prepare(
             "https://machine.example/mcp",
             &meta,
@@ -1656,7 +1658,7 @@ mod tests {
             ClientCredentialsTaskCall::new(
                 response,
                 prepared.decoder,
-                prepared.progress,
+                prepared.options,
                 snapshot,
                 owner,
                 cancellation,
@@ -1682,7 +1684,8 @@ mod tests {
             let cx = Cx::current().unwrap();
             for (index, result) in finite_tool_results().iter().enumerate() {
                 let body = format!("{}: final keepalive\n\n", finite_tool_frame(result));
-                let (mut call, peer) = finite_tool_call(&cx, &body, NativeEnd::Complete, 1).await;
+                let (mut call, peer) =
+                    finite_tool_call(&cx, &body, NativeEnd::Complete, 1, None).await;
                 let Some(ManagedTaskEvent::ToolResult(result)) =
                     call.next_event(&cx).await.unwrap()
                 else {
@@ -1711,7 +1714,9 @@ mod tests {
                 for suffix in [terminal.as_str(), "data: private-malformed-tail\n\n",
                     "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"]
                 {
-                    let (mut call, peer) = finite_tool_call(&cx, &format!("{terminal}{suffix}"), NativeEnd::Complete, 1).await;
+                    let body = format!("{terminal}{suffix}");
+                    let (mut call, peer) =
+                        finite_tool_call(&cx, &body, NativeEnd::Complete, 1, None).await;
                     let error = call.next_event(&cx).await.err().expect("trailing record must invalidate terminal");
                     assert!(matches!(&error, ClientCredentialsTasksError::Protocol(ManagedTasksError::InvalidResponse)));
                     assert!(!format!("{error:?} {error}").contains("private-malformed-tail"));
@@ -1736,10 +1741,51 @@ mod tests {
                 ("", NativeEnd::Truncate),
             ] {
                 let (mut call, peer) =
-                    finite_tool_call(&cx, &format!("{terminal}{suffix}"), end, 1).await;
+                    finite_tool_call(&cx, &format!("{terminal}{suffix}"), end, 1, None).await;
                 assert!(call.next_event(&cx).await.is_err());
                 assert_eq!(call.records, 0);
                 assert!(!call.finished && call.body.is_none());
+                peer.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn native_machine_task_logs_require_the_sent_severity_floor() {
+        runtime().block_on(async {
+            let cx = Cx::current().unwrap();
+            let log = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","data":"entry"}}"#;
+            let terminal = finite_tool_frame(&finite_tool_results()[0]);
+            let body = format!("data: {log}\n\n{terminal}");
+            for level in [None, Some("error"), Some("warning")] {
+                let (mut call, peer) =
+                    finite_tool_call(&cx, &body, NativeEnd::Complete, 2, level).await;
+                let event = call.next_event(&cx).await;
+                if level == Some("warning") {
+                    assert!(matches!(
+                        event,
+                        Ok(Some(ManagedTaskEvent::Notification(notification)))
+                            if matches!(&*notification, ServerNotification::Message(msg)
+                                if msg.data == "entry")
+                    ));
+                    assert!(matches!(
+                        call.next_event(&cx).await,
+                        Ok(Some(ManagedTaskEvent::ToolResult(_)))
+                    ));
+                    assert!(call.finished);
+                    assert_eq!(call.records, 2);
+                } else {
+                    assert!(matches!(
+                        event,
+                        Err(ClientCredentialsTasksError::Protocol(
+                            ManagedTasksError::InvalidResponse
+                        ))
+                    ));
+                    assert!(!call.finished);
+                    assert_eq!(call.records, 0);
+                }
+                assert!(call.body.is_none());
+                assert!(call.last_progress.is_none());
                 peer.join().unwrap();
             }
         });
@@ -1751,8 +1797,9 @@ mod tests {
             let cx = Cx::current().unwrap();
             let progress = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"owned-progress\",\"progress\":1}}\n\n";
             let terminal = finite_tool_frame(&finite_tool_results()[2]);
-            let (mut call, peer) = finite_tool_call(&cx,
-                &format!("{progress}{terminal}{terminal}"), NativeEnd::Complete, 2).await;
+            let body = format!("{progress}{terminal}{terminal}");
+            let (mut call, peer) =
+                finite_tool_call(&cx, &body, NativeEnd::Complete, 2, None).await;
             assert!(matches!(call.next_event(&cx).await.unwrap(), Some(ManagedTaskEvent::Notification(_))));
             let before = call.last_progress.clone();
             assert!(before.is_some());
@@ -1769,7 +1816,7 @@ mod tests {
         runtime().block_on(async {
             let cx = Cx::current().unwrap();
             let terminal = finite_tool_frame(&finite_tool_results()[2]);
-            let (mut call, peer) = finite_tool_call(&cx, &terminal, NativeEnd::Hold, 1).await;
+            let (mut call, peer) = finite_tool_call(&cx, &terminal, NativeEnd::Hold, 1, None).await;
             let stop = cx.now().saturating_add_nanos(250_000_000);
             assert!(
                 asupersync::time::timeout_at(stop, Box::pin(call.next_event(&cx)))
@@ -1795,7 +1842,7 @@ mod tests {
         runtime().block_on(async {
             let cx = Cx::current().unwrap();
             let terminal = finite_tool_frame(&finite_tool_results()[2]);
-            let (mut call, peer) = finite_tool_call(&cx, &terminal, NativeEnd::Hold, 1).await;
+            let (mut call, peer) = finite_tool_call(&cx, &terminal, NativeEnd::Hold, 1, None).await;
             let owner = call.owner.clone();
             let mut trigger = Box::pin(asupersync::time::sleep(
                 cx.now(),

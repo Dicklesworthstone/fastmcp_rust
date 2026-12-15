@@ -261,12 +261,8 @@ impl Progress {
             .and_then(Value::as_str)
             .ok_or(ManagedTasksError::InvalidRequest)?
             .to_owned();
-        let progress = params["_meta"]
-            .get("progressToken")
-            .map(|value| {
-                serde_json::from_value(value.clone()).map_err(|_| ManagedTasksError::InvalidRequest)
-            })
-            .transpose()?;
+        let options = super::HttpNotificationOptions::from_params(&params)
+            .map_err(|_| ManagedTasksError::InvalidRequest)?;
         let wire = encode(
             client.client.resource().as_str(),
             "tools/call",
@@ -278,7 +274,7 @@ impl Progress {
         let operation = Prepared {
             wire,
             decoder: Decoder::Tool(Box::new(next)),
-            progress,
+            options,
         };
         Ok((prepare_round(client, ids, operation)?, count))
     }
@@ -802,7 +798,7 @@ async fn dispatch(
                 Ok(ClientCredentialsTaskCall::new(
                     response,
                     round.operation.decoder,
-                    round.operation.progress,
+                    round.operation.options,
                     pinned,
                     client.client.inner.closed.clone(),
                     cancellation.clone(),

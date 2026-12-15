@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::http_auth::dpop::native::core::stream::{StreamDecoder, StreamEvent};
-use crate::http_auth::dpop::native::core::tasks::stream::{TaskStreamDecoder, progress_marker};
+use crate::http_auth::dpop::native::core::tasks::stream::{TaskStreamDecoder, notification_options};
+use crate::http_auth::rpc::HttpNotificationOptions;
 
 fn stream_metadata() -> FinalRequestMeta {
     let mut value = serde_json::to_value(metadata()).unwrap();
@@ -15,11 +16,11 @@ fn stream_decoder(run: &mut Run, limits: ManagedCoreLimits) -> (RequestId, TaskS
     let prepared = run
         .prepare(TARGET, stream_metadata(), get(), limits, 8192)
         .unwrap();
-    let marker = progress_marker(&prepared.operation_wire, limits.request_bytes()).unwrap();
+    let options = notification_options(&prepared.operation_wire, limits.request_bytes()).unwrap();
     let admitted = admit(run, prepared);
     let id = admitted.id.clone();
     let (_, decoder) =
-        TaskStreamDecoder::with_usage(admitted, limits, run.stream_usage(limits).unwrap(), marker)
+        TaskStreamDecoder::with_usage(admitted, limits, run.stream_usage(limits).unwrap(), options)
             .unwrap();
     (id, decoder)
 }
@@ -111,7 +112,8 @@ fn resumed_decoder_refuses_exhausted_payload_or_overdrawn_notification_seeds() {
         let mut run = Run::new("stream", ManagedTaskDriverPolicy::default(), limits).unwrap();
         let prepared = prepare(&mut run, get(), limits);
         let admitted = admit(&mut run, prepared);
-        assert!(TaskStreamDecoder::with_usage(admitted, limits, usage, None).is_err());
+        let options = HttpNotificationOptions::default();
+        assert!(TaskStreamDecoder::with_usage(admitted, limits, usage, options).is_err());
     }
 }
 

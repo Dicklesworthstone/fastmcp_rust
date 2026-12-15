@@ -19,7 +19,7 @@ use fastmcp_protocol::{FinalRequestMeta, RequestId, ServerNotification};
 
 use super::super::super::within;
 use super::super::stream::{DpopStreamError, DpopStreamLimits, Idle, PreparedStream};
-use super::stream::{TaskStreamDecoder, progress_marker};
+use super::stream::{TaskStreamDecoder, notification_options};
 use super::{
     Admitted, DpopCredential, DpopHttpClient, DpopHttpError, DpopHttpResponse, DpopTaskOperation,
     DpopTasksError, ManagedCoreError, ManagedCoreLimits, ManagedTaskEvent, ManagedTaskRequest,
@@ -702,10 +702,9 @@ impl DpopHttpClient {
         let idle = Idle::new(cx.now(), limits.idle);
         let pair_bounds = idle.bounds(bounds);
         check_live(cx, cancellation, &self.session, credential, pair_bounds)?;
-        // Validate the actual operation's progress identity BEFORE discovery or
-        // signing. It is independent of generated correlation IDs and carries
-        // no authority to acknowledge host input.
-        let progress = progress_marker(&prepared.operation_wire, limits.core.request_bytes())?;
+        // Validate the operation's progress and log settings before discovery
+        // or signing. Neither can acknowledge host input.
+        let options = notification_options(&prepared.operation_wire, limits.core.request_bytes())?;
         check_live(cx, cancellation, &self.session, credential, pair_bounds)?;
         let response = self
             .post_resource_with_bounds(
@@ -723,7 +722,7 @@ impl DpopHttpClient {
             admitted,
             limits.core,
             run.stream_usage(limits.core)?,
-            progress,
+            options,
         )?;
         // The shared native reader alone decides EOF, proof/nonce handling,
         // observer context, framing and cooperative ready-body yielding. The

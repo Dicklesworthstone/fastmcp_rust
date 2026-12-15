@@ -1103,7 +1103,7 @@ mod tests {
             session,
             cancellation: McpRequestCancellation::new(),
             request_id: RequestId::Number(2),
-            progress: None,
+            options: super::super::HttpNotificationOptions::default(),
             last_progress: None,
             deadline: Time::from_nanos(u64::MAX),
             expires_at: Instant::now() + Duration::from_secs(60),

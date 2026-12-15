@@ -458,7 +458,7 @@ async fn request_pinned(
             Ok(ClientCredentialsTaskCall::new(
                 response,
                 prepared.decoder,
-                prepared.progress,
+                prepared.options,
                 copy_binding(binding),
                 owner.clone(),
                 cancellation.clone(),

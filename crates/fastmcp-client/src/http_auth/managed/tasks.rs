@@ -25,7 +25,7 @@ use fastmcp_protocol::tasks_extension::{
 use fastmcp_protocol::{
     AdmittedJsonRpcEnvelope, CoreRequest, CoreResult, ExtensionDirection,
     FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_PROTOCOL_VERSION, FinalCoreResult, FinalRequestMeta,
-    JsonInteger, JsonRpcMessage, JsonRpcResponse, ProgressMarker, RequestId, ServerDiscoverResult,
+    JsonInteger, JsonRpcMessage, JsonRpcResponse, RequestId, ServerDiscoverResult,
     ServerNotification,
 };
 use serde_json::Value;
@@ -34,7 +34,7 @@ use super::{
     MAX_MANAGED_MCP_MESSAGE_BYTES, ManagedOAuthResponse, ManagedOAuthSession,
     ManagedOAuthSseStream, OAuthCredentialSnapshot, OAuthSessionError, deadline_after,
 };
-use crate::http_auth::rpc::{ManagedCoreError, admit_http_notification};
+use crate::http_auth::rpc::{HttpNotificationOptions, ManagedCoreError, admit_http_notification};
 use crate::http_executor::parameter_headers::{ReviewedToolHeaders, ToolHeaderDispatchError};
 use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind};
 use crate::sse::SseLimits;
@@ -479,7 +479,7 @@ pub(in crate::http_auth) enum TaskDecoder {
 struct PreparedTask {
     wire: ModernHttpRequest,
     decoder: TaskDecoder,
-    progress: Option<ProgressMarker>,
+    options: HttpNotificationOptions,
 }
 struct PreparedTaskRound {
     ids: ManagedTaskRequestIds,
@@ -518,7 +518,7 @@ pub struct ManagedTaskCall {
     session: ManagedOAuthSession,
     cancellation: McpRequestCancellation,
     request_id: RequestId,
-    progress: Option<ProgressMarker>,
+    options: HttpNotificationOptions,
     last_progress: Option<ExactNonNegativeJsonNumber>,
     deadline: Time,
     expires_at: Instant,
@@ -558,7 +558,7 @@ impl ManagedTaskCall {
             session,
             cancellation,
             request_id,
-            progress: prepared.progress,
+            options: prepared.options,
             last_progress: None,
             deadline,
             expires_at,
@@ -662,7 +662,7 @@ impl ManagedTaskCall {
                     payload.as_bytes(),
                     &self.request_id,
                     self.limits.frame_bytes,
-                    self.progress.as_ref(),
+                    &self.options,
                     &mut self.last_progress,
                 )?;
                 (event, Some(TaskBody::Sse(stream)))
@@ -853,12 +853,6 @@ fn prepare(
         meta: serde_json::from_value(metadata.clone())
             .map_err(|_| ManagedTasksError::InvalidRequest)?,
     };
-    let progress = metadata
-        .get("progressToken")
-        .map(|value| {
-            serde_json::from_value(value.clone()).map_err(|_| ManagedTasksError::InvalidRequest)
-        })
-        .transpose()?;
     let (method, parameters, name, decoder) = match request {
         ManagedTaskRequest::CallTool { name, arguments } => {
             let mut params = serde_json::json!({"_meta": metadata, "name": name});
@@ -924,11 +918,13 @@ fn prepare(
             )
         }
     };
+    let options = HttpNotificationOptions::from_params(&parameters)
+        .map_err(|_| ManagedTasksError::InvalidRequest)?;
     let wire = encode_request(target, method, id, parameters, name, limits.request_bytes)?;
     Ok(PreparedTask {
         wire,
         decoder,
-        progress,
+        options,
     })
 }
 
@@ -1066,7 +1062,7 @@ pub(in crate::http_auth) fn decode_stream_record(
     bytes: &[u8],
     id: &RequestId,
     maximum: usize,
-    progress: Option<&ProgressMarker>,
+    options: &HttpNotificationOptions,
     last_progress: &mut Option<ExactNonNegativeJsonNumber>,
 ) -> Result<ManagedTaskEvent, ManagedTasksError> {
     let (message, source) = JsonRpcMessage::decode_strict_with_source(bytes, maximum)
@@ -1075,7 +1071,7 @@ pub(in crate::http_auth) fn decode_stream_record(
         JsonRpcMessage::Response(response) => decode_stream_result(decoder, response, source, id),
         JsonRpcMessage::Request(request) => {
             let notification =
-                admit_http_notification(source, &request, progress, last_progress.as_ref())
+                admit_http_notification(source, &request, options, last_progress.as_ref())
                     .map_err(|error| match error {
                         ManagedCoreError::InvalidProgress => ManagedTasksError::InvalidProgress,
                         _ => ManagedTasksError::InvalidResponse,
@@ -1301,7 +1297,7 @@ mod tests {
                     &result("task", &descriptor),
                     &RequestId::Number(2),
                     4096,
-                    None,
+                    &tool.options,
                     &mut None
                 ),
                 Ok(ManagedTaskEvent::ToolResult(_))
@@ -1343,7 +1339,7 @@ mod tests {
                     &result("task", &descriptor),
                     &RequestId::Number(2),
                     4096,
-                    None,
+                    &tool.options,
                     &mut None
                 ),
                 Err(ManagedTasksError::InvalidResponse)
@@ -1574,7 +1570,7 @@ mod tests {
                 payload.as_bytes(),
                 &RequestId::Number(2),
                 payload.len(),
-                None,
+                &HttpNotificationOptions::default(),
                 &mut None,
             )
             .is_ok()
@@ -1585,7 +1581,7 @@ mod tests {
                 payload.as_bytes(),
                 &RequestId::Number(2),
                 payload.len() - 1,
-                None,
+                &HttpNotificationOptions::default(),
                 &mut None,
             )
             .is_err()
@@ -1649,12 +1645,53 @@ mod tests {
     }
 
     #[test]
+    fn managed_task_logs_require_the_operation_floor() {
+        let id = RequestId::Number(2);
+        let log = br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notice","data":"entry"}}"#;
+        for level in [None, Some("warning"), Some("notice")] {
+            let mut metadata = meta();
+            if let Some(level) = level {
+                metadata[fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY] = json!(level);
+            }
+            let prepared = prepare(
+                "https://mcp.example/mcp",
+                &metadata,
+                &id,
+                ManagedTaskRequest::Get(task_id()),
+                ManagedTasksLimits::default(),
+            )
+            .unwrap();
+            let mut last = None;
+            let event = decode_stream_record(
+                &prepared.decoder,
+                log,
+                &id,
+                log.len(),
+                &prepared.options,
+                &mut last,
+            );
+            if level == Some("notice") {
+                assert!(matches!(
+                    event,
+                    Ok(ManagedTaskEvent::Notification(record))
+                        if matches!(&*record, ServerNotification::Message(msg)
+                            if msg.data == "entry")
+                ));
+            } else {
+                assert!(matches!(event, Err(ManagedTasksError::InvalidResponse)));
+            }
+            assert!(last.is_none());
+        }
+    }
+
+    #[test]
     fn task_stream_reuses_admitted_result_and_preserves_progress_on_refusal() {
         let decoder = TaskDecoder::Get(task_id());
-        let owned = ProgressMarker::String("owned".to_owned());
+        let params = json!({"_meta":{"progressToken":"owned"}});
+        let options = HttpNotificationOptions::from_params(&params).unwrap();
         let mut last = None;
         let mut admit = |bytes: &[u8], id: &RequestId| {
-            decode_stream_record(&decoder, bytes, id, 4096, Some(&owned), &mut last)
+            decode_stream_record(&decoder, bytes, id, 4096, &options, &mut last)
         };
         let id = RequestId::Number(2);
         let progress = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":1.20E+4}}"#;
@@ -1691,9 +1728,11 @@ mod tests {
 
     #[test]
     fn streamed_progress_and_task_terminal_use_the_same_protocol_boundaries() {
+        let mut metadata = meta();
+        metadata["progressToken"] = json!("owned");
         let prepared = prepare(
             "https://mcp.example/mcp",
-            &meta(),
+            &metadata,
             &RequestId::Number(2),
             ManagedTaskRequest::CallTool {
                 name: "echo".to_owned(),
@@ -1702,7 +1741,6 @@ mod tests {
             ManagedTasksLimits::default(),
         )
         .unwrap();
-        let owned = ProgressMarker::String("owned".to_owned());
         let mut last = None;
         let progress = |token: &str, n: u64| {
             serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":token,"progress":n}})).unwrap()
@@ -1713,7 +1751,7 @@ mod tests {
                 &progress("owned", 1),
                 &RequestId::Number(2),
                 4096,
-                Some(&owned),
+                &prepared.options,
                 &mut last
             ),
             Ok(ManagedTaskEvent::Notification(_))
@@ -1725,7 +1763,7 @@ mod tests {
                     &progress(token, n),
                     &RequestId::Number(2),
                     4096,
-                    Some(&owned),
+                    &prepared.options,
                     &mut last
                 ),
                 Err(ManagedTasksError::InvalidProgress)
@@ -1740,7 +1778,7 @@ mod tests {
                 &result,
                 &RequestId::Number(2),
                 4096,
-                Some(&owned),
+                &prepared.options,
                 &mut last
             ),
             Ok(ManagedTaskEvent::ToolResult(_))
@@ -1877,7 +1915,7 @@ mod tests {
             session,
             cancellation: McpRequestCancellation::new(),
             request_id: RequestId::Number(2),
-            progress: None,
+            options: HttpNotificationOptions::default(),
             last_progress: None,
             deadline: Time::from_nanos(u64::MAX),
             expires_at: Instant::now() + Duration::from_secs(60),
@@ -2149,7 +2187,7 @@ mod tests {
                         frames[0].as_bytes(),
                         &RequestId::Number(2),
                         payload.len(),
-                        None,
+                        &prepared.options,
                         &mut None
                     )
                     .is_ok()
@@ -2160,7 +2198,7 @@ mod tests {
                         frames[0].as_bytes(),
                         &RequestId::Number(3),
                         payload.len(),
-                        None,
+                        &prepared.options,
                         &mut None
                     )
                     .is_err()
@@ -2171,7 +2209,7 @@ mod tests {
                         frames[0].as_bytes(),
                         &RequestId::Number(2),
                         payload.len() - 1,
-                        None,
+                        &prepared.options,
                         &mut None
                     )
                     .is_err()

@@ -23,7 +23,7 @@ use super::super::{CoreDecoder, DpopHttpError, DpopTasksError, ManagedTaskReques
 use super::{
     DpopCredential, DpopHttpClient, DpopStreamError, DpopStreamLimits, DpopTaskOperation, Idle,
     ManagedCoreError, ManagedTaskEvent, Prepared, PreparedStream, Reply, TaskStreamDecoder,
-    WaitBounds, check_live, progress_marker,
+    WaitBounds, check_live, notification_options,
 };
 use crate::http_auth::dpop::native::core::interaction::host::{host_bounds, resolve_host};
 use crate::http_auth::rpc::interaction::{
@@ -280,8 +280,8 @@ impl DpopHttpClient {
                 idle.bounds(bounds),
             )?;
             let charged = conversation.reserve_round(&mut prepared)?;
-            let progress =
-                progress_marker(&prepared.operation_wire, limits.stream.core.request_bytes())?;
+            let options =
+                notification_options(&prepared.operation_wire, limits.stream.core.request_bytes())?;
             let response = self
                 .post_resource_with_bounds(
                     cx,
@@ -310,7 +310,7 @@ impl DpopHttpClient {
                 idle.bounds(bounds),
             )?;
             let (wire, mut decoder) =
-                TaskStreamDecoder::from_admitted(admitted?, limits.stream.core, bytes, progress)?;
+                TaskStreamDecoder::from_admitted(admitted?, limits.stream.core, bytes, options)?;
             // The fresh per-method decoder inherits cumulative quotas, not the
             // previous round's progress value or terminal flag.
             decoder.notifications = conversation.usage.1;

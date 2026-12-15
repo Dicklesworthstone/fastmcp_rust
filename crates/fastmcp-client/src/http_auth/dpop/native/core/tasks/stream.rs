@@ -12,7 +12,7 @@ use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::ExactNonNegativeJsonNumber;
 use fastmcp_protocol::{
-    FinalRequestMeta, JsonRpcMessage, ProgressMarker, RequestId, ServerNotification,
+    FinalRequestMeta, JsonRpcMessage, RequestId, ServerNotification,
     decode_strict_jsonrpc_message,
 };
 
@@ -27,7 +27,7 @@ use super::{
     check_live,
 };
 use crate::http_auth::managed::tasks::decode_stream_result;
-use crate::http_auth::rpc::admit_http_notification;
+use crate::http_auth::rpc::{HttpNotificationOptions, admit_http_notification};
 
 pub(super) struct TaskStreamDecoder {
     id: RequestId,
@@ -36,7 +36,7 @@ pub(super) struct TaskStreamDecoder {
     maximum_frame: usize,
     bytes: usize,
     notifications: usize,
-    progress: Option<ProgressMarker>,
+    options: HttpNotificationOptions,
     last_progress: Option<ExactNonNegativeJsonNumber>,
     terminal: bool,
 }
@@ -46,9 +46,9 @@ impl TaskStreamDecoder {
         admitted: Admitted,
         limits: ManagedCoreLimits,
         discovery_bytes: usize,
-        progress: Option<ProgressMarker>,
+        options: HttpNotificationOptions,
     ) -> Result<(ModernHttpRequest, Self), DpopStreamError> {
-        Self::with_usage(admitted, limits, (discovery_bytes, 0), progress)
+        Self::with_usage(admitted, limits, (discovery_bytes, 0), options)
     }
 
     // Private continuation seam: only the lifecycle owner may seed cumulative
@@ -59,7 +59,7 @@ impl TaskStreamDecoder {
         admitted: Admitted,
         limits: ManagedCoreLimits,
         usage: (usize, usize),
-        progress: Option<ProgressMarker>,
+        options: HttpNotificationOptions,
     ) -> Result<(ModernHttpRequest, Self), DpopStreamError> {
         if usage.1 > limits.notifications() {
             return Err(ManagedCoreError::NotificationLimit.into());
@@ -84,7 +84,7 @@ impl TaskStreamDecoder {
                 maximum_frame: maximum.min(limits.frame_bytes()).min(remaining),
                 bytes: usage.0,
                 notifications: usage.1,
-                progress,
+                options,
                 last_progress: None,
                 terminal: false,
             },
@@ -130,7 +130,7 @@ impl StreamDecoder for TaskStreamDecoder {
                 let notification = admit_http_notification(
                     source,
                     &request,
-                    self.progress.as_ref(),
+                    &self.options,
                     self.last_progress.as_ref(),
                 )?;
                 if let ServerNotification::Progress(progress) = &notification {
@@ -149,28 +149,19 @@ impl StreamDecoder for TaskStreamDecoder {
     }
 }
 
-// Capture progress identity from the already-admitted, actual operation body,
-// never from the discovery ID or an unrelated synthetic core request. This
-// bounded preflight runs before discovery/proof signing and retains no inputs.
-pub(super) fn progress_marker(
+// Select progress and logging from the actual operation before discovery or
+// proof signing. The decoder retains no other request metadata or arguments.
+pub(super) fn notification_options(
     wire: &ModernHttpRequest,
     maximum: usize,
-) -> Result<Option<ProgressMarker>, DpopStreamError> {
+) -> Result<HttpNotificationOptions, DpopStreamError> {
     let message = decode_strict_jsonrpc_message(wire.body(), maximum)
         .map_err(|_| ManagedCoreError::InvalidRequest)?;
     let JsonRpcMessage::Request(request) = message else {
         return Err(ManagedCoreError::InvalidRequest.into());
     };
-    request
-        .params
-        .as_ref()
-        .and_then(|params| params.get("_meta"))
-        .and_then(|meta| meta.get("progressToken"))
-        .map(|value| {
-            serde_json::from_value(value.clone())
-                .map_err(|_| ManagedCoreError::InvalidRequest.into())
-        })
-        .transpose()
+    let params = request.params.as_ref().ok_or(ManagedCoreError::InvalidRequest)?;
+    Ok(HttpNotificationOptions::from_params(params)?)
 }
 
 impl DpopHttpClient {
@@ -310,7 +301,7 @@ impl DpopHttpClient {
             idle.bounds(bounds),
         )?;
         let prepared = prepared?;
-        let progress = progress_marker(&prepared.operation_wire, limits.core.request_bytes())?;
+        let options = notification_options(&prepared.operation_wire, limits.core.request_bytes())?;
         check_live(
             cx,
             cancellation,
@@ -349,7 +340,7 @@ impl DpopHttpClient {
             idle.bounds(bounds),
         )?;
         let (wire, decoder) =
-            TaskStreamDecoder::from_admitted(admitted?, limits.core, discovery_bytes, progress)?;
+            TaskStreamDecoder::from_admitted(admitted?, limits.core, discovery_bytes, options)?;
         let decoder = Budgeted::new(decoder, budget);
         Box::pin(self.execute_prepared_core_stream(
             cx,
@@ -473,15 +464,15 @@ mod tests {
 
     fn decoder(kind: usize, limits: DpopStreamLimits) -> TaskStreamDecoder {
         let prepared = prepared(kind, limits);
-        let progress =
-            progress_marker(&prepared.operation_wire, limits.core.request_bytes()).unwrap();
+        let options =
+            notification_options(&prepared.operation_wire, limits.core.request_bytes()).unwrap();
         let discovery = frame(1, &discovery_result().to_string());
         let bytes = discovery.len();
         TaskStreamDecoder::from_admitted(
             prepared.admit(response(discovery)).unwrap(),
             limits.core,
             bytes,
-            progress,
+            options,
         )
         .unwrap()
         .1
@@ -620,6 +611,60 @@ mod tests {
     }
 
     #[test]
+    fn task_stream_logs_obey_operation_metadata_before_spending_quota() {
+        let log = br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"alert","data":"entry"}}"#;
+        for kind in 0..4 {
+            for floor in [None, Some("emergency"), Some("alert")] {
+                let mut meta = serde_json::to_value(metadata()).unwrap();
+                if let Some(level) = floor {
+                    meta[fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY] = json!(level);
+                }
+                let limits = limits(2).core;
+                let prepared = Prepared::new(
+                    TARGET,
+                    serde_json::from_value(meta).unwrap(),
+                    operation(kind, 1),
+                    limits,
+                    8192,
+                )
+                .unwrap();
+                let options = notification_options(&prepared.operation_wire, 8192).unwrap();
+                let discovery = frame(1, &discovery_result().to_string());
+                let bytes = discovery.len();
+                let (_, mut decoder) = TaskStreamDecoder::from_admitted(
+                    prepared.admit(response(discovery)).unwrap(),
+                    limits,
+                    bytes,
+                    options,
+                )
+                .unwrap();
+                decoder.admit(&progress(json!("work"), "1.00"), true).unwrap();
+                let before = snapshot(&decoder);
+                let event = decoder.admit(log, true);
+                if floor == Some("alert") {
+                    assert!(matches!(
+                        event,
+                        Ok(StreamEvent::Notification(notification))
+                            if matches!(&*notification, ServerNotification::Message(msg)
+                                if msg.data == "entry")
+                    ));
+                    assert_eq!(decoder.usage(), (before.0 + log.len(), 2));
+                    assert_eq!(decoder.last_progress, before.3);
+                } else {
+                    assert!(matches!(
+                        event,
+                        Err(DpopStreamError::Core(DpopCoreError::Protocol(
+                            ManagedCoreError::UnexpectedNotification
+                        )))
+                    ));
+                    assert_eq!(snapshot(&decoder), before);
+                }
+                assert!(decoder.admit(&frame(2, &terminal(kind)), true).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn progress_is_exact_request_owned_and_refused_frames_leave_state_unchanged() {
         for kind in 0..4 {
             let mut decoder = decoder(kind, limits(2));
@@ -699,11 +744,13 @@ mod tests {
         for kind in 0..4 {
             let prepared = prepared(kind, limits(4));
             assert_eq!(
-                progress_marker(&prepared.operation_wire, 8192).unwrap(),
-                Some(ProgressMarker::String("work".to_owned()))
+                notification_options(&prepared.operation_wire, 8192)
+                    .unwrap()
+                    .progress_marker,
+                Some(fastmcp_protocol::ProgressMarker::String("work".to_owned()))
             );
             assert!(
-                progress_marker(
+                notification_options(
                     &prepared.operation_wire,
                     prepared.operation_wire.body().len() - 1
                 )

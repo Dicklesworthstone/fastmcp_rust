@@ -442,6 +442,7 @@ mod stream_accounting_tests {
     use super::super::{DpopCoreError, DpopHttpResponse, Prepared, TASKS_EXTENSION};
     use super::*;
     use crate::http_auth::dpop::native::core::stream::{StreamDecoder, StreamEvent};
+    use crate::http_auth::rpc::HttpNotificationOptions;
     use fastmcp_protocol::ClientCapabilities;
     use serde_json::json;
 
@@ -474,8 +475,9 @@ mod stream_accounting_tests {
                 body,
             })
             .unwrap();
+        let options = HttpNotificationOptions::default();
         let (_, decoder) =
-            TaskStreamDecoder::with_usage(admitted, limits, (bytes, 0), None).unwrap();
+            TaskStreamDecoder::with_usage(admitted, limits, (bytes, 0), options).unwrap();
         (decoder, id)
     }
 

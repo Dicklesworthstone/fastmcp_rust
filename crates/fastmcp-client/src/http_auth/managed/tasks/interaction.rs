@@ -29,11 +29,11 @@ use super::{
     OAuthSessionError, PreparedTask, PreparedTaskRound, TaskDecoder, deadline_after,
     encode_request, prepare,
 };
-use crate::http_auth::rpc::ManagedCoreLimits;
 use crate::http_auth::rpc::interaction::{
     InputSelection, ManagedInteractionError, ManagedInteractionLimits, admit_challenge,
     admit_fresh_id, continuation_request_selected, validate_initial,
 };
+use crate::http_auth::rpc::{HttpNotificationOptions, ManagedCoreLimits};
 
 /// Owned tool submission with explicit uncertainty across send/read abandonment.
 pub mod submission;
@@ -265,12 +265,8 @@ impl ToolProgress {
             .and_then(Value::as_str)
             .ok_or(ManagedTasksError::InvalidRequest)?
             .to_owned();
-        let progress = parameters["_meta"]
-            .get("progressToken")
-            .map(|value| {
-                serde_json::from_value(value.clone()).map_err(|_| ManagedTasksError::InvalidRequest)
-            })
-            .transpose()?;
+        let options = HttpNotificationOptions::from_params(&parameters)
+            .map_err(|_| ManagedTasksError::InvalidRequest)?;
         let wire = encode_request(
             target,
             "tools/call",
@@ -283,7 +279,7 @@ impl ToolProgress {
             PreparedTask {
                 wire,
                 decoder: TaskDecoder::Tool(Box::new(next)),
-                progress,
+                options,
             },
             count,
         ))

@@ -23,12 +23,12 @@ use asupersync::channel::oneshot;
 use asupersync::time::Sleep;
 use asupersync::types::Time;
 use fastmcp_core::McpRequestCancellation;
-use fastmcp_protocol::common_types::ExactNonNegativeJsonNumber;
+use fastmcp_protocol::common_types::{ExactNonNegativeJsonNumber, LoggingLevel};
 use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{
     AdmittedJsonRpcEnvelope, CoreRequest, CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY,
-    FINAL_PROTOCOL_VERSION, JsonInteger, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
-    ProgressMarker, RequestId, ServerNotification,
+    FINAL_LOG_LEVEL_META_KEY, FINAL_PROTOCOL_VERSION, JsonInteger, JsonRpcMessage, JsonRpcRequest,
+    JsonRpcResponse, ProgressMarker, RequestId, ServerNotification,
 };
 
 use super::managed::{
@@ -205,7 +205,9 @@ impl ManagedOAuthSession {
     /// renewal or network contact. Metadata is caller-authored and validated,
     /// not silently replaced. In particular it must contain final version and
     /// client capabilities. Nonempty extension advertisements are rejected:
-    /// this API has not performed bilateral extension negotiation.
+    /// this API has not performed bilateral extension negotiation. To receive
+    /// log messages, set `io.modelcontextprotocol/logLevel` in this request's
+    /// metadata. Unrequested and below-threshold logs fail the response.
     pub async fn request_core(
         &self,
         cx: &Cx,
@@ -416,7 +418,7 @@ pub(crate) async fn finish_finite_sse(
 pub(crate) struct CoreDecoder {
     request: CoreRequest,
     request_id: RequestId,
-    progress_marker: Option<ProgressMarker>,
+    options: HttpNotificationOptions,
     last_progress: Option<ExactNonNegativeJsonNumber>,
     limits: ManagedCoreLimits,
     bytes: usize,
@@ -534,20 +536,11 @@ impl CoreDecoder {
             .encode_params()
             .map_err(|_| ManagedCoreError::InvalidRequest)?
             .ok_or(ManagedCoreError::InvalidRequest)?;
-        let metadata = params
-            .get("_meta")
-            .and_then(serde_json::Value::as_object)
-            .ok_or(ManagedCoreError::InvalidRequest)?;
-        let progress_marker = metadata
-            .get("progressToken")
-            .map(|value| {
-                serde_json::from_value(value.clone()).map_err(|_| ManagedCoreError::InvalidRequest)
-            })
-            .transpose()?;
+        let options = HttpNotificationOptions::from_params(&params)?;
         Ok(Self {
             request,
             request_id,
-            progress_marker,
+            options,
             last_progress: None,
             limits,
             bytes: 0,
@@ -635,7 +628,7 @@ impl CoreDecoder {
                 let notification = admit_http_notification(
                     source,
                     &request,
-                    self.progress_marker.as_ref(),
+                    &self.options,
                     self.last_progress.as_ref(),
                 )?;
                 if let ServerNotification::Progress(progress) = &notification {
@@ -671,15 +664,44 @@ pub(super) fn correlated_http_response<'a>(
     Ok((response, source))
 }
 
+/// Capture only the notification settings of the outgoing operation. Discovery,
+/// credential renewal and earlier rounds cannot authorize a later POST's logs.
+#[derive(Default)]
+pub(super) struct HttpNotificationOptions {
+    pub(super) progress_marker: Option<ProgressMarker>,
+    log_level: Option<LoggingLevel>,
+}
+
+impl HttpNotificationOptions {
+    pub(super) fn from_params(params: &serde_json::Value) -> Result<Self, ManagedCoreError> {
+        let metadata = params
+            .get("_meta")
+            .and_then(serde_json::Value::as_object)
+            .ok_or(ManagedCoreError::InvalidRequest)?;
+        Ok(Self {
+            progress_marker: metadata
+                .get("progressToken")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|_| ManagedCoreError::InvalidRequest)?,
+            log_level: metadata
+                .get(FINAL_LOG_LEVEL_META_KEY)
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|_| ManagedCoreError::InvalidRequest)?,
+        })
+    }
+}
+
 // Shared by ordinary core and explicitly negotiated Task response streams.
 // Callers first admit the same frame through bounded, duplicate-aware raw
 // JSON-RPC decoding and check their own byte/count budgets. This function does
 // not mutate progress or quotas: only the owning decoder commits those after
 // successful admission. A subscription needs its separate filter/ID decoder.
-pub(crate) fn admit_http_notification(
+pub(super) fn admit_http_notification(
     raw_params: Option<&str>,
     request: &JsonRpcRequest,
-    progress_marker: Option<&ProgressMarker>,
+    options: &HttpNotificationOptions,
     last_progress: Option<&ExactNonNegativeJsonNumber>,
 ) -> Result<ServerNotification, ManagedCoreError> {
     if request.id.is_some() || crate::http_executor::has_http_subscription_id(request) {
@@ -691,8 +713,13 @@ pub(crate) fn admit_http_notification(
         ServerNotification::Cancelled(_) | ServerNotification::SubscriptionsAcknowledged(_) => {
             return Err(ManagedCoreError::UnexpectedNotification);
         }
+        ServerNotification::Message(message)
+            if !crate::http_executor::admits_http_log(options.log_level, message.level) =>
+        {
+            return Err(ManagedCoreError::UnexpectedNotification);
+        }
         ServerNotification::Progress(progress)
-            if progress_marker != Some(&progress.progress_token)
+            if options.progress_marker.as_ref() != Some(&progress.progress_token)
                 || last_progress
                     .is_some_and(|previous| progress.progress.cmp(previous).is_le()) =>
         {
@@ -1048,7 +1075,7 @@ mod tests {
     #[test]
     fn checked_progress_preserves_exact_source_and_rejects_ambiguous_neighbors() {
         let mut state = decoder("tools/call", json!({"name":"echo"}));
-        state.progress_marker = Some(ProgressMarker::String("owned".to_owned()));
+        state.options.progress_marker = Some(ProgressMarker::String("owned".to_owned()));
         let first = br#"{"jsonrpc":"2.0","method":"notifications/progress","p\u0061rams":{"progressToken":"owned","progress":1.20E+4}}"#;
         assert!(matches!(
             state.admit(first, true),
@@ -1087,6 +1114,75 @@ mod tests {
             (state.bytes, state.notifications),
             (first.len() + next.len(), 2)
         );
+    }
+
+    #[test]
+    fn authenticated_log_floor_is_request_owned_and_rejection_preserves_quotas() {
+        let levels = [
+            "debug", "info", "notice", "warning", "error", "critical", "alert", "emergency",
+        ];
+        let progress = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":1.00}}"#;
+        // One extra iteration exercises a request with no log opt-in at all.
+        for floor in 0..=levels.len() {
+            let mut params = request("tools/call", json!({"name":"echo"}))
+                .encode_params()
+                .unwrap()
+                .unwrap();
+            params["_meta"]["progressToken"] = json!("owned");
+            if let Some(level) = levels.get(floor) {
+                params["_meta"][FINAL_LOG_LEVEL_META_KEY] = json!(level);
+            }
+            let core =
+                CoreRequest::decode(ProtocolEra::Modern2026, "tools/call", Some(&params)).unwrap();
+            let (wire, mut state) = prepare(
+                "https://mcp.example/mcp",
+                core,
+                RequestId::Number(7),
+                ManagedCoreLimits::default(),
+            )
+            .unwrap();
+            let sent: serde_json::Value = serde_json::from_slice(wire.body()).unwrap();
+            assert_eq!(
+                sent["params"]["_meta"].get(FINAL_LOG_LEVEL_META_KEY),
+                params["_meta"].get(FINAL_LOG_LEVEL_META_KEY)
+            );
+            state.admit(progress, true).unwrap();
+            let before = state.usage();
+            let malformed = br#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"emergency","data":null,"_meta":null}}"#;
+            assert!(matches!(
+                state.admit(malformed, true),
+                Err(ManagedCoreError::UnexpectedNotification)
+            ));
+            assert_eq!(state.usage(), before);
+            // The emergency entry differs from the refused frame only by
+            // omitting _meta. Null is legal in data at every severity.
+            for (severity, level) in levels.iter().enumerate() {
+                let frame = serde_json::to_vec(&json!({
+                    "jsonrpc":"2.0", "method":"notifications/message",
+                    "params":{"level":level,"data":null}
+                }))
+                .unwrap();
+                let before = state.usage();
+                let event = state.admit(&frame, true);
+                if severity < floor {
+                    assert!(matches!(event, Err(ManagedCoreError::UnexpectedNotification)));
+                    assert_eq!(state.usage(), before);
+                } else {
+                    assert!(matches!(
+                        event,
+                        Ok(ManagedCoreEvent::Notification(notification))
+                            if matches!(&*notification, ServerNotification::Message(message)
+                                if message.data.is_null() && json!(message.level) == json!(level))
+                    ));
+                    assert_eq!(state.usage(), (before.0 + frame.len(), before.1 + 1));
+                }
+                assert_eq!(state.last_progress.as_ref().unwrap().as_str(), "1.00");
+            }
+            assert!(matches!(
+                state.admit(&frame(r#"{"resultType":"complete","content":[]}"#), true),
+                Ok(ManagedCoreEvent::Result(_))
+            ));
+        }
     }
 
     #[test]
@@ -1156,7 +1252,7 @@ mod tests {
     #[test]
     fn numeric_progress_aliases_preserve_wire_and_order() {
         let mut state = decoder("tools/call", json!({"name":"echo"}));
-        state.progress_marker = Some(serde_json::from_str("4.2e1").unwrap());
+        state.options.progress_marker = Some(serde_json::from_str("4.2e1").unwrap());
         let first = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":4.2e1,"progress":1.00}}"#;
         assert!(matches!(
             state.admit(first, true),
@@ -1189,7 +1285,7 @@ mod tests {
     #[test]
     fn subscription_notifications_cannot_advance_ordinary_http_state() {
         let mut state = decoder("tools/call", json!({"name":"echo"}));
-        state.progress_marker = Some(serde_json::from_str("42").unwrap());
+        state.options.progress_marker = Some(serde_json::from_str("42").unwrap());
         for method in ["notifications/progress", "notifications/tools/list_changed"] {
             let mut params = if method == "notifications/progress" {
                 json!({"progressToken":42, "progress":1})
@@ -1224,7 +1320,7 @@ mod tests {
     #[test]
     fn foreign_or_nonincreasing_progress_cannot_advance_the_call() {
         let mut decoder = decoder("tools/call", json!({"name":"echo"}));
-        decoder.progress_marker = Some(ProgressMarker::String("owned".to_owned()));
+        decoder.options.progress_marker = Some(ProgressMarker::String("owned".to_owned()));
         let progress = |token: &str, value: u64| {
             serde_json::to_vec(&json!({
                 "jsonrpc":"2.0", "method":"notifications/progress",
@@ -1312,7 +1408,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            decoder.progress_marker,
+            decoder.options.progress_marker,
             Some(ProgressMarker::String("owned".to_owned()))
         );
         let body: serde_json::Value = serde_json::from_slice(wire.body()).unwrap();

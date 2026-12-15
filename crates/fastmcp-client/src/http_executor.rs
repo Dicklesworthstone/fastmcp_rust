@@ -40,7 +40,7 @@ use fastmcp_protocol::extensions::OFFICIAL_TASKS_RESULT_DISCRIMINATOR;
 use fastmcp_protocol::extensions::{McpAppsClientSettings, OFFICIAL_MCP_APPS_EXTENSION_ID};
 use fastmcp_protocol::methods::{
     Final2026Direction, Final2026EnvelopeKind, Final2026Peer, NOTIFICATIONS_CANCELLED,
-    NOTIFICATIONS_PROGRESS, NOTIFICATIONS_PROMPTS_LIST_CHANGED,
+    NOTIFICATIONS_MESSAGE, NOTIFICATIONS_PROGRESS, NOTIFICATIONS_PROMPTS_LIST_CHANGED,
     NOTIFICATIONS_RESOURCES_LIST_CHANGED, NOTIFICATIONS_RESOURCES_UPDATED,
     NOTIFICATIONS_TOOLS_LIST_CHANGED, PROMPTS_GET, RESOURCES_READ, SUBSCRIPTIONS_LISTEN,
     TOOLS_CALL, final_2026_07_28_method,
@@ -227,29 +227,31 @@ impl ModernHttpNotificationPolicy {
                 }
                 self.last_progress = Some(progress.progress.clone());
             }
-            ServerNotification::Message(message) => {
-                let rank = |level| match level {
-                    LoggingLevel::Debug => 1,
-                    LoggingLevel::Info => 2,
-                    LoggingLevel::Notice => 3,
-                    LoggingLevel::Warning => 4,
-                    LoggingLevel::Error => 5,
-                    LoggingLevel::Critical => 6,
-                    LoggingLevel::Alert => 7,
-                    LoggingLevel::Emergency => 8,
-                };
-                if self
-                    .log_level
-                    .is_none_or(|minimum| rank(message.level) < rank(minimum))
-                {
-                    return Err(invalid());
-                }
+            ServerNotification::Message(message)
+                if !admits_http_log(self.log_level, message.level) =>
+            {
+                return Err(invalid());
             }
             ServerNotification::SubscriptionsAcknowledged(_) => return Err(invalid()),
             _ => {}
         }
         Ok(())
     }
+}
+
+/// A log belongs to a POST only when that request opted in at this severity.
+pub(crate) fn admits_http_log(minimum: Option<LoggingLevel>, level: LoggingLevel) -> bool {
+    let rank = |level| match level {
+        LoggingLevel::Debug => 1,
+        LoggingLevel::Info => 2,
+        LoggingLevel::Notice => 3,
+        LoggingLevel::Warning => 4,
+        LoggingLevel::Error => 5,
+        LoggingLevel::Critical => 6,
+        LoggingLevel::Alert => 7,
+        LoggingLevel::Emergency => 8,
+    };
+    minimum.is_some_and(|floor| rank(level) >= rank(floor))
 }
 
 pub(crate) fn has_http_subscription_id(request: &JsonRpcRequest) -> bool {
@@ -273,21 +275,26 @@ fn classify_modern_http_request_scoped_notification(
     decode_http_notification(request, raw_params).map(Some)
 }
 
-/// Decode progress before either the SSE receipt clock or a notification
-/// consumer can advance. The typed view alone folds explicit null into
-/// omission, so inspect the received object while both views are available.
+/// Inspect optional members before the typed view folds null into omission.
+/// A log's data can itself be null, while its metadata must be an object.
 pub(crate) fn decode_http_notification(
     request: &JsonRpcRequest,
     raw_params: Option<&str>,
 ) -> Result<ServerNotification, FinalNotificationError> {
-    if request.method != NOTIFICATIONS_PROGRESS {
+    let method = match request.method.as_str() {
+        NOTIFICATIONS_PROGRESS => NOTIFICATIONS_PROGRESS,
+        NOTIFICATIONS_MESSAGE => NOTIFICATIONS_MESSAGE,
+        _ => return ServerNotification::decode(request),
+    };
+    let invalid = || FinalNotificationError::InvalidParams { method };
+    let params = request.params.as_ref().ok_or_else(invalid)?;
+    if params.get("_meta").is_some_and(serde_json::Value::is_null) {
+        return Err(invalid());
+    }
+    if method == NOTIFICATIONS_MESSAGE {
         return ServerNotification::decode(request);
     }
-    let invalid = || FinalNotificationError::InvalidParams {
-        method: NOTIFICATIONS_PROGRESS,
-    };
-    let params = request.params.as_ref().ok_or_else(invalid)?;
-    if ["total", "message", "_meta"]
+    if ["total", "message"]
         .iter()
         .any(|key| params.get(*key).is_some_and(serde_json::Value::is_null))
     {
