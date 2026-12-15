@@ -13702,15 +13702,7 @@ impl SecuredParentDirectory {
         use rustix::fs::{Mode, OFlags};
         use std::os::unix::fs::MetadataExt as _;
 
-        if parent
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: parent-directory traversal components are not accepted for atomic publication",
-                sanitize_config_path(destination)
-            )));
-        }
+        validate_atomic_parent(parent, destination, context)?;
         let absolute_parent = if parent.is_absolute() {
             parent.to_path_buf()
         } else {
@@ -14990,6 +14982,25 @@ fn usable_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+#[cfg(unix)]
+const RETAINED_STAGE_PREFIX: &str = ".fastmcp-stage-";
+#[cfg(unix)]
+const PORTABLE_STAGE_PREFIX: &str = ".fastmcp-stage.";
+
+#[cfg(unix)]
+fn validate_atomic_parent(parent: &Path, destination: &Path, context: &str) -> McpResult<()> {
+    if parent
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(fastmcp_core::McpError::invalid_params(format!(
+            "Refusing to write {context} at {}: parent-directory traversal components are not accepted for atomic publication",
+            sanitize_config_path(destination)
+        )));
+    }
+    Ok(())
+}
+
 fn validate_atomic_destination_name(path: &Path, context: &str) -> McpResult<()> {
     #[cfg(unix)]
     {
@@ -15013,9 +15024,15 @@ fn validate_atomic_destination_name(path: &Path, context: &str) -> McpResult<()>
     {
         use std::os::unix::ffi::OsStrExt as _;
 
-        if name.as_bytes().starts_with(b".fastmcp-stage-") {
+        // Preview and portable installation read the destination without
+        // opening a Linux publication parent. Check before either can read.
+        validate_atomic_parent(usable_parent(path), path, context)?;
+        if let Some(prefix) = [RETAINED_STAGE_PREFIX, PORTABLE_STAGE_PREFIX]
+            .into_iter()
+            .find(|prefix| name.as_bytes().starts_with(prefix.as_bytes()))
+        {
             return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: destination names beginning with the reserved .fastmcp-stage- prefix are not accepted",
+                "Refusing to write {context} at {}: destination names beginning with the reserved {prefix} prefix are not accepted",
                 sanitize_config_path(path)
             )));
         }
@@ -15307,7 +15324,7 @@ fn reconcile_stage_state_after_observation(
 
 #[cfg(target_os = "linux")]
 fn is_fastmcp_stage_name(name: &[u8]) -> bool {
-    const PREFIX: &[u8] = b".fastmcp-stage-";
+    const PREFIX: &[u8] = RETAINED_STAGE_PREFIX.as_bytes();
     name.len() == PREFIX.len() + 64
         && name.starts_with(PREFIX)
         && name[PREFIX.len()..]
@@ -15413,8 +15430,8 @@ fn create_retained_same_directory_temp(
                     sanitize_config_path(destination)
                 ))
             })?;
-            let mut name = String::with_capacity(".fastmcp-stage-".len() + 64);
-            name.push_str(".fastmcp-stage-");
+            let mut name = String::with_capacity(RETAINED_STAGE_PREFIX.len() + 64);
+            name.push_str(RETAINED_STAGE_PREFIX);
             for byte in identifier.as_bytes() {
                 name.push(char::from(HEX[usize::from(*byte >> 4)]));
                 name.push(char::from(HEX[usize::from(*byte & 0x0f)]));
@@ -17179,15 +17196,6 @@ mod portable_install {
         }
         validate_atomic_destination_name(path, context)?;
         let parent = usable_parent(path);
-        if parent
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return Err(McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: parent-directory traversal components are not accepted for atomic publication",
-                sanitize_config_path(path)
-            )));
-        }
         let display = sanitize_config_path(path);
         let io_error = |action: &str, error: &io::Error| {
             McpError::internal_error(format!(
@@ -17220,7 +17228,7 @@ mod portable_install {
             .existing()
             .map_or(0o600, |file| file.permissions.mode() & 0o777);
         let nonce = next_sibling_nonce();
-        let stage = sibling_path(parent, ".fastmcp-stage.", file_name, &nonce);
+        let stage = sibling_path(parent, super::PORTABLE_STAGE_PREFIX, file_name, &nonce);
         let staged = write_staged(&stage, mode, contents)
             .map_err(|error| io_error("stage the output file", &error))?;
         if !original.matches(&read_destination_snapshot(path, context, max_bytes)?) {
@@ -17402,7 +17410,7 @@ mod portable_install {
 
         let nonce = next_sibling_nonce();
         let sibling = |prefix: &str| sibling_path(parent, prefix, file_name, &nonce);
-        let stage = sibling(".fastmcp-stage.");
+        let stage = sibling(super::PORTABLE_STAGE_PREFIX);
         let mode = original
             .existing()
             .map_or(0o600, |file| file.permissions.mode() & 0o777);
@@ -26037,13 +26045,21 @@ IFS= read -r end
         #[cfg(unix)]
         #[test]
         fn atomic_output_reserves_internal_staging_namespace() {
-            let error = validate_atomic_destination_name(
-                Path::new(".fastmcp-stage-operator-selected"),
-                "test output",
-            )
-            .expect_err("operator destinations must not alias the staging namespace");
+            use std::os::unix::ffi::OsStrExt as _;
 
-            assert!(error.message.contains("reserved .fastmcp-stage- prefix"));
+            for prefix in [".fastmcp-stage-", ".fastmcp-stage."] {
+                for suffix in [b"operator-selected".as_slice(), b"\xff"] {
+                    let mut name = std::ffi::OsString::from(prefix);
+                    name.push(std::ffi::OsStr::from_bytes(suffix));
+                    let error = validate_atomic_destination_name(Path::new(&name), "test output")
+                        .expect_err("destination must not alias the staging namespace");
+                    assert!(error.message.contains(&format!("reserved {prefix} prefix")));
+                }
+            }
+            for name in [".fastmcp-stage", ".fastmcp-stage_x", "output..json"] {
+                validate_atomic_destination_name(Path::new(name), "test output")
+                    .expect("ordinary destination name");
+            }
         }
 
         #[cfg(target_os = "linux")]

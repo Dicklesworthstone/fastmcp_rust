@@ -1194,6 +1194,11 @@ fn install_preview_validates_cline_destination_before_creating_parents() {
             ".fastmcp-stage-settings.json",
             "reserved .fastmcp-stage- prefix",
         ),
+        (
+            ".fastmcp-stage.settings.json",
+            "reserved .fastmcp-stage. prefix",
+        ),
+        ("../settings.json", "traversal components"),
         ("settings.json/", "trailing separators"),
     ] {
         for args in [&preview[..], &install_args("cline")] {
@@ -1202,6 +1207,7 @@ fn install_preview_validates_cline_destination_before_creating_parents() {
             assert!(output.stdout.is_empty());
             assert!(stderr_str(&output).contains(diagnostic));
             assert!(!parent.exists());
+            assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
         }
     }
     let valid = parent.join("settings.json");
@@ -1215,6 +1221,36 @@ fn install_preview_validates_cline_destination_before_creating_parents() {
         saved["mcpServers"]["probe"]["transport"]["command"],
         "/bin/echo"
     );
+}
+
+#[test]
+fn install_and_preview_refuse_traversal_before_decoding_an_existing_registry() {
+    let home = mktemp_home("cline-existing-override");
+    let child = home.join("child");
+    create_secure_fixture_directory(&home, &child);
+    let direct = home.join("client..settings.json");
+    let indirect = child.join("../client..settings.json");
+    write_secure_config_fixture(&direct, r#"{"private-canary":"#);
+    let before = registry_snapshot(&direct);
+    let preview = preview_args("cline");
+    for args in [&preview[..], &install_args("cline")] {
+        // Only the path spelling differs. Seeing the parse error on the
+        // direct path proves the malformed document is otherwise reachable.
+        for (path, expected, forbidden) in [
+            (&direct, "Failed to parse JSON", "traversal components"),
+            (&indirect, "traversal components", "Failed to parse JSON"),
+        ] {
+            let output = run_cli_with_cline_overrides(&home, Some(path), None, None, args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let diagnostic = stderr_str(&output);
+            assert!(diagnostic.contains(expected));
+            assert!(!diagnostic.contains(forbidden));
+            assert!(!diagnostic.contains("private-canary"));
+            assert!(registry_snapshot(&direct) == before);
+            assert_eq!(std::fs::read_dir(&child).unwrap().count(), 0);
+        }
+    }
 }
 
 #[test]
