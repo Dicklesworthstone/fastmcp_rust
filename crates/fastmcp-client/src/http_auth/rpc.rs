@@ -695,7 +695,7 @@ pub(crate) fn admit_http_notification(
             return Err(ManagedCoreError::UnexpectedNotification);
         }
         ServerNotification::Progress(progress)
-            if progress_marker != Some(&progress.progress_token)
+            if progress_marker.is_none_or(|marker| !marker.correlates_with(&progress.progress_token))
                 || last_progress
                     .is_some_and(|previous| progress.progress.cmp(previous).is_le()) =>
         {
@@ -1090,6 +1090,33 @@ mod tests {
             (state.bytes, state.notifications),
             (first.len() + next.len(), 2)
         );
+    }
+
+    #[test]
+    fn numeric_progress_aliases_preserve_wire_and_order() {
+        let mut state = decoder("tools/call", json!({"name":"echo"}));
+        state.progress_marker = Some(serde_json::from_str("42").unwrap());
+        let first = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":4.2e1,"progress":1.00}}"#;
+        assert!(matches!(
+            state.admit(first, true),
+            Ok(ManagedCoreEvent::Notification(notification))
+                if matches!(&*notification, ServerNotification::Progress(update)
+                    if update.progress_token.to_string() == "4.2e1")
+        ));
+        for (token, value) in [("42", 1), ("43", 7), (r#""42""#, 7)] {
+            let frame = format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":{value}}}}}"#
+            );
+            assert!(matches!(
+                state.admit(frame.as_bytes(), true),
+                Err(ManagedCoreError::InvalidProgress)
+            ));
+            assert_eq!((state.bytes, state.notifications), (first.len(), 1));
+            assert_eq!(state.last_progress.as_ref().unwrap().as_str(), "1.00");
+        }
+        let next = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":42.0,"progress":2}}"#;
+        assert!(state.admit(next, true).is_ok());
+        assert_eq!(state.notifications, 2);
     }
 
     #[test]

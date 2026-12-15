@@ -30143,7 +30143,7 @@ impl Client {
                         if last_final_progress
                             .as_ref()
                             .is_none_or(|last| progress.progress.cmp(last).is_gt())
-                            && progress.progress_token == *expected_marker
+                            && expected_marker.correlates_with(&progress.progress_token)
                         {
                             last_final_progress = Some(progress.progress.clone());
                             let callback_progress = progress
@@ -30203,7 +30203,7 @@ impl Client {
                 if server_notification_kind(request) == Some(ServerNotificationKind::Progress) {
                     if let Some(params) = request.params.as_ref()
                         && let Some(progress) = parse_valid_client_progress(params, last_progress)
-                        && progress.marker == *expected_marker
+                        && expected_marker.correlates_with(&progress.marker)
                     {
                         if invoke_tool_progress_callback(
                             &mut *on_progress,
@@ -56174,6 +56174,52 @@ exec sleep 2
 
     #[cfg(unix)]
     #[test]
+    fn http_numeric_progress_aliases_retain_only_the_owned_stream() {
+        for (token, accepted) in [("4.2e1", true), (r#""42""#, false), ("43", false)] {
+            let (mut client, listener) = http_owned_execution_fixture();
+            let peer = http_catalog_test_server(listener, 1, move |_, request| {
+                assert_eq!(request["params"]["_meta"]["progressToken"], 42);
+                let progress = format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":7.30e-2}}}}"#
+                );
+                let terminal = serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{"resultType":"complete", "content":[]}
+                });
+                (
+                    "text/event-stream",
+                    format!("data: {progress}\n\ndata: {terminal}\n\n"),
+                )
+            });
+            let parameters = serde_json::json!({
+                "name":"notify", "arguments":{}, "_meta":{"progressToken":42}
+            });
+            let cx = Cx::for_request();
+            let result = http_test_runtime_block_on(client.request_final_core(
+                &cx,
+                "tools/call",
+                parameters,
+            ));
+            let retained = client.take_final_progress_notifications();
+            if accepted {
+                result.expect("the peer used the requested integer token");
+                assert_eq!(retained.len(), 1);
+                assert_eq!(retained[0].progress.as_str(), "7.30e-2");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(HttpClientError::Connection(ClientHttpConnectionError::FinalCoreListen(
+                        http_executor::ModernHttpFinalCoreListenError::NotificationAdmission(_)
+                    )))
+                ));
+                assert!(retained.is_empty());
+            }
+            assert_eq!(peer.join().unwrap().len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn http_notification_progress_is_correlated_and_monotonic_before_retention() {
         for (has_marker, second_marker, second_progress, accepted) in [
             (true, "owned", "7.31e-2", true),
@@ -69992,6 +70038,52 @@ exec sleep 30
         assert!(client.is_initialized());
         assert!(!client.transport_is_closed());
         client.close().expect("client cleanup");
+    }
+
+    #[cfg(unix)]
+    fn check_sync_stdio_progress_aliases(version: &str, result: &str) {
+        let script = format!(
+            r#"IFS= read -r request || exit 1
+case "$request" in *'"progressToken":2'*) ;; *) exit 2 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"2","progress":9}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":2.0,"progress":1}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":2,"progress":1}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":3,"progress":9}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":2e0,"progress":2}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{result}}}'
+while IFS= read -r unexpected; do exit 3; done
+"#
+        );
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            &script,
+            Duration::from_secs(5),
+            version,
+        );
+        let mut values = Vec::new();
+        let content = client
+            .call_tool_with_progress("echo", serde_json::json!({}), &mut |value, _, _| {
+                values.push(value);
+            })
+            .unwrap();
+        assert!(content.is_empty());
+        assert_eq!(values, [1.0, 2.0]);
+        assert_eq!(client.responses.pending_len(), 0);
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_modern_progress_correlates_integer_aliases() {
+        check_sync_stdio_progress_aliases(
+            MODERN_PROTOCOL_VERSION,
+            r#"{"resultType":"complete","content":[]}"#,
+        );
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn sync_stdio_legacy_progress_correlates_integer_aliases() {
+        check_sync_stdio_progress_aliases(PROTOCOL_VERSION, r#"{"content":[]}"#);
     }
 
     #[cfg(unix)]

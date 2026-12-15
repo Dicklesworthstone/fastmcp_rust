@@ -2597,36 +2597,13 @@ fn ctx_progress_marker(ctx: &McpContext) -> Option<fastmcp_protocol::ProgressMar
         .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
-/// Progress markers share JSON-RPC's exact integer/string identity. Equivalent
-/// integral spellings correlate without changing either retained wire value;
-/// a numeric marker never acquires ownership of a string marker.
-fn final_progress_markers_correlate(
-    expected: &fastmcp_protocol::ProgressMarker,
-    observed: &fastmcp_protocol::ProgressMarker,
-) -> bool {
-    use fastmcp_protocol::ProgressMarker;
-
-    match (expected, observed) {
-        (ProgressMarker::String(expected), ProgressMarker::String(observed)) => {
-            expected == observed
-        }
-        (ProgressMarker::Number(expected), ProgressMarker::Number(observed)) => {
-            RequestId::Integer(expected.as_str().to_owned())
-                .correlates_with(&RequestId::Integer(observed.as_str().to_owned()))
-        }
-        _ => false,
-    }
-}
-
 fn forward_stdio_final_progress(
     client: &mut Client,
     expected: Option<&fastmcp_protocol::ProgressMarker>,
     on_progress: FinalProgressCallback<'_>,
 ) {
     for progress in client.take_final_progress_notifications() {
-        if expected.is_some_and(|marker| {
-            final_progress_markers_correlate(marker, &progress.progress_token)
-        }) {
+        if expected.is_some_and(|marker| marker.correlates_with(&progress.progress_token)) {
             on_progress(progress);
         }
     }
@@ -11237,9 +11214,9 @@ fn forward_final_progress_to_context(
     ctx: &McpContext,
     progress: FinalProgressNotificationParams,
 ) -> McpResult<()> {
-    if !ctx_progress_marker(ctx).as_ref().is_some_and(|expected| {
-        final_progress_markers_correlate(expected, &progress.progress_token)
-    }) {
+    if ctx_progress_marker(ctx)
+        .is_none_or(|expected| !expected.correlates_with(&progress.progress_token))
+    {
         return Ok(());
     }
     let exact_progress = serde_json::from_str(progress.progress.as_str()).map_err(|_| {
@@ -11269,7 +11246,7 @@ fn legacy_progress_matches_marker(
     expected: Option<&fastmcp_protocol::ProgressMarker>,
     progress: &ProgressParams,
 ) -> bool {
-    expected == Some(&progress.progress_marker)
+    expected.is_some_and(|marker| marker.correlates_with(&progress.progress_marker))
 }
 
 /// Forwards progress retained by one yielding exact-2024 stdio execution.
@@ -15715,9 +15692,9 @@ impl ProxyClient {
                 return;
             }
             if era != ProtocolEra::Modern2026
-                || !expected_progress.as_ref().is_some_and(|expected| {
-                    final_progress_markers_correlate(expected, &progress.progress_token)
-                })
+                || expected_progress
+                    .as_ref()
+                    .is_none_or(|expected| !expected.correlates_with(&progress.progress_token))
                 || previous_progress
                     .as_ref()
                     .is_some_and(|previous| &progress.progress <= previous)
@@ -30918,6 +30895,22 @@ IFS= read -r end
             panic!("fixture decodes as final progress");
         };
         progress
+    }
+
+    #[test]
+    fn proxy_legacy_progress_correlates_integer_aliases_without_crossing_token_kinds() {
+        let expected = serde_json::from_str("42").unwrap();
+        for (token, matches) in [("4.2e1", true), (r#""42""#, false), ("43", false)] {
+            let progress = super::ProgressParams::new(
+                serde_json::from_str::<fastmcp_protocol::ProgressMarker>(token).unwrap(),
+                1.0,
+            );
+            assert_eq!(
+                super::legacy_progress_matches_marker(Some(&expected), &progress),
+                matches
+            );
+            assert!(!super::legacy_progress_matches_marker(None, &progress));
+        }
     }
 
     #[test]

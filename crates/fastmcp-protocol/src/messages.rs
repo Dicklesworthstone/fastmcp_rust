@@ -58,6 +58,26 @@ pub enum ProgressMarker {
     Number(JsonInteger),
 }
 
+impl ProgressMarker {
+    /// Returns whether two markers identify the same progress stream.
+    ///
+    /// Unlike structural equality, routing compares numeric tokens by exact
+    /// integer value. Strings remain distinct from numbers, and both markers
+    /// retain their original spelling for serialization.
+    #[must_use]
+    pub fn correlates_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::String(left), Self::String(right)) => left == right,
+            (Self::Number(left), Self::Number(right)) => {
+                left == right
+                    || RequestId::Integer(left.as_str().to_owned())
+                        .correlates_with(&RequestId::Integer(right.as_str().to_owned()))
+            }
+            _ => false,
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for ProgressMarker {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -7428,6 +7448,30 @@ mod tests {
             ProgressMarker::String("a".to_string()),
             ProgressMarker::String("a".to_string())
         );
+    }
+
+    #[test]
+    fn progress_marker_correlates_numeric_aliases_without_changing_wire_equality() {
+        let parse = |wire: &str| serde_json::from_str::<ProgressMarker>(wire).unwrap();
+        for (wire, alias) in [
+            ("42", "4.2e1"),
+            ("0", "-0e-10000"),
+            ("-42", "-42.0"),
+            ("1e10000", "10e9999"),
+            ("9007199254740993", "9007199254740993.0"),
+        ] {
+            let expected = parse(wire);
+            let observed = parse(alias);
+            assert_ne!(expected, observed);
+            assert!(expected.correlates_with(&observed));
+            assert!(observed.correlates_with(&expected));
+            assert_eq!(serde_json::to_string(&expected).unwrap(), wire);
+            assert_eq!(serde_json::to_string(&observed).unwrap(), alias);
+        }
+        assert!(!parse("9007199254740993").correlates_with(&parse("9007199254740992.0")));
+        assert!(!parse("42").correlates_with(&parse(r#""42""#)));
+        assert!(!parse(r#""42""#).correlates_with(&parse(r#""42.0""#)));
+        assert!(parse(r#""42""#).correlates_with(&parse(r#""42""#)));
     }
 
     // ========================================================================

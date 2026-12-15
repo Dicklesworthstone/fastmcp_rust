@@ -71,7 +71,7 @@ impl EventBudget {
         // to the requested token and enforces strict, exact numeric increase.
         let next_progress = match notification {
             ServerNotification::Progress(progress) => {
-                if marker != Some(&progress.progress_token)
+                if marker.is_none_or(|expected| !expected.correlates_with(&progress.progress_token))
                     || self
                         .last_progress
                         .as_ref()
@@ -318,6 +318,28 @@ mod tests {
             bytes: 8192,
             last_progress: None,
         }
+    }
+
+    #[test]
+    fn numeric_aliases_cannot_bypass_event_budget_or_order() {
+        let marker = serde_json::from_str("42").unwrap();
+        let mut budget = budget();
+        budget.remaining = 2;
+        let alias = serde_json::from_str("4.2e1").unwrap();
+        budget.admit(Some(&marker), &progress(alias, "1")).unwrap();
+        let bytes = budget.bytes;
+        for (token, value) in [(json!(42), "1.0"), (json!("42"), "9"), (json!(43), "9")] {
+            assert!(budget.admit(Some(&marker), &progress(token, value)).is_err());
+            assert_eq!((budget.remaining, budget.bytes), (1, bytes));
+            assert_eq!(budget.last_progress.as_ref().unwrap().as_str(), "1");
+        }
+        budget
+            .admit(Some(&marker), &progress(json!(42), "2"))
+            .unwrap();
+        let bytes = budget.bytes;
+        assert!(budget.admit(Some(&marker), &progress(json!(42.0), "3")).is_err());
+        assert_eq!((budget.remaining, budget.bytes), (0, bytes));
+        assert_eq!(budget.last_progress.as_ref().unwrap().as_str(), "2");
     }
 
     #[test]
