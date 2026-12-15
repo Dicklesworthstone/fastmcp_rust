@@ -3,7 +3,7 @@
 //! These tests run the compiled CLI binary and validate that `install`:
 //! - Modifies the correct config file per target
 //! - Creates a backup when overwriting an existing config
-//! - Honors `--dry-run` by not touching the filesystem
+//! - Previews the effective entry without writing files or creating directories
 //! - Fails cleanly on invalid JSON configs
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -659,7 +659,6 @@ fn run_cli_with_config_home(home: &Path, config_home: &Path, args: &[&str]) -> O
     run_command(command)
 }
 
-#[cfg(target_os = "linux")]
 fn run_cli_with_cline_overrides(
     home: &Path,
     settings_path: Option<&Path>,
@@ -795,12 +794,36 @@ fn install_args(target: &str) -> [&str; 7] {
     ]
 }
 
+fn preview_args(target: &str) -> Vec<&str> {
+    let mut args = install_args(target).to_vec();
+    args.push("--dry-run");
+    args
+}
+
+fn preview_transport(output: &Output, target: &str) -> serde_json::Value {
+    assert!(output.status.success(), "{target} preview failed");
+    let stdout = stdout_str(output);
+    let (_, snippet) = stdout.split_once("\n\n").expect("preview JSON");
+    let document: serde_json::Value = serde_json::from_str(snippet).unwrap();
+    let registry = document["mcpServers"].as_object().expect("preview registry");
+    assert_eq!(registry.len(), 1);
+    let entry = &registry["probe"];
+    let transport = if target == "cline" {
+        assert!(entry.get("command").is_none());
+        &entry["transport"]
+    } else {
+        assert!(entry.get("transport").is_none());
+        entry
+    };
+    assert_eq!(transport["type"], "stdio");
+    assert_eq!(transport["command"], "/bin/echo");
+    transport.clone()
+}
+
 fn private_registry(target: &str, client_path: ClientPath) -> (TestTempDir, PathBuf) {
     let home = mktemp_home(target);
     let path = client_path(&home);
-    let mut args = install_args(target).to_vec();
-    args.push("--dry-run");
-    let preview = run_cli_with_home(&home, &args);
+    let preview = run_cli_with_home(&home, &preview_args(target));
     assert!(preview.status.success(), "{target} preview failed");
     assert!(
         stdout_str(&preview)
@@ -968,6 +991,10 @@ fn install_list_repeat_is_an_exact_noop() {
         assert!(run_cli_with_home(&home, &args).status.success());
         let before = registry_snapshot(&path);
         assert_eq!(before.3.len(), 1);
+        let preview = run_cli_with_home(&home, &preview_args(target));
+        assert!(preview.status.success(), "{target}");
+        assert!(stdout_str(&preview).starts_with("Dry-run: already configured"));
+        assert!(registry_snapshot(&path) == before);
         let repeat = run_cli_with_home(&home, &args);
         assert!(repeat.status.success(), "{target}: {}", stderr_str(&repeat));
         assert_eq!(registry_snapshot(&path), before, "{target}");
@@ -981,17 +1008,200 @@ fn install_list_malformed_preserves_state() {
         create_secure_fixture_directory(&home, path.parent().unwrap());
         write_secure_config_fixture(&path, r#"{"mcpServers":{"probe":"private-canary""#);
         let before = registry_snapshot(&path);
+        let preview = run_cli_with_home(&home, &preview_args(target));
+        assert!(registry_snapshot(&path) == before, "{target} preview wrote files");
         let install = run_cli_with_home(&home, &install_args(target));
         let list = run_cli_with_home(
             &home,
             &["list", "--target", target, "--format", "json", "-v"],
         );
-        for output in [install, list] {
+        for output in [preview, install, list] {
             assert!(!output.status.success(), "{target}");
             assert!(output.stdout.is_empty(), "{target}");
             assert!(!stderr_str(&output).contains("private-canary"));
         }
         assert!(registry_snapshot(&path) == before, "{target} registry changed");
+    }
+}
+
+#[test]
+fn cursor_install_preview_and_list_never_default_to_the_project() {
+    let project = mktemp_home("cursor-project");
+    let profile = mktemp_home("cursor-profile");
+    let path = cursor_path(&profile);
+    let invoke = |user_profile: &Path, args: &[&str]| {
+        let mut command = Command::new(get_binary_path());
+        command
+            .args(args)
+            .current_dir(&project)
+            .env("FASTMCP_CHECK_FOR_UPDATES", "0")
+            .env("HOME", "")
+            .env("USERPROFILE", user_profile);
+        run_command(command)
+    };
+    let preview = preview_args("cursor");
+    let install = install_args("cursor");
+    let list = ["list", "--target", "cursor", "--format", "json"];
+    for args in [&preview[..], &install, &list] {
+        let output = invoke(Path::new("."), args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(stderr_str(&output).contains("absolute HOME or USERPROFILE"));
+    }
+    let output = invoke(&profile, &preview);
+    assert!(output.status.success());
+    assert!(stdout_str(&output).contains(&path.display().to_string()));
+    assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 0);
+    assert!(invoke(&profile, &install).status.success());
+    assert!(path.is_file());
+    let installed = registry_snapshot(&path);
+    let output = invoke(&profile, &list);
+    assert!(output.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["servers"][0]["name"], "probe");
+    assert_eq!(result["servers"][0]["command"], "/bin/echo");
+    assert!(registry_snapshot(&path) == installed);
+    assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
+}
+
+#[test]
+fn install_preview_validates_cline_destination_before_creating_parents() {
+    let home = mktemp_home("cline-preview-override");
+    let parent = home.join("missing");
+    let invoke = |path: &Path, args: &[&str]| {
+        run_cli_with_cline_overrides(&home, Some(path), None, None, args)
+    };
+    let preview = preview_args("cline");
+    for (name, diagnostic) in [
+        (
+            ".fastmcp-stage-settings.json",
+            "reserved .fastmcp-stage- prefix",
+        ),
+        ("settings.json/", "trailing separators"),
+    ] {
+        for args in [&preview[..], &install_args("cline")] {
+            let output = invoke(&parent.join(name), args);
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(stderr_str(&output).contains(diagnostic));
+            assert!(!parent.exists());
+        }
+    }
+    let valid = parent.join("settings.json");
+    let output = invoke(&valid, &preview);
+    assert!(output.status.success());
+    assert!(stdout_str(&output).contains(&valid.display().to_string()));
+    assert!(!parent.exists());
+    assert!(invoke(&valid, &install_args("cline")).status.success());
+    let saved: serde_json::Value = serde_json::from_str(&read_to_string(&valid)).unwrap();
+    assert_eq!(
+        saved["mcpServers"]["probe"]["transport"]["command"],
+        "/bin/echo"
+    );
+}
+
+#[test]
+fn install_and_preview_refuse_fifo_without_a_writer() {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let (home, path) = private_registry("cursor", cursor_path);
+    let parent = path.parent().unwrap();
+    create_secure_fixture_directory(&home, parent);
+    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+    let before = path.symlink_metadata().unwrap();
+    let preview = preview_args("cursor");
+    // A blocking open would time out in the CLI subprocess harness.
+    for args in [&preview[..], &install_args("cursor")] {
+        let output = run_cli_with_home(&home, args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(stderr_str(&output).contains("regular file"));
+        let after = path.symlink_metadata().unwrap();
+        assert!(after.file_type().is_fifo());
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn install_preview_checks_merged_size_without_rewriting_unchanged_files() {
+    const LIMIT: usize = 1024 * 1024;
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        let mut args = install_args(target);
+        assert!(run_cli_with_home(&home, &args).status.success());
+        let mut document: serde_json::Value =
+            serde_json::from_str(&read_to_string(&path)).unwrap();
+        document["padding"] = "".into();
+        let padding = LIMIT - document.to_string().len();
+        document["padding"] = "x".repeat(padding).into();
+        let compact = document.to_string();
+        assert_eq!(compact.len(), LIMIT);
+        assert!(serde_json::to_vec_pretty(&document).unwrap().len() > LIMIT);
+        write_secure_config_fixture(&path, compact);
+        let before = registry_snapshot(&path);
+
+        // Only the command changes. The same-length replacement would fit
+        // compactly, but the real installation writes pretty JSON.
+        for command in ["/bin/echo", "/bin/true"] {
+            args[6] = command;
+            let mut preview = args.to_vec();
+            preview.push("--dry-run");
+            for invocation in [&preview[..], &args] {
+                let output = run_cli_with_home(&home, invocation);
+                if command == "/bin/echo" {
+                    assert!(output.status.success(), "{target}");
+                    assert!(stdout_str(&output).contains("already configured"));
+                } else {
+                    assert!(!output.status.success(), "{target}");
+                    assert!(output.stdout.is_empty());
+                    assert!(stderr_str(&output).contains("installation config: output is"));
+                }
+                assert!(registry_snapshot(&path) == before, "{target}");
+            }
+        }
+    }
+}
+
+#[test]
+fn install_and_preview_require_object_siblings() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let positional = serde_json::json!(["/bin/echo", [], {"X":"private-value"}, "/", false]);
+        let named = serde_json::json!({
+            "command":"/bin/echo", "args":[], "env":{"X":"private-value"},
+            "cwd":"/", "disabled":false
+        });
+        for (sibling, valid) in [(positional, false), (named, true)] {
+            let document = serde_json::json!({"mcpServers":{"private-sibling":sibling}});
+            write_secure_config_fixture(&path, document.to_string());
+            let before = registry_snapshot(&path);
+            let preview = run_cli_with_home(&home, &preview_args(target));
+            assert!(registry_snapshot(&path) == before);
+            let install = run_cli_with_home(&home, &install_args(target));
+            for output in [preview, install] {
+                assert_eq!(output.status.success(), valid, "{target}");
+                assert!(!stdout_str(&output).contains("private-"));
+                assert!(!stderr_str(&output).contains("private-"));
+                if !valid {
+                    assert!(output.stdout.is_empty());
+                    assert!(stderr_str(&output).contains("must be a JSON object"));
+                }
+            }
+            if valid {
+                let saved: serde_json::Value =
+                    serde_json::from_str(&read_to_string(&path)).unwrap();
+                assert_eq!(saved["mcpServers"]["private-sibling"], sibling);
+                assert!(saved["mcpServers"]["probe"].is_object());
+                let list = run_cli_with_home(&home, &["list", "--target", target, "-f", "json"]);
+                assert!(list.status.success(), "{target}");
+                let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+                assert_eq!(result["servers"].as_array().unwrap().len(), 2);
+            } else {
+                assert!(registry_snapshot(&path) == before, "{target}");
+            }
+        }
     }
 }
 
@@ -1057,7 +1267,12 @@ fn install_list_ambiguous_json_preserves_state() {
             let list = ["list", "--target", target, "--format", "json", "-v"];
             let mut custom = list.to_vec();
             custom.extend(["--config", path.to_str().unwrap()]);
-            for args in [&list[..], &custom, &install_args(target)] {
+            for args in [
+                &list[..],
+                &custom,
+                &preview_args(target),
+                &install_args(target),
+            ] {
                 let output = run_cli_with_home(&home, args);
                 assert!(!output.status.success(), "{target} case {index}");
                 assert!(output.stdout.is_empty(), "{target} case {index}");
@@ -1536,6 +1751,20 @@ fn install_environment_limit_is_checked_after_policy_merge() {
             let list = ["list", "--target", target, "--format", "json"];
             assert!(run_cli_with_home(&home, &list).status.success(), "{target}");
             let before = registry_snapshot(&path);
+            let preview = run_cli_with_home(&home, &preview_args(target));
+            assert!(!stdout_str(&preview).contains("private-value"));
+            assert!(!stderr_str(&preview).contains("private-value"));
+            assert!(registry_snapshot(&path) == before);
+            if count == 256 {
+                assert!(!preview.status.success(), "{target}");
+                assert!(preview.stdout.is_empty());
+                assert!(stderr_str(&preview).contains("environment contains more than 256"));
+            } else {
+                let transport = preview_transport(&preview, target);
+                assert_eq!(transport["env"].as_object().unwrap().len(), 256);
+                assert_eq!(transport["env"]["K254"], "<redacted>");
+                assert_eq!(transport["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
+            }
             let output = run_cli_with_home(&home, &install_args(target));
             assert!(!stdout_str(&output).contains("private-value"));
             assert!(!stderr_str(&output).contains("private-value"));
@@ -1719,14 +1948,29 @@ fn install_cline_merges_disjoint_environment_and_refuses_conflicts() {
         }}});
         write_secure_config_fixture(&path, doc.to_string());
         let before = registry_snapshot(&path);
+        let preview = run_cli_with_home(&home, &preview_args("cline"));
+        assert!(registry_snapshot(&path) == before);
+        assert!(!stdout_str(&preview).contains("private-"));
+        assert!(!stderr_str(&preview).contains("private-"));
         let output = run_cli_with_home(&home, &install_args("cline"));
         assert!(!stdout_str(&output).contains("private-"));
         assert!(!stderr_str(&output).contains("private-"));
         if shared == "private-conflict" {
+            assert!(!preview.status.success());
+            assert!(preview.stdout.is_empty());
+            assert!(stderr_str(&preview).contains("conflicting flat and nested"));
             assert!(!output.status.success());
             assert!(stderr_str(&output).contains("conflicting flat and nested"));
             assert!(registry_snapshot(&path) == before);
         } else {
+            let transport = preview_transport(&preview, "cline");
+            assert_eq!(
+                transport["env"],
+                serde_json::json!({
+                    "FLAT":"<redacted>", "NESTED":"<redacted>", "SHARED":"<redacted>",
+                    "FASTMCP_PROTOCOL_POLICY":"<redacted>"
+                })
+            );
             assert!(output.status.success());
             let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
             let entry = &saved["mcpServers"]["probe"];
@@ -1937,6 +2181,15 @@ fn install_list_preserves_unrelated_environment_without_printing_values() {
         };
         let document = serde_json::json!({"mcpServers": {"probe": entry}});
         write_secure_config_fixture(&path, document.to_string());
+        let before = registry_snapshot(&path);
+        let preview = run_cli_with_home(&home, &preview_args(target));
+        assert!(registry_snapshot(&path) == before);
+        assert!(stdout_str(&preview).starts_with("Dry-run: proposed update"));
+        let projected = preview_transport(&preview, target);
+        assert_eq!(
+            projected["env"],
+            serde_json::json!({"KEEP":"<redacted>", "FASTMCP_PROTOCOL_POLICY":"<redacted>"})
+        );
         let install = run_cli_with_home(&home, &install_args(target));
         assert!(install.status.success(), "{target} merge failed");
         let saved: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
@@ -1944,6 +2197,11 @@ fn install_list_preserves_unrelated_environment_without_printing_values() {
         let environment = &entry.get("transport").unwrap_or(entry)["env"];
         assert_eq!(environment["KEEP"], "private-value");
         assert_eq!(environment["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+        let installed = registry_snapshot(&path);
+        let repeat = run_cli_with_home(&home, &preview_args(target));
+        assert!(stdout_str(&repeat).starts_with("Dry-run: already configured"));
+        assert_eq!(preview_transport(&repeat, target), projected);
+        assert!(registry_snapshot(&path) == installed);
         let list = run_cli_with_home(
             &home,
             &["list", "--target", target, "--format", "json", "-v"],
@@ -1951,7 +2209,7 @@ fn install_list_preserves_unrelated_environment_without_printing_values() {
         assert!(list.status.success(), "{target} list failed");
         let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
         assert_eq!(result["servers"][0]["env"]["KEEP"], "<redacted>");
-        for output in [install, list] {
+        for output in [preview, install, repeat, list] {
             assert!(!stdout_str(&output).contains("private-value"));
             assert!(!stderr_str(&output).contains("private-value"));
         }

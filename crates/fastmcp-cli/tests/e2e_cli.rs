@@ -1964,6 +1964,28 @@ fn e2e_cli_inspect_output_file_writes_payload() {
 
 #[cfg(unix)]
 #[test]
+fn e2e_cli_inspect_output_file_refuses_fifo_without_a_writer() {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let directory = TestTempDir::new("inspect-output-fifo");
+    let path = directory.join("output.json");
+    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+    let before = path.symlink_metadata().unwrap();
+    let output = run_cli(&fixture_server_args(
+        &["inspect", "-f", "json", "-o", path.to_str().unwrap()],
+        &[],
+    ));
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(stderr_str(&output).contains("regular file"));
+    let after = path.symlink_metadata().unwrap();
+    assert!(after.file_type().is_fifo());
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn e2e_cli_inspect_output_file_refuses_symlink_target() {
     use std::os::unix::fs::symlink;
 
@@ -2164,7 +2186,8 @@ fn e2e_cli_install_invalid_target_fails() {
 
 #[test]
 fn e2e_cli_install_dry_run_outputs_config() {
-    let output = run_cli(&[
+    let environment = IsolatedCliEnvironment::new("install-preview-claude");
+    let output = environment.run(&[
         "install",
         "--dry-run",
         "my-test-server",
@@ -2174,20 +2197,23 @@ fn e2e_cli_install_dry_run_outputs_config() {
         "config.json",
     ]);
 
-    // Dry run should succeed
     assert!(output.status.success());
-
     let stdout = stdout_str(&output);
-    // Should output the configuration
-    assert!(
-        stdout.contains("my-test-server") || stdout.contains("/path/to/server"),
-        "Should show server config"
+    let (_, snippet) = stdout.split_once("\n\n").expect("Claude preview");
+    let preview: serde_json::Value = serde_json::from_str(snippet).unwrap();
+    let entry = &preview["mcpServers"]["my-test-server"];
+    assert_eq!(entry["command"], "/path/to/server");
+    assert_eq!(entry["type"], "stdio");
+    assert_eq!(
+        entry["args"],
+        serde_json::json!(["--<option>", "<redacted>"])
     );
 }
 
 #[test]
 fn e2e_cli_install_dry_run_cursor() {
-    let output = run_cli(&[
+    let environment = IsolatedCliEnvironment::new("install-preview-cursor");
+    let output = environment.run(&[
         "install",
         "--dry-run",
         "-t",
@@ -2197,11 +2223,19 @@ fn e2e_cli_install_dry_run_cursor() {
     ]);
 
     assert!(output.status.success());
+    let stdout = stdout_str(&output);
+    let (_, snippet) = stdout.split_once("\n\n").expect("Cursor preview");
+    let preview: serde_json::Value = serde_json::from_str(snippet).unwrap();
+    let entry = &preview["mcpServers"]["test-server"];
+    assert_eq!(entry["command"], "/bin/server");
+    assert_eq!(entry["type"], "stdio");
+    assert!(entry.get("transport").is_none());
 }
 
 #[test]
 fn e2e_cli_install_dry_run_cline() {
-    let output = run_cli(&[
+    let environment = IsolatedCliEnvironment::new("install-preview-cline");
+    let output = environment.run(&[
         "install",
         "--dry-run",
         "-t",
@@ -2213,9 +2247,8 @@ fn e2e_cli_install_dry_run_cline() {
     assert!(output.status.success());
     let stdout = stdout_str(&output);
     assert!(stdout.contains("Cline settings"));
-    let json_start = stdout.find('{').expect("Cline dry-run JSON object");
-    let preview: serde_json::Value =
-        serde_json::from_str(&stdout[json_start..]).expect("parse Cline dry-run JSON");
+    let (_, snippet) = stdout.split_once("\n\n").expect("Cline preview");
+    let preview: serde_json::Value = serde_json::from_str(snippet).expect("parse Cline preview");
     let entry = &preview["mcpServers"]["test-server"];
     assert_eq!(entry["transport"]["type"], "stdio");
     assert_eq!(entry["transport"]["command"], "/bin/server");

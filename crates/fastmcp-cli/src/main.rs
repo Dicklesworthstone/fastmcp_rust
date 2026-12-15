@@ -850,7 +850,7 @@ enum Commands {
         #[arg(long, short = 't', default_value = "claude")]
         target: InstallTarget,
 
-        /// Just print the config, don't modify any files.
+        /// Validate the merge and preview the redacted server entry without writing files.
         #[arg(long)]
         dry_run: bool,
 
@@ -2816,7 +2816,7 @@ fn bounded_file_io_error(
     ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(unix, not(any(target_os = "espidf", target_os = "horizon"))))]
 fn open_bounded_regular_file(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags};
 
@@ -2834,7 +2834,7 @@ fn open_bounded_regular_file(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(any(not(any(unix, windows)), target_os = "espidf", target_os = "horizon"))]
 fn open_bounded_regular_file(_path: &Path) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -3069,11 +3069,9 @@ fn validate_bounded_file_size(
 }
 
 /// Reads a regular file through a bounded descriptor and captures the exact
-/// bytes and metadata that downstream code acted on. Linux and macOS use
-/// `O_NOFOLLOW` plus `O_NONBLOCK` to close the common symlink/FIFO race between
-/// the path-kind check and `open`; Windows performs descriptor/path
-/// revalidation, and other platforms fail closed until an equivalent bounded
-/// open has been verified.
+/// bytes and metadata that downstream code acted on. Supported Unix targets
+/// open without following links or waiting on a FIFO, even if the path changes
+/// after the initial check. Windows revalidates the handle and path.
 fn read_destination_snapshot(
     path: &Path,
     context: &str,
@@ -13005,13 +13003,16 @@ fn cmd_install(
     dry_run: bool,
     protocol_policy: CliProtocolPolicy,
 ) -> McpResult<()> {
-    validate_cli_protocol_policy(protocol_policy)?;
     let config = generate_server_config(name, server, args, cwd, protocol_policy)?;
-
-    match target {
-        InstallTarget::Claude => install_claude_desktop(&config, dry_run),
-        InstallTarget::Cursor => install_cursor(&config, dry_run),
-        InstallTarget::Cline => install_cline(&config, dry_run),
+    let path = match target {
+        InstallTarget::Claude => get_claude_desktop_config_path()?,
+        InstallTarget::Cursor => get_cursor_config_path()?,
+        InstallTarget::Cline => get_cline_config_path()?,
+    };
+    if dry_run {
+        preview_install(&path, "mcpServers", config, target)
+    } else {
+        install_json_registry(&path, "mcpServers", &config, target)
     }
 }
 
@@ -13335,20 +13336,12 @@ fn redacted_install_config_snippet(
     );
     server.insert(
         "args".to_owned(),
-        serde_json::Value::Array({
-            let mut arguments = redacted_arguments(&config.1.args)
+        serde_json::Value::Array(
+            redacted_arguments(&config.1.args)
                 .into_iter()
-                .take(CLI_OUTPUT_MAX_ITEMS)
                 .map(serde_json::Value::String)
-                .collect::<Vec<_>>();
-            if config.1.args.len() > CLI_OUTPUT_MAX_ITEMS {
-                arguments.push(serde_json::Value::String(format!(
-                    "<{} arguments omitted>",
-                    config.1.args.len() - CLI_OUTPUT_MAX_ITEMS
-                )));
-            }
-            arguments
-        }),
+                .collect(),
+        ),
     );
     if let Some(environment) = &config.1.env {
         let redacted = redacted_environment_entries(environment)
@@ -13386,6 +13379,57 @@ fn write_install_stdout(output: &str) -> McpResult<()> {
     write_stdout(output, "install output", true)
 }
 
+fn install_document(bytes: Option<&[u8]>, config_path: &Path) -> McpResult<serde_json::Value> {
+    match bytes {
+        None => Ok(serde_json::json!({})),
+        Some(bytes) => parse_config_json(bytes, config_path, "installation target"),
+    }
+}
+
+fn preview_install(
+    config_path: &Path,
+    registry_name: &str,
+    config: (String, McpServerConfig),
+    target: InstallTarget,
+) -> McpResult<()> {
+    validate_atomic_destination_name(config_path, "installation target config")?;
+    // Opening a publication parent may create directories. Only read the
+    // current snapshot here. Write permissions and races are checked at install.
+    let snapshot = read_destination_snapshot(
+        config_path,
+        "installation target config",
+        CONFIG_INPUT_MAX_BYTES,
+    )?;
+    let mut document = install_document(snapshot.bytes(), config_path)?;
+    let change = apply_install_entry(&mut document, config_path, registry_name, &config, target)?;
+    let action = match change {
+        InstallDocumentChange::AlreadyConfigured => "already configured in",
+        InstallDocumentChange::Updated { .. } => {
+            // Validate the actual bytes before redaction can shrink them.
+            // A semantic no-op keeps the original bytes without reformatting.
+            prepare_json_config(&document)?;
+            "proposed update to"
+        }
+    };
+    let effective = document
+        .get(registry_name)
+        .and_then(|registry| registry.get(config.0.as_str()))
+        .and_then(|entry| effective_installed_server_config(target, entry))
+        .ok_or_else(|| {
+            fastmcp_core::McpError::internal_error("Cannot read the proposed stdio server entry")
+        })?;
+    let snippet = redacted_install_config_snippet(registry_name, &(config.0, effective), target)?;
+    let location = if target == InstallTarget::Cline {
+        "Cline settings at "
+    } else {
+        ""
+    };
+    write_install_stdout(&format!(
+        "Dry-run: {action} {location}{}:\n\n{snippet}",
+        sanitize_config_path(config_path)
+    ))
+}
+
 fn read_json_config_or_empty_at(
     parent: &SecuredParentDirectory,
     config_name: &std::ffi::OsStr,
@@ -13398,12 +13442,7 @@ fn read_json_config_or_empty_at(
         "installation target config",
         CONFIG_INPUT_MAX_BYTES,
     )?;
-    let value = match &snapshot {
-        DestinationSnapshot::Missing => serde_json::json!({}),
-        DestinationSnapshot::Existing(existing) => {
-            parse_config_json(&existing.bytes, config_path, "installation target")?
-        }
-    };
+    let value = install_document(snapshot.bytes(), config_path)?;
     Ok((value, snapshot))
 }
 
@@ -16845,7 +16884,7 @@ where
     ))
 }
 
-fn validate_install_registry_counts(
+fn validate_install_registry(
     config_path: &Path,
     registry_name: &str,
     registry: &serde_json::Map<String, serde_json::Value>,
@@ -16860,9 +16899,18 @@ fn validate_install_registry_counts(
         )));
     }
 
-    for entry in registry.values() {
+    for (name, entry) in registry {
+        // A positional sibling makes the whole registry unreadable by list.
+        // The selected entry has a more specific error in apply_install_entry.
         let Some(entry) = entry.as_object() else {
-            continue;
+            if name == inserted_name {
+                continue;
+            }
+            return Err(invalid_config_document(
+                config_path,
+                registry_name,
+                "each server entry must be a JSON object",
+            ));
         };
         let nested_transport = entry
             .get("transport")
@@ -16943,7 +16991,7 @@ fn apply_install_entry(
         })?;
     let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
     let config_path_display = sanitize_config_path(config_path);
-    validate_install_registry_counts(config_path, registry_name, registry, &config.0)?;
+    validate_install_registry(config_path, registry_name, registry, &config.0)?;
     let entry_existed = if let Some(entry) = registry.get_mut(&config.0) {
         let effective = effective_installed_server_config(target, entry);
         let existing = entry.as_object_mut().ok_or_else(|| {
@@ -16995,7 +17043,7 @@ fn apply_install_entry(
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod portable_install {
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, Read, Write};
+    use std::io::{self, Write};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -17005,9 +17053,9 @@ mod portable_install {
 
     use super::{
         AtomicReplaceOutcome, CONFIG_INPUT_MAX_BYTES, InstallDocumentChange, InstallTarget,
-        McpServerConfig, PEER_FIELD_LIMIT, apply_install_entry, parse_config_json,
-        prepare_json_config, sanitize_config_path, sanitize_peer_text, usable_parent,
-        validate_atomic_destination_name, write_cli_warning, write_install_stdout,
+        McpServerConfig, PEER_FIELD_LIMIT, apply_install_entry, install_document,
+        prepare_json_config, read_destination_snapshot, sanitize_config_path, sanitize_peer_text,
+        usable_parent, validate_atomic_destination_name, write_cli_warning, write_install_stdout,
     };
 
     static SIBLING_NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -17061,14 +17109,19 @@ mod portable_install {
         target: InstallTarget,
     ) -> McpResult<()> {
         validate_atomic_destination_name(config_path, "installation target config")?;
-        let original = read_bounded(config_path, CONFIG_INPUT_MAX_BYTES)?;
-        let mut document = match &original {
-            None => serde_json::json!({}),
-            Some(bytes) => parse_config_json(bytes, config_path, "installation target")?,
+        let read = || {
+            read_destination_snapshot(config_path, "installation config", CONFIG_INPUT_MAX_BYTES)
         };
+        let original = read()?;
+        let mut document = install_document(original.bytes(), config_path)?;
         let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
         let display = sanitize_config_path(config_path);
         let unchanged = || {
+            if !original.matches(&read()?) {
+                return Err(McpError::invalid_params(format!(
+                    "Installation config at {display} changed while verifying the existing entry"
+                )));
+            }
             write_install_stdout(&format!(
                 "'{name}' is already configured in {display}; no changes or backup were needed"
             ))
@@ -17079,10 +17132,10 @@ mod portable_install {
                 InstallDocumentChange::Updated { entry_existed } => entry_existed,
             };
         let prepared = prepare_json_config(&document)?;
-        if original.as_deref() == Some(prepared.as_slice()) {
+        if original.bytes() == Some(prepared.as_slice()) {
             return unchanged();
         }
-        let publication = publish(config_path, original.as_deref(), &prepared)?;
+        let publication = publish(config_path, original.bytes(), &prepared)?;
         if publication.dropped_extended_attributes
             && let Some(backup) = &publication.backup
         {
@@ -17112,74 +17165,10 @@ mod portable_install {
     /// refused, as on Linux: replacing it by rename would turn a managed link
     /// (dotfiles, for example) into a detached regular file.
     pub(super) fn read_bounded(path: &Path, max: usize) -> McpResult<Option<Vec<u8>>> {
-        read_bounded_with_context(path, max, "installation config")
-    }
-
-    fn read_bounded_with_context(
-        path: &Path,
-        max: usize,
-        context: &str,
-    ) -> McpResult<Option<Vec<u8>>> {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let display = sanitize_config_path(path);
-        let linked = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(McpError::internal_error(format!(
-                    "Failed to inspect {context} at {display} (I/O kind: {:?})",
-                    error.kind()
-                )));
-            }
-        };
-        if linked.file_type().is_symlink() {
-            return Err(McpError::invalid_params(format!(
-                "Refusing to write {context} at {display}: destination is a symbolic link; pass the link's target path instead"
-            )));
+        match read_destination_snapshot(path, "installation config", max)? {
+            super::DestinationSnapshot::Missing => Ok(None),
+            super::DestinationSnapshot::Existing(snapshot) => Ok(Some(snapshot.bytes)),
         }
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(McpError::internal_error(format!(
-                    "Failed to open {context} at {display} (I/O kind: {:?})",
-                    error.kind()
-                )));
-            }
-        };
-        let opened = file.metadata().map_err(|error| {
-            McpError::internal_error(format!(
-                "Failed to inspect {context} at {display} (I/O kind: {:?})",
-                error.kind()
-            ))
-        })?;
-        if !opened.is_file() {
-            return Err(McpError::invalid_params(format!(
-                "Refusing to write {context} at {display}: destination is not a regular file"
-            )));
-        }
-        // The path checked above must be the file that was opened; a swap to
-        // a symbolic link in between opens a different inode.
-        if (opened.dev(), opened.ino()) != (linked.dev(), linked.ino()) {
-            return Err(McpError::invalid_params(format!(
-                "{context} at {display} was replaced while it was being opened; nothing was written. Retry the command."
-            )));
-        }
-        let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-        let mut bytes = Vec::new();
-        file.take(limit).read_to_end(&mut bytes).map_err(|error| {
-            McpError::internal_error(format!(
-                "Failed to read {context} at {display} (I/O kind: {:?})",
-                error.kind()
-            ))
-        })?;
-        if bytes.len() > max {
-            return Err(McpError::invalid_params(format!(
-                "Refusing to update {context} at {display}: it exceeds {max} bytes"
-            )));
-        }
-        Ok(Some(bytes))
     }
 
     /// Atomically replaces a standalone CLI output file (such as `fastmcp
@@ -17220,36 +17209,25 @@ mod portable_install {
                 "Cannot write {context} at {display}: destination has no relative file name"
             ))
         })?;
-        let existing = read_bounded_with_context(path, max_bytes, context)?;
-        if existing.as_deref() == Some(contents) {
-            if read_bounded_with_context(path, max_bytes, context)?.as_deref()
-                != existing.as_deref()
-            {
+        let original = read_destination_snapshot(path, context, max_bytes)?;
+        if original.bytes() == Some(contents) {
+            if !original.matches(&read_destination_snapshot(path, context, max_bytes)?) {
                 return Err(McpError::invalid_params(format!(
                     "Refusing to report {context} at {display} unchanged: the destination changed while the no-op was verified"
                 )));
             }
             return Ok(AtomicReplaceOutcome::Unchanged);
         }
-        if existing.is_none() && !parent.exists() {
+        if original.existing().is_none() && !parent.exists() {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(parent)
                 .map_err(|error| io_error("create the output directory", &error))?;
         }
-        let mode = if existing.is_some() {
-            let metadata =
-                fs::symlink_metadata(path).map_err(|error| io_error("inspect", &error))?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(McpError::invalid_params(format!(
-                    "Refusing to write {context} at {display}: destination changed to a non-regular file"
-                )));
-            }
-            metadata.permissions().mode() & 0o777
-        } else {
-            0o600
-        };
+        let mode = original
+            .existing()
+            .map_or(0o600, |file| file.permissions.mode() & 0o777);
         let nonce = next_sibling_nonce();
         let stage = sibling_path(parent, ".fastmcp-stage.", file_name, &nonce);
         if let Err(error) = write_staged(&stage, mode, contents) {
@@ -17257,8 +17235,8 @@ mod portable_install {
             // never unlink a pre-existing path on `AlreadyExists`.
             return Err(io_error("stage the output file", &error));
         }
-        match read_bounded_with_context(path, max_bytes, context) {
-            Ok(current) if current.as_deref() == existing.as_deref() => {}
+        match read_destination_snapshot(path, context, max_bytes) {
+            Ok(current) if original.matches(&current) => {}
             Ok(_) => {
                 let _ = fs::remove_file(&stage);
                 return Err(McpError::invalid_params(format!(
@@ -17345,7 +17323,9 @@ mod portable_install {
                 "Installation config at {display} changed while the update was being prepared; nothing was written. Retry the command."
             ))
         };
-        if read_bounded(path, CONFIG_INPUT_MAX_BYTES)?.as_deref() != original {
+        let current =
+            read_destination_snapshot(path, "installation config", CONFIG_INPUT_MAX_BYTES)?;
+        if current.bytes() != original {
             return Err(refuse_changed());
         }
 
@@ -17353,23 +17333,20 @@ mod portable_install {
         let sibling = |prefix: &str| sibling_path(parent, prefix, file_name, &nonce);
 
         let mut publication = Publication::default();
-        let mode = if original.is_some() {
-            let metadata =
-                fs::symlink_metadata(path).map_err(|error| io_error("inspect", &error))?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(McpError::invalid_params(format!(
-                    "Refusing to write installation config at {display}: destination changed to a non-regular file"
-                )));
-            }
+        let mode = if let Some(file) = current.existing() {
+            // Keep the mode and xattr observation from the verified open.
+            // Reopening by path here could block if a FIFO replaced the file.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Ok(file) = File::open(path) {
-                publication.dropped_extended_attributes =
-                    rustix::fs::flistxattr_query(&file).is_ok_and(|length| length > 0);
+            {
+                publication.dropped_extended_attributes = matches!(
+                    file.replacement_metadata,
+                    super::ReplacementMetadataStatus::ExtendedAttributesPresent
+                );
             }
             let backup = sibling(".fastmcp-backup.");
             fs::hard_link(path, &backup).map_err(|error| io_error("link a backup", &error))?;
             publication.backup = Some(backup);
-            metadata.permissions().mode() & 0o777
+            file.permissions.mode() & 0o777
         } else {
             0o600
         };
@@ -17505,10 +17482,20 @@ mod portable_install {
             let directory = scratch("bounded");
             let path = directory.join("config.json");
             fs::write(&path, b"12345").expect("seed");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(
                 read_bounded(&path, 5).expect("within bound").as_deref(),
                 Some(&b"12345"[..])
             );
+            // A no-op must retain the exact file that was inspected, even
+            // when another writer changes only its permissions.
+            let snapshot = || read_destination_snapshot(&path, "test", 5).unwrap();
+            let before = snapshot();
+            assert!(before.matches(&snapshot()));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            let changed = snapshot();
+            assert_eq!(before.bytes(), changed.bytes());
+            assert!(!before.matches(&changed));
             assert!(
                 read_bounded(&path, 4).is_err(),
                 "an oversized file is refused"
@@ -17879,19 +17866,6 @@ fn install_json_registry_proven(
     })
 }
 
-fn install_claude_desktop(config: &(String, McpServerConfig), dry_run: bool) -> McpResult<()> {
-    let config_path = get_claude_desktop_config_path()?;
-
-    if dry_run {
-        let snippet = redacted_install_config_snippet("mcpServers", config, InstallTarget::Claude)?;
-        return write_install_stdout(&format!(
-            "Dry-run: proposed update to {}:\n\n{snippet}",
-            sanitize_config_path(&config_path)
-        ));
-    }
-    install_json_registry(&config_path, "mcpServers", config, InstallTarget::Claude)
-}
-
 fn get_claude_desktop_config_path() -> McpResult<PathBuf> {
     claude_desktop_config_path().ok_or_else(|| {
         fastmcp_core::McpError::internal_error(
@@ -17900,44 +17874,27 @@ fn get_claude_desktop_config_path() -> McpResult<PathBuf> {
     })
 }
 
-fn install_cursor(config: &(String, McpServerConfig), dry_run: bool) -> McpResult<()> {
-    // Cursor uses a similar format in .cursor/mcp.json
-    let config_path = get_cursor_config_path()?;
-
-    if dry_run {
-        let snippet = redacted_install_config_snippet("mcpServers", config, InstallTarget::Cursor)?;
-        return write_install_stdout(&format!(
-            "Dry-run: proposed update to {}:\n\n{snippet}",
-            sanitize_config_path(&config_path)
-        ));
-    }
-
-    install_json_registry(&config_path, "mcpServers", config, InstallTarget::Cursor)
+fn get_cursor_config_path() -> McpResult<PathBuf> {
+    resolve_cursor_config_path(env::var_os("HOME"), env::var_os("USERPROFILE"))
 }
 
-fn get_cursor_config_path() -> McpResult<PathBuf> {
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
+fn resolve_cursor_config_path(
+    home: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+) -> McpResult<PathBuf> {
+    // A relative or empty home would silently select the current project's
+    // .cursor/mcp.json for a user-level install.
+    let home = [home, user_profile]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute())
         .ok_or_else(|| {
             fastmcp_core::McpError::internal_error(
-                "Neither HOME nor USERPROFILE environment variable set",
+                "Cursor configuration requires an absolute HOME or USERPROFILE directory",
             )
         })?;
-    Ok(PathBuf::from(home).join(".cursor").join("mcp.json"))
-}
-
-fn install_cline(config: &(String, McpServerConfig), dry_run: bool) -> McpResult<()> {
-    let config_path = get_cline_config_path()?;
-
-    if dry_run {
-        let snippet = redacted_install_config_snippet("mcpServers", config, InstallTarget::Cline)?;
-        return write_install_stdout(&format!(
-            "Dry-run: proposed update to Cline settings at {}:\n\n{snippet}",
-            sanitize_config_path(&config_path)
-        ));
-    }
-
-    install_json_registry(&config_path, "mcpServers", config, InstallTarget::Cline)
+    Ok(home.join(".cursor").join("mcp.json"))
 }
 
 fn nonempty_environment_value(value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
@@ -20827,6 +20784,58 @@ IFS= read -r end
         }
 
         #[test]
+        fn install_rejects_non_object_siblings_before_merging() {
+            let config = generate_server_config(
+                "selected",
+                "new",
+                &[],
+                None,
+                CliProtocolPolicy::ModernOnly,
+            )
+            .unwrap();
+            let apply = |document: &mut serde_json::Value| {
+                apply_install_entry(
+                    document,
+                    Path::new("client.json"),
+                    "mcpServers",
+                    &config,
+                    InstallTarget::Cursor,
+                )
+            };
+            let mut valid = serde_json::json!({"mcpServers":{
+                "selected":{"command":"old", "env":{"KEEP":"value"}},
+                "other":{"command":"other", "clientMetadata":{"keep":true}}
+            }});
+            for sibling in [
+                serde_json::Value::Null,
+                serde_json::json!(false),
+                serde_json::json!(42),
+                serde_json::json!("other"),
+                serde_json::json!(["other", [], {}, null, false]),
+            ] {
+                let mut invalid = valid.clone();
+                invalid["mcpServers"]["other"] = sibling;
+                let before = invalid.clone();
+                let error = apply(&mut invalid).unwrap_err();
+                assert!(error.message.contains("must be a JSON object"));
+                assert_eq!(invalid, before);
+            }
+            let sibling = valid["mcpServers"]["other"].clone();
+            assert_eq!(
+                apply(&mut valid).unwrap(),
+                InstallDocumentChange::Updated { entry_existed: true }
+            );
+            let selected = &valid["mcpServers"]["selected"];
+            assert_eq!(selected["command"], "new");
+            assert_eq!(selected["env"]["KEEP"], "value");
+            assert_eq!(valid["mcpServers"]["other"], sibling);
+            assert_eq!(
+                apply(&mut valid).unwrap(),
+                InstallDocumentChange::AlreadyConfigured
+            );
+        }
+
+        #[test]
         fn native_transport_limit_is_atomic_for_a_final_stdio_row() {
             let mut registry = serde_json::Map::from_iter([(
                 "a".to_owned(),
@@ -20886,7 +20895,7 @@ IFS= read -r end
                     },
                 }),
             )]);
-            let arguments_error = validate_install_registry_counts(
+            let arguments_error = validate_install_registry(
                 Path::new("config.json"),
                 "mcpServers",
                 &nested_arguments,
@@ -20907,7 +20916,7 @@ IFS= read -r end
                     },
                 }),
             )]);
-            let environment_error = validate_install_registry_counts(
+            let environment_error = validate_install_registry(
                 Path::new("config.json"),
                 "mcpServers",
                 &nested_environment,
@@ -25610,6 +25619,32 @@ IFS= read -r end
             if let Ok(path) = result {
                 assert!(path.ends_with(Path::new(".cursor").join("mcp.json")));
             }
+        }
+
+        #[test]
+        fn cursor_config_requires_an_absolute_home() {
+            let root = std::env::current_dir().unwrap();
+            let home = root.join("home");
+            let profile = root.join("profile");
+            let resolve = |home: Option<&Path>, profile: Option<&Path>| {
+                resolve_cursor_config_path(
+                    home.map(|path| path.as_os_str().to_owned()),
+                    profile.map(|path| path.as_os_str().to_owned()),
+                )
+            };
+            assert_eq!(
+                resolve(Some(&home), Some(&profile)).unwrap(),
+                home.join(".cursor/mcp.json")
+            );
+            for invalid in ["", " ", "~", ".", "../project"] {
+                let invalid = Some(Path::new(invalid));
+                assert_eq!(
+                    resolve(invalid, Some(&profile)).unwrap(),
+                    profile.join(".cursor/mcp.json")
+                );
+                assert!(resolve(invalid, invalid).is_err());
+            }
+            assert!(resolve(None, None).is_err());
         }
 
         #[test]
