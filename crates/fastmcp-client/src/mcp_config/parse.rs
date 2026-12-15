@@ -547,8 +547,10 @@ mod tests {
         });
         let endpoint = serde_json::from_value::<HttpEndpointConfig>(named.clone()).unwrap();
         assert_eq!(endpoint.policy(), super::super::ProtocolPolicy::ModernOnly);
-        let registry = |http| serde_json::json!({"mcpServers":{"remote":{"http":http}}});
-        let valid = registry(named.clone()).to_string();
+        let registry = |http: &serde_json::Value| {
+            serde_json::json!({"mcpServers":{"remote":{"http":http}}}).to_string()
+        };
+        let valid = registry(&named);
         let config = McpConfig::from_json(&valid).unwrap();
         let server = config.get_server("remote").unwrap();
         assert!(!server.has_stdio_transport());
@@ -558,8 +560,8 @@ mod tests {
         tagged["policy"] = serde_json::json!({"ModernOnly":null});
         let positional = serde_json::json!(["ModernOnly",url,null,null,"c","s","t",1,1,0]);
         for invalid in [positional, tagged] {
-            assert!(serde_json::from_value::<HttpEndpointConfig>(invalid.clone()).is_err());
-            let source = registry(invalid).to_string();
+            let source = registry(&invalid);
+            assert!(serde_json::from_value::<HttpEndpointConfig>(invalid).is_err());
             for decode in [McpConfig::from_json, McpConfig::from_jsonc] {
                 let error = decode(&source).unwrap_err();
                 assert!(!error.to_string().contains("private-route"));
@@ -569,10 +571,13 @@ mod tests {
 
     #[test]
     fn raw_config_json_checks_all_members_before_decoding() {
-        let valid = r#"{"mcpServers":{"ok":{"command":"review"}},
-            "extra":[{"label":"$serde_json::private::Number","other":"private-canary"}]}"#;
+        let valid = serde_json::json!({
+            "mcpServers":{"ok":{"command":"review"}},
+            "extra":[{"label":"$serde_json::private::Number","other":"private-canary"}]
+        })
+        .to_string();
         for decode in [McpConfig::from_json, McpConfig::from_jsonc] {
-            let config = decode(valid).unwrap();
+            let config = decode(&valid).unwrap();
             assert_eq!(config.get_server("ok").unwrap().command, "review");
             for key in [
                 r#"l\u0061bel"#,
@@ -584,17 +589,38 @@ mod tests {
                 assert!(!error.to_string().contains("private-canary"));
             }
         }
-        let commented = r#"{"mcpServers":{},/*comment*/"extra":{"x":1,"x":2,}}"#;
-        assert!(McpConfig::from_jsonc(commented).is_err());
+        let path = Path::new(".vscode/mcp.json");
+        let commented = r#"{"mcpServers":{},/*comment*/"extra":{"x":1,"y":2,}}"#;
+        let duplicate = commented.replace("\"y\"", "\"x\"");
+        assert!(McpConfig::from_jsonc(commented).is_ok());
+        assert!(from_path_content(path, commented).is_ok());
+        assert!(McpConfig::from_jsonc(&duplicate).is_err());
+        assert!(from_path_content(path, &duplicate).is_err());
+
+        // The root object consumes one level. Even extension data that the
+        // client never acts on must obey the same bound as explicit CLI files.
+        let depth = fastmcp_protocol::MAX_RAW_JSON_NESTING_DEPTH;
+        let nested = |n| format!(r#"{{"extra":{}0{}}}"#, "[".repeat(n), "]".repeat(n));
+        assert!(McpConfig::from_json(&nested(depth - 1)).is_ok());
+        assert!(McpConfig::from_json(&nested(depth)).is_err());
 
         let mut config = McpConfig::new();
         let reserved = "$serde_json::private::RawValue";
-        config.add_server("local", ServerConfig::new("review").with_env("DATA", reserved));
+        config.add_server(
+            "local",
+            ServerConfig::new("review").with_env("DATA", reserved),
+        );
         let saved = config.to_json().unwrap();
         let restored = McpConfig::from_json(&saved).unwrap();
         assert_eq!(restored.get_server("local").unwrap().env["DATA"], reserved);
-        config.add_server("local", ServerConfig::new("review").with_env(reserved, "DATA"));
-        assert!(matches!(config.to_json(), Err(ConfigError::SerializationFailed)));
+        config.add_server(
+            "local",
+            ServerConfig::new("review").with_env(reserved, "DATA"),
+        );
+        assert!(matches!(
+            config.to_json(),
+            Err(ConfigError::SerializationFailed)
+        ));
         assert_eq!(config.get_server("local").unwrap().env[reserved], "DATA");
     }
 
