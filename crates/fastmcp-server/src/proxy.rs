@@ -2618,6 +2618,20 @@ fn final_progress_markers_correlate(
     }
 }
 
+fn forward_stdio_final_progress(
+    client: &mut Client,
+    expected: Option<&fastmcp_protocol::ProgressMarker>,
+    on_progress: FinalProgressCallback<'_>,
+) {
+    for progress in client.take_final_progress_notifications() {
+        if expected.is_some_and(|marker| {
+            final_progress_markers_correlate(marker, &progress.progress_token)
+        }) {
+            on_progress(progress);
+        }
+    }
+}
+
 struct ProxyHttpInboundReverseGuard {
     slot: Arc<Mutex<Option<McpContext>>>,
 }
@@ -4028,7 +4042,9 @@ impl ProxyBackend for Client {
     ) -> McpResult<CoreResult> {
         match Client::call_tool_typed(self, name, arguments)? {
             result @ (CoreResult::Legacy(LegacyCoreResult::ToolsCall(_))
-            | CoreResult::Final(FinalCoreResult::ToolsCall { .. })) => Ok(result),
+            | CoreResult::Final(
+                FinalCoreResult::ToolsCall { .. } | FinalCoreResult::ToolsCallInputRequired { .. },
+            )) => Ok(result),
             _ => Err(unexpected_proxy_result("tools/call")),
         }
     }
@@ -4036,7 +4052,10 @@ impl ProxyBackend for Client {
     fn read_resource_result(&mut self, uri: &str) -> McpResult<CoreResult> {
         match Client::read_resource_typed(self, uri)? {
             result @ (CoreResult::Legacy(LegacyCoreResult::ResourcesRead(_))
-            | CoreResult::Final(FinalCoreResult::ResourcesRead { .. })) => Ok(result),
+            | CoreResult::Final(
+                FinalCoreResult::ResourcesRead { .. }
+                | FinalCoreResult::ResourcesReadInputRequired { .. },
+            )) => Ok(result),
             _ => Err(unexpected_proxy_result("resources/read")),
         }
     }
@@ -4048,7 +4067,10 @@ impl ProxyBackend for Client {
     ) -> McpResult<CoreResult> {
         match Client::get_prompt_typed(self, name, arguments)? {
             result @ (CoreResult::Legacy(LegacyCoreResult::PromptsGet(_))
-            | CoreResult::Final(FinalCoreResult::PromptsGet { .. })) => Ok(result),
+            | CoreResult::Final(
+                FinalCoreResult::PromptsGet { .. }
+                | FinalCoreResult::PromptsGetInputRequired { .. },
+            )) => Ok(result),
             _ => Err(unexpected_proxy_result("prompts/get")),
         }
     }
@@ -4142,11 +4164,7 @@ impl ProxyBackend for Client {
         )?;
         relay_upstream_catalog_resource_updates(ctx, self)?;
         relay_upstream_log_notifications(ctx, self.take_final_server_notifications());
-        for progress in self.take_final_progress_notifications() {
-            if expected_marker.as_ref() == Some(&progress.progress_token) {
-                on_progress(progress);
-            }
-        }
+        forward_stdio_final_progress(self, expected_marker.as_ref(), on_progress);
         Ok(result)
     }
 
@@ -4178,11 +4196,7 @@ impl ProxyBackend for Client {
         )?;
         relay_upstream_catalog_resource_updates(ctx, self)?;
         relay_upstream_log_notifications(ctx, self.take_final_server_notifications());
-        for progress in self.take_final_progress_notifications() {
-            if expected_marker.as_ref() == Some(&progress.progress_token) {
-                on_progress(progress);
-            }
-        }
+        forward_stdio_final_progress(self, expected_marker.as_ref(), on_progress);
         Ok(result)
     }
 
@@ -4241,7 +4255,7 @@ impl ProxyBackend for Client {
         name: &str,
         arguments: serde_json::Value,
     ) -> McpResult<CoreResult> {
-        let result = self.request_core_with_cancellation(
+        let result = self.request_core_with_cancellation_without_tasks(
             ctx.cx(),
             &ctx.request_cancellation(),
             fastmcp_protocol::methods::TOOLS_CALL,
@@ -4266,33 +4280,12 @@ impl ProxyBackend for Client {
         arguments: serde_json::Value,
         on_progress: FinalProgressCallback<'_>,
     ) -> McpResult<CoreResult> {
-        let mut parameters = serde_json::json!({"name": name, "arguments": arguments});
-        let expected_marker = ctx_progress_marker(ctx);
-        if let Some(marker) = ctx.progress_marker() {
-            overlay_legacy_progress_token(&mut parameters, marker)?;
-        }
-        parameters = stdio_parameters_with_inbound_identity(
-            self.selected_protocol_era(),
-            parameters,
-            ctx.client_implementation(),
-            inbound_logging_level(ctx),
-            inbound_client_capabilities(ctx),
-        );
-        let result = self.request_core_with_cancellation(
-            ctx.cx(),
-            &ctx.request_cancellation(),
-            fastmcp_protocol::methods::TOOLS_CALL,
-            parameters,
-            |_| {},
-        )?;
-        relay_upstream_catalog_resource_updates(ctx, self)?;
-        relay_upstream_log_notifications(ctx, self.take_final_server_notifications());
-        for progress in self.take_final_progress_notifications() {
-            if expected_marker.as_ref() == Some(&progress.progress_token) {
-                on_progress(progress);
-            }
-        }
-        Ok(result)
+        self.call_tool_result_without_tasks_with_context_and_final_progress(
+            ctx,
+            name,
+            arguments,
+            on_progress,
+        )
     }
 
     fn read_resource_result_with_context(
@@ -4336,11 +4329,7 @@ impl ProxyBackend for Client {
         )?;
         relay_upstream_catalog_resource_updates(ctx, self)?;
         relay_upstream_log_notifications(ctx, self.take_final_server_notifications());
-        for progress in self.take_final_progress_notifications() {
-            if expected_marker.as_ref() == Some(&progress.progress_token) {
-                on_progress(progress);
-            }
-        }
+        forward_stdio_final_progress(self, expected_marker.as_ref(), on_progress);
         Ok(result)
     }
 
@@ -4387,11 +4376,7 @@ impl ProxyBackend for Client {
         )?;
         relay_upstream_catalog_resource_updates(ctx, self)?;
         relay_upstream_log_notifications(ctx, self.take_final_server_notifications());
-        for progress in self.take_final_progress_notifications() {
-            if expected_marker.as_ref() == Some(&progress.progress_token) {
-                on_progress(progress);
-            }
-        }
+        forward_stdio_final_progress(self, expected_marker.as_ref(), on_progress);
         Ok(result)
     }
 
@@ -4445,13 +4430,13 @@ impl ProxyBackend for Client {
             inbound_logging_level(ctx),
             inbound_client_capabilities(ctx),
         )?;
-        relay_upstream_catalog_resource_updates(ctx, self)?;
-        relay_upstream_log_notifications(ctx, self.take_final_server_notifications());
-        for progress in self.take_final_progress_notifications() {
-            if progress_marker.as_ref() == Some(&progress.progress_token) {
-                on_progress(progress);
-            }
+        if let Err(error) = relay_upstream_catalog_resource_updates(ctx, self)
+            && !matches!(outcome, FinalToolCallOutcome::Task(_))
+        {
+            return Err(error);
         }
+        relay_upstream_log_notifications(ctx, self.take_final_server_notifications());
+        forward_stdio_final_progress(self, progress_marker.as_ref(), on_progress);
         Ok(outcome)
     }
 
@@ -37767,6 +37752,138 @@ expect_request notifications/initialized '' absent
         assert!(probe.head.starts_with("POST /mcp HTTP/1.1\r\n"));
         assert!(probe.head.contains("MCP-Protocol-Version: 2026-07-28\r\n"));
         assert!(probe.head.contains("Mcp-Method: server/discover\r\n"));
+    }
+
+    #[cfg(unix)]
+    fn stdio_backend_result_probe(input_required: bool) {
+        let discovery = modern_discovery_response_line("stdio-results", &["2026-07-28"]);
+        let reply = |id, mut result: serde_json::Value| {
+            if input_required {
+                result = serde_json::json!({
+                    "resultType":"input_required", "requestState":format!("resume-{id}")
+                });
+            } else {
+                result["resultType"] = serde_json::json!("complete");
+            }
+            scripted_response_line(id, result)
+        };
+        let tool = reply(2, serde_json::json!({"content":[]}));
+        let resource = reply(
+            3,
+            serde_json::json!({"contents":[], "ttlMs":0, "cacheScope":"private"}),
+        );
+        let prompt = reply(4, serde_json::json!({"messages":[]}));
+        let script = format!(
+            r#"
+IFS= read -r opening || exit 1
+printf '%s\n' '{discovery}'
+IFS= read -r tool || exit 2
+printf '%s\n' '{tool}'
+IFS= read -r resource || exit 3
+printf '%s\n' '{resource}'
+IFS= read -r prompt || exit 4
+printf '%s\n' '{prompt}'
+IFS= read -r end || exit 0
+"#
+        );
+        let mut client = Client::stdio_with_protocol_plan_with_cx(
+            Cx::for_request(),
+            "sh",
+            &["-c", &script],
+            ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+        )
+        .unwrap();
+        client
+            .set_request_timeout_policy(scripted_peer_timeout_policy())
+            .unwrap();
+        let backend: &mut dyn ProxyBackend = &mut client;
+        let results = [
+            backend.call_tool_result("job", serde_json::json!({})).unwrap(),
+            backend.read_resource_result("db://subject").unwrap(),
+            backend.get_prompt_result("ask", HashMap::new()).unwrap(),
+        ];
+        for (result, expected) in results.iter().zip([tool, resource, prompt]) {
+            let wire: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&expected).unwrap();
+            assert_eq!(wire, response["result"]);
+        }
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_backend_preserves_input_required_for_tool_resource_and_prompt() {
+        stdio_backend_result_probe(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_backend_preserves_complete_for_tool_resource_and_prompt() {
+        stdio_backend_result_probe(false);
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn stdio_backend_ordinary_context_calls_withhold_tasks_and_retain_progress() {
+        let opening = modern_discovery_response_line("stdio-progress", &["2026-07-28"]);
+        let mut discovery: serde_json::Value = serde_json::from_str(&opening).unwrap();
+        discovery["result"]["capabilities"] = serde_json::json!({
+            "tools":{}, "extensions":{"io.modelcontextprotocol/tasks":{}}
+        });
+        let script = format!(
+            r#"
+IFS= read -r opening || exit 1
+printf '%s\n' '{discovery}'
+IFS= read -r plain || exit 2
+printf '{{"jsonrpc":"2.0","id":2,"result":{{"resultType":"complete","content":[],"observed":%s}}}}\n' "$plain"
+IFS= read -r marked || exit 3
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"42","progress":1}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":4.2e1,"progress":2.00}}}}'
+printf '{{"jsonrpc":"2.0","id":3,"result":{{"resultType":"complete","content":[],"observed":%s}}}}\n' "$marked"
+IFS= read -r end || exit 0
+"#
+        );
+        let mut client = Client::stdio_with_protocol_plan_with_cx(
+            Cx::for_request(),
+            "sh",
+            &["-c", &script],
+            ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+        )
+        .unwrap();
+        client
+            .set_request_timeout_policy(scripted_peer_timeout_policy())
+            .unwrap();
+        let ctx = McpContext::new(Cx::for_testing(), 742);
+        let plain = client
+            .call_tool_result_with_context(&ctx, "job", serde_json::json!({}))
+            .unwrap();
+        let ctx = ctx.with_progress_reporter(ProgressReporter::with_marker(
+            serde_json::json!(42),
+            Arc::new(ExactProgressCapture::default()),
+        ));
+        let mut progress = Vec::new();
+        let marked = client
+            .call_tool_result_with_context_and_final_progress(
+                &ctx,
+                "job",
+                serde_json::json!({}),
+                &mut |event| progress.push(event.progress.as_str().to_owned()),
+            )
+            .unwrap();
+        assert_eq!(progress, ["2.00"]);
+        for (result, token) in [(plain, None), (marked, Some(serde_json::json!(42)))] {
+            let wire: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            let meta = &wire["observed"]["params"]["_meta"];
+            assert_eq!(meta.get("progressToken"), token.as_ref());
+            let caps = &meta[fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY];
+            assert!(caps.is_object());
+            assert!(
+                caps["extensions"]
+                    .get(fastmcp_protocol::TASKS_EXTENSION)
+                    .is_none()
+            );
+        }
+        client.close().unwrap();
     }
 
     #[cfg(all(unix, feature = "tasks"))]
