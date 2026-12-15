@@ -2637,7 +2637,6 @@ fn e2e_install_uses_a_versioned_backup_without_overwriting_the_primary() {
     assert_eq!(std::fs::read(&versioned_backup).unwrap(), original);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn e2e_install_rejects_multiply_linked_config_without_mutation() {
     let home = mktemp_home("install-hardlink");
@@ -2647,6 +2646,7 @@ fn e2e_install_rejects_multiply_linked_config_without_mutation() {
     write_secure_config_fixture(&path, original);
     let alias = path.with_file_name("linked-config.json");
     std::fs::hard_link(&path, &alias).unwrap();
+    let before = registry_snapshot(&path);
 
     let output = run_cli_with_home(
         &home,
@@ -2655,12 +2655,12 @@ fn e2e_install_rejects_multiply_linked_config_without_mutation() {
 
     assert!(!output.status.success());
     assert!(stderr_str(&output).contains("multiply linked"));
+    assert!(registry_snapshot(&path) == before);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(std::fs::read(&alias).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn e2e_install_rejects_special_mode_bits_without_mutation() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2671,6 +2671,7 @@ fn e2e_install_rejects_special_mode_bits_without_mutation() {
     let original = br#"{"mcpServers":{"existing":{"command":"x"}}}"#;
     write_secure_config_fixture(&path, original);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4640)).unwrap();
+    let before = registry_snapshot(&path);
 
     let output = run_cli_with_home(
         &home,
@@ -2679,11 +2680,11 @@ fn e2e_install_rejects_special_mode_bits_without_mutation() {
 
     assert!(!output.status.success());
     assert!(stderr_str(&output).contains("set-user-ID"));
+    assert!(registry_snapshot(&path) == before);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn e2e_install_rejects_group_writable_config_without_mutation() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2694,6 +2695,7 @@ fn e2e_install_rejects_group_writable_config_without_mutation() {
     let original = br#"{"mcpServers":{"existing":{"command":"x"}}}"#;
     write_secure_config_fixture(&path, original);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+    let before = registry_snapshot(&path);
 
     let output = run_cli_with_home(
         &home,
@@ -2702,6 +2704,7 @@ fn e2e_install_rejects_group_writable_config_without_mutation() {
 
     assert!(!output.status.success());
     assert!(stderr_str(&output).contains("group-writable"));
+    assert!(registry_snapshot(&path) == before);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
@@ -3209,7 +3212,6 @@ fn e2e_install_refuses_unsupported_per_server_fields_consistently_with_list() {
     assert_eq!(std::fs::read(&path).unwrap(), original);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn e2e_install_rejects_read_only_config_without_mutation() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -3220,6 +3222,7 @@ fn e2e_install_rejects_read_only_config_without_mutation() {
     let original = br#"{"mcpServers":{"existing":{"command":"x"}}}"#;
     write_secure_config_fixture(&path, original);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let before = registry_snapshot(&path);
 
     let output = run_cli_with_home(
         &home,
@@ -3228,8 +3231,40 @@ fn e2e_install_rejects_read_only_config_without_mutation() {
 
     assert!(!output.status.success());
     assert!(stderr_str(&output).contains("read-only"));
+    assert!(registry_snapshot(&path) == before);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
+}
+
+#[test]
+fn install_and_preview_keep_read_only_noops_and_refuse_real_changes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        let mut install = install_args(target);
+        assert!(run_cli_with_home(&home, &install).status.success());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let before = registry_snapshot(&path);
+        for command in ["/bin/echo", "/bin/true"] {
+            install[6] = command;
+            let mut preview = install.to_vec();
+            preview.push("--dry-run");
+            for args in [&preview[..], &install] {
+                let output = run_cli_with_home(&home, args);
+                if command == "/bin/echo" {
+                    assert!(output.status.success(), "{target}");
+                    assert!(stdout_str(&output).contains("already configured"));
+                } else {
+                    assert_eq!(output.status.code(), Some(1), "{target}");
+                    assert!(output.stdout.is_empty());
+                    assert!(stderr_str(&output).contains("read-only"));
+                }
+                assert!(registry_snapshot(&path) == before);
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -2016,6 +2016,43 @@ fn e2e_cli_inspect_output_file_writes_payload() {
 
 #[cfg(unix)]
 #[test]
+fn e2e_cli_inspect_output_file_read_only_noop_and_refusal() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let directory = TestTempDir::new("inspect-read-only");
+    let path = directory.join("output.json");
+    let inspect = |format: &str| {
+        run_cli(&fixture_server_args(
+            &["inspect", "-f", format, "-o", path.to_str().unwrap()],
+            &[],
+        ))
+    };
+    assert!(inspect("json").status.success());
+    let original = std::fs::read(&path).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(document["server"]["name"], "echo-server");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let before = path.symlink_metadata().unwrap();
+    for format in ["json", "text"] {
+        let output = inspect(format);
+        if format == "json" {
+            assert!(output.status.success());
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(stderr_str(&output).contains("read-only"));
+        }
+        assert!(output.stdout.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let after = path.symlink_metadata().unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(after.mode() & 0o777, 0o400);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn e2e_cli_inspect_output_file_refuses_fifo_without_a_writer() {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
