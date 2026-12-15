@@ -29563,7 +29563,8 @@ impl Client {
                 }
                 // Connection-owned I/O keeps sibling requests live. Preserve
                 // the already admitted identity, capabilities and progress token.
-                let execution = executor.execute_prepared(&self.cx, "tools/call", Some(parameters))?;
+                let execution =
+                    executor.execute_prepared(&self.cx, "tools/call", Some(parameters))?;
                 self.wait_for_final_stdio_tool_result(
                     cx,
                     cancellation,
@@ -80176,6 +80177,144 @@ while IFS= read -r unexpected; do exit 19; done
             r#"{"jsonrpc":"2.0","id":91,"error":{"code":-32000,"message":"task creation failed"}}"#,
             false,
         );
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    fn sync_stdio_task_wait_after_terminal(task: bool) {
+        let result = if task {
+            serde_json::json!({
+                "resultType":"task", "taskId":"committed", "status":"working",
+                "createdAt":"2026-07-28T12:00:00Z", "lastUpdatedAt":"2026-07-28T12:00:00Z",
+                "ttlMs":null
+            })
+        } else {
+            serde_json::json!({"resultType":"complete", "content":[]})
+        };
+        let terminal = serde_json::json!({"jsonrpc":"2.0", "id":2, "result":result});
+        let script = modern_final_tool_task_client_script(&terminal.to_string());
+        let cx = Cx::for_request();
+        let mut client = Client::stdio_with_protocol_plan_with_cx(
+            cx.clone(),
+            "sh",
+            &["-c", &script],
+            ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+        )
+        .unwrap();
+        let execution = client
+            .start_yielding_final_mrtr_request(
+                &cx,
+                "tools/call",
+                serde_json::json!({"name":"durable-tool","arguments":{}}),
+                true,
+            )
+            .unwrap();
+        // The peer sends exactly one frame. Route it before signalling
+        // cancellation, with no scheduler or sleep deciding the ordering.
+        client.drive_multiplexed_stdio(&cx).unwrap();
+        let cancellation = McpRequestCancellation::new();
+        assert!(cancellation.cancel());
+        let observed = client.wait_for_final_stdio_tool_result(&cx, &cancellation, execution);
+        if task {
+            let CoreResult::Final(FinalCoreResult::ToolsCallTask { result: retained }) =
+                observed.unwrap()
+            else {
+                panic!("committed Task receipt must reach its caller");
+            };
+            assert_eq!(serde_json::to_value(retained).unwrap(), result);
+        } else {
+            assert_eq!(observed.unwrap_err().code, McpErrorCode::RequestCancelled);
+        }
+        assert!(client.is_initialized());
+        client.close().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn sync_stdio_task_wait_retains_admitted_task_after_cancellation() {
+        sync_stdio_task_wait_after_terminal(true);
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn sync_stdio_task_wait_cancels_admitted_completion() {
+        sync_stdio_task_wait_after_terminal(false);
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    fn sync_stdio_task_call_with_sibling(silent: bool) {
+        let discovery = modern_tasks_discovery_response("task-peer", serde_json::json!({}));
+        let script = format!(
+            r#"
+IFS= read -r opening || exit 1
+printf '%s\n' '{discovery}'
+IFS= read -r sibling || exit 2
+IFS= read -r call || exit 3
+control=null
+if [ '{silent}' = true ]; then
+  IFS= read -r control || exit 4
+else
+  printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"resultType":"complete","content":[]}}}}'
+fi
+printf '{{"jsonrpc":"2.0","id":2,"result":{{"call":%s,"control":%s}}}}\n' "$call" "$control"
+IFS= read -r end || exit 0
+"#
+        );
+        let cx = Cx::for_request();
+        let mut client = Client::stdio_with_protocol_plan_with_cx(
+            cx.clone(),
+            "sh",
+            &["-c", &script],
+            ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(4);
+        client
+            .set_request_timeout_policy(RequestTimeoutPolicy::new(timeout, timeout).unwrap())
+            .unwrap();
+        let mut sibling = client
+            .start_multiplexed_request(&cx, "tools/list", None)
+            .unwrap();
+        let deadline = Cx::for_testing().now().saturating_add_nanos(500_000_000);
+        let caller = Cx::for_testing_with_budget(asupersync::Budget::new().with_deadline(deadline));
+        let outcome = client.call_tool_final_outcome_with_cancellation(
+            &caller,
+            &McpRequestCancellation::new(),
+            "durable-tool",
+            serde_json::json!({}),
+            None,
+            None,
+            None,
+            None,
+        );
+        if silent {
+            assert_eq!(outcome.unwrap_err().code, McpErrorCode::RequestCancelled);
+        } else {
+            assert!(matches!(outcome, Ok(FinalToolCallOutcome::Complete(_))));
+        }
+        let response = client.wait_multiplexed_request(&cx, &mut sibling).unwrap();
+        let wire = response.result.unwrap();
+        assert_eq!(wire["call"]["method"], "tools/call");
+        assert_eq!(wire["call"]["id"], 3);
+        if silent {
+            assert_eq!(wire["control"]["method"], "notifications/cancelled");
+            assert_eq!(wire["control"]["params"]["requestId"], 3);
+        } else {
+            assert_eq!(wire["control"], serde_json::Value::Null);
+        }
+        assert!(client.is_initialized());
+        client.close().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn sync_stdio_task_call_silent_peer_deadline_preserves_sibling() {
+        sync_stdio_task_call_with_sibling(true);
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn sync_stdio_task_call_live_peer_preserves_sibling() {
+        sync_stdio_task_call_with_sibling(false);
     }
 
     #[cfg(all(unix, feature = "tasks"))]
