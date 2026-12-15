@@ -1872,6 +1872,58 @@ fn e2e_cli_inspect_rejects_schema_misleading_mcp_format_alias() {
 }
 
 #[cfg(unix)]
+fn assert_inspect_error_no_catalog(output: &Output) -> serde_json::Value {
+    assert_eq!(output.status.code(), Some(1));
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON failure document");
+    assert_eq!(document["schema"], "fastmcp.cli.error/v2");
+    assert_eq!(document["command"], "inspect");
+    assert_eq!(document["success"], false);
+    assert_eq!(document["exitCode"], 1);
+    for flag in ["redacted", "sanitized", "truncated"] {
+        assert!(document[flag].is_boolean(), "missing boolean {flag}");
+    }
+    let error = &document["error"];
+    assert_eq!(error["category"], "commandFailed");
+    assert!(error["code"].is_i64());
+    let message = error.get("message").expect("missing error message field");
+    if document["truncated"] == true {
+        assert!(message.is_null());
+    } else {
+        assert!(message.is_string());
+    }
+    assert_eq!(error.as_object().unwrap().len(), 3);
+    for key in [
+        "server",
+        "protocol",
+        "capabilities",
+        "tools",
+        "resources",
+        "resource_templates",
+        "prompts",
+    ] {
+        assert!(
+            document.get(key).is_none(),
+            "error document must not expose {key}"
+        );
+    }
+    assert_eq!(document.as_object().unwrap().len(), 8);
+    document
+}
+
+#[cfg(unix)]
+fn assert_inspect_destination_error(output: &Output, reason: &str) {
+    let document = assert_inspect_error_no_catalog(output);
+    assert_eq!(document["error"]["code"], -32602);
+    assert_eq!(document["truncated"], false);
+    assert!(
+        document["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(reason))
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn e2e_cli_inspect_output_file_writes_payload() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -1901,10 +1953,9 @@ fn e2e_cli_inspect_output_file_writes_payload() {
         "inspect with output file should succeed, stderr: {}",
         stderr_str(&output)
     );
-    assert_eq!(
-        stdout_str(&output).trim(),
-        "",
-        "stdout should be empty when --output is used"
+    assert!(
+        output.stdout.is_empty(),
+        "file success must leave stdout empty"
     );
 
     let contents = std::fs::read_to_string(&output_path)
@@ -1952,6 +2003,7 @@ fn e2e_cli_inspect_output_file_writes_payload() {
         "idempotent inspect with output file should succeed, stderr: {}",
         stderr_str(&second)
     );
+    assert!(second.stdout.is_empty(), "no-op must leave stdout empty");
     let second_metadata =
         std::fs::metadata(&output_path).expect("inspect idempotent output metadata");
     assert_eq!(
@@ -1971,17 +2023,24 @@ fn e2e_cli_inspect_output_file_refuses_fifo_without_a_writer() {
     let path = directory.join("output.json");
     assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
     let before = path.symlink_metadata().unwrap();
-    let output = run_cli(&fixture_server_args(
-        &["inspect", "-f", "json", "-o", path.to_str().unwrap()],
-        &[],
-    ));
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(stderr_str(&output).contains("regular file"));
-    let after = path.symlink_metadata().unwrap();
-    assert!(after.file_type().is_fifo());
-    assert_eq!(after.ino(), before.ino());
-    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    for format in ["json", "text"] {
+        let output = run_cli(&fixture_server_args(
+            &["inspect", "-f", format, "-o", path.to_str().unwrap()],
+            &[],
+        ));
+        assert_eq!(output.status.code(), Some(1));
+        if format == "json" {
+            assert_inspect_destination_error(&output, "regular file");
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        assert!(stderr_str(&output).contains("regular file"));
+        let after = path.symlink_metadata().unwrap();
+        assert!(after.file_type().is_fifo());
+        assert_eq!(after.dev(), before.dev());
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    }
 }
 
 #[cfg(unix)]
@@ -2009,10 +2068,7 @@ fn e2e_cli_inspect_output_file_refuses_symlink_target() {
         &[],
     ));
 
-    assert!(
-        !output.status.success(),
-        "inspect --output must refuse a symbolic link target"
-    );
+    assert_inspect_destination_error(&output, "symbolic link");
     let stderr = stderr_str(&output);
     assert!(
         stderr.to_ascii_lowercase().contains("symbolic link"),
@@ -2069,10 +2125,7 @@ fn e2e_cli_inspect_output_file_preserves_existing_on_failed_inspect() {
         missing.to_str().expect("UTF-8 workspace server path"),
     ]);
 
-    assert!(
-        !output.status.success(),
-        "inspect against missing server must fail"
-    );
+    assert_inspect_error_no_catalog(&output);
     let after = std::fs::metadata(&output_path).expect("inspect preserved metadata");
     assert_eq!(
         std::fs::read(&output_path).expect("read preserved inspect output"),
@@ -2961,20 +3014,6 @@ mod authenticated_http {
         backend.kill_and_reap().expect("framework HTTP cleanup");
     }
 
-    fn assert_inspect_error_no_catalog(output: &Output) -> Value {
-        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(document["schema"], "fastmcp.cli.error/v2", "{document}");
-        assert_eq!(document["command"], "inspect", "{document}");
-        assert_eq!(document["success"], false, "{document}");
-        for key in ["server", "tools", "resources", "prompts"] {
-            assert!(
-                document.get(key).is_none(),
-                "error document must not expose {key}: {document}"
-            );
-        }
-        document
-    }
-
     #[test]
     fn cli_http_bearer_file_planted_negative() {
         let root = TestTempDir::new("bearer-inspect-negative");
@@ -3060,7 +3099,7 @@ mod authenticated_http {
             document["error"]["message"]
                 .as_str()
                 .is_some_and(|msg| msg.contains("payload withheld")),
-            "{document}"
+            "reflected error message must be withheld"
         );
         assert!(stderr_str(&rejected).contains("payload withheld"));
         let rows = proxy.observations();
