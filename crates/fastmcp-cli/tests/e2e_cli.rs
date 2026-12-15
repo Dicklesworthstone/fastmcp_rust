@@ -2082,6 +2082,45 @@ fn e2e_cli_inspect_output_file_refuses_fifo_without_a_writer() {
 
 #[cfg(unix)]
 #[test]
+fn e2e_cli_inspect_output_refuses_a_linked_ancestor_before_creation() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let directory = TestTempDir::new("inspect-linked-parent");
+    let direct = directory.join("real");
+    let link = directory.join("link");
+    std::fs::create_dir(&direct).unwrap();
+    std::fs::set_permissions(&direct, std::fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&direct, &link).unwrap();
+    let inspect = |parent: &Path, format: &str| {
+        let path = parent.join("nested/output.json");
+        run_cli(&fixture_server_args(
+            &["inspect", "-f", format, "-o", path.to_str().unwrap()],
+            &[],
+        ))
+    };
+    for format in ["json", "text"] {
+        let output = inspect(&link, format);
+        assert_eq!(output.status.code(), Some(1));
+        if format == "json" {
+            assert_inspect_destination_error(&output, "non-symlink");
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        assert!(stderr_str(&output).contains("non-symlink"));
+        assert_eq!(std::fs::read_link(&link).unwrap(), direct);
+        assert_eq!(std::fs::read_dir(&direct).unwrap().count(), 0);
+    }
+    let output = inspect(&direct, "json");
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    let bytes = std::fs::read(direct.join("nested/output.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report["server"]["name"], "echo-server");
+    assert_eq!(std::fs::read_dir(direct.join("nested")).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn e2e_cli_inspect_output_file_refuses_symlink_target() {
     use std::os::unix::fs::symlink;
 

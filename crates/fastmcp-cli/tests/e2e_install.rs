@@ -1254,6 +1254,39 @@ fn install_and_preview_refuse_traversal_before_decoding_an_existing_registry() {
 }
 
 #[test]
+fn install_and_preview_refuse_a_linked_parent_before_reading_the_registry() {
+    let home = mktemp_home("cline-linked-parent");
+    let real = home.join("real");
+    let link = home.join("link");
+    create_secure_fixture_directory(&home, &real);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let direct = real.join("settings.json");
+    let indirect = link.join("settings.json");
+    let nested = link.join("missing/settings.json");
+    write_secure_config_fixture(&direct, r#"{"private-canary":"#);
+    let before = registry_snapshot(&direct);
+    let preview = preview_args("cline");
+    for args in [&preview[..], &install_args("cline")] {
+        for (path, expected, forbidden) in [
+            (&direct, "Failed to parse JSON", "non-symlink"),
+            (&indirect, "non-symlink", "Failed to parse JSON"),
+            (&nested, "non-symlink", "Failed to parse JSON"),
+        ] {
+            let output = run_cli_with_cline_overrides(&home, Some(path), None, None, args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let diagnostic = stderr_str(&output);
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+            assert!(!diagnostic.contains(forbidden));
+            assert!(!diagnostic.contains("private-canary"));
+            assert!(registry_snapshot(&direct) == before);
+            assert_eq!(std::fs::read_link(&link).unwrap(), real);
+            assert!(!real.join("missing").exists());
+        }
+    }
+}
+
+#[test]
 fn install_and_preview_refuse_fifo_without_a_writer() {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
@@ -2709,7 +2742,6 @@ fn e2e_install_rejects_group_writable_config_without_mutation() {
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn e2e_install_rejects_unprotected_shared_parent_without_mutation() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2721,14 +2753,17 @@ fn e2e_install_rejects_unprotected_shared_parent_without_mutation() {
     let original = br#"{"mcpServers":{"existing":{"command":"x"}}}"#;
     write_secure_config_fixture(&path, original);
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o777)).unwrap();
-
-    let output = run_cli_with_home(
-        &home,
-        &["install", "my-server", "/bin/echo", "--target", "claude"],
-    );
-
-    assert!(!output.status.success());
-    assert!(stderr_str(&output).contains("writable by another group or user"));
+    let before = registry_snapshot(&path);
+    let install = ["install", "my-server", "/bin/echo", "--target", "claude"];
+    let mut preview = install.to_vec();
+    preview.push("--dry-run");
+    for args in [&preview[..], &install] {
+        let output = run_cli_with_home(&home, args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(stderr_str(&output).contains("writable by another group or user"));
+        assert!(registry_snapshot(&path) == before);
+    }
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
@@ -3267,7 +3302,6 @@ fn install_and_preview_keep_read_only_noops_and_refuse_real_changes() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn e2e_install_rejects_symlink_config_without_mutating_target() {
     use std::os::unix::fs::symlink;

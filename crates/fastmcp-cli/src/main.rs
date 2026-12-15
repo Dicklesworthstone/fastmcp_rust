@@ -2681,7 +2681,7 @@ impl FileMetadataStamp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 struct StableStatStamp {
     device: u64,
     inode: u64,
@@ -2697,18 +2697,17 @@ struct StableStatStamp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 struct StableStatStamp;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl StableStatStamp {
-    // rustix follows each Linux architecture's native stat field widths. The
-    // explicit conversions keep this normalization portable even though some
-    // of them are identities on x86_64.
+    // rustix follows native stat widths. Match MetadataExt::dev's widening
+    // of dev_t, which is signed on Apple platforms.
     #[allow(clippy::unnecessary_fallible_conversions, clippy::useless_conversion)]
     fn from_stat(metadata: &rustix::fs::Stat) -> Self {
         Self {
-            device: u64::from(metadata.st_dev),
+            device: i128::from(metadata.st_dev) as u64,
             inode: u64::from(metadata.st_ino),
             mode: u32::from(metadata.st_mode),
             owner: u32::from(metadata.st_uid),
@@ -2723,20 +2722,23 @@ impl StableStatStamp {
     }
 
     fn from_metadata(metadata: &Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
+        Self::from_stamp(&FileMetadataStamp::from_metadata(metadata))
+    }
 
+    fn from_stamp(metadata: &FileMetadataStamp) -> Self {
         Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            mode: metadata.mode(),
-            owner: metadata.uid(),
-            group: metadata.gid(),
-            links: metadata.nlink(),
-            length: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: u64::try_from(metadata.mtime_nsec()).unwrap_or(u64::MAX),
-            status_changed_seconds: metadata.ctime(),
-            status_changed_nanoseconds: u64::try_from(metadata.ctime_nsec()).unwrap_or(u64::MAX),
+            device: metadata.device,
+            inode: metadata.inode,
+            mode: metadata.mode,
+            owner: metadata.owner,
+            group: metadata.group,
+            links: metadata.links,
+            length: i64::try_from(metadata.length).unwrap_or(i64::MAX),
+            modified_seconds: metadata.modified_seconds,
+            modified_nanoseconds: u64::try_from(metadata.modified_nanoseconds).unwrap_or(u64::MAX),
+            status_changed_seconds: metadata.status_changed_seconds,
+            status_changed_nanoseconds: u64::try_from(metadata.status_changed_nanoseconds)
+                .unwrap_or(u64::MAX),
         }
     }
 }
@@ -3157,7 +3159,7 @@ fn read_destination_snapshot(
     }))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn read_destination_snapshot_at(
     parent: &SecuredParentDirectory,
     relative_name: &std::ffi::OsStr,
@@ -3351,7 +3353,7 @@ fn read_destination_snapshot_at(
     }))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn read_destination_snapshot_at(
     _parent: &SecuredParentDirectory,
     _relative_name: &std::ffi::OsStr,
@@ -13416,8 +13418,10 @@ fn preview_install(
     target: InstallTarget,
 ) -> McpResult<()> {
     validate_atomic_destination_name(config_path, "installation target config")?;
-    // Opening a publication parent may create directories. Only read the
-    // current snapshot here. Parent access and races are checked at install.
+    // Preview walks existing directories without creating or locking them.
+    #[cfg(unix)]
+    let snapshot = portable_install::read_bounded(config_path, CONFIG_INPUT_MAX_BYTES)?;
+    #[cfg(not(unix))]
     let snapshot = read_destination_snapshot(
         config_path,
         "installation target config",
@@ -13693,23 +13697,31 @@ fn ensure_atomic_replace_supported() -> McpResult<()> {
 }
 
 struct SecuredParentDirectory {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     path: PathBuf,
     handle: File,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     device: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     inode: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     ancestry: Vec<DirectoryIdentity>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DirectoryIdentity {
     path: PathBuf,
     device: u64,
     inode: u64,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentWalk {
+    RequireExisting,
+    AllowMissing,
+    CreateMissing,
 }
 
 impl SecuredParentDirectory {
@@ -13730,66 +13742,83 @@ impl SecuredParentDirectory {
 
     #[cfg(target_os = "linux")]
     fn open_linux(parent: &Path, destination: &Path, context: &str) -> McpResult<Self> {
-        use rustix::fs::{Mode, OFlags};
+        validate_atomic_parent(parent, destination, context)?;
+        let absolute_parent = std::path::absolute(parent).map_err(|error| {
+            bounded_file_io_error(destination, context, "resolve the parent of", &error)
+        })?;
+        let (existing, anchor) = walk_directory_ancestry(
+            &absolute_parent,
+            destination,
+            context,
+            ParentWalk::AllowMissing,
+        )?;
+        Self::finish_linux_open(absolute_parent, destination, context, &existing, &anchor)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_linux_open(
+        absolute_parent: PathBuf,
+        destination: &Path,
+        context: &str,
+        existing: &[DirectoryIdentity],
+        anchor: &File,
+    ) -> McpResult<Self> {
         use std::os::unix::fs::MetadataExt as _;
 
-        validate_atomic_parent(parent, destination, context)?;
-        let absolute_parent = if parent.is_absolute() {
-            parent.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|error| {
-                    fastmcp_core::McpError::internal_error(format!(
-                        "Failed to resolve the current directory for {context} at {} (I/O kind: {:?})",
-                        sanitize_config_path(destination),
-                        error.kind()
-                    ))
-                })?
-                .join(parent)
-        };
-
-        validate_directory_ancestry(&absolute_parent, destination, context, true)?;
-        let missing = missing_parent_directories(&absolute_parent, destination, context)?;
-        let (created_parent_handle, created) = if missing.is_empty() {
-            (None, Vec::new())
-        } else {
-            let (handle, created) =
-                create_missing_parent_directories_at(&missing, destination, context)?;
-            (Some(handle), created)
-        };
-        if !created.is_empty() {
+        let last = existing.last().ok_or_else(|| {
+            fastmcp_core::McpError::internal_error("Missing verified parent directory")
+        })?;
+        let handle = open_directory_for_sync(anchor, destination, context)?;
+        let opened = handle.metadata().map_err(|error| {
+            bounded_file_io_error(destination, context, "inspect the parent of", &error)
+        })?;
+        if opened.dev() != last.device || opened.ino() != last.inode {
+            return Err(invalid_bounded_file(
+                destination,
+                context,
+                "parent-directory anchor changed before creation",
+            ));
+        }
+        // Derive the missing suffix from the walk, never by resolving a
+        // second path that might lead to a different existing ancestor.
+        let missing = absolute_parent.strip_prefix(&last.path).map_err(|_| {
+            invalid_bounded_file(destination, context, "parent is outside its verified anchor")
+        })?;
+        if !missing.as_os_str().is_empty() {
+            let (current, _) = walk_directory_ancestry(
+                &last.path,
+                destination,
+                context,
+                ParentWalk::RequireExisting,
+            )?;
+            if current.as_slice() != existing {
+                return Err(invalid_bounded_file(
+                    destination,
+                    context,
+                    "parent-directory identity changed before creation",
+                ));
+            }
+        }
+        let (handle, created) =
+            create_missing_parent_directories_at(handle, missing, destination, context)?;
+        if created > 0 {
             write_cli_warning(&format!(
-                "Created {} descriptor-anchored owner-only parent directories for {context} at {}; they are intentionally retained if a later step fails",
-                created.len(),
+                "Created {created} descriptor-anchored owner-only parent directories for {context} at {}. They are intentionally retained if a later step fails",
                 sanitize_config_path(destination)
             ));
         }
-        let ancestry = validate_directory_ancestry(&absolute_parent, destination, context, false)?;
+        let (ancestry, _) = walk_directory_ancestry(
+            &absolute_parent,
+            destination,
+            context,
+            ParentWalk::RequireExisting,
+        )?;
         let parent_identity = ancestry.last().ok_or_else(|| {
             fastmcp_core::McpError::internal_error(format!(
                 "Failed to establish parent-directory ancestry for {context} at {}",
                 sanitize_config_path(destination)
             ))
         })?;
-
-        let handle = if let Some(handle) = created_parent_handle {
-            handle
-        } else {
-            rustix::fs::open(
-                &absolute_parent,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )
-            .map(File::from)
-            .map_err(|error| {
-                let error = io::Error::from(error);
-                fastmcp_core::McpError::internal_error(format!(
-                    "Failed to open secured parent directory for {context} at {} (I/O kind: {:?})",
-                    sanitize_config_path(destination),
-                    error.kind()
-                ))
-            })?
-        };
 
         let opened = handle.metadata().map_err(|error| {
             fastmcp_core::McpError::internal_error(format!(
@@ -13798,7 +13827,10 @@ impl SecuredParentDirectory {
                 error.kind()
             ))
         })?;
-        if opened.dev() != parent_identity.device || opened.ino() != parent_identity.inode {
+        if !ancestry.starts_with(existing)
+            || opened.dev() != parent_identity.device
+            || opened.ino() != parent_identity.inode
+        {
             return Err(fastmcp_core::McpError::invalid_params(format!(
                 "Refusing to write {context} at {}: the parent directory changed while it was being opened",
                 sanitize_config_path(destination)
@@ -13827,7 +13859,7 @@ impl SecuredParentDirectory {
     }
 
     fn revalidate(&self, destination: &Path, context: &str) -> McpResult<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
 
@@ -13838,7 +13870,12 @@ impl SecuredParentDirectory {
                     error.kind()
                 ))
             })?;
-            let ancestry = validate_directory_ancestry(&self.path, destination, context, false)?;
+            let (ancestry, _) = walk_directory_ancestry(
+                &self.path,
+                destination,
+                context,
+                ParentWalk::RequireExisting,
+            )?;
             let parent_identity = ancestry.last();
             if parent_identity.is_none_or(|identity| {
                 identity.device != self.device || identity.inode != self.inode
@@ -13853,7 +13890,7 @@ impl SecuredParentDirectory {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
             let _ = (destination, context);
             Err(fastmcp_core::McpError::internal_error(
@@ -13902,14 +13939,17 @@ fn establish_publication_durability(
     publication_durability::establish(parent, staged, destination_name)
 }
 
-#[cfg(target_os = "linux")]
-fn validate_directory_ancestry(
+/// Return the verified chain and its last open descriptor. With AllowMissing
+/// the chain stops just before the first absent component.
+#[cfg(unix)]
+fn walk_directory_ancestry(
     parent: &Path,
     destination: &Path,
     context: &str,
-    allow_missing: bool,
-) -> McpResult<Vec<DirectoryIdentity>> {
-    use rustix::fs::{AtFlags, Mode, OFlags};
+    walk: ParentWalk,
+) -> McpResult<(Vec<DirectoryIdentity>, File)> {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat};
+    use rustix::io::Errno;
     use std::os::unix::fs::MetadataExt as _;
 
     if !parent.is_absolute() {
@@ -13918,23 +13958,25 @@ fn validate_directory_ancestry(
             sanitize_config_path(destination)
         )));
     }
+    validate_atomic_parent(parent, destination, context)?;
     let effective_user = rustix::process::geteuid().as_raw();
     let mut identities = Vec::new();
     let mut current_path = PathBuf::from("/");
-    let mut current = rustix::fs::open(
-        "/",
-        OFlags::PATH | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|error| {
-        let error = io::Error::from(error);
-        fastmcp_core::McpError::internal_error(format!(
-            "Failed to open the filesystem root while validating directory ancestry for {context} at {} (I/O kind: {:?})",
-            sanitize_config_path(destination),
-            error.kind()
-        ))
-    })?;
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY | OFlags::NONBLOCK;
+    let flags = access | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let mut current = rustix::fs::open("/", flags, Mode::empty())
+        .map(File::from)
+        .map_err(|error| {
+            let error = io::Error::from(error);
+            fastmcp_core::McpError::internal_error(format!(
+                "Failed to open the filesystem root while validating directory ancestry for {context} at {} (I/O kind: {:?})",
+                sanitize_config_path(destination),
+                error.kind()
+            ))
+        })?;
 
     let validate_opened = |metadata: &Metadata| -> McpResult<()> {
         if !metadata.is_dir() {
@@ -13979,19 +14021,33 @@ fn validate_directory_ancestry(
             continue;
         };
         current_path.push(name);
-        let child = match rustix::fs::openat(
-            &current,
-            name,
-            OFlags::PATH | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-            Mode::empty(),
-        ) {
+        let open_child = || openat(&current, name, flags, Mode::empty());
+        let mut child = open_child();
+        if matches!(child, Err(Errno::NOENT)) {
+            match walk {
+                ParentWalk::AllowMissing => break,
+                ParentWalk::RequireExisting => {}
+                ParentWalk::CreateMissing => {
+                    // Never create intermediate directories through a path
+                    // that another writer could redirect between lookups.
+                    mkdirat(&current, name, Mode::RWXU).map_err(|error| {
+                        bounded_file_io_error(
+                            destination,
+                            context,
+                            "create a private parent directory for",
+                            &error.into(),
+                        )
+                    })?;
+                    child = open_child();
+                }
+            }
+        }
+        let child = match child {
             Ok(child) => File::from(child),
             Err(error) => {
+                let invalid_directory = matches!(error, Errno::NOTDIR | Errno::LOOP);
                 let error = io::Error::from(error);
-                if allow_missing && error.kind() == io::ErrorKind::NotFound {
-                    break;
-                }
-                if error.kind() == io::ErrorKind::NotADirectory {
+                if invalid_directory {
                     return Err(fastmcp_core::McpError::invalid_params(format!(
                         "Refusing to write {context} at {}: every parent component must be a real, non-symlink directory",
                         sanitize_config_path(destination)
@@ -14022,9 +14078,10 @@ fn validate_directory_ancestry(
                 ))
             },
         )?;
+        let stamp = StableStatStamp::from_stat(&named);
         if !rustix::fs::FileType::from_raw_mode(named.st_mode).is_dir()
-            || named.st_dev != metadata.dev()
-            || named.st_ino != metadata.ino()
+            || stamp.device != metadata.dev()
+            || stamp.inode != metadata.ino()
         {
             return Err(fastmcp_core::McpError::invalid_params(format!(
                 "Refusing to write {context} at {}: a parent component changed identity during descriptor traversal",
@@ -14038,141 +14095,68 @@ fn validate_directory_ancestry(
         });
         current = child;
     }
-    Ok(identities)
+    Ok((identities, current))
 }
 
+// O_PATH supports lookups but not fsync. Reopen "." on the verified
+// descriptor rather than resolving the original pathname again.
 #[cfg(target_os = "linux")]
-fn missing_parent_directories(
-    parent: &Path,
-    destination: &Path,
-    context: &str,
-) -> McpResult<Vec<PathBuf>> {
-    let mut missing = Vec::new();
-    let mut cursor = parent;
-    loop {
-        match std::fs::symlink_metadata(cursor) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(fastmcp_core::McpError::invalid_params(format!(
-                        "Refusing to write {context} at {}: a required parent path is not a real directory",
-                        sanitize_config_path(destination)
-                    )));
-                }
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                missing.push(cursor.to_path_buf());
-                cursor = cursor
-                    .parent()
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-            }
-            Err(error) => {
-                return Err(fastmcp_core::McpError::internal_error(format!(
-                    "Failed to inspect parent path for {context} at {} (I/O kind: {:?})",
-                    sanitize_config_path(destination),
-                    error.kind()
-                )));
-            }
-        }
-    }
-    Ok(missing)
+fn open_directory_for_sync(anchor: &File, destination: &Path, context: &str) -> McpResult<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    openat(anchor, ".", flags, Mode::empty())
+        .map(File::from)
+        .map_err(|error| {
+            bounded_file_io_error(destination, context, "open the parent of", &error.into())
+        })
 }
 
 #[cfg(target_os = "linux")]
 fn retained_parent_creation_error(
     destination: &Path,
     context: &str,
-    created: &[PathBuf],
+    created: usize,
     detail: &str,
 ) -> fastmcp_core::McpError {
-    if !created.is_empty() {
+    if created > 0 {
         write_cli_warning(&format!(
-            "Created {} owner-only parent directories for {context} at {} before parent creation stopped; they were intentionally retained and their displayed paths are last-known diagnostics only",
-            created.len(),
+            "Created {created} owner-only parent directories for {context} at {} before parent creation stopped. They were intentionally retained and their displayed paths are last-known diagnostics only",
             sanitize_config_path(destination)
         ));
     }
     fastmcp_core::McpError::internal_error(format!(
-        "Failed to create descriptor-anchored owner-only parent directories for {context} at {} after creating and retaining {} directories: {detail}",
-        sanitize_config_path(destination),
-        created.len()
+        "Failed to create descriptor-anchored owner-only parent directories for {context} at {} after creating and retaining {created} directories: {detail}",
+        sanitize_config_path(destination)
     ))
 }
 
 #[cfg(target_os = "linux")]
 fn create_missing_parent_directories_at(
-    missing: &[PathBuf],
+    mut current: File,
+    missing: &Path,
     destination: &Path,
     context: &str,
-) -> McpResult<(File, Vec<PathBuf>)> {
+) -> McpResult<(File, usize)> {
     use rustix::fs::{AtFlags, Mode, OFlags};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let highest_missing = missing.last().ok_or_else(|| {
-        fastmcp_core::McpError::internal_error(
-            "Missing-parent creation requires at least one missing component",
-        )
-    })?;
-    let anchor_path = usable_parent(highest_missing);
-    let anchor_metadata = std::fs::symlink_metadata(anchor_path).map_err(|error| {
-        fastmcp_core::McpError::internal_error(format!(
-            "Failed to inspect the existing parent anchor for {context} at {} (I/O kind: {:?})",
-            sanitize_config_path(destination),
-            error.kind()
-        ))
-    })?;
-    if anchor_metadata.file_type().is_symlink() || !anchor_metadata.is_dir() {
-        return Err(fastmcp_core::McpError::invalid_params(format!(
-            "Refusing to write {context} at {}: the existing parent anchor is not a real directory",
-            sanitize_config_path(destination)
-        )));
-    }
-    let mut current = rustix::fs::open(
-        anchor_path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|error| {
-        let error = io::Error::from(error);
-        fastmcp_core::McpError::internal_error(format!(
-            "Failed to open the existing parent anchor for {context} at {} (I/O kind: {:?})",
-            sanitize_config_path(destination),
-            error.kind()
-        ))
-    })?;
-    let anchor_opened = current.metadata().map_err(|error| {
-        fastmcp_core::McpError::internal_error(format!(
-            "Failed to inspect the opened parent anchor for {context} at {} (I/O kind: {:?})",
-            sanitize_config_path(destination),
-            error.kind()
-        ))
-    })?;
-    if anchor_opened.dev() != anchor_metadata.dev() || anchor_opened.ino() != anchor_metadata.ino()
-    {
-        return Err(fastmcp_core::McpError::invalid_params(format!(
-            "Refusing to write {context} at {}: the existing parent anchor changed while it was being opened",
-            sanitize_config_path(destination)
-        )));
-    }
-
-    let mut created = Vec::with_capacity(missing.len());
-    for directory in missing.iter().rev() {
-        let component = directory.file_name().ok_or_else(|| {
-            retained_parent_creation_error(
+    let mut created = 0;
+    for part in missing.components() {
+        let std::path::Component::Normal(component) = part else {
+            return Err(retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 "a missing directory had no single relative component",
-            )
-        })?;
+            ));
+        };
         let parent_attributes = list_extended_attribute_names(&current).map_err(|error| {
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "inspecting parent ACL metadata failed (I/O kind: {:?})",
                     error.kind()
@@ -14183,14 +14167,14 @@ fn create_missing_parent_directories_at(
             return Err(retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 "an existing parent has a default POSIX ACL that could alter newly created directory access",
             ));
         }
 
         let created_here = match rustix::fs::mkdirat(&current, component, Mode::RWXU) {
             Ok(()) => {
-                created.push(directory.clone());
+                created += 1;
                 true
             }
             Err(error) => {
@@ -14201,7 +14185,7 @@ fn create_missing_parent_directories_at(
                     return Err(retained_parent_creation_error(
                         destination,
                         context,
-                        &created,
+                        created,
                         &format!(
                             "descriptor-relative mkdir failed (I/O kind: {:?})",
                             error.kind()
@@ -14222,7 +14206,7 @@ fn create_missing_parent_directories_at(
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "capturing the new directory inode failed (I/O kind: {:?})",
                     error.kind()
@@ -14233,7 +14217,7 @@ fn create_missing_parent_directories_at(
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "inspecting the captured directory inode failed (I/O kind: {:?})",
                     error.kind()
@@ -14244,7 +14228,7 @@ fn create_missing_parent_directories_at(
             return Err(retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 "a concurrently occupied parent component was not a directory",
             ));
         }
@@ -14254,7 +14238,7 @@ fn create_missing_parent_directories_at(
                 return Err(retained_parent_creation_error(
                     destination,
                     context,
-                    &created,
+                    created,
                     "the newly captured directory was not owned by the effective user with no group/world access",
                 ));
             }
@@ -14269,7 +14253,7 @@ fn create_missing_parent_directories_at(
                     retained_parent_creation_error(
                         destination,
                         context,
-                        &created,
+                        created,
                         &format!(
                             "hardening the captured directory inode through procfs failed (I/O kind: {:?})",
                             error.kind()
@@ -14285,7 +14269,7 @@ fn create_missing_parent_directories_at(
                 return Err(retained_parent_creation_error(
                     destination,
                     context,
-                    &created,
+                    created,
                     "a concurrently created directory had an untrusted owner or unsafe writable permissions",
                 ));
             }
@@ -14295,7 +14279,7 @@ fn create_missing_parent_directories_at(
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "reinspecting the captured directory inode failed (I/O kind: {:?})",
                     error.kind()
@@ -14306,7 +14290,7 @@ fn create_missing_parent_directories_at(
             return Err(retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 "the captured directory inode did not retain exact owner-only permissions",
             ));
         }
@@ -14322,7 +14306,7 @@ fn create_missing_parent_directories_at(
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "opening the captured directory for traversal and durability failed (I/O kind: {:?})",
                     error.kind()
@@ -14333,7 +14317,7 @@ fn create_missing_parent_directories_at(
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "inspecting the traversable directory descriptor failed (I/O kind: {:?})",
                     error.kind()
@@ -14344,7 +14328,7 @@ fn create_missing_parent_directories_at(
             return Err(retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 "the traversable directory descriptor did not match the captured inode",
             ));
         }
@@ -14354,7 +14338,7 @@ fn create_missing_parent_directories_at(
                 retained_parent_creation_error(
                     destination,
                     context,
-                    &created,
+                    created,
                     &format!(
                         "revalidating the descriptor-relative directory name failed (I/O kind: {:?})",
                         error.kind()
@@ -14369,7 +14353,7 @@ fn create_missing_parent_directories_at(
             return Err(retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 "the descriptor-relative directory name changed identity after capture",
             ));
         }
@@ -14377,7 +14361,7 @@ fn create_missing_parent_directories_at(
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "inspecting captured directory ACL metadata failed (I/O kind: {:?})",
                     error.kind()
@@ -14390,7 +14374,7 @@ fn create_missing_parent_directories_at(
             return Err(retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 "the captured directory acquired POSIX ACL metadata that cannot be accepted safely",
             ));
         }
@@ -14402,7 +14386,7 @@ fn create_missing_parent_directories_at(
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "syncing the captured directory inode failed (I/O kind: {:?})",
                     error.kind()
@@ -14413,7 +14397,7 @@ fn create_missing_parent_directories_at(
             retained_parent_creation_error(
                 destination,
                 context,
-                &created,
+                created,
                 &format!(
                     "syncing the directory containing the captured entry failed (I/O kind: {:?})",
                     error.kind()
@@ -17071,9 +17055,8 @@ fn apply_install_entry(
 /// Portable installation-config publication for Unix platforms other than
 /// Linux (macOS, the BSDs), where Claude Desktop and Cursor run.
 ///
-/// The Linux path proves descriptor identity and preserves xattrs/ACLs across
-/// a no-clobber rename using Linux-only interfaces. This path keeps the
-/// properties that protect a user's config without those interfaces:
+/// Both writers pin the parent directory and reject symlink components.
+/// The portable writer applies the following checks.
 ///
 /// - refuse protected modes, shared inodes and ownership changes
 /// - check the staged bytes and recheck the original file after staging
@@ -17090,21 +17073,24 @@ fn apply_install_entry(
 #[cfg(unix)]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod portable_install {
-    use std::fs::{self, File, OpenOptions};
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{self, File};
     use std::io::{self, Write};
-    use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{FileExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use fastmcp_core::{McpError, McpResult};
+    use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, statat};
 
     use super::{
-        AtomicReplaceOutcome, CONFIG_INPUT_MAX_BYTES, DestinationSnapshot, FileMetadataStamp,
-        InstallDocumentChange, InstallTarget, McpServerConfig, PEER_FIELD_LIMIT,
-        apply_install_entry, install_document, prepare_json_config, read_destination_snapshot,
+        AtomicReplaceOutcome, CONFIG_INPUT_MAX_BYTES, DestinationSnapshot, ExistingFileSnapshot,
+        FileMetadataStamp, InstallDocumentChange, InstallTarget, McpServerConfig, PEER_FIELD_LIMIT,
+        ParentWalk, SecuredParentDirectory, StableStatStamp, apply_install_entry,
+        bounded_file_io_error, install_document, prepare_json_config, read_destination_snapshot_at,
         sanitize_config_path, sanitize_peer_text, usable_parent, validate_atomic_destination_name,
-        validate_unix_replacement, write_cli_warning, write_install_stdout,
+        validate_unix_replacement, walk_directory_ancestry, write_cli_warning, write_install_stdout,
     };
 
     static SIBLING_NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -17121,24 +17107,19 @@ mod portable_install {
         )
     }
 
-    /// Builds a bounded sibling path in `parent` guaranteed to stay well below
+    /// Builds a bounded sibling name guaranteed to stay well below
     /// POSIX `NAME_MAX` (255 bytes) even when `file_name` itself is near the
     /// limit, and strictly unique across concurrent callers in this process.
-    fn sibling_path(
-        parent: &Path,
-        prefix: &str,
-        file_name: &std::ffi::OsStr,
-        nonce: &str,
-    ) -> PathBuf {
+    fn sibling_name(prefix: &str, file_name: &OsStr, nonce: &str) -> OsString {
         let stem = file_name.to_string_lossy();
         let mut end = stem.len().min(MAX_SIBLING_STEM_BYTES);
         while end > 0 && !stem.is_char_boundary(end) {
             end -= 1;
         }
-        let mut name = std::ffi::OsString::from(prefix);
+        let mut name = OsString::from(prefix);
         name.push(&stem[..end]);
         name.push(format!(".{nonce}"));
-        parent.join(name)
+        name
     }
 
     /// What a successful publication did beyond writing the new content.
@@ -17207,8 +17188,65 @@ mod portable_install {
         })
     }
 
-    fn read_bounded(path: &Path, max: usize) -> McpResult<DestinationSnapshot> {
-        read_destination_snapshot(path, "installation config", max)
+    fn open_parent(
+        path: &Path,
+        context: &str,
+        walk: ParentWalk,
+    ) -> McpResult<Option<SecuredParentDirectory>> {
+        let parent = std::path::absolute(usable_parent(path)).map_err(|error| {
+            bounded_file_io_error(path, context, "resolve the parent of", &error)
+        })?;
+        let (ancestry, handle) = walk_directory_ancestry(&parent, path, context, walk)?;
+        let identity = ancestry.last().ok_or_else(|| {
+            McpError::internal_error("Missing directory identity after parent traversal")
+        })?;
+        if identity.path != parent {
+            return Ok(None);
+        }
+        Ok(Some(SecuredParentDirectory {
+            path: parent,
+            handle,
+            device: identity.device,
+            inode: identity.inode,
+            ancestry,
+        }))
+    }
+
+    fn publication_parent(
+        path: &Path,
+        context: &str,
+        original: &DestinationSnapshot,
+    ) -> McpResult<SecuredParentDirectory> {
+        let walk = match original {
+            DestinationSnapshot::Missing => ParentWalk::CreateMissing,
+            DestinationSnapshot::Existing(_) => ParentWalk::RequireExisting,
+        };
+        let parent = open_parent(path, context, walk)?
+            .ok_or_else(|| McpError::internal_error("Missing publication parent"))?;
+        // A Linux O_PATH handle supports relative lookups but not fsync.
+        #[cfg(target_os = "linux")]
+        let parent = SecuredParentDirectory {
+            handle: super::open_directory_for_sync(&parent.handle, path, context)?,
+            ..parent
+        };
+        parent.revalidate(path, context)?;
+        Ok(parent)
+    }
+
+    fn snapshot(path: &Path, context: &str, max: usize) -> McpResult<DestinationSnapshot> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| McpError::invalid_params("Missing destination name"))?;
+        let Some(parent) = open_parent(path, context, ParentWalk::AllowMissing)? else {
+            return Ok(DestinationSnapshot::Missing);
+        };
+        let result = read_destination_snapshot_at(&parent, name, path, context, max)?;
+        parent.revalidate(path, context)?;
+        Ok(result)
+    }
+
+    pub(super) fn read_bounded(path: &Path, max: usize) -> McpResult<DestinationSnapshot> {
+        snapshot(path, "installation config", max)
     }
 
     /// Atomically replaces a standalone CLI output file (such as `fastmcp
@@ -17227,7 +17265,6 @@ mod portable_install {
             )));
         }
         validate_atomic_destination_name(path, context)?;
-        let parent = usable_parent(path);
         let display = sanitize_config_path(path);
         let io_error = |action: &str, error: &io::Error| {
             McpError::internal_error(format!(
@@ -17240,9 +17277,9 @@ mod portable_install {
                 "Cannot write {context} at {display}: destination has no relative file name"
             ))
         })?;
-        let original = read_destination_snapshot(path, context, max_bytes)?;
+        let original = snapshot(path, context, max_bytes)?;
         if original.bytes() == Some(contents) {
-            if !original.matches(&read_destination_snapshot(path, context, max_bytes)?) {
+            if !original.matches(&snapshot(path, context, max_bytes)?) {
                 return Err(McpError::invalid_params(format!(
                     "Refusing to report {context} at {display} unchanged: the destination changed while the no-op was verified"
                 )));
@@ -17252,61 +17289,49 @@ mod portable_install {
         if let Some(existing) = original.existing() {
             validate_unix_replacement(existing, path, context)?;
         }
-        if original.existing().is_none() && !parent.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|error| io_error("create the output directory", &error))?;
-        }
+        let parent = publication_parent(path, context, &original)?;
         let nonce = next_sibling_nonce();
-        let stage = sibling_path(parent, super::PORTABLE_STAGE_PREFIX, file_name, &nonce);
-        let staged = write_staged(&stage, &original, contents)
+        let stage = sibling_name(super::PORTABLE_STAGE_PREFIX, file_name, &nonce);
+        let staged = write_staged(&parent.handle, &stage, &original, contents)
             .map_err(|error| io_error("stage the output file", &error))?;
         staged
             .verify_contents(contents)
             .map_err(|error| io_error("verify the staged output file", &error))?;
-        if !original.matches(&read_destination_snapshot(path, context, max_bytes)?) {
+        let current = read_destination_snapshot_at(&parent, file_name, path, context, max_bytes)?;
+        if !original.matches(&current) {
             return Err(McpError::invalid_params(format!(
                 "{context} at {display} changed during staging. The output was not published."
             )));
         }
+        parent.revalidate(path, context)?;
         let published = staged
-            .publish_to(path, &original)
+            .publish_to(file_name, &original)
             .map_err(|error| io_error("publish the output file", &error))?;
-        sync_after_publication(path, context, None, &published.file)?;
+        sync_after_publication(&parent, path, context, None, &published.file)?;
         Ok(AtomicReplaceOutcome::Committed)
     }
 
     fn sync_after_publication(
+        parent: &SecuredParentDirectory,
         path: &Path,
         context: &str,
         backup: Option<&Path>,
         published: &File,
     ) -> McpResult<()> {
-        use rustix::fs::{AtFlags, Mode, OFlags, fstat, open, stat, statat};
-
-        // Verify the exact entry in the directory we synced. A second
-        // directory may have appeared at the old path since the rename.
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        let parent = usable_parent(path);
-        open(parent, flags, Mode::empty())
-            .map(File::from)
-            .map_err(io::Error::from)
-            .and_then(|directory| {
-                directory.sync_all()?;
+        // Sync the directory we wrote into, even if another directory
+        // has appeared at its former path. Then verify both identities.
+        parent
+            .sync()
+            .and_then(|()| {
                 let name = path
                     .file_name()
                     .ok_or_else(|| io::Error::other("missing destination name"))?;
-                let held = fstat(published)?;
-                let named = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                let synced = fstat(&directory)?;
-                let current = stat(parent)?;
+                let held = rustix::fs::fstat(published)?;
+                let named = statat(&parent.handle, name, AtFlags::SYMLINK_NOFOLLOW)?;
                 if named.st_dev != held.st_dev
                     || named.st_ino != held.st_ino
                     || held.st_nlink != 1
-                    || synced.st_dev != current.st_dev
-                    || synced.st_ino != current.st_ino
+                    || parent.revalidate(path, context).is_err()
                 {
                     return Err(io::Error::other("publication identity changed"));
                 }
@@ -17328,27 +17353,31 @@ mod portable_install {
     // move it away and put an unrelated file at the same name.
     #[derive(Debug)]
     struct StagedFile<'a> {
-        path: &'a Path,
+        directory: &'a File,
+        name: &'a OsStr,
         file: File,
         stamp: FileMetadataStamp,
         cleanup: bool,
     }
 
-    fn discard_if_same_file(path: &Path, expected: &FileMetadataStamp) {
-        use std::os::unix::fs::MetadataExt as _;
+    fn named_stamp(directory: &File, name: &OsStr) -> io::Result<StableStatStamp> {
+        let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(StableStatStamp::from_stat(&stat))
+    }
 
-        if let Ok(named) = fs::symlink_metadata(path)
-            && named.dev() == expected.device
-            && named.ino() == expected.inode
+    fn discard_if_same_file(directory: &File, name: &OsStr, expected: &FileMetadataStamp) {
+        if let Ok(named) = named_stamp(directory, name)
+            && named.device == expected.device
+            && named.inode == expected.inode
         {
-            let _ = fs::remove_file(path);
+            let _ = rustix::fs::unlinkat(directory, name, AtFlags::empty());
         }
     }
 
     impl Drop for StagedFile<'_> {
         fn drop(&mut self) {
             if self.cleanup {
-                discard_if_same_file(self.path, &self.stamp);
+                discard_if_same_file(self.directory, self.name, &self.stamp);
             }
         }
     }
@@ -17377,15 +17406,17 @@ mod portable_install {
 
         fn publish_to(
             mut self,
-            destination: &Path,
+            destination: &OsStr,
             original: &DestinationSnapshot,
         ) -> io::Result<Self> {
-            let named = fs::symlink_metadata(self.path)?;
-            if FileMetadataStamp::from_metadata(&named) != self.stamp {
+            let dir = self.directory;
+            if named_stamp(dir, self.name)? != StableStatStamp::from_stamp(&self.stamp)
+                || FileMetadataStamp::from_metadata(&self.file.metadata()?) != self.stamp
+            {
                 return Err(io::Error::other("staged file changed before publication"));
             }
             if original.existing().is_some() {
-                fs::rename(self.path, destination)?;
+                rustix::fs::renameat(dir, self.name, dir, destination)?;
                 self.cleanup = false;
                 return Ok(self);
             }
@@ -17393,15 +17424,14 @@ mod portable_install {
             // between the last snapshot and this operation.
             #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
             {
-                use rustix::fs::{CWD, RenameFlags, renameat_with};
+                use rustix::fs::{RenameFlags, renameat_with};
 
-                renameat_with(CWD, self.path, CWD, destination, RenameFlags::NOREPLACE)
-                    .map_err(io::Error::from)?;
+                renameat_with(dir, self.name, dir, destination, RenameFlags::NOREPLACE)?;
             }
             #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
             {
-                fs::hard_link(self.path, destination)?;
-                discard_if_same_file(self.path, &self.stamp);
+                linkat(dir, self.name, dir, destination, AtFlags::empty())?;
+                discard_if_same_file(dir, self.name, &self.stamp);
             }
             self.cleanup = false;
             Ok(self)
@@ -17409,18 +17439,17 @@ mod portable_install {
     }
 
     fn write_staged<'a>(
-        path: &'a Path,
+        directory: &'a File,
+        name: &'a OsStr,
         original: &DestinationSnapshot,
         contents: &[u8],
     ) -> io::Result<StagedFile<'a>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let file = File::from(openat(directory, name, flags, Mode::RUSR | Mode::WUSR)?);
         let mut staged = StagedFile {
-            path,
+            directory,
+            name,
             stamp: FileMetadataStamp::from_metadata(&file.metadata()?),
             file,
             cleanup: true,
@@ -17458,33 +17487,52 @@ mod portable_install {
     // Creating our backup changes the link count and ctime of the original
     // inode. Both names must now have the same stamp, with every other field
     // still matching the snapshot taken before the link.
-    fn backup_matches(path: &Path, backup: &Path, original: &FileMetadataStamp) -> bool {
-        let (Ok(source), Ok(link)) = (fs::symlink_metadata(path), fs::symlink_metadata(backup))
-        else {
+    fn backup_matches(
+        parent: &SecuredParentDirectory,
+        path: &Path,
+        backup: &OsStr,
+        original: &ExistingFileSnapshot,
+    ) -> bool {
+        let Some(name) = path.file_name() else {
             return false;
         };
-        let mut linked = FileMetadataStamp::from_metadata(&link);
-        if FileMetadataStamp::from_metadata(&source) != linked
-            || original.links.checked_add(1) != Some(linked.links)
+        let Ok(DestinationSnapshot::Existing(source)) = read_destination_snapshot_at(
+            parent,
+            name,
+            path,
+            "installation config",
+            CONFIG_INPUT_MAX_BYTES,
+        ) else {
+            return false;
+        };
+        let mut linked = source.metadata;
+        let backup_stamp = named_stamp(&parent.handle, backup).ok();
+        if source.bytes != original.bytes
+            || source.replacement_metadata != original.replacement_metadata
+            || original.metadata.links.checked_add(1) != Some(linked.links)
+            || backup_stamp != Some(StableStatStamp::from_stamp(&linked))
         {
             return false;
         }
-        linked.links = original.links;
-        linked.status_changed_seconds = original.status_changed_seconds;
-        linked.status_changed_nanoseconds = original.status_changed_nanoseconds;
-        &linked == original
+        linked.links = original.metadata.links;
+        linked.status_changed_seconds = original.metadata.status_changed_seconds;
+        linked.status_changed_nanoseconds = original.metadata.status_changed_nanoseconds;
+        linked == original.metadata
     }
 
-    fn discard_redundant_backup(path: &Path, backup: &Path, original: &FileMetadataStamp) {
-        use std::os::unix::fs::MetadataExt as _;
-
+    fn discard_redundant_backup(
+        directory: &File,
+        name: &OsStr,
+        backup: &OsStr,
+        original: &FileMetadataStamp,
+    ) {
         // If the original name disappeared, this may be the last link to it.
-        if let Ok(named) = fs::symlink_metadata(path)
-            && named.dev() == original.device
-            && named.ino() == original.inode
-            && named.nlink() > 1
+        if let Ok(named) = named_stamp(directory, name)
+            && named.device == original.device
+            && named.inode == original.inode
+            && named.links > 1
         {
-            discard_if_same_file(backup, original);
+            discard_if_same_file(directory, backup, original);
         }
     }
 
@@ -17518,27 +17566,25 @@ mod portable_install {
         if let Some(existing) = original.existing() {
             validate_unix_replacement(existing, path, "installation config")?;
         }
-        let parent = usable_parent(path);
-        if original.existing().is_none() && !parent.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|error| io_error("create the config directory", &error))?;
-        }
+        let context = "installation config";
+        let parent = publication_parent(path, context, original)?;
+        let dir = &parent.handle;
+        let read = || {
+            read_destination_snapshot_at(&parent, file_name, path, context, CONFIG_INPUT_MAX_BYTES)
+        };
         let refuse_changed = || {
             McpError::invalid_params(format!(
-                "Installation config at {display} changed while the update was being prepared; nothing was written. Retry the command."
+                "Installation config at {display} changed while the update was being prepared. The update was not published."
             ))
         };
-        if !original.matches(&read_bounded(path, CONFIG_INPUT_MAX_BYTES)?) {
+        if !original.matches(&read()?) {
             return Err(refuse_changed());
         }
 
         let nonce = next_sibling_nonce();
-        let sibling = |prefix: &str| sibling_path(parent, prefix, file_name, &nonce);
+        let sibling = |prefix: &str| sibling_name(prefix, file_name, &nonce);
         let stage = sibling(super::PORTABLE_STAGE_PREFIX);
-        let staged = write_staged(&stage, original, contents)
+        let staged = write_staged(dir, &stage, original, contents)
             .map_err(|error| io_error("stage the new config", &error))?;
         after_stage();
         staged
@@ -17546,11 +17592,13 @@ mod portable_install {
             .map_err(|error| io_error("verify the staged config", &error))?;
         // Compare the complete snapshot before a backup link of our own
         // affects the original file's metadata.
-        if !original.matches(&read_bounded(path, CONFIG_INPUT_MAX_BYTES)?) {
+        if !original.matches(&read()?) {
             return Err(refuse_changed());
         }
+        parent.revalidate(path, context)?;
 
         let mut publication = Publication::default();
+        let backup = sibling(".fastmcp-backup.");
         if let Some(file) = original.existing() {
             // Keep the mode and xattr observation from the verified open.
             // Reopening by path here could block if a FIFO replaced the file.
@@ -17561,24 +17609,29 @@ mod portable_install {
                     super::ReplacementMetadataStatus::ExtendedAttributesPresent
                 );
             }
-            let backup = sibling(".fastmcp-backup.");
-            fs::hard_link(path, &backup).map_err(|error| io_error("link a backup", &error))?;
-            if !backup_matches(path, &backup, &file.metadata) {
-                discard_redundant_backup(path, &backup, &file.metadata);
+            linkat(dir, file_name, dir, backup.as_os_str(), AtFlags::empty())
+                .map_err(|error| io_error("link a backup", &error.into()))?;
+            if !backup_matches(&parent, path, &backup, file) {
+                discard_redundant_backup(dir, file_name, &backup, &file.metadata);
                 return Err(refuse_changed());
             }
-            publication.backup = Some(backup);
+            if let Err(error) = parent.revalidate(path, context) {
+                discard_redundant_backup(dir, file_name, &backup, &file.metadata);
+                return Err(error);
+            }
+            publication.backup = Some(usable_parent(path).join(&backup));
         }
-        let published = staged.publish_to(path, original).map_err(|error| {
-            if let (Some(backup), Some(file)) = (&publication.backup, original.existing()) {
-                discard_redundant_backup(path, backup, &file.metadata);
+        let published = staged.publish_to(file_name, original).map_err(|error| {
+            if let Some(file) = original.existing() {
+                discard_redundant_backup(dir, file_name, &backup, &file.metadata);
             }
             io_error("publish the new config", &error)
         })?;
         before_sync();
         sync_after_publication(
+            &parent,
             path,
-            "installation config",
+            context,
             publication.backup.as_deref(),
             &published.file,
         )?;
@@ -17594,7 +17647,7 @@ mod portable_install {
         use super::*;
 
         fn scratch(label: &str) -> PathBuf {
-            let directory = std::env::temp_dir().join(format!(
+            let directory = fs::canonicalize("/tmp").unwrap().join(format!(
                 "fastmcp-portable-install-{label}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
@@ -17603,6 +17656,7 @@ mod portable_install {
                     .as_nanos()
             ));
             fs::create_dir(&directory).expect("create scratch directory");
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
             directory
         }
 
@@ -17664,6 +17718,7 @@ mod portable_install {
             let directory = scratch("changed");
             let path = directory.join("config.json");
             fs::write(&path, b"what-we-read").expect("seed");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
             fs::write(&path, b"edited-elsewhere").expect("concurrent edit");
             let error = publish(&path, &original, b"new")
@@ -17691,7 +17746,7 @@ mod portable_install {
             );
             // A no-op must retain the exact file that was inspected, even
             // when another writer changes only its permissions.
-            let snapshot = || read_destination_snapshot(&path, "test", 5).unwrap();
+            let snapshot = || read_bounded(&path, 5).unwrap();
             let before = snapshot();
             assert!(before.matches(&snapshot()));
             fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
@@ -17721,6 +17776,7 @@ mod portable_install {
             let target = directory.join("managed.json");
             let path = directory.join("config.json");
             fs::write(&target, b"old").expect("seed target");
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
             let original = read_bounded(&target, CONFIG_INPUT_MAX_BYTES).unwrap();
             std::os::unix::fs::symlink(&target, &path).expect("link config to target");
 
@@ -17855,6 +17911,8 @@ mod portable_install {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
             let before = read_bounded(&path, 64).unwrap();
             let stage = directory.join("stage");
+            let dir = File::open(&directory).unwrap();
+            let name = stage.file_name().unwrap();
             for owner in [true, false] {
                 // Vary one field of the expected ownership without requiring
                 // privileges to transfer a file to a different account.
@@ -17867,7 +17925,7 @@ mod portable_install {
                     file.metadata.group ^= 1;
                 }
                 let changed = DestinationSnapshot::Existing(file);
-                let error = write_staged(&stage, &changed, b"new").unwrap_err();
+                let error = write_staged(&dir, name, &changed, b"new").unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
                 assert!(!stage.exists());
             }
@@ -17875,7 +17933,7 @@ mod portable_install {
             let mut different = bytes.clone();
             different[8192] = b'b';
             {
-                let staged = write_staged(&stage, &before, &bytes).unwrap();
+                let staged = write_staged(&dir, name, &before, &bytes).unwrap();
                 staged.verify_contents(&bytes).unwrap();
                 assert!(staged.verify_contents(&different).is_err());
                 assert!(staged.verify_contents(&bytes[..8192]).is_err());
@@ -17896,12 +17954,90 @@ mod portable_install {
         }
 
         #[test]
+        fn portable_publication_refuses_redirected_ancestors_before_creation() {
+            let root = scratch("redirected");
+            let direct = root.join("real");
+            let linked = root.join("link");
+            fs::create_dir(&direct).unwrap();
+            fs::set_permissions(&direct, fs::Permissions::from_mode(0o700)).unwrap();
+            std::os::unix::fs::symlink(&direct, &linked).unwrap();
+            let missing = DestinationSnapshot::Missing;
+            let path = linked.join("nested/config.json");
+            for error in [
+                read_bounded(&path, 64).unwrap_err(),
+                publish(&path, &missing, b"new").unwrap_err(),
+                replace_file(&path, b"new", "inspect output", 64).unwrap_err(),
+            ] {
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains("non-symlink"));
+                assert_eq!(fs::read_dir(&direct).unwrap().count(), 0);
+            }
+            let real = direct.join("nested/config.json");
+            assert!(read_bounded(&real, 64).unwrap().existing().is_none());
+            assert!(!direct.join("nested").exists());
+            assert!(publish(&real, &missing, b"new").unwrap().backup.is_none());
+            assert_eq!(mode(&direct.join("nested")), 0o700);
+            let before = read_bounded(&real, 64).unwrap();
+            assert_eq!(before.bytes(), Some(&b"new"[..]));
+            // Refuse even a no-op through a redirected parent.
+            assert!(read_bounded(&path, 64).is_err());
+            assert!(replace_file(&path, b"new", "inspect output", 64).is_err());
+            assert!(publish(&path, &before, b"replace").is_err());
+            assert!(before.matches(&read_bounded(&real, 64).unwrap()));
+            assert_eq!(fs::read_dir(direct.join("nested")).unwrap().count(), 1);
+            assert_eq!(fs::read_link(linked).unwrap(), direct);
+        }
+
+        #[test]
+        fn parent_rebound_after_staging_keeps_both_directories_unchanged() {
+            for existing in [false, true] {
+                let root = scratch("parent-rebound");
+                let directory = root.join("parent");
+                let moved = root.join("moved");
+                let path = directory.join("config.json");
+                fs::create_dir(&directory).unwrap();
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+                if existing {
+                    fs::write(&path, b"old").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                let before = read_bounded(&path, 64).unwrap();
+                let rebind = || {
+                    fs::rename(&directory, &moved).unwrap();
+                    fs::create_dir(&directory).unwrap();
+                    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+                    // The new parent contains an unrelated file at the
+                    // staging name. Cleanup belongs to the original parent.
+                    let stage = fs::read_dir(&moved)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .find(|name| name != "config.json")
+                        .expect("stage is present");
+                    let mut other = File::create_new(directory.join(stage)).unwrap();
+                    other.write_all(b"unrelated").unwrap();
+                };
+                let error = publish_staged_then(&path, &before, b"new", rebind, || {})
+                    .expect_err("the parent was replaced before rename");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains("parent-directory identity changed"));
+                assert!(!path.exists());
+                let mut entries = fs::read_dir(&directory).unwrap();
+                let untouched = entries.next().unwrap().unwrap().path();
+                assert_eq!(fs::read(untouched).unwrap(), b"unrelated");
+                assert!(entries.next().is_none());
+                assert!(before.matches(&read_bounded(&moved.join("config.json"), 64).unwrap()));
+                assert_eq!(fs::read_dir(&moved).unwrap().count(), usize::from(existing));
+            }
+        }
+
+        #[test]
         fn directory_sync_error_after_publication_preserves_the_result_and_backup() {
             for replace in [false, true] {
                 let root = scratch("sync-error");
                 let directory = root.join("parent");
                 let moved = root.join("moved");
                 fs::create_dir(&directory).unwrap();
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
                 let path = directory.join("config.json");
                 fs::write(&path, b"old").unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -17910,6 +18046,7 @@ mod portable_install {
                     fs::rename(&directory, &moved).unwrap();
                     if replace {
                         fs::create_dir(&directory).unwrap();
+                        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
                         fs::write(&path, b"new").unwrap();
                     }
                 };
@@ -17950,14 +18087,24 @@ mod portable_install {
                 let other = directory.join("other");
                 fs::write(&path, b"original").unwrap();
                 let original = read_bounded(&path, 64).unwrap();
-                let stamp = &original.existing().unwrap().metadata;
+                let parent = publication_parent(&path, "test", &original).unwrap();
+                let file = original.existing().unwrap();
+                let backup_name = backup.file_name().unwrap();
                 fs::hard_link(&path, &backup).unwrap();
-                assert!(backup_matches(&path, &backup, stamp));
+                assert!(backup_matches(&parent, &path, backup_name, file));
+                let mut different = file.clone();
+                different.bytes = b"modified".to_vec();
+                assert!(!backup_matches(&parent, &path, backup_name, &different));
                 fs::write(&other, b"replacement").unwrap();
                 fs::rename(other, if replace_backup { &backup } else { &path }).unwrap();
                 let expected = read_bounded(&backup, 64).unwrap();
-                assert!(!backup_matches(&path, &backup, stamp));
-                discard_redundant_backup(&path, &backup, stamp);
+                assert!(!backup_matches(&parent, &path, backup_name, file));
+                discard_redundant_backup(
+                    &parent.handle,
+                    path.file_name().unwrap(),
+                    backup_name,
+                    &file.metadata,
+                );
                 assert!(expected.matches(&read_bounded(&backup, 64).unwrap()));
                 assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
             }
@@ -17969,11 +18116,15 @@ mod portable_install {
             let path = directory.join("config.json");
             let stage = directory.join("stage");
             let moved = directory.join("moved");
-            let staged = write_staged(&stage, &DestinationSnapshot::Missing, b"proposed").unwrap();
+            let dir = File::open(&directory).unwrap();
+            let missing = DestinationSnapshot::Missing;
+            let name = stage.file_name().unwrap();
+            let staged = write_staged(&dir, name, &missing, b"proposed").unwrap();
             fs::rename(&stage, &moved).unwrap();
             fs::write(&stage, b"another writer").unwrap();
             let other = read_bounded(&stage, 64).unwrap();
-            assert!(staged.publish_to(&path, &DestinationSnapshot::Missing).is_err());
+            let destination = path.file_name().unwrap();
+            assert!(staged.publish_to(destination, &missing).is_err());
             assert!(!path.exists());
             assert!(other.matches(&read_bounded(&stage, 64).unwrap()));
             assert_eq!(fs::read(&moved).unwrap(), b"proposed");
@@ -17985,10 +18136,13 @@ mod portable_install {
             let path = directory.join("config.json");
             let stage = directory.join("stage");
             let missing = read_bounded(&path, 64).unwrap();
-            let staged = write_staged(&stage, &missing, b"proposed").unwrap();
+            let dir = File::open(&directory).unwrap();
+            let name = stage.file_name().unwrap();
+            let staged = write_staged(&dir, name, &missing, b"proposed").unwrap();
             fs::write(&path, b"concurrent").unwrap();
             let other = read_bounded(&path, 64).unwrap();
-            let error = staged.publish_to(&path, &missing).unwrap_err();
+            let destination = path.file_name().unwrap();
+            let error = staged.publish_to(destination, &missing).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
             assert!(other.matches(&read_bounded(&path, 64).unwrap()));
             assert!(!stage.exists());
@@ -18094,8 +18248,14 @@ mod portable_install {
             // AlreadyExists WITHOUT deleting or mutating the pre-existing file.
             let pre_existing = directory.join("existing-stage");
             fs::write(&pre_existing, b"keep-me").expect("seed pre-existing");
-            let err = write_staged(&pre_existing, &DestinationSnapshot::Missing, b"overwrite")
-                .expect_err("create_new must reject pre-existing path");
+            let dir = File::open(&directory).unwrap();
+            let err = write_staged(
+                &dir,
+                pre_existing.file_name().unwrap(),
+                &DestinationSnapshot::Missing,
+                b"overwrite",
+            )
+            .expect_err("create_new must reject pre-existing path");
             assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
             assert_eq!(
                 fs::read(&pre_existing).expect("pre-existing preserved"),
@@ -18110,11 +18270,9 @@ mod portable_install {
 
 /// Publishes one installation config update.
 ///
-/// Linux uses the proof-grade publication (descriptor-relative snapshots,
-/// xattr/ACL preservation, no-clobber rename, fsync proofs). Other Unix
-/// platforms, where Claude Desktop and Cursor actually run, use the portable
-/// atomic replacement in [`portable_install`]. Non-Unix platforms still
-/// refuse in [`ensure_atomic_replace_supported`].
+/// Linux applies its additional metadata and durability checks. Other Unix
+/// platforms use the portable atomic replacement in [`portable_install`].
+/// Non-Unix platforms still refuse in [`ensure_atomic_replace_supported`].
 fn install_json_registry(
     config_path: &Path,
     registry_name: &str,
@@ -25046,6 +25204,70 @@ IFS= read -r end
                 }
             }
             panic!("could not allocate retained atomic test directory")
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_parent_creation_rejects_a_rebound_anchor_before_mkdir() {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+            for use_link in [false, true] {
+                let root = retained_atomic_test_directory("anchor");
+                let anchor = root.join("anchor");
+                let moved = root.join("moved");
+                let replacement = root.join("replacement");
+                let parent = anchor.join("missing/nested");
+                let destination = parent.join("config.json");
+                let context = "test output";
+                let create = |path: &Path| {
+                    std::fs::create_dir(path).unwrap();
+                    std::fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+                };
+                create(&anchor);
+                let (chain, handle) = walk_directory_ancestry(
+                    &parent,
+                    &destination,
+                    context,
+                    ParentWalk::AllowMissing,
+                )
+                .unwrap();
+                assert_eq!(chain.last().unwrap().path, anchor);
+                std::fs::rename(&anchor, &moved).unwrap();
+                if use_link {
+                    create(&replacement);
+                    symlink(&replacement, &anchor).unwrap();
+                } else {
+                    create(&anchor);
+                }
+                let Err(error) = SecuredParentDirectory::finish_linux_open(
+                    parent,
+                    &destination,
+                    context,
+                    &chain,
+                    &handle,
+                ) else {
+                    panic!("the parent was replaced before creation");
+                };
+                assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+                let reason = if use_link {
+                    "non-symlink"
+                } else {
+                    "parent-directory identity changed"
+                };
+                assert!(error.message.contains(reason));
+                assert_eq!(std::fs::read_dir(&anchor).unwrap().count(), 0);
+                assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+                assert_eq!(anchor.is_symlink(), use_link);
+
+                let real = moved.join("missing/nested");
+                let file = real.join("config.json");
+                let secured = SecuredParentDirectory::open(&real, &file, context).unwrap();
+                let metadata = std::fs::metadata(&real).unwrap();
+                assert_eq!(metadata.mode() & 0o777, 0o700);
+                assert_eq!(secured.handle.metadata().unwrap().ino(), metadata.ino());
+                assert!(!file.exists());
+                assert_eq!(std::fs::read_dir(&anchor).unwrap().count(), 0);
+            }
         }
 
         #[cfg(target_os = "linux")]
