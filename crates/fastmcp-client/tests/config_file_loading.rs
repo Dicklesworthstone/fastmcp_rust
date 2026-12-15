@@ -119,8 +119,14 @@ fn vscode_default_path_loads_a_real_registry_with_comments() {
         ".vscode/mcp.json",
         br#"{/* comment */"servers":{"local":{"command":"server",},},}"#,
     );
-    let config = ConfigLoader::from_path(path).load().unwrap();
+    let config = ConfigLoader::from_path(&path).load().unwrap();
     assert_eq!(config.get_server("local").unwrap().command, "server");
+    for directory_path in [path.join(""), path.join(".")] {
+        assert!(matches!(
+            McpConfig::from_file(directory_path),
+            Err(ConfigError::ReadError(_))
+        ));
+    }
 }
 
 #[test]
@@ -239,6 +245,55 @@ fn load_all_keeps_documented_override_order_and_rejects_any_bad_input() {
 
 #[cfg(unix)]
 #[test]
+fn discovery_refuses_special_files_and_dangling_links_before_fallback() {
+    let mut scratch = Scratch::new();
+    let valid = scratch.write(
+        "valid.json",
+        br#"{"mcpServers":{"local":{"command":"review"}}}"#,
+    );
+    assert_server(&valid, "review");
+    scratch.directory("directory.json");
+    let missing = scratch.path("missing.json");
+    for (name, target) in [("linked.json", &valid), ("dangling.json", &missing)] {
+        let link = scratch.path(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        scratch.files.push(link);
+    }
+    for name in ["directory.json", "linked.json", "dangling.json"] {
+        let path = scratch.path(name);
+        let loader = ConfigLoader::from_path(&path).with_path(&valid);
+        for result in [McpConfig::from_file(&path), loader.load(), loader.load_all()] {
+            assert!(matches!(result, Err(ConfigError::ReadError(_))), "{name}");
+        }
+    }
+    assert_server(&valid, "review");
+}
+
+#[cfg(unix)]
+#[test]
+fn project_config_parent_must_be_a_directory_without_indirection() {
+    let mut scratch = Scratch::new();
+    scratch.directory("shared");
+    for (folder, leaf) in [(".mcp", "config.json"), (".vscode", "mcp.json")] {
+        let regular = scratch.write(
+            &format!("shared/{leaf}"),
+            br#"{"mcpServers":{"local":{"command":"review"}}}"#,
+        );
+        assert_server(&regular, "review");
+        let linked = scratch.path(folder);
+        std::os::unix::fs::symlink(scratch.path("shared"), &linked).unwrap();
+        let candidate = linked.join(leaf);
+        scratch.files.push(linked);
+        assert!(candidate.is_file());
+        let loader = ConfigLoader::from_path(candidate).with_path(regular);
+        assert!(matches!(loader.load(), Err(ConfigError::ReadError(_))));
+        assert!(matches!(loader.load_all(), Err(ConfigError::ReadError(_))));
+        assert!(scratch.path(folder).is_symlink());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_filesystem_error_cannot_silently_select_a_lower_priority_config() {
     let mut scratch = Scratch::new();
     let loop_path = scratch.path("loop.json");
@@ -248,8 +303,8 @@ fn a_filesystem_error_cannot_silently_select_a_lower_priority_config() {
         "valid.json",
         br#"{"mcpServers":{"local":{"command":"fallback"}}}"#,
     );
-    // Path::exists() reports false for the loop. Discovery must attempt the
-    // open and preserve ELOOP instead of skipping to the fallback config.
+    // Path::exists() reports false for the loop. Discovery must still reject
+    // the link instead of skipping to the fallback config.
     assert!(!loop_path.exists());
     let loader = ConfigLoader::from_path(loop_path).with_path(valid);
     assert!(matches!(loader.load(), Err(ConfigError::ReadError(_))));

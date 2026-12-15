@@ -861,8 +861,9 @@ enum Commands {
 
     /// List configured MCP servers.
     ///
-    /// By default, scans Claude Desktop, Cursor, Cline and project-local
-    /// mcp.json and mcp.toml files. Use --target to list just one client.
+    /// By default, scans Claude Desktop, Cursor, Cline and four project files
+    /// (mcp.json, mcp.toml, .mcp/config.json and .vscode/mcp.json).
+    /// Use --target to list just one client.
     /// Native FastMCP bundles list each configured transport separately.
     /// Auto shows both HTTP candidates without contacting the server.
     List {
@@ -4461,28 +4462,27 @@ enum ListProfile {
     Client(InstallTarget),
 }
 
-// Native serialization always includes "http" in JSON, even for stdio.
-// Only the client knows how to validate the complete immutable route bundle.
+// Use the client's transport selection for both explicitly loaded bundles
+// and project files. A single entry can expose stdio and multiple HTTP routes.
 fn append_native_transports(
     path: &Path,
     source_name: &str,
     name: &str,
-    config: &serde_json::Value,
+    server: fastmcp_client::mcp_config::ServerConfig,
+    has_environment: bool,
     entries: &mut Vec<ServerEntry>,
 ) -> McpResult<()> {
     let invalid = || invalid_server_entry(path, source_name, name, "schema validation failed");
-    let server = fastmcp_client::mcp_config::ServerConfig::deserialize(config)
-        .map_err(|_| invalid())?;
     let plan = server
         .http_endpoint_config()
         .map(fastmcp_client::mcp_config::HttpEndpointConfig::protocol_plan)
         .transpose()
         .map_err(|_| invalid())?;
-    if config.get("command").is_some() {
+    if server.has_stdio_transport() {
         let local = McpServerConfig {
             command: server.command,
             args: server.args,
-            env: config.get("env").map(|_| server.env),
+            env: has_environment.then_some(server.env),
             cwd: server.cwd,
             disabled: server.disabled,
         };
@@ -4514,35 +4514,27 @@ fn append_native_transports(
     Ok(())
 }
 
-fn parse_json_server_entries(
-    path: &std::path::Path,
+// Stage a complete file before adding any of its rows to the inventory. Check
+// both the declared server count and the expanded transport count.
+fn collect_server_entries<T>(
+    path: &Path,
     source_name: &str,
-    map: &serde_json::Map<String, serde_json::Value>,
-    profile: ListProfile,
+    registry: impl ExactSizeIterator<Item = T>,
+    mut append: impl FnMut(T, &mut Vec<ServerEntry>) -> McpResult<()>,
 ) -> McpResult<Vec<ServerEntry>> {
-    if map.len() > CLI_OUTPUT_MAX_ITEMS {
+    if registry.len() > CLI_OUTPUT_MAX_ITEMS {
         return Err(invalid_config_document(
             path,
             source_name,
             &format!(
                 "MCP server registry contains {} entries; maximum accepted count is {CLI_OUTPUT_MAX_ITEMS}",
-                map.len()
+                registry.len()
             ),
         ));
     }
-    let target = match profile {
-        ListProfile::Client(target) => Some(target),
-        ListProfile::Native | ListProfile::Project => None,
-    };
-    let mut entries = Vec::with_capacity(map.len());
-    for (name, config) in map {
-        if matches!(profile, ListProfile::Native) && config.get("http").is_some() {
-            append_native_transports(path, source_name, name, config, &mut entries)?;
-        } else {
-            entries.push(parse_json_server_entry(
-                path, source_name, name, config, target,
-            )?);
-        }
+    let mut entries = Vec::with_capacity(registry.len());
+    for item in registry {
+        append(item, &mut entries)?;
         if entries.len() > CLI_OUTPUT_MAX_ITEMS {
             return Err(invalid_config_document(
                 path,
@@ -4552,6 +4544,38 @@ fn parse_json_server_entries(
         }
     }
     Ok(entries)
+}
+
+fn parse_json_server_entries(
+    path: &Path,
+    source_name: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+    profile: ListProfile,
+) -> McpResult<Vec<ServerEntry>> {
+    let target = match profile {
+        ListProfile::Client(target) => Some(target),
+        ListProfile::Native | ListProfile::Project => None,
+    };
+    collect_server_entries(path, source_name, map.iter(), |(name, config), entries| {
+        if matches!(profile, ListProfile::Native) && config.get("http").is_some() {
+            let server = fastmcp_client::mcp_config::ServerConfig::deserialize(config).map_err(
+                |_| invalid_server_entry(path, source_name, name, "schema validation failed"),
+            )?;
+            append_native_transports(
+                path,
+                source_name,
+                name,
+                server,
+                config.get("env").is_some(),
+                entries,
+            )?;
+        } else {
+            entries.push(parse_json_server_entry(
+                path, source_name, name, config, target,
+            )?);
+        }
+        Ok(())
+    })
 }
 
 /// Client profiles are defined over JSON. Reject TOML values that would be
@@ -4792,6 +4816,43 @@ fn parse_server_config(
     Ok(())
 }
 
+fn client_project_servers(path: &Path, source: &str) -> McpResult<Vec<ServerEntry>> {
+    use fastmcp_client::mcp_config::{ConfigError, McpConfig};
+
+    let config = match McpConfig::from_file_with_limit(path, CONFIG_INPUT_MAX_BYTES) {
+        Ok(config) => config,
+        Err(ConfigError::NotFound(_)) => return Ok(Vec::new()),
+        Err(ConfigError::ReadError(error)) => return Err(config_read_error(path, source, &error)),
+        Err(ConfigError::FileTooLarge { .. }) => {
+            return Err(invalid_config_document(
+                path,
+                source,
+                "file exceeds the byte limit",
+            ));
+        }
+        Err(_) => {
+            return Err(invalid_config_document(
+                path,
+                source,
+                "invalid MCP configuration",
+            ));
+        }
+    };
+    let mut entries = collect_server_entries(
+        path,
+        source,
+        config.mcp_servers.into_iter(),
+        |(name, server), entries| {
+            let has_environment = !server.env.is_empty();
+            append_native_transports(path, source, &name, server, has_environment, entries)
+        },
+    )?;
+    // The client's registry is a HashMap. Sort only the bounded rows and
+    // preserve the stdio, modern, legacy order within each server.
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
 /// Load servers from project-local config files.
 fn load_project_local_servers(servers: &mut Vec<ServerEntry>) {
     for (path, source) in [
@@ -4807,6 +4868,16 @@ fn load_project_local_servers(servers: &mut Vec<ServerEntry>) {
                 "failed to load project config at {}: {e}",
                 sanitize_config_path(path)
             ));
+        }
+    }
+    for file in fastmcp_client::mcp_config::PROJECT_CONFIG_PATHS {
+        let path = Path::new(file);
+        match client_project_servers(path, &format!("Project ({file})")) {
+            Ok(entries) => servers.extend(entries),
+            Err(error) => write_cli_warning(&format!(
+                "failed to load project config at {}: {error}",
+                sanitize_config_path(path)
+            )),
         }
     }
 }

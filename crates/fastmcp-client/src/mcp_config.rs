@@ -78,6 +78,10 @@ pub use parse::jsonc_source_for_path;
 /// smaller bound. This is a configuration-file bound, not an MCP wire limit.
 pub const DEFAULT_MAX_CONFIG_FILE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Project files searched before platform-specific configuration, in order.
+/// The CLI also inventories these files when listing all configured servers.
+pub const PROJECT_CONFIG_PATHS: [&str; 2] = [".mcp/config.json", ".vscode/mcp.json"];
+
 /// Checks the command, arguments and optional working directory of a stdio
 /// launch without resolving paths or consulting the host environment.
 /// Arguments can be empty. All accepted strings are passed through verbatim.
@@ -290,6 +294,13 @@ impl ServerConfig {
                 || !self.args.is_empty()
                 || !self.env.is_empty()
                 || self.cwd.is_some())
+    }
+
+    /// Whether this entry was configured for stdio, independently of HTTP
+    /// routes, its disabled flag, or subsequent changes to the command text.
+    #[must_use]
+    pub const fn has_stdio_transport(&self) -> bool {
+        self.stdio_configured
     }
 
     /// Adds arguments.
@@ -811,6 +822,9 @@ impl McpConfig {
     /// `.vscode/mcp.json` path accepts JSONC; other paths require strict JSON.
     /// Parsing errors never trigger fallback to a different format. The read
     /// is bounded by [`DEFAULT_MAX_CONFIG_FILE_BYTES`] before deserialization.
+    /// The file must be regular and cannot be a symbolic link. For the two
+    /// [`PROJECT_CONFIG_PATHS`], the immediate directory must also be a real
+    /// directory. Earlier path components are resolved normally.
     ///
     /// # Errors
     ///
@@ -976,7 +990,7 @@ impl McpConfig {
             .validate()
             .map_err(ConfigError::ClientError)?;
         let config = self.enabled_server(name)?;
-        if !config.stdio_configured {
+        if !config.has_stdio_transport() {
             return Err(ConfigError::StdioNotConfigured(name.to_owned()));
         }
 
@@ -1240,10 +1254,7 @@ fn claude_desktop_config_path_from(locations: &ConfigLocations) -> Option<PathBu
 }
 
 fn default_config_paths_from(locations: &ConfigLocations) -> Vec<PathBuf> {
-    let mut paths = vec![
-        PathBuf::from(".mcp/config.json"),
-        PathBuf::from(".vscode/mcp.json"),
-    ];
+    let mut paths = Vec::from(PROJECT_CONFIG_PATHS.map(PathBuf::from));
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(claude_path) = claude_desktop_config_path_from(locations) {

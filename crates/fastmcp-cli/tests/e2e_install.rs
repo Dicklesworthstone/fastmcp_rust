@@ -1700,6 +1700,162 @@ fn install_cline_merges_disjoint_environment_and_refuses_conflicts() {
 }
 
 #[test]
+fn list_discovers_client_project_registries_without_changing_explicit_selection() {
+    let (home, cursor) = private_registry("cursor", cursor_path);
+    let installed = run_cli_with_home(&home, &install_args("cursor"));
+    assert!(installed.status.success(), "{}", stderr_str(&installed));
+    let root = home.join("mcp.json");
+    let native = home.join(".mcp/config.json");
+    let vscode = home.join(".vscode/mcp.json");
+    create_secure_fixture_directory(&home, native.parent().unwrap());
+    create_secure_fixture_directory(&home, vscode.parent().unwrap());
+    write_secure_config_fixture(&root, r#"{"servers":{"root":{"command":"root-server"}}}"#);
+    write_secure_config_fixture(&native, native_registry().to_string());
+    write_secure_config_fixture(
+        &vscode,
+        r#"{"servers":{/* local duplicate */"local":{
+            "command":"/bin/sh","args":["-c","printf ran > unexpected-launch"],
+        },},}"#,
+    );
+    let paths = [&cursor, &root, &native, &vscode];
+    let before = paths.map(|path| registry_snapshot(path));
+    let output = run_cli_with_home(&home, &["list", "--format", "json", "--verbose"]);
+    assert!(!stdout_str(&output).contains("private-canary"));
+    assert!(!stderr_str(&output).contains("private-canary"));
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    assert!(!stderr_str(&output).contains("failed to load project config"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = result["servers"].as_array().unwrap();
+    let expected = [
+        ("Cursor", "probe", "stdio"),
+        ("Project (mcp.json)", "root", "stdio"),
+        ("Project (.mcp/config.json)", "both", "stdio"),
+        ("Project (.mcp/config.json)", "both", "streamable-http"),
+        ("Project (.mcp/config.json)", "both", "sse"),
+        ("Project (.mcp/config.json)", "local", "stdio"),
+        ("Project (.mcp/config.json)", "remote", "streamable-http"),
+        ("Project (.vscode/mcp.json)", "local", "stdio"),
+    ];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (source, name, transport)) in rows.iter().zip(expected) {
+        assert_eq!(row["source"], source);
+        assert_eq!(row["name"], name);
+        assert_eq!(row["transport"], transport);
+        assert_eq!(row["enabled"], name != "both");
+    }
+    assert_eq!(rows[3]["endpoint"], "https://modern.example/<redacted-route>");
+    assert_eq!(rows[4]["endpoint"], "https://legacy.example/<redacted-route>");
+    assert_eq!(rows[5]["env"]["TOKEN"], "<redacted>");
+    assert_eq!(rows[7]["command"], "/bin/sh");
+    assert_eq!(result["redacted"], true);
+
+    for (flag, value, name) in [
+        ("--target", "cursor", "probe"),
+        ("--config", root.to_str().unwrap(), "root"),
+    ] {
+        let selected = run_cli_with_home(&home, &["list", flag, value, "-f", "json"]);
+        assert!(selected.status.success(), "{}", stderr_str(&selected));
+        let result: serde_json::Value = serde_json::from_slice(&selected.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["servers"][0]["name"], name);
+    }
+    assert!(!home.join("unexpected-launch").exists());
+    assert!(paths.map(|path| registry_snapshot(path)) == before);
+}
+
+#[test]
+fn list_isolates_invalid_project_registries_without_partial_rows() {
+    let home = mktemp_home("project-invalid");
+    let native = home.join(".mcp/config.json");
+    let vscode = home.join(".vscode/mcp.json");
+    create_secure_fixture_directory(&home, native.parent().unwrap());
+    create_secure_fixture_directory(&home, vscode.parent().unwrap());
+    // The three native servers contribute five transports. Fill the rest,
+    // then add only whitespace to reach the exact byte limit.
+    let mut expanded = native_registry();
+    let registry = expanded["mcpServers"].as_object_mut().unwrap();
+    for index in 0..251 {
+        registry.insert(
+            format!("cmd-{index}"),
+            serde_json::json!({"command":"/bin/echo"}),
+        );
+    }
+    let mut oversized = expanded.to_string().into_bytes();
+    oversized.resize(1024 * 1024, b' ');
+    write_secure_config_fixture(&native, &oversized);
+    let accepted = run_cli_with_home(&home, &["list", "--format", "json"]);
+    assert!(accepted.status.success());
+    assert!(!stderr_str(&accepted).contains("failed to load project config"));
+    let result: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert_eq!(result["servers"].as_array().unwrap().len(), 256);
+    assert_eq!(result["servers"][255]["name"], "remote");
+    assert!(!stdout_str(&accepted).contains("private-canary"));
+
+    // Independently cross each limit. The extra server still leaves only
+    // 255 names, so rejection must count the expanded transports.
+    oversized.push(b' ');
+    expanded["mcpServers"]["extra"] = serde_json::json!({"command":"extra"});
+    write_secure_config_fixture(
+        &vscode,
+        r#"{"servers":{"survivor":{"command":"/bin/echo"},}}"#,
+    );
+    let survivor = registry_snapshot(&vscode);
+    for contents in [
+        br#"{"servers":{"private-canary":"#.to_vec(),
+        br#"{"servers":{"partial":{"command":"ok"},"private-canary":{"command":" "}}}"#.to_vec(),
+        br#"{"servers":{"a":{"command":"first"},"\u0061":{"command":"second"}}}"#.to_vec(),
+        br#"{"servers":{"a":{"command":"first"}},"mcpServers":{}}"#.to_vec(),
+        oversized,
+        expanded.to_string().into_bytes(),
+    ] {
+        write_secure_config_fixture(&native, contents);
+        let before = registry_snapshot(&native);
+        let output = run_cli_with_home(&home, &["list", "--format", "json"]);
+        assert!(!stdout_str(&output).contains("private-canary"));
+        assert!(!stderr_str(&output).contains("private-canary"));
+        assert!(output.status.success());
+        assert!(stderr_str(&output).contains("failed to load project config at .mcp/config.json"));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["servers"][0]["name"], "survivor");
+        assert!(registry_snapshot(&native) == before);
+        assert!(registry_snapshot(&vscode) == survivor);
+    }
+}
+
+#[test]
+fn list_skips_unreadable_project_paths_without_opening_a_fifo() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let home = mktemp_home("project-special");
+    let fifo = home.join(".mcp/config.json");
+    create_secure_fixture_directory(&home, fifo.parent().unwrap());
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let shared = home.join("shared");
+    create_secure_fixture_directory(&home, &shared);
+    write_secure_config_fixture(
+        &shared.join("mcp.json"),
+        r#"{"servers":{"decoy":{"command":"unreachable"}}}"#,
+    );
+    std::os::unix::fs::symlink(&shared, home.join(".vscode")).unwrap();
+    write_secure_config_fixture(
+        &home.join("mcp.toml"),
+        "[servers.survivor]\ncommand='/bin/echo'",
+    );
+    // No writer. A blocking open would trip the subprocess deadline.
+    let output = run_cli_with_home(&home, &["list", "--format", "json"]);
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    for path in [".mcp/config.json", ".vscode/mcp.json"] {
+        assert!(stderr_str(&output).contains(&format!("failed to load project config at {path}")));
+    }
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(result["servers"][0]["name"], "survivor");
+    assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
+    assert!(home.join(".vscode").is_symlink());
+}
+
+#[test]
 fn list_warns_only_for_present_but_unreadable_project_configs() {
     let home = mktemp_home("project-config");
     let args = ["list", "--format", "json"];
