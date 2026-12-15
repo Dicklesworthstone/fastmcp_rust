@@ -4146,10 +4146,7 @@ struct RemoteServerProjection {
 }
 
 enum NormalizedClineServerEntry {
-    Stdio {
-        config: serde_json::Value,
-        credentials_configured: Option<bool>,
-    },
+    Stdio(serde_json::Map<String, serde_json::Value>),
     Remote(RemoteServerProjection),
 }
 
@@ -4198,12 +4195,9 @@ fn remote_credentials_configured(
 }
 
 fn normalize_flat_remote_entry(
-    config: &serde_json::Value,
+    fields: &serde_json::Map<String, serde_json::Value>,
     client_target: Option<InstallTarget>,
 ) -> Result<Option<RemoteServerProjection>, &'static str> {
-    let Some(fields) = config.as_object() else {
-        return Ok(None);
-    };
     let profile_target = client_target.unwrap_or(InstallTarget::Claude);
     let mut has_remote_field = false;
     for (field, value) in fields {
@@ -4271,9 +4265,8 @@ fn normalize_flat_remote_entry(
 }
 
 fn normalize_cline_nested_server_entry(
-    config: &serde_json::Value,
+    outer: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<NormalizedClineServerEntry, &'static str> {
-    let outer = config.as_object().ok_or("schema validation failed")?;
     let allowed_outer = [
         "transport",
         "disabled",
@@ -4338,13 +4331,7 @@ fn normalize_cline_nested_server_entry(
     if let Some(disabled) = outer.get("disabled") {
         normalized.insert("disabled".to_owned(), disabled.clone());
     }
-    Ok(NormalizedClineServerEntry::Stdio {
-        config: serde_json::Value::Object(normalized),
-        credentials_configured: outer
-            .get("oauth")
-            .is_some_and(|oauth| !oauth.is_null())
-            .then_some(true),
-    })
+    Ok(NormalizedClineServerEntry::Stdio(normalized))
 }
 
 fn server_entry_from_remote(
@@ -4373,62 +4360,46 @@ fn parse_json_server_entry(
     config: &serde_json::Value,
     client_target: Option<InstallTarget>,
 ) -> McpResult<ServerEntry> {
-    let (normalized, credentials_configured) = if client_target == Some(InstallTarget::Cline)
-        && config
-            .as_object()
-            .is_some_and(|fields| fields.contains_key("transport"))
-    {
-        match normalize_cline_nested_server_entry(config)
+    // Serde also accepts positional stdio fields. Require an object before
+    // choosing a profile and keep it as a map through normalization.
+    let invalid = || invalid_server_entry(path, source_name, name, "schema validation failed");
+    let outer = config.as_object().ok_or_else(invalid)?;
+    let cline = client_target == Some(InstallTarget::Cline);
+    let credentials_configured =
+        (cline && outer.get("oauth").is_some_and(|oauth| !oauth.is_null())).then_some(true);
+    let normalized;
+    let fields = if cline && outer.contains_key("transport") {
+        match normalize_cline_nested_server_entry(outer)
             .map_err(|detail| invalid_server_entry(path, source_name, name, detail))?
         {
-            NormalizedClineServerEntry::Stdio {
-                config,
-                credentials_configured,
-            } => (Some(config), credentials_configured),
+            NormalizedClineServerEntry::Stdio(config) => {
+                normalized = config;
+                &normalized
+            }
             NormalizedClineServerEntry::Remote(remote) => {
                 return Ok(server_entry_from_remote(source_name, name, remote));
             }
         }
     } else {
-        let credentials_configured = (client_target == Some(InstallTarget::Cline))
-            .then(|| {
-                config
-                    .as_object()
-                    .and_then(|fields| fields.get("oauth"))
-                    .is_some_and(|oauth| !oauth.is_null())
-            })
-            .filter(|configured| *configured);
-        (None, credentials_configured)
+        outer
     };
-    let config = normalized.as_ref().unwrap_or(config);
 
-    if let Some(remote) = normalize_flat_remote_entry(config, client_target)
+    if let Some(remote) = normalize_flat_remote_entry(fields, client_target)
         .map_err(|detail| invalid_server_entry(path, source_name, name, detail))?
     {
         return Ok(server_entry_from_remote(source_name, name, remote));
     }
-    if config
-        .as_object()
-        .is_some_and(|fields| match client_target {
-            Some(target) => fields.iter().any(|(field, value)| {
-                classify_client_server_field(target, field, value)
-                    == ClientServerFieldClass::Unsupported
-            }),
-            None => fields.iter().any(|(field, value)| match field.as_str() {
-                "type" => value.as_str() != Some("stdio"),
-                _ => !is_supported_server_config_field(field),
-            }),
+    // The flat projection validated every field against the client profile.
+    // Unprofiled stdio accepts only the common launch fields.
+    if client_target.is_none()
+        && fields.iter().any(|(field, value)| match field.as_str() {
+            "type" => value.as_str() != Some("stdio"),
+            _ => !is_supported_server_config_field(field),
         })
     {
-        return Err(invalid_server_entry(
-            path,
-            source_name,
-            name,
-            "schema validation failed",
-        ));
+        return Err(invalid());
     }
-    let mcp_config = McpServerConfig::deserialize(config)
-        .map_err(|_| invalid_server_entry(path, source_name, name, "schema validation failed"))?;
+    let mcp_config = McpServerConfig::deserialize(fields).map_err(|_| invalid())?;
     stdio_server_entry(path, source_name, name, mcp_config, credentials_configured)
 }
 
@@ -20837,6 +20808,22 @@ IFS= read -r end
                 &existing_with_stale_policy,
                 &semantic_desired
             ));
+        }
+
+        #[test]
+        fn named_server_entry_rejection_is_atomic() {
+            let path = Path::new("config.json");
+            let valid = r#"{"mcpServers":{"a":{"command":"first"},"b":{"command":"second"}}}"#;
+            let invalid =
+                r#"{"mcpServers":{"a":{"command":"first"},"b":["second",[],{},null,false]}}"#;
+            let mut entries = Vec::new();
+            parse_server_config(valid, path, "test", None, &mut entries).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().any(|entry| entry.command == "second"));
+            let before = serde_json::to_vec(&entries).unwrap();
+            let error = parse_server_config(invalid, path, "test", None, &mut entries).unwrap_err();
+            assert!(error.message.contains("schema validation failed"));
+            assert_eq!(serde_json::to_vec(&entries).unwrap(), before);
         }
 
         #[test]

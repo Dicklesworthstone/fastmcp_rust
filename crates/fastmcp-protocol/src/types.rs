@@ -830,10 +830,15 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-// A derived struct visitor also accepts positional sequences. Apps permission
-// markers and sampling choices must distinguish [] from {}. Stay on the map
-// stream so each wire struct can detect duplicate fields before normalization.
-pub(crate) fn deserialize_wire_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+/// Deserialize a struct from named members only, rejecting positional arrays.
+///
+/// Forwards the original map to the struct visitor so it can reject duplicate
+/// fields before any conversion to a JSON value could discard them.
+///
+/// # Errors
+///
+/// Returns a deserialization error for non-objects or invalid members.
+pub fn deserialize_wire_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

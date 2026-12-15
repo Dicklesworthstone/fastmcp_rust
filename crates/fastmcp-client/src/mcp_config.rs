@@ -236,17 +236,6 @@ impl Serialize for ServerConfig {
     }
 }
 
-impl<'de> Deserialize<'de> for ServerConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        parse::NativeServerConfig::deserialize(deserializer)?
-            .into_config(false)
-            .map_err(D::Error::custom)
-    }
-}
-
 impl std::fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerConfig")
@@ -654,6 +643,7 @@ fn parse_configured_target(
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HttpEndpointConfigWire {
+    #[serde(deserialize_with = "deserialize_http_policy")]
     policy: ProtocolPolicy,
     #[serde(default)]
     modern_post: Option<String>,
@@ -669,12 +659,24 @@ struct HttpEndpointConfigWire {
     legacy_receipt_generation: u64,
 }
 
+// Serde also accepts externally tagged unit variants such as {"Auto":null}.
+// A configuration selects its protocol policy with a literal string.
+fn deserialize_http_policy<'de, D>(deserializer: D) -> Result<ProtocolPolicy, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::IntoDeserializer as _;
+
+    let policy = String::deserialize(deserializer)?;
+    ProtocolPolicy::deserialize(policy.into_deserializer())
+}
+
 impl<'de> Deserialize<'de> for HttpEndpointConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let wire = HttpEndpointConfigWire::deserialize(deserializer)?;
+        let wire: HttpEndpointConfigWire = fastmcp_protocol::deserialize_wire_object(deserializer)?;
         Self::new(
             wire.policy,
             wire.modern_post,
@@ -851,14 +853,14 @@ impl McpConfig {
         input::load(path.as_ref(), max_bytes)
     }
 
-    /// Parses configuration from a JSON string.
+    /// Parses configuration from a JSON string. Both JSON and JSONC reject
+    /// duplicate keys and reserved value-decoder keys throughout the document.
     ///
     /// # Errors
     ///
     /// Returns an error if parsing fails.
     pub fn from_json(json: &str) -> Result<Self, ConfigError> {
-        serde_json::from_str(json)
-            .map_err(|_| ConfigError::ParseError("Invalid JSON configuration".to_string()))
+        parse::decode_json(json.as_bytes(), "Invalid JSON configuration")
     }
 
     /// Parses configuration from JSON with comments and trailing commas.
@@ -902,9 +904,13 @@ impl McpConfig {
     /// # Errors
     ///
     /// Returns [`ConfigError::SerializationFailed`] if an entry is invalid,
-    /// for example after adding a command to an HTTP-only server.
+    /// for example after adding a command to an HTTP-only server, or if the
+    /// document would fail the raw JSON checks in [`Self::from_json`].
     pub fn to_json(&self) -> Result<String, ConfigError> {
-        serde_json::to_string_pretty(self).map_err(|_| ConfigError::SerializationFailed)
+        let json =
+            serde_json::to_string_pretty(self).map_err(|_| ConfigError::SerializationFailed)?;
+        parse::admit_json(json.as_bytes()).map_err(|_| ConfigError::SerializationFailed)?;
+        Ok(json)
     }
 
     /// Serializes configuration to TOML.

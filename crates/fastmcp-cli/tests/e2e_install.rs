@@ -996,6 +996,49 @@ fn install_list_malformed_preserves_state() {
 }
 
 #[test]
+fn list_requires_named_entries_across_installed_and_custom_files() {
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let installed = ["list", "--target", target, "-f", "json"];
+        let custom = ["list", "--config", path.to_str().unwrap(), "-f", "json"];
+        let named = serde_json::json!({
+            "command":"/bin/echo", "args":[], "env":{"DATA":"private-canary"},
+            "cwd":"/", "disabled":false
+        });
+        let positional = serde_json::json!(["/bin/echo",[],{"DATA":"private-canary"},"/",false]);
+        for (entry, valid) in [(named, true), (positional, false)] {
+            let document = serde_json::json!({"mcpServers":{"probe":entry}});
+            write_secure_config_fixture(&path, document.to_string());
+            let before = registry_snapshot(&path);
+            for args in [&installed, &custom] {
+                let output = run_cli_with_home(&home, args);
+                assert!(!stdout_str(&output).contains("private-canary"));
+                assert!(!stderr_str(&output).contains("private-canary"));
+                assert_eq!(output.status.success(), valid, "{target}");
+                if valid {
+                    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                    assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+                    assert_eq!(result["servers"][0]["command"], "/bin/echo");
+                    assert_eq!(result["servers"][0]["env"]["DATA"], "<redacted>");
+                } else {
+                    assert!(output.stdout.is_empty());
+                    assert!(stderr_str(&output).contains("schema validation failed"));
+                }
+                assert!(registry_snapshot(&path) == before);
+            }
+            if !valid {
+                let output = run_cli_with_home(&home, &install_args(target));
+                assert!(!output.status.success());
+                assert!(stderr_str(&output).contains("must be a JSON object"));
+                assert!(!stderr_str(&output).contains("private-canary"));
+                assert!(registry_snapshot(&path) == before);
+            }
+        }
+    }
+}
+
+#[test]
 fn install_list_ambiguous_json_preserves_state() {
     let cases = [
         r#"{"mcpServers":{"old":{"command":"private-canary"}},"mcp\u0053ervers":{}}"#,
@@ -1214,6 +1257,7 @@ fn list_rejects_invalid_native_bundles() {
         ("modernPost", "https://post.example/private-canary".into()),
         ("legacySse", "https://legacy.example/#private-canary".into()),
         ("policy", "invalid".into()),
+        ("policy", serde_json::json!({"Auto":null})),
         ("unknown", "private-canary".into()),
     ] {
         let mut registry = native_registry();
@@ -1805,6 +1849,9 @@ fn list_isolates_invalid_project_registries_without_partial_rows() {
         br#"{"servers":{"partial":{"command":"ok"},"private-canary":{"command":" "}}}"#.to_vec(),
         br#"{"servers":{"a":{"command":"first"},"\u0061":{"command":"second"}}}"#.to_vec(),
         br#"{"servers":{"a":{"command":"first"}},"mcpServers":{}}"#.to_vec(),
+        br#"{"mcpServers":{"a":["stdio","private-canary"]}}"#.to_vec(),
+        br#"{"mcpServers":{},"extra":[{"k":"private-canary","\u006b":"second"}]}"#.to_vec(),
+        br#"{"mcpServers":{},"extra":{"\u0024serde_json::private::RawValue":"1"}}"#.to_vec(),
         oversized,
         expanded.to_string().into_bytes(),
     ] {

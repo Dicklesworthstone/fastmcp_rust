@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use fastmcp_protocol::{RawJsonAdmissionFailure, RawJsonTopLevel, admit_raw_json_for_value};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
 use super::{ConfigError, HttpEndpointConfig, McpConfig, ServerConfig};
@@ -90,9 +91,9 @@ where
 #[serde(rename_all = "camelCase")]
 struct ConfigWire {
     #[serde(default, alias = "mcp_servers", deserialize_with = "present")]
-    mcp_servers: Option<HashMap<String, NativeServerConfig>>,
+    mcp_servers: Option<HashMap<String, ServerObject>>,
     #[serde(default, deserialize_with = "present")]
-    servers: Option<HashMap<String, NativeServerConfig>>,
+    servers: Option<HashMap<String, ServerObject>>,
     #[serde(flatten, deserialize_with = "extra_fields")]
     extra: HashMap<String, serde_json::Value>,
 }
@@ -108,12 +109,29 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-// Entries are executable policy, not an extension bag. The exact same closed
-// field inventory is used for native registries, VS Code imports and direct
-// ServerConfig decoding; dialect-specific admission happens before conversion.
+// Keep the object requirement at the map value boundary. Otherwise the
+// derived struct can treat a two-element array as a type and a command.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct ServerObject(
+    #[serde(deserialize_with = "fastmcp_protocol::deserialize_wire_object")] NativeServerConfig,
+);
+
+impl<'de> Deserialize<'de> for ServerConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let ServerObject(server) = ServerObject::deserialize(deserializer)?;
+        server.into_config(false).map_err(D::Error::custom)
+    }
+}
+
+// Use the same closed field inventory for native registries, VS Code imports
+// and direct ServerConfig decoding, then apply the selected dialect.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct NativeServerConfig {
+struct NativeServerConfig {
     #[serde(rename = "type", default, deserialize_with = "present_field")]
     kind: Option<String>,
     #[serde(default, deserialize_with = "present_field")]
@@ -141,7 +159,7 @@ pub(super) struct NativeServerConfig {
 }
 
 impl NativeServerConfig {
-    pub(super) fn into_config(self, vscode: bool) -> Result<ServerConfig, &'static str> {
+    fn into_config(self, vscode: bool) -> Result<ServerConfig, &'static str> {
         if vscode && self.http.is_some() {
             return Err("VS Code entries cannot contain native HTTP endpoint bundles");
         }
@@ -224,7 +242,7 @@ impl<'de> Deserialize<'de> for McpConfig {
             (Some(mcp_servers), None) => Ok(Self {
                 mcp_servers: mcp_servers
                     .into_iter()
-                    .map(|(name, server)| {
+                    .map(|(name, ServerObject(server))| {
                         server
                             .into_config(false)
                             .map(|config| (name, config))
@@ -249,7 +267,7 @@ impl<'de> Deserialize<'de> for McpConfig {
                 }
                 let mcp_servers = servers
                     .into_iter()
-                    .map(|(name, server)| {
+                    .map(|(name, ServerObject(server))| {
                         server
                             .into_config(true)
                             .map(|config| (name, config))
@@ -263,13 +281,21 @@ impl<'de> Deserialize<'de> for McpConfig {
     }
 }
 
-pub(super) fn from_jsonc(json: &str) -> Result<McpConfig, ConfigError> {
-    decode_jsonc(&normalize_jsonc(json)?)
+// File intake enforces its own byte limit before normalization. In-memory
+// strings still need the shared structural limits and member checks, including
+// nested extension data that ConfigWire deserializes as serde_json::Value.
+pub(super) fn admit_json(bytes: &[u8]) -> Result<(), RawJsonAdmissionFailure> {
+    admit_raw_json_for_value(bytes, bytes.len(), RawJsonTopLevel::SecurityDocumentObject)
 }
 
-fn decode_jsonc(bytes: &[u8]) -> Result<McpConfig, ConfigError> {
-    serde_json::from_slice(bytes)
-        .map_err(|_| ConfigError::ParseError("Invalid JSONC configuration".to_owned()))
+pub(super) fn decode_json(bytes: &[u8], diagnostic: &str) -> Result<McpConfig, ConfigError> {
+    let invalid = || ConfigError::ParseError(diagnostic.to_owned());
+    admit_json(bytes).map_err(|_| invalid())?;
+    serde_json::from_slice(bytes).map_err(|_| invalid())
+}
+
+pub(super) fn from_jsonc(json: &str) -> Result<McpConfig, ConfigError> {
+    decode_json(&normalize_jsonc(json)?, "Invalid JSONC configuration")
 }
 
 fn normalize_jsonc(json: &str) -> Result<Vec<u8>, ConfigError> {
@@ -416,7 +442,7 @@ pub(super) fn from_path_content(
         return McpConfig::from_toml(content);
     }
     if let Some(bytes) = jsonc_source_for_path(path, content)? {
-        return decode_jsonc(&bytes);
+        return decode_json(&bytes, "Invalid JSONC configuration");
     }
     // No trial-and-error fallback: a malformed JSON file must not be
     // reinterpreted as a different, more permissive configuration dialect.
@@ -481,6 +507,95 @@ mod tests {
             assert!(McpConfig::from_json(&invalid).is_err(), "{registry}");
             assert!(McpConfig::from_jsonc(&invalid).is_err(), "{registry}");
         }
+    }
+
+    #[test]
+    fn server_entries_require_named_fields_in_every_dialect() {
+        let named = serde_json::json!({"type":"stdio","command":"review"});
+        let positional = serde_json::json!(["stdio", "review"]);
+        let server = serde_json::from_value::<ServerConfig>(named.clone()).unwrap();
+        assert!(server.has_stdio_transport());
+        assert_eq!(server.command, "review");
+        assert!(serde_json::from_value::<ServerConfig>(positional.clone()).is_err());
+        assert!(serde_json::from_str::<ServerConfig>(&positional.to_string()).is_err());
+        let duplicate = r#"{"command":"review","comm\u0061nd":"other"}"#;
+        assert!(serde_json::from_str::<ServerConfig>(duplicate).is_err());
+
+        for registry in ["mcpServers", "mcp_servers", "servers"] {
+            let valid = serde_json::json!({(registry): {"local": named}}).to_string();
+            let invalid = serde_json::json!({(registry): {"local": positional}}).to_string();
+            for decode in [McpConfig::from_json, McpConfig::from_jsonc] {
+                let config = decode(&valid).unwrap();
+                assert_eq!(config.get_server("local").unwrap().command, "review");
+                assert!(matches!(decode(&invalid), Err(ConfigError::ParseError(_))));
+            }
+            let valid = format!("[{registry}.local]\ntype='stdio'\ncommand='review'");
+            let invalid = format!("[{registry}]\nlocal=['stdio','review']");
+            let config = McpConfig::from_toml(&valid).unwrap();
+            assert_eq!(config.get_server("local").unwrap().command, "review");
+            assert!(McpConfig::from_toml(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn http_bundles_require_objects_and_string_policies() {
+        let url = "https://example.test/private-route";
+        let named = serde_json::json!({
+            "policy":"ModernOnly", "modernPost":url,
+            "credentialPartition":"c", "securityPartition":"s", "transportProfile":"t",
+            "policyGeneration":1, "configurationGeneration":1, "legacyReceiptGeneration":0
+        });
+        let endpoint = serde_json::from_value::<HttpEndpointConfig>(named.clone()).unwrap();
+        assert_eq!(endpoint.policy(), super::super::ProtocolPolicy::ModernOnly);
+        let registry = |http| serde_json::json!({"mcpServers":{"remote":{"http":http}}});
+        let valid = registry(named.clone()).to_string();
+        let config = McpConfig::from_json(&valid).unwrap();
+        let server = config.get_server("remote").unwrap();
+        assert!(!server.has_stdio_transport());
+        assert_eq!(server.http_endpoint_config(), Some(&endpoint));
+
+        let mut tagged = named;
+        tagged["policy"] = serde_json::json!({"ModernOnly":null});
+        let positional = serde_json::json!(["ModernOnly",url,null,null,"c","s","t",1,1,0]);
+        for invalid in [positional, tagged] {
+            assert!(serde_json::from_value::<HttpEndpointConfig>(invalid.clone()).is_err());
+            let source = registry(invalid).to_string();
+            for decode in [McpConfig::from_json, McpConfig::from_jsonc] {
+                let error = decode(&source).unwrap_err();
+                assert!(!error.to_string().contains("private-route"));
+            }
+        }
+    }
+
+    #[test]
+    fn raw_config_json_checks_all_members_before_decoding() {
+        let valid = r#"{"mcpServers":{"ok":{"command":"review"}},
+            "extra":[{"label":"$serde_json::private::Number","other":"private-canary"}]}"#;
+        for decode in [McpConfig::from_json, McpConfig::from_jsonc] {
+            let config = decode(valid).unwrap();
+            assert_eq!(config.get_server("ok").unwrap().command, "review");
+            for key in [
+                r#"l\u0061bel"#,
+                r#"\u0024serde_json::private::Number"#,
+                r#"$serde_json::private::Raw\u0056alue"#,
+            ] {
+                let invalid = valid.replace("other", key);
+                let error = decode(&invalid).unwrap_err();
+                assert!(!error.to_string().contains("private-canary"));
+            }
+        }
+        let commented = r#"{"mcpServers":{},/*comment*/"extra":{"x":1,"x":2,}}"#;
+        assert!(McpConfig::from_jsonc(commented).is_err());
+
+        let mut config = McpConfig::new();
+        let reserved = "$serde_json::private::RawValue";
+        config.add_server("local", ServerConfig::new("review").with_env("DATA", reserved));
+        let saved = config.to_json().unwrap();
+        let restored = McpConfig::from_json(&saved).unwrap();
+        assert_eq!(restored.get_server("local").unwrap().env["DATA"], reserved);
+        config.add_server("local", ServerConfig::new("review").with_env(reserved, "DATA"));
+        assert!(matches!(config.to_json(), Err(ConfigError::SerializationFailed)));
+        assert_eq!(config.get_server("local").unwrap().env[reserved], "DATA");
     }
 
     #[test]
