@@ -580,9 +580,9 @@ mod tests {
             let config = decode(&valid).unwrap();
             assert_eq!(config.get_server("ok").unwrap().command, "review");
             for key in [
-                r#"l\u0061bel"#,
-                r#"\u0024serde_json::private::Number"#,
-                r#"$serde_json::private::Raw\u0056alue"#,
+                r"l\u0061bel",
+                r"\u0024serde_json::private::Number",
+                r"$serde_json::private::Raw\u0056alue",
             ] {
                 let invalid = valid.replace("other", key);
                 let error = decode(&invalid).unwrap_err();

@@ -17587,7 +17587,13 @@ async fn dispatch_http_request_async(
     if request.method == HttpMethod::Post
         && request.path == endpoint.server.http_config.handler_config.base_path
     {
-        return dispatch_modern_http_request(cx, endpoint, modern_sessions, request).await;
+        return Box::pin(dispatch_modern_http_request(
+            cx,
+            endpoint,
+            modern_sessions,
+            request,
+        ))
+        .await;
     }
 
     let mut session = match endpoint.open_session(cx) {
@@ -57200,12 +57206,12 @@ mod lib_unit_tests {
                     ))
                     .map_err(|error| format!("MRTR shutdown retry did not serialize: {error}"))?,
                 );
-            let retry = dispatch_modern_http_request(
+            let retry = Box::pin(dispatch_modern_http_request(
                 &Cx::for_testing(),
                 &endpoint,
                 &modern_sessions,
                 retry,
-            )
+            ))
             .await;
             let retry: JsonRpcResponse = serde_json::from_slice(&retry.body)
                 .map_err(|error| format!("MRTR shutdown retry was not valid JSON-RPC: {error}"))?;
@@ -63825,9 +63831,9 @@ mod lib_unit_tests {
     #[cfg(feature = "legacy-2024-11-05")]
     #[test]
     fn live_http_legacy_blocking_bridge_returns_dispatch_response() {
-        run_live_http_test(
-            |cx| async move { live_http_legacy_blocking_bridge_probe(&cx, false).await },
-        );
+        run_live_http_test(|cx| async move {
+            Box::pin(live_http_legacy_blocking_bridge_probe(&cx, false)).await
+        });
     }
 
     // Exact-2024 era: legacy HTTP blocking dispatch bridge.
@@ -63837,7 +63843,7 @@ mod lib_unit_tests {
         run_live_http_test(|cx| async move {
             // This differs from the positive only in the closure's planted
             // panic, exercising the production pool/catch/settlement path.
-            live_http_legacy_blocking_bridge_probe(&cx, true).await
+            Box::pin(live_http_legacy_blocking_bridge_probe(&cx, true)).await
         });
     }
 

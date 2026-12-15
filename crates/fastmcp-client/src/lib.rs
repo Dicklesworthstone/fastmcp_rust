@@ -26147,9 +26147,9 @@ impl Client {
             return Ok(encoded);
         };
         if !token.is_string()
-            && !token
+            && token
                 .as_number()
-                .is_some_and(|number| JsonInteger::try_from_number(number.clone()).is_ok())
+                .is_none_or(|number| JsonInteger::try_from_number(number.clone()).is_err())
         {
             return Err(McpError::invalid_params(
                 "Request progress token must be a string or integer",
@@ -64954,7 +64954,7 @@ exec sleep 2
         assert!(requests[3]["params"].get("requestState").is_none());
         assert_eq!(requests[5]["params"]["requestState"], "opaque");
         assert_eq!(requests[5]["params"]["inputResponses"], serde_json::json!({}));
-        for pair in requests[1..].chunks_exact(2) {
+        for pair in requests[1..].as_chunks::<2>().0 {
             assert_eq!(pair[0]["params"], pair[1]["params"]);
         }
         let replay = http_test_runtime_block_on(client.read_resource(&cx, "file:///read")).unwrap();

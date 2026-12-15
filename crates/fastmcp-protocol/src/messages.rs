@@ -10171,7 +10171,7 @@ mod tests {
             let request =
                 CoreRequest::decode(ProtocolEra::Modern2026, method, Some(&selected)).unwrap();
             let extra = r#""future":[1.20e+4,18446744073709551616,-0]"#;
-            let wire = format!(r#"{{{fields},{extra}}}"#);
+            let wire = format!("{{{fields},{extra}}}");
             let accepted = request.decode_result(&wire).unwrap();
             let (diagnostic, extras) = match &accepted {
                 CoreResult::Final(FinalCoreResult::ToolsCall { result, diagnostic }) => {

@@ -251,7 +251,7 @@ impl CoreInputSession {
         // Charge the persistent counters at each guarded callback. A dropped
         // resolution keeps its usage even when the host never returns a value.
         let reply = within(cx, &self.cancellation, bounds, async {
-            Ok(resolve_selection(
+            Ok(Box::pin(resolve_selection(
                 cx,
                 &self.cancellation,
                 &self.original,
@@ -262,7 +262,7 @@ impl CoreInputSession {
                 host,
                 &mut self.usage,
                 Some(bounds),
-            )
+            ))
             .await)
         })
         .await??;

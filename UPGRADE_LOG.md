@@ -1,6 +1,23 @@
 # Dependency Upgrade Log
 
-**Date:** 2026-12-09 | **Project:** fastmcp_rust | **Language:** Rust
+**Date:** 2026-12-15 | **Project:** fastmcp_rust | **Language:** Rust
+
+## 2026-12-14/15 `rust-minor` patch bumps (`chrono`, `getrandom`, `trybuild`)
+
+Commit `fbf41198` (`63518e93`) merged three exact-pin patch updates in root
+`Cargo.toml` and `Cargo.lock`:
+
+- **`chrono = "=0.4.46"`** (replaces `=0.4.45`; checksum
+  `5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb`).
+- **`getrandom = "=0.4.4"`** (replaces `=0.4.3`; checksum
+  `5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f`).
+  Baselined as `dependency.getrandom` in
+  `tools/xtask/tests/fnd_01_declaration_drift.rs` (against `Cargo.toml` blob
+  `ec7b30fd52233e51d60e211c59214c15e341aeb1` and `rust-toolchain.toml` blob
+  `b3534cdf9afa71f52a52df6b879dce35fc432367`) without altering frozen FND-01
+  evidence or weakening any planted negative arm.
+- **`trybuild = "=1.0.127"`** (replaces `=1.0.126`; checksum
+  `4cffd62fb9c4de6cf29d1245b175a02a0e758731e63dec0eaaf25c5ad78fe259`).
 
 ## 2026-12-09 dependency refresh and `serde_json` 1.0.157 migration
 

@@ -3203,7 +3203,7 @@ mod tests {
     fn stdio_split_checks_prefix_before_refill() {
         let source = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
         let cx = Cx::for_testing();
-        for extra in [b'\r', b' '] {
+        for extra in *b"\r " {
             let mut prefix = source.to_vec();
             prefix.push(extra);
             let reader = DeterministicInterruptedReader {

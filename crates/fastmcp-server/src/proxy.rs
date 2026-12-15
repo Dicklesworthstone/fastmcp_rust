@@ -37767,7 +37767,7 @@ expect_request notifications/initialized '' absent
         );
         let prompt = reply(4, serde_json::json!({"messages":[]}));
         let script = format!(
-            r#"
+            r"
 IFS= read -r opening || exit 1
 printf '%s\n' '{discovery}'
 IFS= read -r tool || exit 2
@@ -37777,7 +37777,7 @@ printf '%s\n' '{resource}'
 IFS= read -r prompt || exit 4
 printf '%s\n' '{prompt}'
 IFS= read -r end || exit 0
-"#
+"
         );
         let mut client = Client::stdio_with_protocol_plan_with_cx(
             Cx::for_request(),

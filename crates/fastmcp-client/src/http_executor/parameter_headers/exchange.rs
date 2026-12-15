@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use super::{ReviewedToolHeaders, ToolHeaderDispatchError};
 use crate::{
-    ClientHttpConnectionError, HttpClient, HttpClientError, MAX_MRTR_CONTINUATION_ROUNDS,
-    MAX_MRTR_TOTAL_INPUT_RESPONSES, ModernHttpClientError, mrtr_input_required_for_method,
-    mrtr_retry_parameters, wait_for_http_operation,
+    ClientHttpConnectionError, CoreMethod, HttpClient, HttpClientError,
+    MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES, ModernHttpClientError,
+    mrtr_input_required_for_method, mrtr_retry_parameters, wait_for_http_operation,
 };
 
 fn header_error(error: ToolHeaderDispatchError) -> HttpClientError {
@@ -178,7 +178,7 @@ impl HttpClient {
                 .request_final_core_with_optional_cancellation(
                     cx,
                     cancellation,
-                    "tools/call",
+                    CoreMethod::OrdinaryToolCall,
                     parameters.clone(),
                     Some(refreshed.as_ref().unwrap_or(reviewed)),
                 )

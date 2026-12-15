@@ -1279,7 +1279,7 @@ mod tests {
     fn async_stdio_checks_prefix_before_waiting() {
         let source = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
         let cx = Cx::for_testing();
-        for extra in [b'\r', b' '] {
+        for extra in *b"\r " {
             let feed = Arc::new(Feed::default());
             // One fill contains a blank line and the next document's prefix.
             feed.push(b"\n");

@@ -74,7 +74,7 @@ fn public_native_task_submission_retains_real_accepted_work_after_response_aband
         .unwrap();
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+        Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
             let tasks = FinalTaskRuntime::in_memory(
                 FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
                 Arc::new(|_| {}),
@@ -181,7 +181,7 @@ fn public_native_task_submission_retains_real_accepted_work_after_response_aband
             serving.join(&cx).await.unwrap().unwrap();
             assert!(cx.checkpoint().is_ok());
             assert!(!tasks.is_task_service_ready());
-        })
+        }))
         .await
         .expect("Task submission must stay on the caller's bounded runtime");
     });
@@ -967,7 +967,7 @@ fn run_exit_writer(root: &Path) -> std::io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(status) = child.try_wait()? {
-            assert_eq!(status.code(), Some(74), "writer failed in {root:?}");
+            assert_eq!(status.code(), Some(74), "writer failed in {}", root.display());
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -975,7 +975,7 @@ fn run_exit_writer(root: &Path) -> std::io::Result<()> {
             child.wait()?;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("writer timed out in {root:?}"),
+                format!("writer timed out in {}", root.display()),
             ));
         }
         std::thread::yield_now();
@@ -1029,7 +1029,7 @@ async fn read_after_exit(cx: &Cx, root: &Path, package: &str, owner: RestartOwne
         if step == RestartStep::Execute && owner.0 != OWNER.0 {
             break;
         }
-        check_restart_access(cx, &store, &id, owner, step, &effects, &path).await;
+        Box::pin(check_restart_access(cx, &store, &id, owner, step, &effects, &path)).await;
     }
     let count = effects.lock().unwrap().len();
     assert_eq!(count, usize::from(owner.0 == OWNER.0));
@@ -1064,7 +1064,7 @@ fn process_exit_recovery(owner: RestartOwner) -> std::io::Result<()> {
                 Box::pin(write_acknowledged_tasks(&cx, Path::new(&root))),
             )
             .await
-            .expect("writer must reach both elected handoffs")
+            .expect("writer must reach both elected handoffs");
         });
         return Err(std::io::Error::other("writer returned without abrupt exit"));
     }
@@ -1109,7 +1109,7 @@ fn process_exit_recovery(owner: RestartOwner) -> std::io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(scratch.join("current"))?;
     run_exit_writer(&scratch.join("current"))?;
     for (package, root) in writers {
-        eprintln!("checkpoint=reader root={root:?} writer={package}");
+        eprintln!("checkpoint=reader root={} writer={package}", root.display());
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
             asupersync::time::timeout(
@@ -1118,7 +1118,7 @@ fn process_exit_recovery(owner: RestartOwner) -> std::io::Result<()> {
                 Box::pin(read_after_exit(&cx, &root, package, owner)),
             )
             .await
-            .expect("reader must finish restart checks")
+            .expect("reader must finish restart checks");
         });
     }
     assert!(runtime.shutdown_timeout(Duration::from_secs(1)));

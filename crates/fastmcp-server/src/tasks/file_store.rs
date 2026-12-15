@@ -982,7 +982,7 @@ impl FileFinalTaskStore {
             }
         };
 
-        let prepared = (|| {
+        let prepared = {
             let state = self
                 .inner
                 .state
@@ -994,7 +994,7 @@ impl FileFinalTaskStore {
             } else {
                 self.prepare_durable_snapshot(&state).map(Some)
             }
-        })();
+        };
         let maybe_snapshot = match prepared {
             Ok(snapshot) => snapshot,
             Err(error) => {

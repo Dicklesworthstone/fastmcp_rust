@@ -325,7 +325,7 @@ mod typed_client {
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
             assert!(cx.blocking_pool_handle().is_none());
-            asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
                 let (transport, server_transport) = create_memory_transport_pair_with_capacity(1);
                 let stopped = Arc::new(AtomicBool::new(false));
                 let server_stopped = Arc::clone(&stopped);
@@ -434,7 +434,7 @@ mod typed_client {
                 serving.join(&cx).await.unwrap().unwrap();
                 assert!(stopped.load(Ordering::Acquire));
                 assert!(cx.checkpoint().is_ok());
-            })
+            }))
             .await
             .expect("typed memory client and server must progress on their caller runtime");
         });
@@ -584,7 +584,7 @@ mod typed_client {
                 // The uncorrelated reply occupies the only slot. Abandoning
                 // this send must leave the matching reply available exactly once.
                 {
-                    let mut blocked = Box::pin(relay.deliver(&cx));
+                    let mut blocked = std::pin::pin!(relay.deliver(&cx));
                     pending(blocked.as_mut()).await;
                 }
                 assert_eq!(
@@ -1759,7 +1759,7 @@ mod interactions {
                 .unwrap();
             runtime.block_on(async {
                 let cx = Cx::current().unwrap();
-                asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+                Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
                     let server = modern::ServerBuilder::new("memory-interactions", "1")
                         .tool(MemoryEcho)
                         .tool(MemoryInteractiveTool)
@@ -1836,7 +1836,7 @@ mod interactions {
                     assert!(cx.checkpoint().is_ok());
                     client.close(&cx).unwrap();
                     serving.join(&cx).await.unwrap().unwrap();
-                })
+                }))
                 .await
                 .expect("all three interaction kinds must progress on their caller runtime");
             });
@@ -3092,7 +3092,7 @@ mod ordinary_task_boundary {
             .unwrap();
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
-            asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
+            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
                 let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
                 peer.send_async(
                     &cx,
@@ -3174,7 +3174,7 @@ mod ordinary_task_boundary {
                 assert!(matches!(*result, CoreResult::Final(FinalCoreResult::ToolsList { .. })));
                 assert!(cx.checkpoint().is_ok());
                 client.close(&cx).unwrap();
-            })
+            }))
             .await
             .expect("Task refusal must not stall a bounded memory connection");
         });

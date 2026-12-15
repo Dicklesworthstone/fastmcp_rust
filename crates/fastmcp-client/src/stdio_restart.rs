@@ -3448,7 +3448,7 @@ done
         assert!(validate_arguments(&builder, "review", &[&limit]).is_ok());
         assert!(validate_arguments(&builder, "review", &[&limit, "x"]).is_err());
         assert!(validate_arguments(&builder, &limit[..16 * 1024], &[]).is_ok());
-        assert!(validate_arguments(&builder, &limit[..16 * 1024 + 1], &[]).is_err());
+        assert!(validate_arguments(&builder, &limit[..=(16 * 1024)], &[]).is_err());
         assert!(validate_arguments(&builder, " ", &[]).is_err());
         assert!(validate_arguments(&builder, "review", &["private\0arg"]).is_err());
         assert!(validate_arguments(&builder.working_dir(""), "review", &[]).is_err());

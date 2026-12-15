@@ -60,9 +60,11 @@ const POLICY: &str = "evidence/fnd-01/dependency-verification.toml";
 /// preservation in `common_types.rs`, and `zeroize =1.9.1`), plus
 /// `dependency.url` (`=2.5.9`, intentionally bumped in `1fd4b6c4` on
 /// 2026-11-23 and documented in `UPGRADE_LOG.md`) baselined on 2026-12-02,
-/// against these exact inputs:
+/// plus `dependency.getrandom` (`=0.4.4`, intentionally merged in `fbf41198`
+/// / `63518e93` on 2026-12-14 and documented in `UPGRADE_LOG.md`) baselined on
+/// 2026-12-15, against these exact inputs:
 ///
-///     Cargo.toml           blob c76878562ec3540cfe77e71fcab7aa5d32b18146
+///     Cargo.toml           blob ec7b30fd52233e51d60e211c59214c15e341aeb1
 ///     rust-toolchain.toml  blob b3534cdf9afa71f52a52df6b879dce35fc432367
 ///
 /// (Original 2026-09-19 `Cargo.toml` blob was `2cf86cc1e4178ad09c9bd8159942da97cd9e65a0`.)
@@ -74,7 +76,7 @@ const POLICY: &str = "evidence/fnd-01/dependency-verification.toml";
 /// outlive a rebase names the content. The shas above are a convenience for a
 /// reader who wants context, not the anchor.
 ///
-/// Thirteen drifts render as thirteen keys. The license drift is a VALUE drift
+/// Fourteen drifts render as fourteen keys. The license drift is a VALUE drift
 /// only: the policy freezes `workspace_package_license = "MIT"`, while the tree
 /// declares the license it actually ships, the MIT text with the OpenAI/Anthropic
 /// rider, as the SPDX `LicenseRef-MIT-OpenAI-Anthropic-Rider` (the one custom
@@ -98,6 +100,7 @@ const KNOWN_DRIFTS: &[&str] = &[
     "workspace.members.count",
     "dependency.asupersync",
     "dependency.flate2",
+    "dependency.getrandom",
     "dependency.hmac",
     "dependency.serde_json",
     "dependency.sha2",

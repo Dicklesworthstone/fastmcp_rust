@@ -1023,8 +1023,8 @@ fn install_update_preserves_original_backup_and_modes() {
         let repeat = run_cli_with_home(&home, &args);
         assert!(repeat.status.success());
         assert!(stdout_str(&repeat).contains("already configured"));
-        assert!(registry_snapshot(&path) == installed);
-        assert!(registry_snapshot(&backup) == saved_backup);
+        assert_eq!(registry_snapshot(&path), installed);
+        assert_eq!(registry_snapshot(&backup), saved_backup);
     }
 }
 
@@ -1039,7 +1039,7 @@ fn install_list_repeat_is_an_exact_noop() {
         let preview = run_cli_with_home(&home, &preview_args(target));
         assert!(preview.status.success(), "{target}");
         assert!(stdout_str(&preview).starts_with("Dry-run: already configured"));
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
         let repeat = run_cli_with_home(&home, &args);
         assert!(repeat.status.success(), "{target}: {}", stderr_str(&repeat));
         assert_eq!(registry_snapshot(&path), before, "{target}");
@@ -1054,7 +1054,7 @@ fn install_list_malformed_preserves_state() {
         write_secure_config_fixture(&path, r#"{"mcpServers":{"probe":"private-canary""#);
         let before = registry_snapshot(&path);
         let preview = run_cli_with_home(&home, &preview_args(target));
-        assert!(registry_snapshot(&path) == before, "{target} preview wrote files");
+        assert_eq!(registry_snapshot(&path), before, "{target} preview wrote files");
         let install = run_cli_with_home(&home, &install_args(target));
         let list = run_cli_with_home(
             &home,
@@ -1065,7 +1065,7 @@ fn install_list_malformed_preserves_state() {
             assert!(output.stdout.is_empty(), "{target}");
             assert!(!stderr_str(&output).contains("private-canary"));
         }
-        assert!(registry_snapshot(&path) == before, "{target} registry changed");
+        assert_eq!(registry_snapshot(&path), before, "{target} registry changed");
     }
 }
 
@@ -1105,7 +1105,7 @@ fn cursor_install_preview_and_list_never_default_to_the_project() {
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["servers"][0]["name"], "probe");
     assert_eq!(result["servers"][0]["command"], "/bin/echo");
-    assert!(registry_snapshot(&path) == installed);
+    assert_eq!(registry_snapshot(&path), installed);
     assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
 }
 
@@ -1162,7 +1162,7 @@ fn relative_home_never_selects_a_project_as_a_client_registry() {
             assert!(!error.contains("private-canary"));
             assert!(!error.contains("project-decoy"));
             assert!(error.contains("absolute") || error.contains("directory is unavailable"));
-            assert!(registry_snapshot(&decoy) == before);
+            assert_eq!(registry_snapshot(&decoy), before);
             assert_eq!(std::fs::read_dir(&project).unwrap().count(), 1);
         }
         let proposed = invoke(true, &preview);
@@ -1177,7 +1177,7 @@ fn relative_home_never_selects_a_project_as_a_client_registry() {
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["servers"].as_array().unwrap().len(), 1);
         assert_eq!(result["servers"][0]["name"], "probe");
-        assert!(registry_snapshot(&decoy) == before);
+        assert_eq!(registry_snapshot(&decoy), before);
     }
 }
 
@@ -1247,7 +1247,7 @@ fn install_and_preview_refuse_traversal_before_decoding_an_existing_registry() {
             assert!(diagnostic.contains(expected));
             assert!(!diagnostic.contains(forbidden));
             assert!(!diagnostic.contains("private-canary"));
-            assert!(registry_snapshot(&direct) == before);
+            assert_eq!(registry_snapshot(&direct), before);
             assert_eq!(std::fs::read_dir(&child).unwrap().count(), 0);
         }
     }
@@ -1279,7 +1279,7 @@ fn install_and_preview_refuse_a_linked_parent_before_reading_the_registry() {
             assert!(diagnostic.contains(expected), "{diagnostic}");
             assert!(!diagnostic.contains(forbidden));
             assert!(!diagnostic.contains("private-canary"));
-            assert!(registry_snapshot(&direct) == before);
+            assert_eq!(registry_snapshot(&direct), before);
             assert_eq!(std::fs::read_link(&link).unwrap(), real);
             assert!(!real.join("missing").exists());
         }
@@ -1343,7 +1343,7 @@ fn install_preview_checks_merged_size_without_rewriting_unchanged_files() {
                     assert!(output.stdout.is_empty());
                     assert!(stderr_str(&output).contains("installation config: output is"));
                 }
-                assert!(registry_snapshot(&path) == before, "{target}");
+                assert_eq!(registry_snapshot(&path), before, "{target}");
             }
         }
     }
@@ -1364,7 +1364,7 @@ fn install_and_preview_require_object_siblings() {
             write_secure_config_fixture(&path, document.to_string());
             let before = registry_snapshot(&path);
             let preview = run_cli_with_home(&home, &preview_args(target));
-            assert!(registry_snapshot(&path) == before);
+            assert_eq!(registry_snapshot(&path), before);
             let install = run_cli_with_home(&home, &install_args(target));
             for output in [preview, install] {
                 assert_eq!(output.status.success(), valid, "{target}");
@@ -1385,7 +1385,7 @@ fn install_and_preview_require_object_siblings() {
                 let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
                 assert_eq!(result["servers"].as_array().unwrap().len(), 2);
             } else {
-                assert!(registry_snapshot(&path) == before, "{target}");
+                assert_eq!(registry_snapshot(&path), before, "{target}");
             }
         }
     }
@@ -1421,14 +1421,14 @@ fn list_requires_named_entries_across_installed_and_custom_files() {
                     assert!(output.stdout.is_empty());
                     assert!(stderr_str(&output).contains("schema validation failed"));
                 }
-                assert!(registry_snapshot(&path) == before);
+                assert_eq!(registry_snapshot(&path), before);
             }
             if !valid {
                 let output = run_cli_with_home(&home, &install_args(target));
                 assert!(!output.status.success());
                 assert!(stderr_str(&output).contains("must be a JSON object"));
                 assert!(!stderr_str(&output).contains("private-canary"));
-                assert!(registry_snapshot(&path) == before);
+                assert_eq!(registry_snapshot(&path), before);
             }
         }
     }
@@ -1469,7 +1469,7 @@ fn install_list_ambiguous_json_preserves_state() {
                         || error.contains("reserved by the value decoder"),
                     "{target} case {index} failed for an unrelated reason"
                 );
-                assert!(registry_snapshot(&path) == before, "{target} case {index}");
+                assert_eq!(registry_snapshot(&path), before, "{target} case {index}");
             }
         }
     }
@@ -1528,7 +1528,7 @@ fn install_rejects_unreadable_output() {
                 let output = run_cli_with_home(&home, invocation);
                 assert!(!output.status.success(), "{target}");
                 assert!(stderr_str(&output).contains("reserved by the value decoder"));
-                assert!(registry_snapshot(&path) == before, "{target}");
+                assert_eq!(registry_snapshot(&path), before, "{target}");
             }
         }
     }
@@ -1602,7 +1602,7 @@ fn list_round_trips_native_client_transports() {
                 let args = ["list", "--config", path.to_str().unwrap(), "-v", "-f", format];
                 let output = run_cli_with_home(&home, &args);
                 assert!(output.status.success(), "{file}: {}", stderr_str(&output));
-                assert!(registry_snapshot(&path) == before);
+                assert_eq!(registry_snapshot(&path), before);
                 assert!(!stdout_str(&output).contains("private-canary"));
                 assert!(!stdout_str(&output).contains("post.example"));
                 assert!(!stderr_str(&output).contains("private-canary"));
@@ -1672,7 +1672,7 @@ fn list_rejects_invalid_native_bundles() {
         assert!(!output.status.success(), "{key}");
         assert!(output.stdout.is_empty());
         assert!(!stderr_str(&output).contains("private-canary"));
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
     }
     // Explicit client profiles must never inherit native bundle semantics.
     write_secure_config_fixture(&path, native_registry().to_string());
@@ -1685,7 +1685,7 @@ fn list_rejects_invalid_native_bundles() {
         assert!(!output.status.success(), "{target}");
         assert!(output.stdout.is_empty());
         assert!(!stderr_str(&output).contains("private-canary"));
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
     }
 }
 
@@ -1740,7 +1740,7 @@ fn list_recognizes_client_file_dialects() {
         }
         let output = run_cli_with_home(&home, &args);
         assert!(output.status.success(), "{file}: {}", stderr_str(&output));
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
         assert!(!stdout_str(&output).contains("private-canary"));
         assert!(!stderr_str(&output).contains("private-canary"));
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1789,7 +1789,7 @@ fn list_refuses_ambiguous_dialect_controls() {
         assert!(!output.status.success(), "{file}");
         assert!(output.stdout.is_empty());
         assert!(!stderr_str(&output).contains("private-canary"));
-        assert!(registry_snapshot(&path) == before, "{file}");
+        assert_eq!(registry_snapshot(&path), before, "{file}");
         if file == ".vscode/mcp.json" {
             let targeted = run_cli_with_home(
                 &home,
@@ -1799,7 +1799,7 @@ fn list_refuses_ambiguous_dialect_controls() {
             assert!(targeted.stdout.is_empty());
             assert!(!stderr_str(&targeted).contains("private-canary"));
             assert!(stderr_str(&targeted).contains("unsupported VS Code configuration"));
-            assert!(registry_snapshot(&path) == before);
+            assert_eq!(registry_snapshot(&path), before);
         }
     }
 
@@ -1815,7 +1815,7 @@ fn list_refuses_ambiguous_dialect_controls() {
                 let output = run_cli_with_home(&home, args);
                 assert!(!output.status.success(), "{target}");
                 assert!(stderr_str(&output).contains("mcp_servers"));
-                assert!(registry_snapshot(&path) == before, "{target}");
+                assert_eq!(registry_snapshot(&path), before, "{target}");
             }
         }
     }
@@ -1863,7 +1863,7 @@ fn list_targeted_toml_uses_the_selected_client_profile() {
                 &home,
                 &["list", "--config", file.to_str().unwrap(), "--target", target, "-f", "json"],
             );
-            assert!(registry_snapshot(file) == before);
+            assert_eq!(registry_snapshot(file), before);
             assert!(!stdout_str(&output).contains("private-canary"));
             assert!(!stderr_str(&output).contains("private-canary"));
             assert!(output.status.success(), "{target}: {}", stderr_str(&output));
@@ -1909,7 +1909,7 @@ fn list_targeted_toml_rejects_lossy_or_invalid_entries() {
         assert!(!output.status.success(), "{target} accepted {extra}");
         assert!(output.stdout.is_empty());
         assert!(!stderr_str(&output).contains("private-canary"));
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
     }
 }
 
@@ -1940,7 +1940,7 @@ fn install_environment_limit_is_checked_after_policy_merge() {
             let preview = run_cli_with_home(&home, &preview_args(target));
             assert!(!stdout_str(&preview).contains("private-value"));
             assert!(!stderr_str(&preview).contains("private-value"));
-            assert!(registry_snapshot(&path) == before);
+            assert_eq!(registry_snapshot(&path), before);
             if count == 256 {
                 assert!(!preview.status.success(), "{target}");
                 assert!(preview.stdout.is_empty());
@@ -1957,7 +1957,7 @@ fn install_environment_limit_is_checked_after_policy_merge() {
             if count == 256 {
                 assert!(!output.status.success(), "{target}");
                 assert!(stderr_str(&output).contains("environment contains more than 256"));
-                assert!(registry_snapshot(&path) == before, "{target}");
+                assert_eq!(registry_snapshot(&path), before, "{target}");
             } else {
                 assert!(output.status.success(), "{target}");
                 let saved: serde_json::Value =
@@ -1970,7 +1970,7 @@ fn install_environment_limit_is_checked_after_policy_merge() {
                 let installed = registry_snapshot(&path);
                 let repeated = run_cli_with_home(&home, &install_args(target));
                 assert!(repeated.status.success(), "{target}");
-                assert!(registry_snapshot(&path) == installed, "{target}");
+                assert_eq!(registry_snapshot(&path), installed, "{target}");
             }
             assert!(run_cli_with_home(&home, &list).status.success(), "{target}");
         }
@@ -2022,7 +2022,7 @@ fn install_and_list_refuse_unusable_stdio_launch_fields() {
                 assert!(!failed.status.success(), "{target} {field} {}", args[0]);
                 assert!(failed.stdout.is_empty());
                 assert!(!stderr_str(&failed).contains("private-"));
-                assert!(registry_snapshot(&path) == before);
+                assert_eq!(registry_snapshot(&path), before);
             }
         }
     }
@@ -2067,7 +2067,7 @@ fn install_and_list_require_process_representable_environment_entries() {
                 let error = stderr_str(&output);
                 assert!(!error.contains("private-"));
                 assert!(error.contains("invalid stdio environment entry"), "{target}");
-                assert!(registry_snapshot(&path) == before, "{target} {}", args[0]);
+                assert_eq!(registry_snapshot(&path), before, "{target} {}", args[0]);
             }
         }
 
@@ -2117,7 +2117,7 @@ fn install_rejects_malformed_environment_without_mutation() {
             assert!(!output.status.success(), "{target}");
             assert!(!stdout_str(&output).contains("private-value"));
             assert!(!stderr_str(&output).contains("private-value"));
-            assert!(registry_snapshot(&path) == before, "{target}");
+            assert_eq!(registry_snapshot(&path), before, "{target}");
         }
     }
 }
@@ -2135,7 +2135,7 @@ fn install_cline_merges_disjoint_environment_and_refuses_conflicts() {
         write_secure_config_fixture(&path, doc.to_string());
         let before = registry_snapshot(&path);
         let preview = run_cli_with_home(&home, &preview_args("cline"));
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
         assert!(!stdout_str(&preview).contains("private-"));
         assert!(!stderr_str(&preview).contains("private-"));
         let output = run_cli_with_home(&home, &install_args("cline"));
@@ -2147,7 +2147,7 @@ fn install_cline_merges_disjoint_environment_and_refuses_conflicts() {
             assert!(stderr_str(&preview).contains("conflicting flat and nested"));
             assert!(!output.status.success());
             assert!(stderr_str(&output).contains("conflicting flat and nested"));
-            assert!(registry_snapshot(&path) == before);
+            assert_eq!(registry_snapshot(&path), before);
         } else {
             let transport = preview_transport(&preview, "cline");
             assert_eq!(
@@ -2239,7 +2239,7 @@ fn list_discovers_native_user_registry_without_changing_explicit_selection() {
         assert!(!stdout_str(&output).contains("FastMCP (user)"));
     }
     assert!(!home.join("unexpected-user-launch").exists());
-    assert!(registry_snapshot(&user) == before);
+    assert_eq!(registry_snapshot(&user), before);
 }
 
 #[test]
@@ -2281,7 +2281,7 @@ fn list_isolates_a_rejected_user_registry_and_keeps_project_rows() {
         let explicit = run_cli_with_home(&home, &["list", "--target", "cursor"]);
         assert!(explicit.status.success());
         assert!(!stderr_str(&explicit).contains("failed to load user config"));
-        assert!(registry_snapshot(&user) == before);
+        assert_eq!(registry_snapshot(&user), before);
     }
 }
 
@@ -2368,7 +2368,7 @@ fn list_discovers_client_project_registries_without_changing_explicit_selection(
         assert_eq!(result["servers"][0]["name"], name);
     }
     assert!(!home.join("unexpected-launch").exists());
-    assert!(paths.map(|path| registry_snapshot(path)) == before);
+    assert_eq!(paths.map(|path| registry_snapshot(path)), before);
 }
 
 #[test]
@@ -2429,8 +2429,8 @@ fn list_isolates_invalid_project_registries_without_partial_rows() {
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["servers"].as_array().unwrap().len(), 1);
         assert_eq!(result["servers"][0]["name"], "survivor");
-        assert!(registry_snapshot(&native) == before);
-        assert!(registry_snapshot(&vscode) == survivor);
+        assert_eq!(registry_snapshot(&native), before);
+        assert_eq!(registry_snapshot(&vscode), survivor);
     }
 }
 
@@ -2503,7 +2503,7 @@ fn install_list_preserves_unrelated_environment_without_printing_values() {
         write_secure_config_fixture(&path, document.to_string());
         let before = registry_snapshot(&path);
         let preview = run_cli_with_home(&home, &preview_args(target));
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
         assert!(stdout_str(&preview).starts_with("Dry-run: proposed update"));
         let projected = preview_transport(&preview, target);
         assert_eq!(
@@ -2521,7 +2521,7 @@ fn install_list_preserves_unrelated_environment_without_printing_values() {
         let repeat = run_cli_with_home(&home, &preview_args(target));
         assert!(stdout_str(&repeat).starts_with("Dry-run: already configured"));
         assert_eq!(preview_transport(&repeat, target), projected);
-        assert!(registry_snapshot(&path) == installed);
+        assert_eq!(registry_snapshot(&path), installed);
         let list = run_cli_with_home(
             &home,
             &["list", "--target", target, "--format", "json", "-v"],
@@ -2688,7 +2688,7 @@ fn e2e_install_rejects_multiply_linked_config_without_mutation() {
 
     assert!(!output.status.success());
     assert!(stderr_str(&output).contains("multiply linked"));
-    assert!(registry_snapshot(&path) == before);
+    assert_eq!(registry_snapshot(&path), before);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(std::fs::read(&alias).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
@@ -2713,7 +2713,7 @@ fn e2e_install_rejects_special_mode_bits_without_mutation() {
 
     assert!(!output.status.success());
     assert!(stderr_str(&output).contains("set-user-ID"));
-    assert!(registry_snapshot(&path) == before);
+    assert_eq!(registry_snapshot(&path), before);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
@@ -2737,7 +2737,7 @@ fn e2e_install_rejects_group_writable_config_without_mutation() {
 
     assert!(!output.status.success());
     assert!(stderr_str(&output).contains("group-writable"));
-    assert!(registry_snapshot(&path) == before);
+    assert_eq!(registry_snapshot(&path), before);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
@@ -2762,7 +2762,7 @@ fn e2e_install_rejects_unprotected_shared_parent_without_mutation() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         assert!(stderr_str(&output).contains("writable by another group or user"));
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
     }
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
@@ -2792,7 +2792,7 @@ fn e2e_read_and_semantic_noop_accept_xattrs_but_replacement_fails_closed() {
     let proposed = preview(&change);
     assert!(proposed.status.success(), "{}", stderr_str(&proposed));
     assert!(stdout_str(&proposed).contains("proposed update to"));
-    assert!(registry_snapshot(&path) == before);
+    assert_eq!(registry_snapshot(&path), before);
 
     // The same update must be refused once the file carries an attribute.
     // A host without user xattrs cannot exercise this case.
@@ -2800,7 +2800,7 @@ fn e2e_read_and_semantic_noop_accept_xattrs_but_replacement_fails_closed() {
     rustix::fs::setxattr(&path, attribute, VALUE, rustix::fs::XattrFlags::CREATE)
         .expect("the Linux test filesystem must support user extended attributes");
     let assert_preserved = || {
-        assert!(registry_snapshot(&path) == before);
+        assert_eq!(registry_snapshot(&path), before);
         let mut buffer = [0_u8; VALUE.len()];
         let size = rustix::fs::getxattr(&path, attribute, &mut buffer).unwrap();
         assert_eq!(size, VALUE.len());
@@ -3293,7 +3293,7 @@ fn e2e_install_rejects_read_only_config_without_mutation() {
 
     assert!(!output.status.success());
     assert!(stderr_str(&output).contains("read-only"));
-    assert!(registry_snapshot(&path) == before);
+    assert_eq!(registry_snapshot(&path), before);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 }
@@ -3322,7 +3322,7 @@ fn install_and_preview_keep_read_only_noops_and_refuse_real_changes() {
                     assert!(output.stdout.is_empty());
                     assert!(stderr_str(&output).contains("read-only"));
                 }
-                assert!(registry_snapshot(&path) == before);
+                assert_eq!(registry_snapshot(&path), before);
                 assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o400);
             }
         }

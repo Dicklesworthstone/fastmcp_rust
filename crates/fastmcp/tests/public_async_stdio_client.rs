@@ -33,7 +33,7 @@ fn public_async_stdio_client_calls_real_server_and_shares_subscription_ingress()
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
         assert!(cx.blocking_pool_handle().is_none());
-        asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
+        Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
             let (server_input, client_output) = create_native_pipe(&cx).unwrap();
             let (client_input, server_output) = create_native_pipe(&cx).unwrap();
             let stopped = Arc::new(AtomicBool::new(false));
@@ -115,7 +115,7 @@ fn public_async_stdio_client_calls_real_server_and_shares_subscription_ingress()
             serving.join(&cx).await.unwrap().unwrap();
             assert!(stopped.load(Ordering::Acquire));
             assert!(cx.checkpoint().is_ok());
-        })
+        }))
         .await
         .expect("native client and server must complete on their caller runtime");
     });

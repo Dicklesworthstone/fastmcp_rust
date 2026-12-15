@@ -3203,7 +3203,7 @@ mod tests {
             assert_eq!(value.unwrap()["a"], "a");
             let source = source.unwrap();
             assert_eq!(source, token);
-            assert!(std::ptr::eq(source, &text[member.value.clone()]));
+            assert!(std::ptr::eq(source, &raw const text[member.value.clone()]));
             assert!(AdmittedJsonRpcEnvelope::new(text.as_bytes(), text.len() - 1).is_err());
             let duplicate = text.replace(r#""a":"#, r#""\u007a":"#);
             assert!(matches!(

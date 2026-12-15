@@ -1955,6 +1955,9 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
                 ))
                 .await
             }
+            None if bearer_token_file.is_some() => Err(fastmcp_core::McpError::invalid_params(
+                "--bearer-token-file requires an HTTPS --http-url or WSS --websocket-url",
+            )),
             None => Err(fastmcp_core::McpError::invalid_params(
                 "inspect requires a server command, explicit HTTP endpoints, or --websocket-url",
             )),
@@ -2057,6 +2060,9 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
                 ))
                 .await
             }
+            None if bearer_token_file.is_some() => Err(fastmcp_core::McpError::invalid_params(
+                "--bearer-token-file requires an HTTPS --http-url or WSS --websocket-url",
+            )),
             None => Err(fastmcp_core::McpError::invalid_params(
                 "test requires a server command, explicit HTTP endpoints, or --websocket-url",
             )),
@@ -4764,7 +4770,7 @@ fn parse_server_config(
         _ => {
             let jsonc = fastmcp_client::mcp_config::jsonc_source_for_path(path, content)
                 .map_err(|_| invalid_config_document(path, source_name, "invalid JSONC"))?;
-            let bytes = jsonc.as_deref().unwrap_or_else(|| content.as_bytes());
+            let bytes = jsonc.as_deref().unwrap_or(content.as_bytes());
             let json = parse_config_json(bytes, path, source_name)?;
             let root = json.as_object().ok_or_else(|| {
                 invalid_config_document(path, source_name, "root must be a JSON object")
@@ -7706,6 +7712,15 @@ async fn cmd_operation(
         + usize::from(connection.websocket_url.is_some())
         != 1
     {
+        if connection.server.is_none()
+            && !has_http
+            && connection.websocket_url.is_none()
+            && connection.bearer_token_file.is_some()
+        {
+            return Err(fastmcp_core::McpError::invalid_params(
+                "--bearer-token-file requires an HTTPS --http-url or WSS --websocket-url",
+            ));
+        }
         return Err(fastmcp_core::McpError::invalid_params(
             "operation requires exactly one of --server, explicit HTTP endpoints, or --websocket-url",
         ));
@@ -9112,7 +9127,6 @@ async fn stdio_watch(
     let remaining = watch_remaining(cx, control.budget)?;
     let builder = client_builder_for_protocol_policy(watch.protocol_policy)?
         .owned_process_group(true)
-        .auto_initialize(true)
         .connection_retry_policy(
             1,
             std::time::Duration::ZERO,

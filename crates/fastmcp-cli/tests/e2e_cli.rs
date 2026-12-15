@@ -845,6 +845,13 @@ impl IsolatedCliEnvironment {
             &environment.project,
         ] {
             std::fs::create_dir_all(directory).expect("create isolated CLI directory");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                    .expect("secure isolated CLI directory permissions");
+            }
         }
         environment
     }
@@ -989,7 +996,7 @@ fn e2e_cli_test_help() {
     assert!(normalized.contains("peer traffic does not reset their idle timers."));
     assert!(normalized.contains("It does not bound the whole CLI or subprocess lifetime."));
     assert!(normalized.contains(
-        "Tests negotiation, liveness, and advertised capability catalogs over stdio, explicit HTTP endpoints, or modern WebSocket connections."
+        "Tests negotiation, liveness, and advertised capability catalogs over stdio, explicit HTTP endpoints, or WebSocket connections."
     ));
     assert!(normalized.contains("Subprocess testing also verifies cleanup and is Unix-only."));
     assert!(stdout.contains("--http-url"));
@@ -7418,8 +7425,6 @@ import http.server, json, os, pathlib, socket, sys, time
 mode, log_path, transport, ready_path, resource_uri = sys.argv[1:]
 subscription_key = 'io.modelcontextprotocol/subscriptionId'
 canary = 'watch-peer-secret-\x1b[31m\nnext-line'
-if mode == 'blocked':
-    canary += 'x' * 262144
 
 def log(value):
     with open(log_path, 'a', encoding='utf-8') as target:
@@ -7482,7 +7487,13 @@ def stream(request, attempt=1):
         'method': 'notifications/subscriptions/acknowledged',
         'params': {'notifications': accepted, '_meta': {subscription_key: owner}}}
     def event(method, uri=None):
-        params = {'_meta': {subscription_key: request_id, 'watchCanary': canary}}
+        meta = {subscription_key: request_id, 'watchCanary': canary}
+        if mode == 'blocked':
+            # Keep every _meta entry under MAX_METADATA_VALUE_BYTES (16 KiB)
+            # while still exceeding a 64 KiB Unix pipe buffer (~192 KiB total).
+            for pad_index in range(16):
+                meta[f'watchPad{pad_index}'] = 'x' * 12288
+        params = {'_meta': meta}
         if uri is not None:
             params['uri'] = uri
         return {'jsonrpc': '2.0', 'method': method, 'params': params}
@@ -7578,9 +7589,9 @@ if transport == 'stdio':
             for frame in stream(request, generation):
                 print(json.dumps(frame), flush=True)
             if mode == 'restart_deadline' and generation > 1:
-                # An incorrectly renewed two-second budget would admit this
+                # An incorrectly renewed four-second budget would admit this
                 # second notification and falsely succeed at --max-events 2.
-                time.sleep(1.0)
+                time.sleep(3.0)
                 print(json.dumps({'jsonrpc': '2.0',
                     'method': 'notifications/resources/updated',
                     'params': {'uri': resource_uri,
@@ -7590,8 +7601,10 @@ if transport == 'stdio':
                 time.sleep(8)
                 break
             if mode.startswith('restart_') and (generation == 1 or mode in ['restart_exhaust', 'restart_no_ack']):
-                if mode in ['restart_silent', 'restart_deadline']:
+                if mode == 'restart_silent':
                     time.sleep(1.4)
+                elif mode == 'restart_deadline':
+                    time.sleep(1.5)
                 exit_after_committed_frames()
             if mode == 'disconnect':
                 break
@@ -8417,11 +8430,11 @@ else:
 
         let silent = Peer::start("restart_deadline", false);
         let started = Instant::now();
-        let output = restarting_output(&silent, 8, 2, 2);
+        let output = restarting_output(&silent, 8, 2, 4);
         assert!(!output.status.success());
         assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
         assert!(records(&output).iter().all(|record| record["event"] != "ended"));
-        assert!(started.elapsed() < Duration::from_secs(5),
+        assert!(started.elapsed() < Duration::from_secs(8),
             "watch timeout and owned child cleanup must stay bounded");
         stdio_subscriptions(&silent, 2);
         silent.assert_stdio_generations_closed(2);
@@ -8498,7 +8511,13 @@ else:
                 if matches!(mode, "foreign_ack" | "widened" | "before_ack") {
                     assert!(records.is_empty(), "{mode} was not an owned acknowledgement");
                 }
-                peer.assert_closed();
+                if !http && matches!(mode, "before_ack" | "widened" | "wrong_filter" | "wrong_resource") {
+                    // Protocol violations terminate the stdio process group
+                    // immediately without waiting for a post-EOF grace exit.
+                    peer.assert_stdio_generations_closed(1);
+                } else {
+                    peer.assert_closed();
+                }
                 peer.assert_one_subscription();
             }
         }

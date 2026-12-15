@@ -61129,7 +61129,7 @@ mod live_websocket_bind {
                 let owner =
                     private_proxy_owner(1).with_verification_cancellation(retirement.clone());
                 async move {
-                    let (client, catalog) =
+                    let (client, catalog) = Box::pin(
                         ProxyClient::connect_legacy_http_with_protocol_plan_and_catalog(
                             cx,
                             1,
@@ -61139,9 +61139,10 @@ mod live_websocket_bind {
                                 version: "1.0.0".to_owned(),
                             },
                             ClientCapabilities::default(),
-                        )
-                        .await
-                        .expect("live state upstream");
+                        ),
+                    )
+                    .await
+                    .expect("live state upstream");
                     legacy_2024::ServerBuilder::new("private-state", "1.0.0")
                         .middleware(cache)
                         .auth_provider(private_proxy_provider())
