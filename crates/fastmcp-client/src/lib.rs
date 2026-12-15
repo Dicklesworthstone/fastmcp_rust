@@ -26333,57 +26333,23 @@ impl Client {
         })
     }
 
-    /// Sends one request through the shared stdio executor while a live
-    /// catalog or Tasks listener already owns that executor.
-    ///
-    /// Sequential response-registry waits must not mix with an executor-owned
-    /// listen: the listen is the selected ingress owner, and a second reader
-    /// can terminate the connection. I/O stays on the connection `Cx`; the
-    /// caller `Cx` only checkpoints cancellation.
+    /// Drive the shared reader in bounded turns. Inspect an already-routed
+    /// terminal before cancelling so a committed Task always reaches its owner.
     #[cfg(feature = "tasks")]
-    fn send_prepared_request_through_stdio_executor(
+    fn wait_for_final_stdio_tool_result(
         &mut self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
-        method: &str,
-        params_value: serde_json::Value,
-    ) -> McpResult<ReceivedPreparedResult> {
-        let executor = self.multiplexed_stdio_executor()?;
-        let connection_cx = self.cx.clone();
-        if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
-        executor.service(&connection_cx)?;
-        let mut execution =
-            executor.execute_prepared(&connection_cx, method, Some(params_value))?;
+        mut execution: StdioFinalMrtrExecution,
+    ) -> McpResult<CoreResult> {
         loop {
-            if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
-                executor.cancel(&connection_cx, &mut execution)?;
-                return Err(McpError::request_cancelled());
-            }
-            for notification in execution.take_stream_notifications()? {
-                self.retain_stream_notification(&notification)?;
-            }
-            if let Some((mut response, raw_result, stream, receipt)) =
-                executor.try_take_received_response(&mut execution)?
+            let cancelled = cancellation.is_cancel_requested() || cx.checkpoint().is_err();
+            if let Some(result) =
+                self.try_take_yielding_final_mrtr_response(&mut execution, cancelled)?
             {
-                if let Some(error) = response.error.take() {
-                    return Err(json_rpc_error_to_mcp(error));
-                }
-                let result = response
-                    .result
-                    .take()
-                    .ok_or_else(|| McpError::internal_error("No result in response"))?;
-                for notification in stream {
-                    self.retain_stream_notification(&notification)?;
-                }
-                return Ok(ReceivedPreparedResult {
-                    result,
-                    raw_result,
-                    receipt,
-                });
+                return Ok(result);
             }
-            self.drive_multiplexed_stdio(&connection_cx)?;
+            self.drive_yielding_stdio_slice()?;
         }
     }
 
@@ -29588,33 +29554,45 @@ impl Client {
             .map_err(|_| {
                 McpError::invalid_params("Modern Tasks tools/call parameters are invalid")
             })?;
-        let received =
+        let result =
             if self.live_catalog_subscription.is_some() || self.multiplexed_executor.is_some() {
-                self.send_prepared_request_through_stdio_executor(
+                let executor = self.multiplexed_stdio_executor()?;
+                executor.service(&self.cx)?;
+                if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
+                    return Err(McpError::request_cancelled());
+                }
+                // Connection-owned I/O keeps sibling requests live. Preserve
+                // the already admitted identity, capabilities and progress token.
+                let execution = executor.execute_prepared(&self.cx, "tools/call", Some(parameters))?;
+                self.wait_for_final_stdio_tool_result(
                     cx,
                     cancellation,
-                    "tools/call",
-                    parameters,
+                    StdioFinalMrtrExecution {
+                        request,
+                        execution,
+                        allow_tasks: true,
+                    },
                 )?
             } else {
-                self.send_prepared_request_with_request_cancellation(
+                let received = self.send_prepared_request_with_request_cancellation(
                     cx,
                     cancellation,
                     "tools/call",
                     parameters,
                     RequestCancellationTerminalElection::for_core_request(&request, true),
                     |_| {},
-                )?
+                )?;
+                let (result, diagnostic) = decode_core_result_with_cache_ttl_from_source(
+                    &request,
+                    &received.result,
+                    received.raw_result.as_deref(),
+                )
+                .map_err(|error| self.terminate_connection(error))?;
+                if let Some(diagnostic) = diagnostic {
+                    self.retain_final_cache_ttl_diagnostic(diagnostic);
+                }
+                result
             };
-        let (result, diagnostic) = decode_core_result_with_cache_ttl_from_source(
-            &request,
-            &received.result,
-            received.raw_result.as_deref(),
-        )
-        .map_err(|error| self.terminate_connection(error))?;
-        if let Some(diagnostic) = diagnostic {
-            self.retain_final_cache_ttl_diagnostic(diagnostic);
-        }
         match result {
             CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) => {
                 Ok(FinalToolCallOutcome::Complete(result))
