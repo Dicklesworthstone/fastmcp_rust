@@ -17027,14 +17027,13 @@ fn apply_install_entry(
 /// a no-clobber rename using Linux-only interfaces. This path keeps the
 /// properties that protect a user's config without those interfaces:
 ///
-/// - the update is computed from a bounded read and refused if the file
-///   changed before publication (re-read immediately before the rename);
-/// - the previous file is preserved as a backup by HARD LINK, so the backup
-///   keeps the original inode with every byte of metadata (mode, owner,
-///   xattrs, ACLs);
-/// - the new content is staged in an exclusively created sibling with the
-///   previous file's permission bits, fsynced, atomically renamed over the
-///   config, and the directory is fsynced so the rename survives a crash.
+/// - recheck contents, file identity and metadata after staging
+/// - hard-link the original as a backup and verify both names before rename
+/// - create missing files without replacing a concurrent first writer
+/// - sync the staged file and its directory around publication
+///
+/// Replacing an existing file still has a window between the last metadata
+/// check and the rename. Concurrent writers should coordinate their updates.
 ///
 /// The new file does not inherit the previous file's extended attributes; when
 /// any were present the command says so and points at the backup that keeps
@@ -17052,10 +17051,11 @@ mod portable_install {
     use fastmcp_core::{McpError, McpResult};
 
     use super::{
-        AtomicReplaceOutcome, CONFIG_INPUT_MAX_BYTES, InstallDocumentChange, InstallTarget,
-        McpServerConfig, PEER_FIELD_LIMIT, apply_install_entry, install_document,
-        prepare_json_config, read_destination_snapshot, sanitize_config_path, sanitize_peer_text,
-        usable_parent, validate_atomic_destination_name, write_cli_warning, write_install_stdout,
+        AtomicReplaceOutcome, CONFIG_INPUT_MAX_BYTES, DestinationSnapshot, FileMetadataStamp,
+        InstallDocumentChange, InstallTarget, McpServerConfig, PEER_FIELD_LIMIT,
+        apply_install_entry, install_document, prepare_json_config, read_destination_snapshot,
+        sanitize_config_path, sanitize_peer_text, usable_parent, validate_atomic_destination_name,
+        write_cli_warning, write_install_stdout,
     };
 
     static SIBLING_NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -17109,9 +17109,7 @@ mod portable_install {
         target: InstallTarget,
     ) -> McpResult<()> {
         validate_atomic_destination_name(config_path, "installation target config")?;
-        let read = || {
-            read_destination_snapshot(config_path, "installation config", CONFIG_INPUT_MAX_BYTES)
-        };
+        let read = || read_bounded(config_path, CONFIG_INPUT_MAX_BYTES);
         let original = read()?;
         let mut document = install_document(original.bytes(), config_path)?;
         let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
@@ -17135,7 +17133,7 @@ mod portable_install {
         if original.bytes() == Some(prepared.as_slice()) {
             return unchanged();
         }
-        let publication = publish(config_path, original.bytes(), &prepared)?;
+        let publication = publish(config_path, &original, &prepared)?;
         if publication.dropped_extended_attributes
             && let Some(backup) = &publication.backup
         {
@@ -17160,15 +17158,8 @@ mod portable_install {
         })
     }
 
-    /// Reads a regular file of at most `max` bytes; `None` when absent. A
-    /// larger file is refused rather than truncated. A symbolic link is
-    /// refused, as on Linux: replacing it by rename would turn a managed link
-    /// (dotfiles, for example) into a detached regular file.
-    pub(super) fn read_bounded(path: &Path, max: usize) -> McpResult<Option<Vec<u8>>> {
-        match read_destination_snapshot(path, "installation config", max)? {
-            super::DestinationSnapshot::Missing => Ok(None),
-            super::DestinationSnapshot::Existing(snapshot) => Ok(Some(snapshot.bytes)),
-        }
+    fn read_bounded(path: &Path, max: usize) -> McpResult<DestinationSnapshot> {
+        read_destination_snapshot(path, "installation config", max)
     }
 
     /// Atomically replaces a standalone CLI output file (such as `fastmcp
@@ -17230,62 +17221,144 @@ mod portable_install {
             .map_or(0o600, |file| file.permissions.mode() & 0o777);
         let nonce = next_sibling_nonce();
         let stage = sibling_path(parent, ".fastmcp-stage.", file_name, &nonce);
-        if let Err(error) = write_staged(&stage, mode, contents) {
-            // `write_staged` cleans up only when it actually created `&stage`;
-            // never unlink a pre-existing path on `AlreadyExists`.
-            return Err(io_error("stage the output file", &error));
+        let staged = write_staged(&stage, mode, contents)
+            .map_err(|error| io_error("stage the output file", &error))?;
+        if !original.matches(&read_destination_snapshot(path, context, max_bytes)?) {
+            return Err(McpError::invalid_params(format!(
+                "{context} at {display} changed during staging. The output was not published."
+            )));
         }
-        match read_destination_snapshot(path, context, max_bytes) {
-            Ok(current) if original.matches(&current) => {}
-            Ok(_) => {
-                let _ = fs::remove_file(&stage);
-                return Err(McpError::invalid_params(format!(
-                    "{context} at {display} changed while output was being staged; nothing was written. Retry the command."
-                )));
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&stage);
-                return Err(error);
-            }
-        }
-        if let Err(error) = fs::rename(&stage, path) {
-            let _ = fs::remove_file(&stage);
-            return Err(io_error("publish the output file", &error));
-        }
+        staged
+            .publish_to(path, &original)
+            .map_err(|error| io_error("publish the output file", &error))?;
         File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(|error| io_error("sync the output directory", &error))?;
         Ok(AtomicReplaceOutcome::Committed)
     }
 
-    /// Writes `contents` to a freshly created (never pre-existing) file with
-    /// exactly `mode`, then makes it durable. Unlinks `path` on error only if
-    /// this call actually created it (never on `AlreadyExists`).
-    fn write_staged(path: &Path, mode: u32, contents: &[u8]) -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(path)?;
-        let result = (|| -> io::Result<()> {
-            // The creation mode is filtered by the umask; set the exact bits.
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-            file.write_all(contents)?;
-            file.sync_all()
-        })();
-        if let Err(error) = result {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(error);
-        }
-        Ok(())
+    // Pin the staged inode until publication or cleanup. Another writer can
+    // move it away and put an unrelated file at the same name.
+    #[derive(Debug)]
+    struct StagedFile<'a> {
+        path: &'a Path,
+        file: File,
+        stamp: FileMetadataStamp,
+        cleanup: bool,
     }
 
-    /// Atomically replaces `path` with `contents`, given the exact bytes the
-    /// update was computed from (`None` when the file did not exist).
-    pub(super) fn publish(
+    fn discard_if_same_file(path: &Path, expected: &FileMetadataStamp) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if let Ok(named) = fs::symlink_metadata(path)
+            && named.dev() == expected.device
+            && named.ino() == expected.inode
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    impl Drop for StagedFile<'_> {
+        fn drop(&mut self) {
+            if self.cleanup {
+                discard_if_same_file(self.path, &self.stamp);
+            }
+        }
+    }
+
+    impl StagedFile<'_> {
+        fn publish_to(
+            mut self,
+            destination: &Path,
+            original: &DestinationSnapshot,
+        ) -> io::Result<()> {
+            let named = fs::symlink_metadata(self.path)?;
+            if FileMetadataStamp::from_metadata(&named) != self.stamp {
+                return Err(io::Error::other("staged file changed before publication"));
+            }
+            if original.existing().is_some() {
+                fs::rename(self.path, destination)?;
+                self.cleanup = false;
+                return Ok(());
+            }
+            // A concurrent first writer must win even if the file appears
+            // between the last snapshot and this operation.
+            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+            {
+                use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+                renameat_with(CWD, self.path, CWD, destination, RenameFlags::NOREPLACE)
+                    .map_err(io::Error::from)?;
+                self.cleanup = false;
+                Ok(())
+            }
+            #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+            {
+                // The guard unlinks the staging name after a successful link.
+                fs::hard_link(self.path, destination)
+            }
+        }
+    }
+
+    fn write_staged<'a>(
+        path: &'a Path,
+        mode: u32,
+        contents: &[u8],
+    ) -> io::Result<StagedFile<'a>> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        let mut staged = StagedFile {
+            path,
+            stamp: FileMetadataStamp::from_metadata(&file.metadata()?),
+            file,
+            cleanup: true,
+        };
+        staged.file.write_all(contents)?;
+        staged.file.set_permissions(fs::Permissions::from_mode(mode))?;
+        staged.file.sync_all()?;
+        staged.stamp = FileMetadataStamp::from_metadata(&staged.file.metadata()?);
+        Ok(staged)
+    }
+
+    // Creating our backup changes the link count and ctime of the original
+    // inode. Both names must now have the same stamp, with every other field
+    // still matching the snapshot taken before the link.
+    fn backup_matches(path: &Path, backup: &Path, original: &FileMetadataStamp) -> bool {
+        let (Ok(source), Ok(link)) = (fs::symlink_metadata(path), fs::symlink_metadata(backup))
+        else {
+            return false;
+        };
+        let mut linked = FileMetadataStamp::from_metadata(&link);
+        if FileMetadataStamp::from_metadata(&source) != linked
+            || original.links.checked_add(1) != Some(linked.links)
+        {
+            return false;
+        }
+        linked.links = original.links;
+        linked.status_changed_seconds = original.status_changed_seconds;
+        linked.status_changed_nanoseconds = original.status_changed_nanoseconds;
+        &linked == original
+    }
+
+    fn discard_redundant_backup(path: &Path, backup: &Path, original: &FileMetadataStamp) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        // If the original name disappeared, this may be the last link to it.
+        if let Ok(named) = fs::symlink_metadata(path)
+            && named.dev() == original.device
+            && named.ino() == original.inode
+            && named.nlink() > 1
+        {
+            discard_if_same_file(backup, original);
+        }
+    }
+
+    fn publish(
         path: &Path,
-        original: Option<&[u8]>,
+        original: &DestinationSnapshot,
         contents: &[u8],
     ) -> McpResult<Publication> {
         publish_staged_then(path, original, contents, || {})
@@ -17296,7 +17369,7 @@ mod portable_install {
     /// window).
     fn publish_staged_then(
         path: &Path,
-        original: Option<&[u8]>,
+        original: &DestinationSnapshot,
         contents: &[u8],
         after_stage: impl FnOnce(),
     ) -> McpResult<Publication> {
@@ -17311,7 +17384,7 @@ mod portable_install {
             McpError::invalid_params(format!("Installation config at {display} has no file name"))
         })?;
         let parent = usable_parent(path);
-        if original.is_none() && !parent.exists() {
+        if original.existing().is_none() && !parent.exists() {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -17323,17 +17396,27 @@ mod portable_install {
                 "Installation config at {display} changed while the update was being prepared; nothing was written. Retry the command."
             ))
         };
-        let current =
-            read_destination_snapshot(path, "installation config", CONFIG_INPUT_MAX_BYTES)?;
-        if current.bytes() != original {
+        if !original.matches(&read_bounded(path, CONFIG_INPUT_MAX_BYTES)?) {
             return Err(refuse_changed());
         }
 
         let nonce = next_sibling_nonce();
         let sibling = |prefix: &str| sibling_path(parent, prefix, file_name, &nonce);
+        let stage = sibling(".fastmcp-stage.");
+        let mode = original
+            .existing()
+            .map_or(0o600, |file| file.permissions.mode() & 0o777);
+        let staged = write_staged(&stage, mode, contents)
+            .map_err(|error| io_error("stage the new config", &error))?;
+        after_stage();
+        // Compare the complete snapshot before a backup link of our own
+        // affects the original file's metadata.
+        if !original.matches(&read_bounded(path, CONFIG_INPUT_MAX_BYTES)?) {
+            return Err(refuse_changed());
+        }
 
         let mut publication = Publication::default();
-        let mode = if let Some(file) = current.existing() {
+        if let Some(file) = original.existing() {
             // Keep the mode and xattr observation from the verified open.
             // Reopening by path here could block if a FIFO replaced the file.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -17345,41 +17428,16 @@ mod portable_install {
             }
             let backup = sibling(".fastmcp-backup.");
             fs::hard_link(path, &backup).map_err(|error| io_error("link a backup", &error))?;
-            publication.backup = Some(backup);
-            file.permissions.mode() & 0o777
-        } else {
-            0o600
-        };
-
-        let stage = sibling(".fastmcp-stage.");
-        // Until the rename succeeds nothing was published, so a failure also
-        // removes this call's backup link; the original file is untouched.
-        let abandon = |publication: &Publication, remove_stage: bool| {
-            if remove_stage {
-                let _ = fs::remove_file(&stage);
-            }
-            if let Some(backup) = &publication.backup {
-                let _ = fs::remove_file(backup);
-            }
-        };
-        if let Err(error) = write_staged(&stage, mode, contents) {
-            abandon(&publication, false);
-            return Err(io_error("stage the new config", &error));
-        }
-        after_stage();
-        match read_bounded(path, CONFIG_INPUT_MAX_BYTES) {
-            Ok(current) if current.as_deref() == original => {}
-            Ok(_) => {
-                abandon(&publication, true);
+            if !backup_matches(path, &backup, &file.metadata) {
+                discard_redundant_backup(path, &backup, &file.metadata);
                 return Err(refuse_changed());
             }
-            Err(error) => {
-                abandon(&publication, true);
-                return Err(error);
-            }
+            publication.backup = Some(backup);
         }
-        if let Err(error) = fs::rename(&stage, path) {
-            abandon(&publication, true);
+        if let Err(error) = staged.publish_to(path, original) {
+            if let (Some(backup), Some(file)) = (&publication.backup, original.existing()) {
+                discard_redundant_backup(path, backup, &file.metadata);
+            }
             return Err(io_error("publish the new config", &error));
         }
         File::open(parent)
@@ -17417,7 +17475,9 @@ mod portable_install {
         fn publish_creates_a_missing_config_privately_without_backup() {
             let directory = scratch("create");
             let path = directory.join("Claude").join("claude_desktop_config.json");
-            let publication = publish(&path, None, br#"{"mcpServers":{}}"#).expect("publish");
+            let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+            assert!(matches!(original, DestinationSnapshot::Missing));
+            let publication = publish(&path, &original, br#"{"mcpServers":{}}"#).expect("publish");
             assert!(publication.backup.is_none());
             assert_eq!(fs::read(&path).expect("read"), br#"{"mcpServers":{}}"#);
             assert_eq!(mode(&path), 0o600);
@@ -17432,7 +17492,9 @@ mod portable_install {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
             let original_inode = fs::metadata(&path).expect("metadata").ino();
 
-            let publication = publish(&path, Some(b"old"), b"new").expect("publish");
+            let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+            assert_eq!(original.bytes(), Some(&b"old"[..]));
+            let publication = publish(&path, &original, b"new").expect("publish");
 
             let backup = publication.backup.expect("a previous file is backed up");
             assert_eq!(fs::read(&path).expect("read"), b"new");
@@ -17462,9 +17524,10 @@ mod portable_install {
         fn publish_refuses_when_the_config_changed_since_it_was_read() {
             let directory = scratch("changed");
             let path = directory.join("config.json");
-            fs::write(&path, b"edited-elsewhere").expect("seed");
-
-            let error = publish(&path, Some(b"what-we-read"), b"new")
+            fs::write(&path, b"what-we-read").expect("seed");
+            let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+            fs::write(&path, b"edited-elsewhere").expect("concurrent edit");
+            let error = publish(&path, &original, b"new")
                 .expect_err("a concurrent edit must be refused");
 
             assert_eq!(error.code, McpErrorCode::InvalidParams);
@@ -17484,7 +17547,7 @@ mod portable_install {
             fs::write(&path, b"12345").expect("seed");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(
-                read_bounded(&path, 5).expect("within bound").as_deref(),
+                read_bounded(&path, 5).expect("within bound").bytes(),
                 Some(&b"12345"[..])
             );
             // A no-op must retain the exact file that was inspected, even
@@ -17503,6 +17566,7 @@ mod portable_install {
             assert!(
                 read_bounded(&directory.join("missing.json"), 5)
                     .expect("absent is not an error")
+                    .existing()
                     .is_none()
             );
             assert!(
@@ -17518,12 +17582,13 @@ mod portable_install {
             let target = directory.join("managed.json");
             let path = directory.join("config.json");
             fs::write(&target, b"old").expect("seed target");
+            let original = read_bounded(&target, CONFIG_INPUT_MAX_BYTES).unwrap();
             std::os::unix::fs::symlink(&target, &path).expect("link config to target");
 
             let read = read_bounded(&path, 64).expect_err("a symbolic link is refused");
             assert_eq!(read.code, McpErrorCode::InvalidParams);
             let published =
-                publish(&path, Some(b"old"), b"new").expect_err("a symbolic link is not replaced");
+                publish(&path, &original, b"new").expect_err("a symbolic link is not replaced");
             assert_eq!(published.code, McpErrorCode::InvalidParams);
 
             assert!(
@@ -17548,7 +17613,8 @@ mod portable_install {
             let path = directory.join("config.json");
             fs::write(&path, b"what-we-read").expect("seed");
 
-            let error = publish_staged_then(&path, Some(b"what-we-read"), b"new", || {
+            let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+            let error = publish_staged_then(&path, &original, b"new", || {
                 fs::write(&path, b"edited-elsewhere").expect("concurrent edit");
             })
             .expect_err("an edit racing the publication must be refused");
@@ -17566,6 +17632,97 @@ mod portable_install {
                 "the refused publication removed its staging file and its backup link"
             );
             fs::remove_dir_all(&directory).expect("remove scratch directory");
+        }
+
+        #[test]
+        fn publish_refuses_same_bytes_with_new_identity_or_permissions() {
+            for late in [false, true] {
+                for replace in [false, true] {
+                    let directory = scratch("same-bytes");
+                    let path = directory.join("config.json");
+                    fs::write(&path, b"old").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+                    let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+                    let mut expected = None;
+                    let mut change = || {
+                        if replace {
+                            let other = directory.join("other");
+                            fs::write(&other, b"old").unwrap();
+                            fs::set_permissions(&other, fs::Permissions::from_mode(0o640)).unwrap();
+                            fs::rename(other, &path).unwrap();
+                        } else {
+                            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                        }
+                        expected = Some(read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap());
+                    };
+                    let result = if late {
+                        publish_staged_then(&path, &original, b"new", change)
+                    } else {
+                        change();
+                        publish(&path, &original, b"new")
+                    };
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidParams);
+                    let expected = expected.expect("the edit was exercised");
+                    assert_eq!(original.bytes(), expected.bytes());
+                    assert!(!original.matches(&expected));
+                    let after = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+                    assert!(expected.matches(&after));
+                    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+                }
+            }
+        }
+
+        #[test]
+        fn backup_verification_preserves_rebound_names_and_the_last_link() {
+            for replace_backup in [false, true] {
+                let directory = scratch("backup-identity");
+                let path = directory.join("config.json");
+                let backup = directory.join("backup");
+                let other = directory.join("other");
+                fs::write(&path, b"original").unwrap();
+                let original = read_bounded(&path, 64).unwrap();
+                let stamp = &original.existing().unwrap().metadata;
+                fs::hard_link(&path, &backup).unwrap();
+                assert!(backup_matches(&path, &backup, stamp));
+                fs::write(&other, b"replacement").unwrap();
+                fs::rename(other, if replace_backup { &backup } else { &path }).unwrap();
+                let expected = read_bounded(&backup, 64).unwrap();
+                assert!(!backup_matches(&path, &backup, stamp));
+                discard_redundant_backup(&path, &backup, stamp);
+                assert!(expected.matches(&read_bounded(&backup, 64).unwrap()));
+                assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+            }
+        }
+
+        #[test]
+        fn a_replaced_stage_is_neither_published_nor_removed() {
+            let directory = scratch("rebound-stage");
+            let path = directory.join("config.json");
+            let stage = directory.join("stage");
+            let moved = directory.join("moved");
+            let staged = write_staged(&stage, 0o600, b"proposed").unwrap();
+            fs::rename(&stage, &moved).unwrap();
+            fs::write(&stage, b"another writer").unwrap();
+            let other = read_bounded(&stage, 64).unwrap();
+            assert!(staged.publish_to(&path, &DestinationSnapshot::Missing).is_err());
+            assert!(!path.exists());
+            assert!(other.matches(&read_bounded(&stage, 64).unwrap()));
+            assert_eq!(fs::read(&moved).unwrap(), b"proposed");
+        }
+
+        #[test]
+        fn a_late_creator_keeps_the_destination() {
+            let directory = scratch("late-create");
+            let path = directory.join("config.json");
+            let stage = directory.join("stage");
+            let staged = write_staged(&stage, 0o600, b"proposed").unwrap();
+            let missing = read_bounded(&path, 64).unwrap();
+            fs::write(&path, b"concurrent").unwrap();
+            let other = read_bounded(&path, 64).unwrap();
+            let error = staged.publish_to(&path, &missing).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert!(other.matches(&read_bounded(&path, 64).unwrap()));
+            assert!(!stage.exists());
         }
 
         #[test]

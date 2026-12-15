@@ -984,6 +984,51 @@ fn installed_server_runs_a_tool_from_the_persisted_command() {
 }
 
 #[test]
+fn install_update_preserves_original_backup_and_modes() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        let parent = path.parent().unwrap();
+        create_secure_fixture_directory(&home, parent);
+        let original = r#"{"mcpServers":{"probe":{"command":"/old","args":[]}}}"#;
+        write_secure_config_fixture(&path, original);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = registry_snapshot(&path);
+        let args = install_args(target);
+        let output = run_cli_with_home(&home, &args);
+        assert!(output.status.success(), "{target}: {}", stderr_str(&output));
+        let installed = registry_snapshot(&path);
+        assert_ne!(installed.1, before.1);
+        assert_eq!(installed.3.len(), 2, "{target} config and one backup");
+        let backup = installed
+            .3
+            .iter()
+            .map(|name| parent.join(name))
+            .find(|candidate| candidate != &path)
+            .expect("backup");
+        assert_eq!(read_to_string(&backup), original);
+        for file in [&path, &backup] {
+            let metadata = file.symlink_metadata().unwrap();
+            assert!(metadata.is_file());
+            assert_eq!(metadata.mode() & 0o777, 0o640);
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(backup.metadata().unwrap().ino(), before.1);
+        let saved_backup = registry_snapshot(&backup);
+        let list = run_cli_with_home(&home, &["list", "--target", target, "-f", "json"]);
+        assert!(list.status.success(), "{target}");
+        let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+        assert_eq!(result["servers"][0]["command"], "/bin/echo");
+        let repeat = run_cli_with_home(&home, &args);
+        assert!(repeat.status.success());
+        assert!(stdout_str(&repeat).contains("already configured"));
+        assert!(registry_snapshot(&path) == installed);
+        assert!(registry_snapshot(&backup) == saved_backup);
+    }
+}
+
+#[test]
 fn install_list_repeat_is_an_exact_noop() {
     for (target, client_path) in CLIENTS {
         let (home, path) = private_registry(target, client_path);
