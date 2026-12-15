@@ -38,13 +38,7 @@ const MAX_TASK_WAIT_POLLS: usize = 1_024;
 // Conversely a small wire document can still contain excessive data fields:
 // the byte ceiling is not a substitute for the explicit per-event line cap.
 fn task_sse_limits() -> Result<crate::sse::SseLimits, HttpClientError> {
-    crate::sse::SseLimits::with_data_lines(
-        MAX_TASK_RESPONSE_BYTES + 8,
-        MAX_TASK_RESPONSE_BYTES,
-        64,
-        4_096,
-    )
-    .ok_or_else(|| {
+    crate::http_executor::jsonrpc_sse_limits(MAX_TASK_RESPONSE_BYTES, 64).ok_or_else(|| {
         HttpClientError::CoreResult(McpError::internal_error(
             "Invalid managed Tasks response limits",
         ))

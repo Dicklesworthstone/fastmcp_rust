@@ -242,8 +242,7 @@ impl ClientCredentialsTasksClient {
                     mcp_sse_limits(limits.frame_bytes).ok_or(ManagedTasksError::InvalidLimits)?;
                 let listener = response
                     .into_final_subscriptions_listener(request_id.clone(), prepared.filter, framing)
-                    .map_err(subscription_error)?
-                    .with_maximum_jsonrpc_bytes(limits.frame_bytes);
+                    .map_err(subscription_error)?;
                 Ok(ClientCredentialsTaskSubscription {
                     listener: Some(Box::new(listener)),
                     snapshot,

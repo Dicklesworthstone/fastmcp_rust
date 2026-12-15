@@ -35,8 +35,7 @@ use super::managed::{
     ManagedOAuthResponse, ManagedOAuthSession, ManagedOAuthSseStream, OAuthCredentialSnapshot,
     OAuthSessionError,
 };
-use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind};
-use crate::sse::SseLimits;
+use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind, jsonrpc_sse_limits};
 
 /// Bounded catalog traversal and explicitly enabled credential-local page caching.
 pub mod catalog;
@@ -309,8 +308,7 @@ impl ManagedCoreCall {
                 // Include framing overhead while bounding the decoded RPC
                 // payload separately in CoreDecoder. The native pending-frame
                 // budget remains a separate, potentially tighter ceiling.
-                let frame = decoder.limits.frame_bytes;
-                let limits = SseLimits::new(frame + 16, frame + 64, 64)
+                let limits = jsonrpc_sse_limits(decoder.limits.frame_bytes, 64)
                     .ok_or(ManagedCoreError::InvalidLimits)?;
                 CoreBody::Sse(response.into_sse_stream(limits)?)
             }

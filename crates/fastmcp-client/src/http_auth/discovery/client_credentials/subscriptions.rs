@@ -238,8 +238,7 @@ impl ClientCredentialsClient {
                     .ok_or(ClientCredentialsCoreSubscriptionError::InvalidLimits)?;
                 let listener = response
                     .into_final_subscriptions_listener(request_id.clone(), prepared.filter, framing)
-                    .map_err(subscription_error)?
-                    .with_maximum_jsonrpc_bytes(limits.frame_bytes);
+                    .map_err(subscription_error)?;
                 Ok(ClientCredentialsCoreSubscription {
                     listener: Some(Box::new(listener)),
                     snapshot,
@@ -899,8 +898,7 @@ mod tests {
         let framing = mcp_sse_limits(limits.frame_bytes).unwrap();
         let listener = response
             .into_final_subscriptions_listener(RequestId::Number(7), prepared.filter, framing)
-            .unwrap()
-            .with_maximum_jsonrpc_bytes(limits.frame_bytes);
+            .unwrap();
         let owner = McpRequestCancellation::new();
         let expires_at = Instant::now() + Duration::from_secs(60);
         let bearer = crate::http_auth::BoundBearerCredential::bind_with_expiry(

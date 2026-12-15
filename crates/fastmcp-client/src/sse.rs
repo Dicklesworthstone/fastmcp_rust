@@ -50,6 +50,7 @@ const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 pub struct SseLimits {
     line_bytes: usize,
     event_bytes: usize,
+    payload_bytes: usize,
     keepalive_lines: usize,
     data_lines: usize,
 }
@@ -106,6 +107,7 @@ impl SseLimits {
         Some(Self {
             line_bytes: max_line_bytes,
             event_bytes: max_event_bytes,
+            payload_bytes: max_event_bytes,
             keepalive_lines: max_keepalive_lines,
             data_lines: max_data_lines,
         })
@@ -123,6 +125,19 @@ impl SseLimits {
     #[must_use]
     pub const fn max_event_bytes(&self) -> usize {
         self.event_bytes
+    }
+
+    /// The HTTP layer may reserve extra space for SSE syntax while keeping
+    /// the original message ceiling for JSON admission and progress timers.
+    /// Explicit public framing limits retain their event ceiling for both.
+    #[must_use]
+    pub(crate) fn with_payload_limit(mut self, bytes: usize) -> Self {
+        self.payload_bytes = bytes;
+        self
+    }
+
+    pub(crate) const fn max_payload_bytes(&self) -> usize {
+        self.payload_bytes
     }
 
     /// Maximum consecutive non-dispatching lines (comments, inert fields,

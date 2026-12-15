@@ -435,6 +435,29 @@ const MAX_MODERN_HTTP_INTERLEAVED_CONTROL_FRAMES: usize = 64;
 /// which admits the 8 MiB decoded message a single event may carry.
 pub const MAX_PENDING_MODERN_HTTP_SSE_EVENT_BYTES: usize = 9 * 1024 * 1024;
 
+/// Derive HTTP framing from a JSON message budget. The parser counts the
+/// initial BOM and `data: ` against the raw line, and every data prefix
+/// against the raw event. Keep the managed 8 MiB message / 9 MiB event
+/// policy and its independent data-line bound even for multiline JSON.
+pub(crate) fn jsonrpc_sse_limits(
+    payload_bytes: usize,
+    keepalive_lines: usize,
+) -> Option<SseLimits> {
+    if payload_bytes == 0 {
+        return None;
+    }
+    // An explicit JSON budget may exceed the SSE queue capacity. Bound
+    // parser allocations even for usize::MAX without narrowing direct JSON.
+    let framing_bytes = payload_bytes.min(MAX_PENDING_MODERN_HTTP_SSE_EVENT_BYTES);
+    let framing = SseLimits::with_data_lines(
+        framing_bytes + 16,
+        framing_bytes + 1024 * 1024,
+        keepalive_lines,
+        4_096,
+    )?;
+    Some(framing.with_payload_limit(payload_bytes))
+}
+
 /// Maximum notifications retained by one HTTP subscription collector.
 ///
 /// Catalog, resource, and Tasks notifications share this aggregate bound.
@@ -1462,6 +1485,7 @@ impl ModernHttpResponseStream {
             response_head_admitted: self.response_head_admitted,
             notification_policy: self.notification_policy,
             parser: Some(BoundedSseParser::new(limits)),
+            maximum_jsonrpc_bytes: limits.max_payload_bytes(),
             pending_events: VecDeque::new(),
             pending_event_bytes: 0,
             end_of_stream: None,
@@ -1487,7 +1511,6 @@ impl ModernHttpResponseStream {
         if !matches!(core_request, CoreRequest::Final(_)) {
             return Err(ModernHttpFinalCoreListenError::NonFinalCoreRequest);
         }
-        let maximum_jsonrpc_bytes = limits.max_event_bytes();
         let stream = self
             .into_sse_stream(limits)
             .map_err(ModernHttpFinalCoreListenError::Executor)?;
@@ -1496,7 +1519,6 @@ impl ModernHttpResponseStream {
             immediate_terminal: None,
             core_request,
             request_id,
-            maximum_jsonrpc_bytes,
             tasks_result_negotiated: false,
             terminal_received: false,
         })
@@ -1536,7 +1558,6 @@ impl ModernHttpResponseStream {
             return Err(ModernHttpSubscriptionListenError::InvalidRequestId);
         }
         let core_request = final_subscriptions_listen_core_request(&requested)?;
-        let maximum_jsonrpc_bytes = limits.max_event_bytes();
         let stream = self
             .into_sse_stream(limits)
             .map_err(ModernHttpSubscriptionListenError::Executor)?;
@@ -1547,7 +1568,6 @@ impl ModernHttpResponseStream {
             requested,
             accepted_filter: None,
             resource_relations,
-            maximum_jsonrpc_bytes,
             last_event_bytes: 0,
             terminal_received: false,
         })
@@ -1778,7 +1798,6 @@ pub struct ModernHttpSubscriptionListener {
     requested: SubscriptionFilter,
     accepted_filter: Option<SubscriptionFilter>,
     resource_relations: ResourceSubscriptionRelations,
-    maximum_jsonrpc_bytes: usize,
     last_event_bytes: usize,
     terminal_received: bool,
 }
@@ -1839,13 +1858,6 @@ impl ModernHttpSubscriptionListener {
     #[cfg(feature = "tasks")]
     pub(crate) const fn body_interrupted(&self) -> bool {
         self.stream.body_interrupted
-    }
-
-    /// Tightens decoded JSON admission independently of the SSE framing
-    /// allowance. Managed callers use this before consuming any stream event.
-    pub(crate) fn with_maximum_jsonrpc_bytes(mut self, maximum_bytes: usize) -> Self {
-        self.maximum_jsonrpc_bytes = self.maximum_jsonrpc_bytes.min(maximum_bytes);
-        self
     }
 
     /// Returns the JSON-RPC request ID that owns this listener.
@@ -2001,9 +2013,10 @@ impl ModernHttpSubscriptionListener {
         &mut self,
         event: String,
     ) -> Result<ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListenError> {
-        let (message, source) =
-            JsonRpcMessage::decode_strict_with_source(event.as_bytes(), self.maximum_jsonrpc_bytes)
-                .map_err(ModernHttpSubscriptionListenError::JsonRpcAdmission)?;
+        let (message, source) = self
+            .stream
+            .decode_event(&event)
+            .map_err(ModernHttpSubscriptionListenError::JsonRpcAdmission)?;
 
         match message {
             JsonRpcMessage::Response(response) => {
@@ -3411,7 +3424,6 @@ pub struct ModernHttpFinalCoreListener {
     immediate_terminal: Option<FinalCoreResult>,
     core_request: CoreRequest,
     request_id: RequestId,
-    maximum_jsonrpc_bytes: usize,
     tasks_result_negotiated: bool,
     terminal_received: bool,
 }
@@ -3420,7 +3432,6 @@ struct ModernHttpExtensionListener {
     stream: ModernHttpSseResponseStream,
     admission: ClientExtensionResultAdmission,
     request_id: RequestId,
-    maximum_jsonrpc_bytes: usize,
 }
 
 impl ModernHttpExtensionListener {
@@ -3454,9 +3465,10 @@ impl ModernHttpExtensionListener {
             .ok_or_else(|| ModernHttpFinalCoreListenError::EndOfStream {
                 framing: self.stream.end_of_stream(),
             })?;
-        let (message, source) =
-            JsonRpcMessage::decode_strict_with_source(event.as_bytes(), self.maximum_jsonrpc_bytes)
-                .map_err(ModernHttpFinalCoreListenError::JsonRpcAdmission)?;
+        let (message, source) = self
+            .stream
+            .decode_event(&event)
+            .map_err(ModernHttpFinalCoreListenError::JsonRpcAdmission)?;
         match message {
             JsonRpcMessage::Response(response) => {
                 self.stream.mark_terminal_admitted();
@@ -3598,10 +3610,7 @@ impl ModernHttpFinalCoreListener {
             }
             Err(error) => return self.fail(ModernHttpFinalCoreListenError::Executor(error)),
         };
-        let (message, source) = match JsonRpcMessage::decode_strict_with_source(
-            event.as_bytes(),
-            self.maximum_jsonrpc_bytes,
-        ) {
+        let (message, source) = match self.stream.decode_event(&event) {
             Ok(decoded) => decoded,
             Err(error) => {
                 return self.fail(ModernHttpFinalCoreListenError::JsonRpcAdmission(error));
@@ -3832,7 +3841,7 @@ async fn listener_from_json_tasks_tool_call(
     core_request: CoreRequest,
     limits: SseLimits,
 ) -> Result<ModernHttpFinalCoreListener, ModernHttpFinalCoreListenError> {
-    let maximum_jsonrpc_bytes = limits.max_event_bytes();
+    let maximum_jsonrpc_bytes = limits.max_payload_bytes();
     let body = response
         .read_to_end(cx, maximum_jsonrpc_bytes)
         .await
@@ -3854,7 +3863,6 @@ async fn listener_from_json_tasks_tool_call(
         immediate_terminal: Some(terminal),
         core_request,
         request_id,
-        maximum_jsonrpc_bytes,
         tasks_result_negotiated: true,
         terminal_received: false,
     })
@@ -3956,6 +3964,7 @@ pub struct ModernHttpSseResponseStream {
     response_head_admitted: Arc<AtomicBool>,
     notification_policy: ModernHttpNotificationPolicy,
     parser: Option<BoundedSseParser>,
+    maximum_jsonrpc_bytes: usize,
     pending_events: VecDeque<String>,
     pending_event_bytes: usize,
     end_of_stream: Option<SseEndOfStream>,
@@ -4018,12 +4027,22 @@ impl ModernHttpSseResponseStream {
             response_head_admitted: Arc::new(AtomicBool::new(true)),
             notification_policy: ModernHttpNotificationPolicy::default(),
             parser: None,
+            maximum_jsonrpc_bytes: 0,
             pending_events: VecDeque::new(),
             pending_event_bytes: 0,
             end_of_stream: None,
             body_interrupted: false,
             closed_framing: None,
         }
+    }
+
+    /// Receipt-time progress and eventual delivery must use the same JSON
+    /// budget, independently of the wire framing and aggregate queue limits.
+    fn decode_event<'a>(
+        &self,
+        event: &'a str,
+    ) -> Result<(JsonRpcMessage, Option<&'a str>), JsonRpcAdmissionError> {
+        JsonRpcMessage::decode_strict_with_source(event.as_bytes(), self.maximum_jsonrpc_bytes)
     }
 
     /// Retains one completed SSE payload after checking the aggregate budget.
@@ -4054,8 +4073,7 @@ impl ModernHttpSseResponseStream {
         // event. Invalid JSON-RPC, unrelated tokens, bytes and SSE comments
         // cannot extend a response wait. The public listener still performs
         // its own full method/result admission before delivering the event.
-        if let Ok((JsonRpcMessage::Request(request), source)) =
-            JsonRpcMessage::decode_strict_with_source(event.as_bytes(), event.len())
+        if let Ok((JsonRpcMessage::Request(request), source)) = self.decode_event(&event)
             && request.is_notification()
             && let Ok(Some(ServerNotification::Progress(progress))) =
                 classify_modern_http_request_scoped_notification(&request, source)
@@ -8312,14 +8330,11 @@ impl ClientHttpConnection {
         ),
         ClientHttpConnectionError,
     > {
-        let limits = SseLimits::new(
-            maximum_response_bytes.max(1_024),
-            maximum_response_bytes.max(4_096),
-            32,
-        )
-        .ok_or(ClientHttpConnectionError::ExpectedJsonResponse {
-            actual: ModernHttpResponseKind::Sse,
-        })?;
+        let limits = jsonrpc_sse_limits(maximum_response_bytes, 32).ok_or(
+            ClientHttpConnectionError::Modern(ModernHttpClientError::Executor(
+                ModernHttpExecutorError::ResponseBodyTooLarge { maximum_bytes: 0 },
+            )),
+        )?;
         let mut stream = response.into_sse_stream(limits).map_err(|error| {
             ClientHttpConnectionError::Modern(ModernHttpClientError::Executor(error))
         })?;
@@ -8350,9 +8365,9 @@ impl ClientHttpConnection {
                     ));
                 }
             };
-            let (message, source) =
-                JsonRpcMessage::decode_strict_with_source(event.as_bytes(), maximum_response_bytes)
-                    .map_err(ClientHttpConnectionError::ResponseAdmission)?;
+            let (message, source) = stream
+                .decode_event(&event)
+                .map_err(ClientHttpConnectionError::ResponseAdmission)?;
             match message {
                 JsonRpcMessage::Response(response) => {
                     if !response
@@ -9535,22 +9550,12 @@ async fn read_typed_http_sse_jsonrpc_response(
     maximum_response_bytes: usize,
     task_method: Option<&'static str>,
 ) -> Result<(JsonRpcResponse, Option<String>), ModernHttpClientError> {
-    if maximum_response_bytes == 0 {
-        return Err(ModernHttpClientError::Executor(
-            ModernHttpExecutorError::ResponseBodyTooLarge { maximum_bytes: 0 },
-        ));
-    }
-    let limits = SseLimits::new(
-        maximum_response_bytes
-            .saturating_add(8)
-            .clamp(1, 8 * 1024 * 1024 + 8),
-        maximum_response_bytes.clamp(1, 8 * 1024 * 1024),
-        32,
-    )
-    .ok_or(ModernHttpClientError::UnexpectedHttpResponse {
-        status: response.metadata().status(),
-        kind: response.metadata().kind(),
-    })?;
+    let maximum_response_bytes = maximum_response_bytes.min(8 * 1024 * 1024);
+    let limits = jsonrpc_sse_limits(maximum_response_bytes, 32).ok_or(
+        ModernHttpClientError::Executor(ModernHttpExecutorError::ResponseBodyTooLarge {
+            maximum_bytes: 0,
+        }),
+    )?;
     let mut stream = response
         .into_sse_stream(limits)
         .map_err(ModernHttpClientError::Executor)?;
@@ -9571,15 +9576,10 @@ async fn read_typed_http_sse_jsonrpc_response(
                 return Err(ModernHttpClientError::Executor(error));
             }
         };
-        let (message, source) =
-            JsonRpcMessage::decode_strict_with_source(event.as_bytes(), maximum_response_bytes)
-                .map_err(|error| {
-                    stream.close();
-                    typed_http_response_error(
-                        TypedHttpResponseAdmissionError::JsonRpc(error),
-                        task_method,
-                    )
-                })?;
+        let (message, source) = stream.decode_event(&event).map_err(|error| {
+            stream.close();
+            typed_http_response_error(TypedHttpResponseAdmissionError::JsonRpc(error), task_method)
+        })?;
         match message {
             JsonRpcMessage::Response(response) => {
                 stream.mark_terminal_admitted();
@@ -10519,12 +10519,12 @@ impl ModernHttpClient {
                         &owner_cx,
                         response,
                         expected_id,
-                        limits.max_event_bytes(),
+                        limits.max_payload_bytes(),
                     )
                     .await);
                 }
                 if matches!(response.metadata().kind(), ModernHttpResponseKind::Json) {
-                    let maximum_bytes = limits.max_event_bytes();
+                    let maximum_bytes = limits.max_payload_bytes();
                     let body = response
                         .read_to_end(&owner_cx, maximum_bytes)
                         .await
@@ -10604,7 +10604,7 @@ impl ModernHttpClient {
                     .map_err(ModernHttpFinalCoreListenError::Executor)?;
                 match response.metadata().kind() {
                     ModernHttpResponseKind::Json => {
-                        let maximum_bytes = limits.max_event_bytes();
+                        let maximum_bytes = limits.max_payload_bytes();
                         let body = response
                             .read_to_end(&owner_cx, maximum_bytes)
                             .await
@@ -10628,7 +10628,6 @@ impl ModernHttpClient {
                                 .map_err(ModernHttpFinalCoreListenError::Executor)?,
                             admission: authority,
                             request_id: expected_id,
-                            maximum_jsonrpc_bytes: limits.max_event_bytes(),
                         };
                         let event = listener.next_event(&owner_cx).await;
                         Ok((Some(ModernHttpOwnedListener::Extension(listener)), event))
@@ -10639,7 +10638,7 @@ impl ModernHttpClient {
                             &owner_cx,
                             response,
                             expected_id,
-                            limits.max_event_bytes(),
+                            limits.max_payload_bytes(),
                         )
                         .await)
                     }
@@ -11606,15 +11605,13 @@ impl ModernHttpClient {
         progress_marker: &fastmcp_protocol::ProgressMarker,
         maximum_response_bytes: usize,
     ) -> Result<FinalToolCallOutcome, ModernHttpFinalCoreListenError> {
-        // One JSON-RPC message is one `data:` line, so the line bound must
-        // admit the whole message: LIMIT-01's 8 MiB plus `data: ` and the
-        // terminator, never more than the caller's response budget.
-        let limits = SseLimits::new(
-            maximum_response_bytes.clamp(1, 8 * 1024 * 1024 + 8),
-            maximum_response_bytes.max(1),
-            256,
-        )
-        .ok_or(ModernHttpFinalCoreListenError::InvalidRequestId)?;
+        // Keep the 8 MiB single-line profile while retaining the caller's
+        // separate budget for a direct JSON Task or multiline response.
+        let limits = jsonrpc_sse_limits(maximum_response_bytes.min(8 * 1024 * 1024), 256)
+            .ok_or(ModernHttpFinalCoreListenError::Executor(
+                ModernHttpExecutorError::ResponseBodyTooLarge { maximum_bytes: 0 },
+            ))?
+            .with_payload_limit(maximum_response_bytes);
         let collector = self
             .open_final_tasks_tool_call_listener_with_progress_marker(
                 cx,
@@ -20845,6 +20842,39 @@ mod tests {
     }
 
     #[test]
+    fn collected_http_sse_keeps_exact_json_source_at_the_response_limit() {
+        let source = format!(
+            concat!(
+                r#"{{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private","#,
+                r#""n":1.20e+4,"extra":"{}"}}"#
+            ),
+            "x".repeat(4_096)
+        );
+        let payload = format!(r#"{{"jsonrpc":"2.0","id":2,"result":{source}}}"#);
+        let wire = format!("\u{feff}data: {payload}\r\n\r\n");
+        for (kind, body) in [
+            ("application/json", payload.as_bytes()),
+            ("text/event-stream", wire.as_bytes()),
+        ] {
+            let (response, raw) =
+                collected_http_error_response(200, kind, body, payload.len()).unwrap();
+            assert_eq!(response.id, Some(RequestId::Number(2)));
+            assert_eq!(raw.as_deref(), Some(source.as_str()));
+        }
+        let smaller = payload.len() - 1;
+        let refused =
+            collected_http_error_response(200, "text/event-stream", wire.as_bytes(), smaller);
+        assert!(matches!(
+            refused,
+            Err(ClientHttpConnectionError::ResponseAdmission(
+                super::JsonRpcAdmissionError::Raw(
+                    fastmcp_protocol::RawJsonAdmissionError::DocumentTooLarge
+                )
+            ))
+        ));
+    }
+
+    #[test]
     fn collected_http_errors_preserve_response_body_limits() {
         const ERROR: &[u8] =
             br#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}"#;
@@ -22701,6 +22731,41 @@ mod tests {
 
     #[cfg(feature = "tasks")]
     #[test]
+    fn public_http_tasks_apply_the_json_limit_after_sse_framing() {
+        let expected = public_http_tasks_success_result("tasks/get");
+        let envelope = serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": expected});
+        for payload in [
+            envelope.to_string(),
+            serde_json::to_string_pretty(&envelope).unwrap(),
+        ] {
+            let wire = format!("\u{feff}data: {}\r\n\r\n", payload.replace('\n', "\r\ndata: "));
+            let request = |maximum| {
+                run_public_http_tasks_response_with_log_level(
+                    "tasks/get",
+                    200,
+                    "text/event-stream",
+                    wire.as_bytes(),
+                    maximum,
+                    Some(super::LoggingLevel::Notice),
+                )
+            };
+            assert_eq!(request(payload.len()).unwrap(), expected);
+            assert!(matches!(
+                request(payload.len() - 1),
+                Err(ClientHttpConnectionError::Modern(
+                    ModernHttpClientError::InvalidTasksJsonRpcResponse {
+                        method: "tasks/get",
+                        error: super::JsonRpcAdmissionError::Raw(
+                            fastmcp_protocol::RawJsonAdmissionError::DocumentTooLarge
+                        ),
+                    }
+                ))
+            ));
+        }
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
     fn public_http_tasks_log_level_sse_admits_in_band_logs_and_rejects_violations() {
         for method in ["tools/call", "tasks/get", "tasks/update", "tasks/cancel"] {
             let expected = public_http_tasks_success_result(method);
@@ -23517,6 +23582,99 @@ mod tests {
             listener.stream.pending_events.len(),
             listener.stream.pending_event_bytes,
         )
+    }
+
+    #[test]
+    fn jsonrpc_sse_framing_preserves_payload_and_data_line_limits() {
+        use crate::sse::{BoundedSseParser, SseParseError};
+
+        let payload = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+        let maximum = payload.len() + 4_096;
+        assert!(super::jsonrpc_sse_limits(0, 32).is_none());
+        assert!(super::jsonrpc_sse_limits(maximum, 0).is_none());
+        let large = super::jsonrpc_sse_limits(usize::MAX, 32).unwrap();
+        assert_eq!(large.max_payload_bytes(), usize::MAX);
+        assert_eq!(
+            large.max_line_bytes(),
+            MAX_PENDING_MODERN_HTTP_SSE_EVENT_BYTES + 16
+        );
+        assert_eq!(
+            large.max_event_bytes(),
+            MAX_PENDING_MODERN_HTTP_SSE_EVENT_BYTES + 1024 * 1024
+        );
+        let limits = super::jsonrpc_sse_limits(maximum, 32).unwrap();
+        assert_eq!(limits.max_payload_bytes(), maximum);
+        assert_eq!(limits.max_keepalive_lines(), 32);
+        assert_eq!(SseLimits::new(12, 30, 3).unwrap().max_payload_bytes(), 30);
+        for lines in [4_096, 4_097] {
+            // Even the extra line fits the decoded budget. Only the
+            // independent data-field ceiling can reject the second event.
+            let padding = "data: \r\n".repeat(lines - 1);
+            let wire = format!("\u{feff}data: {payload}\r\n{padding}\r\n");
+            let mut parser = BoundedSseParser::new(limits);
+            if lines == 4_096 {
+                let mut events = Vec::new();
+                for chunk in wire.as_bytes().chunks(7) {
+                    events.extend(parser.push(chunk).unwrap());
+                }
+                assert_eq!(events, [format!("{payload}{}", "\n".repeat(lines - 1))]);
+            } else {
+                assert_eq!(
+                    parser.push(wire.as_bytes()),
+                    Err(SseParseError::TooManyDataLines { limit_lines: 4_096 })
+                );
+                assert_eq!(parser.buffered_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn one_frame_oversized_progress_cannot_extend_the_idle_deadline() {
+        let progress = concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","#,
+            r#""params":{"progressToken":2,"progress":1.20E+4}}"#
+        );
+        let terminal =
+            r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[]}}"#;
+        let body = one_frame_sse_body(&[progress.to_owned(), terminal.to_owned()]);
+        for maximum in [progress.len(), progress.len() - 1] {
+            let limits = super::jsonrpc_sse_limits(maximum, 32).unwrap();
+            let (cx, mut listener) = open_one_frame_progress_listener(limits);
+            listener.stream.check_deadline().unwrap();
+            let deadline = &listener.stream.response.as_ref().unwrap().body.deadline;
+            let before = deadline.response_deadlines.unwrap();
+            assert!(deadline.last_progress.is_none());
+            listener.stream.push_body_frame(body.as_bytes()).unwrap();
+            let deadline = &listener.stream.response.as_ref().unwrap().body.deadline;
+            if maximum == progress.len() {
+                assert_eq!(deadline.last_progress.as_ref().unwrap().as_str(), "1.20E+4");
+                assert!(matches!(
+                    runtime_block_on(listener.next_event(&cx)),
+                    Ok(Some(ModernHttpFinalCoreEvent::Progress(update)))
+                        if update.progress.as_str() == "1.20E+4"
+                ));
+                assert!(matches!(
+                    runtime_block_on(listener.next_event(&cx)),
+                    Ok(Some(ModernHttpFinalCoreEvent::Terminal(_)))
+                ));
+            } else {
+                assert_eq!(deadline.response_deadlines, Some(before));
+                assert!(deadline.last_progress.is_none());
+                assert!(matches!(
+                    runtime_block_on(listener.next_event(&cx)),
+                    Err(ModernHttpFinalCoreListenError::JsonRpcAdmission(
+                        super::JsonRpcAdmissionError::Raw(
+                            fastmcp_protocol::RawJsonAdmissionError::DocumentTooLarge
+                        )
+                    ))
+                ));
+                assert!(listener.stream.notification_policy.last_progress.is_none());
+            }
+            assert!(listener.stream.response.is_none());
+            assert!(listener.stream.parser.is_none());
+            assert!(listener.stream.pending_events.is_empty());
+            assert_eq!(listener.stream.pending_event_bytes, 0);
+        }
     }
 
     #[test]

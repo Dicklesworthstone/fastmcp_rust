@@ -42,9 +42,8 @@ use super::{
 use crate::http_auth::rpc::correlated_http_response;
 use crate::http_executor::{
     ModernHttpRequest, ModernHttpResponseKind, ModernHttpSubscriptionListenError,
-    ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener,
+    ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener, jsonrpc_sse_limits,
 };
-use crate::sse::SseLimits;
 
 /// Finite admission and lifetime bounds for one subscription.
 /// Native HTTP idle/absolute deadlines and pending-event budgets still apply
@@ -516,21 +515,11 @@ impl ManagedSubscription {
             generation,
             revocation,
         } = response;
-        // Keep the payload budget independent of SSE syntax. The bounded
-        // line allowance also includes a stream-leading UTF-8 BOM, which the
-        // parser counts before stripping it. The default event bound is
-        // LIMIT-01's 9 MiB; smaller JSON limits remain exact below.
-        let framing = SseLimits::with_data_lines(
-            limits.frame_bytes + 16,
-            limits.frame_bytes + 1024 * 1024,
-            64,
-            4096,
-        )
-        .ok_or(ManagedSubscriptionError::InvalidLimits)?;
+        let framing = jsonrpc_sse_limits(limits.frame_bytes, 64)
+            .ok_or(ManagedSubscriptionError::InvalidLimits)?;
         let listener = response
             .into_final_subscriptions_listener(request_id.clone(), requested, framing)
-            .map_err(admission_error)?
-            .with_maximum_jsonrpc_bytes(limits.frame_bytes);
+            .map_err(admission_error)?;
         Ok(Self {
             listener: Some(Box::new(listener)),
             session,

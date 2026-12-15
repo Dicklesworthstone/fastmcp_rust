@@ -1916,6 +1916,72 @@ fn resource_template_and_prompt_calls_use_the_same_authenticated_client() {
 }
 
 #[test]
+fn managed_extension_frame_budget_matches_json_and_multiline_sse() {
+    const FRAME_BYTES: usize = 512;
+    const SOURCE: &str = r#"{"resultType":"com.example/raw-result","value":7.30e-2}"#;
+    for use_sse in [false, true] {
+        for maximum in [FRAME_BYTES, FRAME_BYTES - 1] {
+            run(async {
+                let cx = Cx::current().unwrap();
+                let peer = Peer::new().await;
+                let session = peer.login(&cx).await;
+                let (id, builder, _) = managed_extension_builder(&peer);
+                let mut client =
+                    ManagedHttpClient::new(session, builder, Duration::from_secs(30)).unwrap();
+                let observed = AtomicUsize::new(0);
+                let mut observer = |_: &ModernHttpExtensionEvent| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                };
+                let (result, ()) = Box::pin(pair(
+                    client.request_final_extension_with_events(
+                        &cx,
+                        &id,
+                        "example/echo",
+                        json!({}),
+                        ManagedExtensionLimits::new(maximum, 4096, 1).unwrap(),
+                        &mut observer,
+                    ),
+                    async {
+                        peer.mcp(
+                            "server/discover",
+                            "access-one",
+                            extension_discovery(json!({"mode":"raw"})),
+                        )
+                        .await;
+                        let (mut stream, request, _) =
+                            peer.mcp_request("example/echo", "access-one").await;
+                        let mut payload = format!(
+                            r#"{{"jsonrpc":"2.0","id":{},"result":{SOURCE}}}"#,
+                            request["id"]
+                        );
+                        // Insert legal JSON whitespace inside the envelope.
+                        // The extra data prefixes alone cost over 64 bytes.
+                        payload.insert_str(1, &"\n".repeat(FRAME_BYTES - payload.len()));
+                        if use_sse {
+                            let lines = payload.replace('\n', "\r\ndata: ");
+                            let body = format!("\u{feff}data: {lines}\r\n\r\n");
+                            extension_reply(&mut stream, "text/event-stream", &body).await;
+                        } else {
+                            extension_reply(&mut stream, "application/json", &payload).await;
+                        }
+                    },
+                ))
+                .await;
+                if maximum == FRAME_BYTES {
+                    assert_eq!(result.unwrap().raw_result_source(), SOURCE);
+                    assert_eq!(client.cached_credential_generation(), Some(1));
+                } else {
+                    assert!(matches!(result, Err(ManagedHttpClientError::Request { code: None })));
+                    assert_eq!(client.cached_credential_generation(), None);
+                }
+                assert_eq!(observed.load(Ordering::SeqCst), 0);
+                peer.no_more(&cx).await;
+            });
+        }
+    }
+}
+
+#[test]
 fn managed_extensions_authenticated_json_sse_preserve_source_and_live_progress() {
     for use_sse in [false, true] {
         run(async {

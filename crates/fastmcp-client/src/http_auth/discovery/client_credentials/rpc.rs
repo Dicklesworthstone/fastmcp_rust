@@ -33,6 +33,7 @@ use crate::http_auth::managed::MAX_MANAGED_MCP_MESSAGE_BYTES;
 use crate::http_auth::rpc::{CoreDecoder, ManagedCoreError};
 use crate::http_executor::{
     ModernHttpResponseKind, ModernHttpResponseStream, ModernHttpSseResponseStream,
+    jsonrpc_sse_limits,
 };
 use crate::sse::SseLimits;
 
@@ -48,12 +49,7 @@ pub(super) fn mcp_sse_limits(frame_bytes: usize) -> Option<SseLimits> {
     if !(1..=MAX_MANAGED_MCP_MESSAGE_BYTES).contains(&frame_bytes) {
         return None;
     }
-    SseLimits::with_data_lines(
-        frame_bytes.checked_add(16)?,
-        frame_bytes.checked_add(1024 * 1024)?,
-        64,
-        4096,
-    )
+    jsonrpc_sse_limits(frame_bytes, 64)
 }
 
 /// Sanitized authentication or core-protocol failure. Peer error messages,

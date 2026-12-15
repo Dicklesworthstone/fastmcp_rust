@@ -14,8 +14,9 @@ use serde::Serialize;
 
 use super::callbacks::CallbackBoundary;
 use super::{Call, CallResult, ManagedHttpClient, ManagedHttpClientError};
-use crate::http_executor::{ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionTermination};
-use crate::sse::SseLimits;
+use crate::http_executor::{
+    ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionTermination, jsonrpc_sse_limits,
+};
 use crate::{
     ClientHttpConnectionError, HttpClient, HttpClientError, HttpSubscriptionRecoveryError,
     HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatchEvent, catch_client_callback_unwind,
@@ -175,7 +176,7 @@ impl<'a> ListenRequest<'a> {
         boundary.check(cx).map_err(HttpClientError::CoreResult)?;
         // Wire framing is independent of the aggregate application budget:
         // JSON-RPC/SSE overhead cannot reject an exactly fitting payload.
-        let limits = SseLimits::with_data_lines(MAX_FRAME_BYTES + 8, MAX_FRAME_BYTES, 64, 4_096)
+        let limits = jsonrpc_sse_limits(MAX_FRAME_BYTES, 64)
             .ok_or_else(|| refusal("Invalid managed core subscription framing limits"))?;
         let id = client.next_request_id()?;
         let mut listener = client
@@ -297,7 +298,7 @@ impl<'a> RecoveryRequest<'a> {
         boundary: &CallbackBoundary,
     ) -> Result<ListenResult, HttpClientError> {
         boundary.check(cx).map_err(HttpClientError::CoreResult)?;
-        let limits = SseLimits::with_data_lines(MAX_FRAME_BYTES + 8, MAX_FRAME_BYTES, 64, 4_096)
+        let limits = jsonrpc_sse_limits(MAX_FRAME_BYTES, 64)
             .ok_or_else(|| refusal("Invalid managed core subscription framing limits"))?;
         // Native recovery owns ACK admission, immutable filter selection, fresh
         // IDs, transport-error classification, cumulative backoff and teardown.

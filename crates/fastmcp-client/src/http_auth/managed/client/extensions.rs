@@ -16,8 +16,9 @@ use serde_json::Value;
 
 use super::callbacks::CallbackBoundary;
 use super::{Call, CallResult, ManagedHttpClient, ManagedHttpClientError};
-use crate::http_executor::{ModernHttpExtensionEvent, ModernHttpFinalCoreListenError};
-use crate::sse::SseLimits;
+use crate::http_executor::{
+    ModernHttpExtensionEvent, ModernHttpFinalCoreListenError, jsonrpc_sse_limits,
+};
 use crate::{
     ClientHttpConnectionError, HttpClient, HttpClientError, MAX_HTTP_EXECUTION_REQUEST_BYTES,
     catch_client_callback_unwind, measure_serialized_bytes,
@@ -220,13 +221,8 @@ impl ExtensionRequest<'_> {
         boundary: &CallbackBoundary,
     ) -> Result<ManagedExtensionResult, HttpClientError> {
         boundary.check(cx).map_err(HttpClientError::CoreResult)?;
-        let limits = SseLimits::with_data_lines(
-            self.limits.frame_bytes + 8,
-            self.limits.frame_bytes,
-            64,
-            4_096,
-        )
-        .ok_or_else(|| refusal("Invalid managed extension framing limits"))?;
+        let limits = jsonrpc_sse_limits(self.limits.frame_bytes, 64)
+            .ok_or_else(|| refusal("Invalid managed extension framing limits"))?;
         let mut execution = client.execute_final_extension(
             cx,
             self.extension_id,

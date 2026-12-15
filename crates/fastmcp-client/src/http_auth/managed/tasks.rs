@@ -36,7 +36,7 @@ use super::{
 };
 use crate::http_auth::rpc::{HttpNotificationOptions, ManagedCoreError, admit_http_notification};
 use crate::http_executor::parameter_headers::{ReviewedToolHeaders, ToolHeaderDispatchError};
-use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind};
+use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind, jsonrpc_sse_limits};
 use crate::sse::SseLimits;
 
 /// Opt-in bounded Task polling and host input resolution.
@@ -496,18 +496,7 @@ enum TaskBody {
 // actual JSON-RPC payload in decode_stream_record/response_source. A valid
 // exact-sized payload must not fail merely because SSE adds `data:` and LF.
 fn task_sse_limits(frame_bytes: usize) -> Result<SseLimits, ManagedTasksError> {
-    // Preserve space for `data: ` and an optional leading three-byte UTF-8
-    // BOM, which the parser counts before stripping it from the first line.
-    let line = frame_bytes
-        .checked_add(16)
-        .ok_or(ManagedTasksError::InvalidLimits)?;
-    // A payload may span up to 4,096 data lines. Framing overhead is a
-    // separate bounded allowance, not 64 bytes shared by the entire event.
-    // The ordinary 8 MiB payload therefore has LIMIT-01's 9 MiB event budget.
-    let event = frame_bytes
-        .checked_add(1024 * 1024)
-        .ok_or(ManagedTasksError::InvalidLimits)?;
-    SseLimits::with_data_lines(line, event, 64, 4096).ok_or(ManagedTasksError::InvalidLimits)
+    jsonrpc_sse_limits(frame_bytes, 64).ok_or(ManagedTasksError::InvalidLimits)
 }
 
 /// One owned response. Pending reads take socket ownership before suspension;

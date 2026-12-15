@@ -23,8 +23,7 @@ use super::{
     call_deadline, check_call, correlated_http_response,
 };
 use crate::http_auth::managed::{ManagedOAuthSession, ManagedOAuthSseStream};
-use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind};
-use crate::sse::SseLimits;
+use crate::http_executor::{ModernHttpRequest, ModernHttpResponseKind, jsonrpc_sse_limits};
 
 /// Maximum exact resource selectors retained by one managed core subscription.
 pub const MAX_MANAGED_SUBSCRIPTION_RESOURCES: usize = 256;
@@ -106,8 +105,7 @@ impl ManagedOAuthSession {
         }
         let generation = response.credential_generation();
         let sse_limits =
-            SseLimits::with_data_lines(limits.frame_bytes + 16, limits.frame_bytes + 64, 64, 4096)
-                .ok_or(ManagedCoreError::InvalidLimits)?;
+            jsonrpc_sse_limits(limits.frame_bytes, 64).ok_or(ManagedCoreError::InvalidLimits)?;
         let body = response.into_sse_stream(sse_limits)?;
         check_call(cx, cancellation, deadline)?;
         Ok(ManagedSubscription {
