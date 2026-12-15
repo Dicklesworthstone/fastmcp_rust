@@ -78,6 +78,34 @@ pub use parse::jsonc_source_for_path;
 /// smaller bound. This is a configuration-file bound, not an MCP wire limit.
 pub const DEFAULT_MAX_CONFIG_FILE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Checks the command, arguments and optional working directory of a stdio
+/// launch without resolving paths or consulting the host environment.
+/// Arguments can be empty. All accepted strings are passed through verbatim.
+///
+/// # Errors
+///
+/// Returns a diagnostic without input data for a blank command, an empty
+/// working directory or an embedded NUL in any of these fields.
+pub fn validate_stdio_launch<'a>(
+    command: &str,
+    args: impl IntoIterator<Item = &'a str>,
+    cwd: Option<&Path>,
+) -> Result<(), &'static str> {
+    if command.trim().is_empty() || command.contains('\0') {
+        return Err("Invalid stdio command");
+    }
+    if cwd.is_some_and(|path| {
+        let raw = path.as_os_str();
+        raw.is_empty() || raw.as_encoded_bytes().contains(&0)
+    }) {
+        return Err("Invalid stdio working directory");
+    }
+    if args.into_iter().any(|arg| arg.contains('\0')) {
+        return Err("Invalid stdio argument");
+    }
+    Ok(())
+}
+
 /// Whether a stdio launch can represent this setting as a single `name=value`
 /// entry. Values may be empty and may contain additional equals signs.
 #[must_use]
@@ -181,7 +209,15 @@ impl Serialize for ServerConfig {
                 "HTTP-only server configuration contains stdio settings",
             ));
         }
-        validate_stdio_environment(&self.env).map_err(S::Error::custom)?;
+        if self.stdio_configured {
+            validate_stdio_launch(
+                &self.command,
+                self.args.iter().map(String::as_str),
+                self.cwd.as_deref().map(Path::new),
+            )
+            .map_err(S::Error::custom)?;
+            validate_stdio_environment(&self.env).map_err(S::Error::custom)?;
+        }
         let mut state = serializer
             .serialize_struct("ServerConfig", if self.stdio_configured { 6 } else { 2 })?;
         if self.stdio_configured {
@@ -2271,6 +2307,7 @@ mod tests {
                 .to_owned();
             let script = r#"test "$PWD" = "$FASTMCP_CONFIG_EXPECTED_CWD" || exit 91;
             test "$FASTMCP_CONFIG_CANARY" = "Montréal office/phase=2" || exit 92;
+            test "$#" -eq 2 && test -z "$1" && test "$2" = "$FASTMCP_CONFIG_CANARY" || exit 90;
             IFS= read -r discover || exit 93;
             case "$discover" in *server/discover*) ;; *) exit 94 ;; esac;
             case "$discover" in *fastmcp-client:modern*) ;; *) exit 95 ;; esac;
@@ -2285,7 +2322,7 @@ mod tests {
             config.add_server(
                 "modern",
                 ServerConfig::new("sh")
-                    .with_args(["-c", script])
+                    .with_args(["-c", script, "review", "", "Montréal office/phase=2"])
                     .with_cwd(cwd.as_str())
                     .with_env("FASTMCP_CONFIG_EXPECTED_CWD", cwd.as_str())
                     .with_env("FASTMCP_CONFIG_CANARY", "Montréal office/phase=2"),

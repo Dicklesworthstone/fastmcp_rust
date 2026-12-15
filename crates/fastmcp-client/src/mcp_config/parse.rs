@@ -188,18 +188,20 @@ impl NativeServerConfig {
         let args = self.args.unwrap_or_default();
         let env = self.env.unwrap_or_default();
         let cwd = self.cwd.flatten();
+        super::validate_stdio_launch(
+            &command,
+            args.iter().map(String::as_str),
+            cwd.as_deref().map(std::path::Path::new),
+        )?;
         if vscode {
-            if command.trim().is_empty() {
-                return Err("VS Code stdio server command must be nonempty");
-            }
             // Unresolved VS Code substitutions cannot become executable text.
             let mut strings = std::iter::once(command.as_str())
                 .chain(args.iter().map(String::as_str))
                 .chain(env.keys().map(String::as_str))
                 .chain(env.values().map(String::as_str))
                 .chain(cwd.as_deref());
-            if strings.any(|value| value.contains("${") || value.contains('\0')) {
-                return Err("VS Code variable substitution and NUL bytes are not supported");
+            if strings.any(|value| value.contains("${")) {
+                return Err("VS Code variable substitution is not supported");
             }
         }
         let mut config = ServerConfig::new(command);
@@ -479,6 +481,58 @@ mod tests {
             assert!(McpConfig::from_json(&invalid).is_err(), "{registry}");
             assert!(McpConfig::from_jsonc(&invalid).is_err(), "{registry}");
         }
+    }
+
+    #[test]
+    fn stdio_launch_fields_round_trip_or_fail_without_disclosing_input() {
+        let program = "./tools/review server";
+        let directory = "Montréal office";
+        let argument = "chapter=2";
+        let launch = |command: &str, arg: &str, cwd: &str| {
+            ServerConfig::new(command)
+                .with_args(["", arg])
+                .with_cwd(cwd)
+        };
+        let mut config = McpConfig::new();
+        config.add_server("review", launch(program, argument, directory));
+        for loaded in [
+            McpConfig::from_json(&config.to_json().unwrap()),
+            McpConfig::from_toml(&config.to_toml().unwrap()),
+        ] {
+            let loaded = loaded.expect("valid launch round trip");
+            let server = loaded.get_server("review").unwrap();
+            assert_eq!(server.command, program);
+            assert_eq!(server.args, ["", argument]);
+            assert_eq!(server.cwd.as_deref(), Some(directory));
+        }
+
+        for (command, arg, cwd) in [
+            ("", argument, directory),
+            (" \t", argument, directory),
+            ("private-command\0suffix", argument, directory),
+            (program, "private-argument\0suffix", directory),
+            (program, argument, ""),
+            (program, argument, "private-directory\0suffix"),
+        ] {
+            let entry = serde_json::json!({"command": command, "args": ["", arg], "cwd": cwd});
+            let error = serde_json::from_value::<ServerConfig>(entry.clone()).unwrap_err();
+            assert!(error.to_string().contains("Invalid stdio"));
+            assert!(!error.to_string().contains("private-"));
+            for registry in ["mcpServers", "mcp_servers", "servers"] {
+                let wire = serde_json::json!({(registry): {"review": entry}}).to_string();
+                for result in [McpConfig::from_json(&wire), McpConfig::from_jsonc(&wire)] {
+                    assert!(!result.unwrap_err().to_string().contains("private-"));
+                }
+            }
+            config.add_server("review", launch(command, arg, cwd));
+            assert!(config.to_json().is_err());
+            assert!(config.to_toml().is_err());
+        }
+        let toml = r#"[mcp_servers.review]
+command = "review"
+args = ["", "private-argument\u0000suffix"]"#;
+        let error = McpConfig::from_toml(toml).unwrap_err();
+        assert!(!error.to_string().contains("private-"));
     }
 
     #[test]

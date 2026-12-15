@@ -22935,6 +22935,8 @@ impl Client {
         protocol_plan: ClientProtocolPlan,
         cx: Cx,
     ) -> McpResult<Self> {
+        mcp_config::validate_stdio_launch(command, args.iter().copied(), None)
+            .map_err(McpError::invalid_params)?;
         if cx.checkpoint().is_err() {
             return Err(McpError::request_cancelled());
         }
@@ -71083,6 +71085,35 @@ while IFS= read -r unexpected; do exit 4; done
             resolve_stdio_command("./bin/server", Some(Path::new("workspace"))).unwrap(),
             current.join("workspace").join("./bin/server")
         );
+    }
+
+    #[test]
+    fn fixed_stdio_launch_refuses_invalid_inputs_before_spawn() {
+        let connect = |command: &str, arg: &str| {
+            let cx = Cx::for_testing();
+            cx.set_cancel_requested(true);
+            Client::stdio_with_protocol_plan_with_cx(
+                cx,
+                command,
+                &["", arg],
+                ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+            )
+            .err()
+            .expect("invalid launch or caller cancellation")
+        };
+        assert_eq!(
+            connect("review", "chapter=2").code,
+            McpErrorCode::RequestCancelled
+        );
+        for (command, arg) in [
+            ("", "chapter=2"),
+            ("private-command\0suffix", "chapter=2"),
+            ("review", "private-argument\0suffix"),
+        ] {
+            let error = connect(command, arg);
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert!(!error.message.contains("private-"));
+        }
     }
 
     #[test]

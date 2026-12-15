@@ -2243,6 +2243,8 @@ fn cmd_run(
     validate_cli_protocol_policy(protocol_policy)?;
     let env_vars = parse_environment_assignments(env_vars)?;
     reject_reserved_protocol_policy_environment(&env_vars)?;
+    fastmcp_client::mcp_config::validate_stdio_launch(server, args.iter().map(String::as_str), cwd)
+        .map_err(fastmcp_core::McpError::invalid_params)?;
     let mut cmd = Command::new(server);
     cmd.args(args)
         .envs(env_vars)
@@ -4436,7 +4438,7 @@ fn stdio_server_entry(
     mcp_config: McpServerConfig,
     credentials_configured: Option<bool>,
 ) -> McpResult<ServerEntry> {
-    validate_server_entry_counts(path, source_name, name, &mcp_config)?;
+    validate_stdio_server_entry(path, source_name, name, &mcp_config)?;
 
     Ok(ServerEntry {
         name: name.to_owned(),
@@ -4595,20 +4597,12 @@ fn select_server_registry<'a, T>(
     })
 }
 
-fn validate_server_entry_counts(
+fn validate_stdio_server_entry(
     path: &Path,
     source_name: &str,
     name: &str,
     config: &McpServerConfig,
 ) -> McpResult<()> {
-    if config.command.trim().is_empty() {
-        return Err(invalid_server_entry(
-            path,
-            source_name,
-            name,
-            "schema validation failed",
-        ));
-    }
     if config.args.len() > CLI_OUTPUT_MAX_ITEMS {
         return Err(invalid_server_entry(
             path,
@@ -4620,6 +4614,12 @@ fn validate_server_entry_counts(
             ),
         ));
     }
+    fastmcp_client::mcp_config::validate_stdio_launch(
+        &config.command,
+        config.args.iter().map(String::as_str),
+        config.cwd.as_deref().map(Path::new),
+    )
+    .map_err(|_| invalid_server_entry(path, source_name, name, "schema validation failed"))?;
     if config
         .env
         .as_ref()
@@ -13024,6 +13024,25 @@ fn install_config_with_preserved_environment(
         )
     };
     for fields in std::iter::once(existing).chain(nested) {
+        // The target profile has checked the field types. Check their decoded
+        // contents before discarding any of the old launch settings, including
+        // a flat argument list alongside a nested Cline command.
+        let command = fields
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&desired.command);
+        let args = fields
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str);
+        let cwd = fields
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new);
+        fastmcp_client::mcp_config::validate_stdio_launch(command, args, cwd)
+            .map_err(fastmcp_core::McpError::invalid_params)?;
         let Some(env) = fields.get("env").filter(|value| !value.is_null()) else {
             continue;
         };
@@ -13230,17 +13249,14 @@ fn generate_server_config(
             "Install server name cannot be empty or whitespace",
         ));
     }
-    if server.trim().is_empty() {
-        return Err(fastmcp_core::McpError::invalid_params(
-            "Install server command cannot be empty or whitespace",
-        ));
-    }
     if args.len() > CLI_OUTPUT_MAX_ITEMS {
         return Err(fastmcp_core::McpError::invalid_params(format!(
             "Install argument list contains {} entries; maximum accepted count is {CLI_OUTPUT_MAX_ITEMS}",
             args.len()
         )));
     }
+    fastmcp_client::mcp_config::validate_stdio_launch(server, args.iter().map(String::as_str), cwd)
+        .map_err(fastmcp_core::McpError::invalid_params)?;
     let cwd = cwd
         .map(|path| {
             path.to_str().map(str::to_owned).ok_or_else(|| {
@@ -16899,7 +16915,7 @@ fn apply_install_entry(
             )));
         }
         let desired = install_config_with_preserved_environment(target, existing, &config.1)?;
-        validate_server_entry_counts(config_path, registry_name, &config.0, &desired)?;
+        validate_stdio_server_entry(config_path, registry_name, &config.0, &desired)?;
         if effective.is_some_and(|current| server_configs_semantically_equal(&current, &desired)) {
             return Ok(InstallDocumentChange::AlreadyConfigured);
         }

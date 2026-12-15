@@ -1519,6 +1519,57 @@ fn install_environment_limit_is_checked_after_policy_merge() {
 }
 
 #[test]
+fn install_and_list_refuse_unusable_stdio_launch_fields() {
+    use serde_json::json;
+
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let list = ["list", "--target", target, "--format", "json", "--verbose"];
+        let mut install = install_args(target).to_vec();
+        install.extend(["--cwd", "Montréal office", "--", "", "chapter=2"]);
+        let installed = run_cli_with_home(&home, &install);
+        assert!(installed.status.success(), "{}", stderr_str(&installed));
+        let valid: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
+        let entry = &valid["mcpServers"]["probe"];
+        let launch = entry.get("transport").unwrap_or(entry);
+        assert_eq!(launch["command"], "/bin/echo");
+        assert_eq!(launch["args"], json!(["", "chapter=2"]));
+        assert_eq!(launch["cwd"], "Montréal office");
+        let listed = run_cli_with_home(&home, &list);
+        assert!(listed.status.success(), "{}", stderr_str(&listed));
+        let output: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+        assert_eq!(output["servers"][0]["name"], "probe");
+
+        // Change just one field of the actual installed config. Neither list
+        // nor a same-name reinstall may print or replace this invalid entry.
+        for (field, value) in [
+            ("command", json!("private-command\0suffix")),
+            ("args", json!(["", "private-argument\0suffix"])),
+            ("cwd", json!("private-directory\0suffix")),
+            ("cwd", json!("")),
+        ] {
+            let mut malformed = valid.clone();
+            let entry = &mut malformed["mcpServers"]["probe"];
+            if target == "cline" {
+                entry["transport"][field] = value;
+            } else {
+                entry[field] = value;
+            }
+            write_secure_config_fixture(&path, malformed.to_string());
+            let before = registry_snapshot(&path);
+            for args in [&list[..], &install[..]] {
+                let failed = run_cli_with_home(&home, args);
+                assert!(!failed.status.success(), "{target} {field} {}", args[0]);
+                assert!(failed.stdout.is_empty());
+                assert!(!stderr_str(&failed).contains("private-"));
+                assert!(registry_snapshot(&path) == before);
+            }
+        }
+    }
+}
+
+#[test]
 fn install_and_list_require_process_representable_environment_entries() {
     use serde_json::json;
 

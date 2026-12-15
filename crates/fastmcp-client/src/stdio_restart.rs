@@ -470,7 +470,7 @@ impl SupervisedStdioClient {
             if !caller.capabilities().entropy {
                 return Err(StdioRestartError::CallerUnavailable);
             }
-            validate_arguments(command, args).map_err(StdioRestartError::Configuration)?;
+            validate_arguments(&builder, command, args).map_err(StdioRestartError::Configuration)?;
             let (builder, command) = builder
                 .freeze_stdio_restart(command)
                 .map_err(StdioRestartError::Configuration)?;
@@ -1499,12 +1499,9 @@ impl ClientBuilder {
     }
 }
 
-fn validate_arguments(command: &str, args: &[&str]) -> McpResult<()> {
-    if command.is_empty()
-        || command.len() > 16 * 1024
-        || command.contains('\0')
+fn validate_arguments(builder: &ClientBuilder, command: &str, args: &[&str]) -> McpResult<()> {
+    if command.len() > 16 * 1024
         || args.len() > 1024
-        || args.iter().any(|arg| arg.contains('\0'))
         || args
             .iter()
             .fold(0usize, |total, arg| total.saturating_add(arg.len()))
@@ -1514,7 +1511,7 @@ fn validate_arguments(command: &str, args: &[&str]) -> McpResult<()> {
             "Invalid or oversized supervised stdio command/arguments",
         ));
     }
-    Ok(())
+    builder.validate_stdio_launch(command, args)
 }
 
 fn admit_caller(
@@ -3436,6 +3433,25 @@ done
                 );
                 owner.close_with_cx(&cx).await.unwrap();
             });
+    }
+
+    #[test]
+    fn supervised_stdio_launch_rejects_invalid_or_oversized_inputs() {
+        let builder = ClientBuilder::new().working_dir(".");
+        let mut args = vec![""; 1024];
+        assert!(validate_arguments(&builder, "review", &args).is_ok());
+        args.push("");
+        let error = validate_arguments(&builder, "review", &args).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidParams);
+
+        let limit = "a".repeat(1024 * 1024);
+        assert!(validate_arguments(&builder, "review", &[&limit]).is_ok());
+        assert!(validate_arguments(&builder, "review", &[&limit, "x"]).is_err());
+        assert!(validate_arguments(&builder, &limit[..16 * 1024], &[]).is_ok());
+        assert!(validate_arguments(&builder, &limit[..16 * 1024 + 1], &[]).is_err());
+        assert!(validate_arguments(&builder, " ", &[]).is_err());
+        assert!(validate_arguments(&builder, "review", &["private\0arg"]).is_err());
+        assert!(validate_arguments(&builder.working_dir(""), "review", &[]).is_err());
     }
 
     #[test]

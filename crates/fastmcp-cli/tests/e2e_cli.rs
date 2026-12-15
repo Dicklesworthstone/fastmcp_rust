@@ -1142,6 +1142,38 @@ fn e2e_cli_run_respects_cwd() {
 
 #[cfg(unix)]
 #[test]
+fn e2e_cli_run_distinguishes_blank_commands_from_empty_arguments() {
+    let workspace = TestTempDir::new("run-arguments");
+    let launch = |server: &str| {
+        let mut command = Command::new(get_binary_path());
+        command
+            .env_clear()
+            .env("PATH", workspace.as_os_str())
+            .env("FASTMCP_CHECK_FOR_UPDATES", "0")
+            .args([
+                "run",
+                server,
+                "--",
+                "-c",
+                r#"printf '%s:%s:%s' "$#" "$1" "$2""#,
+                "review",
+                "",
+                "Montréal office",
+            ]);
+        run_command(command)
+    };
+
+    let valid = launch("/bin/sh");
+    assert!(valid.status.success(), "{}", stderr_str(&valid));
+    assert_eq!(stdout_str(&valid), "2::Montréal office");
+    let invalid = launch(" \t");
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(stderr_str(&invalid).contains("Invalid stdio command"));
+}
+
+#[cfg(unix)]
+#[test]
 fn e2e_cli_run_sets_env_vars_and_rejects_invalid_format() {
     let launch = |assignment: &str| {
         run_cli(&[

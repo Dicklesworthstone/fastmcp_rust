@@ -975,9 +975,9 @@ impl ClientBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the environment, timeout or retry policy is invalid,
-    /// the caller is cancelled, the subprocess fails to spawn, initialization
-    /// fails, or all bounded retry attempts are exhausted.
+    /// Returns an error if the launch settings, timeout or retry policy are
+    /// invalid, the caller is cancelled, the subprocess fails to spawn,
+    /// initialization fails, or all bounded retry attempts are exhausted.
     pub async fn connect_stdio_with_cx(
         self,
         cx: &Cx,
@@ -990,7 +990,8 @@ impl ClientBuilder {
             // retries, command resolution, or subprocess creation. In particular,
             // auto-initialize must never return a live client that cannot issue its
             // first protocol request.
-            let (retry_policy, retry_deadline) = self.validated_connection_retry_plan()?;
+            let (retry_policy, retry_deadline) =
+                self.validated_connection_retry_plan(command, args)?;
             let mut last_error = None;
 
             for attempt in 0..retry_policy.max_attempts {
@@ -1220,7 +1221,7 @@ impl ClientBuilder {
         args: &[&str],
         cx: &Cx,
     ) -> McpResult<Client> {
-        let (_retry_policy, retry_deadline) = self.validated_connection_retry_plan()?;
+        let (_retry_policy, retry_deadline) = self.validated_connection_retry_plan(command, args)?;
         if cx.checkpoint().is_err() {
             return Err(McpError::request_cancelled());
         }
@@ -1351,11 +1352,23 @@ impl ClientBuilder {
         McpError::internal_error("Connection retry elapsed limit exceeded")
     }
 
+    pub(crate) fn validate_stdio_launch(&self, command: &str, args: &[&str]) -> McpResult<()> {
+        crate::mcp_config::validate_stdio_launch(
+            command,
+            args.iter().copied(),
+            self.working_dir.as_deref(),
+        )
+        .map_err(McpError::invalid_params)
+    }
+
     fn validated_connection_retry_plan(
         &self,
+        command: &str,
+        args: &[&str],
     ) -> McpResult<(ConnectionRetryPolicy, ConnectionRetryDeadline)> {
         self.validate_feature_configuration()?;
         self.timeout_policy.validate()?;
+        self.validate_stdio_launch(command, args)?;
         crate::mcp_config::validate_stdio_environment(&self.env_vars)
             .map_err(McpError::invalid_params)?;
         let retry_policy = self.effective_connection_retry_policy()?;
@@ -4729,7 +4742,9 @@ exit 0
         let builder = ClientBuilder::new()
             .request_timeout_policy(timeout)
             .application_retry_config(u32::MAX, u64::MAX);
-        let (policy, deadline) = builder.validated_connection_retry_plan().unwrap();
+        let (policy, deadline) = builder
+            .validated_connection_retry_plan("server", &[])
+            .unwrap();
         assert_eq!(policy.max_attempts, u64::from(u32::MAX) + 1);
         assert_eq!(policy.retry_delay, Duration::from_millis(u64::MAX));
         assert_eq!(policy.total_elapsed, None);
@@ -4758,13 +4773,13 @@ exit 0
             builder
                 .clone()
                 .max_retries(8)
-                .validated_connection_retry_plan()
+                .validated_connection_retry_plan("server", &[])
                 .is_err()
         );
         assert!(
             builder
                 .retry_delay_ms(1)
-                .validated_connection_retry_plan()
+                .validated_connection_retry_plan("server", &[])
                 .is_err()
         );
     }
@@ -5134,6 +5149,41 @@ exit 73
         ))
         .expect_err("a cancelled context must not begin a retry wait");
         assert_eq!(error.code, McpErrorCode::RequestCancelled);
+    }
+
+    #[test]
+    fn stdio_launch_fields_are_checked_before_attempts() {
+        let cx = Cx::for_request();
+        cx.set_cancel_requested(true);
+        let check = |command: &str, arg: &str, directory: &str, expected: McpErrorCode| {
+            let builder = ClientBuilder::new().working_dir(directory);
+            let args = ["", arg];
+            for result in [
+                builder
+                    .clone()
+                    .connect_stdio_once_with_cx(command, &args, &cx),
+                block_on(builder.connect_stdio_with_cx(&cx, command, &args)),
+            ] {
+                let error = result.err().expect("no child is admitted");
+                assert_eq!(error.code, expected);
+                assert!(!error.message.contains("private-"));
+            }
+        };
+        check(
+            "review",
+            "chapter=2",
+            "Montréal office",
+            McpErrorCode::RequestCancelled,
+        );
+        for (command, arg, cwd) in [
+            ("", "chapter=2", "."),
+            ("private-command\0suffix", "chapter=2", "."),
+            ("review", "private-argument\0suffix", "."),
+            ("review", "chapter=2", ""),
+            ("review", "chapter=2", "private-directory\0suffix"),
+        ] {
+            check(command, arg, cwd, McpErrorCode::InvalidParams);
+        }
     }
 
     #[test]
