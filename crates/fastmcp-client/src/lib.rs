@@ -300,7 +300,8 @@ use fastmcp_core::{McpContext, McpError, McpErrorCode, McpRequestCancellation, M
 #[cfg(any(test, feature = "websocket-experimental"))]
 use fastmcp_protocol::ServerDiscoverRequest;
 use fastmcp_protocol::common_types::{
-    ContentBlock, EmbeddedResourceContents, JsonInteger, OpenMetadata, RawIcon,
+    ContentBlock, EmbeddedResourceContents, ExactNonNegativeJsonNumber, JsonInteger, OpenMetadata,
+    RawIcon,
 };
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::extensions::ExtensionLocalEnablement;
@@ -4608,6 +4609,105 @@ enum ServerNotificationKind {
 enum ModernServerNotification {
     Progress(Box<FinalProgressNotificationParams>),
     Retained,
+}
+
+/// One blocking wait owns both its reservation and its progress history.
+/// The callback consumes updates it can represent. Other admitted updates
+/// remain available through the connection's bounded notification queues.
+struct StdioProgress<'a> {
+    owner: Arc<CorrelationKey>,
+    callback: Option<ProgressCallback<'a>>,
+    last_final: Option<ExactNonNegativeJsonNumber>,
+    last_legacy: Option<f64>,
+}
+
+impl<'a> StdioProgress<'a> {
+    fn new(owner: Arc<CorrelationKey>, callback: Option<ProgressCallback<'a>>) -> Self {
+        Self {
+            owner,
+            callback,
+            last_final: None,
+            last_legacy: None,
+        }
+    }
+
+    /// Returns whether the live callback path consumed this update. A value
+    /// outside the callback's range can still renew idle and be drained exactly.
+    fn observe_final(
+        &mut self,
+        update: &FinalProgressNotificationParams,
+        received_at: Instant,
+        deadlines: &mut RequestDeadlines,
+        reset_idle: bool,
+    ) -> McpResult<bool> {
+        if self
+            .last_final
+            .as_ref()
+            .is_some_and(|last| update.progress.cmp(last).is_le())
+        {
+            return Ok(self.callback.is_some());
+        }
+        self.last_final = Some(update.progress.clone());
+        if reset_idle {
+            deadlines.reset_idle_at(received_at)?;
+        }
+        let Some(callback) = self.callback.as_deref_mut() else {
+            return Ok(false);
+        };
+        // A finite conversion alone can erase a tiny nonzero update or
+        // collapse adjacent integers above 2^53. Preserve those exactly too.
+        let project = |number: &ExactNonNegativeJsonNumber| {
+            let value = number.as_str().parse::<f64>().ok()?;
+            let decimal = serde_json::Number::from_f64(value)?;
+            let restored = ExactNonNegativeJsonNumber::try_from_number(decimal).ok()?;
+            (restored == *number).then_some(value)
+        };
+        let Some(value) = project(&update.progress) else {
+            return Ok(false);
+        };
+        let total = match update.total.as_ref() {
+            Some(total) => {
+                let Some(total) = project(total) else {
+                    return Ok(false);
+                };
+                Some(total)
+            }
+            None => None,
+        };
+        invoke_tool_progress_callback(callback, value, total, update.message.as_deref())?;
+        Ok(true)
+    }
+
+    fn observe_legacy(
+        &mut self,
+        request: &JsonRpcRequest,
+        received_at: Instant,
+        deadlines: &mut RequestDeadlines,
+        reset_idle: bool,
+    ) -> McpResult<bool> {
+        if server_notification_kind(request) != Some(ServerNotificationKind::Progress) {
+            return Ok(false);
+        }
+        if let Some(params) = request.params.as_ref()
+            && let Some(update) = parse_valid_client_progress(params, self.last_legacy)
+            && execution::progress_marker_key(&update.marker).as_ref() == Some(self.owner.as_ref())
+        {
+            self.last_legacy = Some(update.progress);
+            if reset_idle {
+                deadlines.reset_idle_at(received_at)?;
+            }
+            if let Some(callback) = self.callback.as_deref_mut() {
+                invoke_tool_progress_callback(
+                    callback,
+                    update.progress,
+                    update.total,
+                    update.message.as_deref(),
+                )?;
+            }
+        }
+        // Legacy callback calls have always ignored ineligible progress.
+        Ok(self.callback.is_some())
+    }
 }
 
 fn decode_final_server_notification(
@@ -24064,6 +24164,9 @@ impl Client {
     /// The returned [`FinalProgressNotificationParams`] preserve the original
     /// JSON-number lexemes, so values such as `1e400` remain observable even
     /// though the legacy [`ProgressCallback`] accepts only finite `f64` values.
+    /// A live callback consumes matching updates it can deliver. Explicit
+    /// marker calls without a callback retain their updates here.
+    /// Use [`Self::take_legacy_notifications`] for exact-2024 sessions.
     #[must_use]
     pub fn take_final_progress_notifications(&mut self) -> Vec<FinalProgressNotificationParams> {
         self.final_progress_notifications.drain(..).collect()
@@ -26005,10 +26108,64 @@ impl Client {
         }
     }
 
-    fn retain_modern_server_notification(
+    /// Keep the typed request body. Legacy catalog types omit metadata, and
+    /// other legacy types can drop open members of live progress metadata.
+    /// Use only the prepared, trace-filtered input after selected-era admission.
+    fn encode_stdio_core_params(
+        request: &CoreRequest,
+        mut prepared: serde_json::Value,
+        live_progress: bool,
+    ) -> McpResult<Option<serde_json::Value>> {
+        let mut encoded = request.encode_params().map_err(|_| {
+            McpError::invalid_params(
+                "Client core request could not be encoded in the negotiated protocol era",
+            )
+        })?;
+        let CoreRequest::Legacy(legacy) = request else {
+            return Ok(encoded);
+        };
+        if !live_progress
+            && !matches!(
+                legacy,
+                LegacyCoreRequest::ToolsList(_)
+                    | LegacyCoreRequest::ResourcesList(_)
+                    | LegacyCoreRequest::ResourceTemplatesList(_)
+                    | LegacyCoreRequest::PromptsList(_)
+            )
+        {
+            return Ok(encoded);
+        }
+        let Some(metadata) = prepared.get_mut("_meta") else {
+            return Ok(encoded);
+        };
+        let object = metadata
+            .as_object()
+            .ok_or_else(|| McpError::invalid_params("Request metadata must be an object"))?;
+        let Some(token) = object.get("progressToken") else {
+            return Ok(encoded);
+        };
+        if !token.is_string()
+            && !token
+                .as_number()
+                .is_some_and(|number| JsonInteger::try_from_number(number.clone()).is_ok())
+        {
+            return Err(McpError::invalid_params(
+                "Request progress token must be a string or integer",
+            ));
+        }
+        encoded
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| McpError::invalid_params("Core request parameters must be an object"))?
+            .insert("_meta".to_owned(), metadata.take());
+        Ok(encoded)
+    }
+
+    fn route_modern_server_notification(
         &mut self,
         frame: &ReceivedTransportFrame,
         received_at: Instant,
+        progress_owner: Option<&CorrelationKey>,
     ) -> McpResult<Option<ModernServerNotification>> {
         let JsonRpcMessage::Request(request) = frame.message() else {
             return Err(McpError::internal_error(
@@ -26097,15 +26254,32 @@ impl Client {
             return Ok(Some(ModernServerNotification::Retained));
         };
 
+        // The typed view folds explicit null into absence. Keep such frames
+        // diagnostic-only, without callback or idle-deadline authority.
+        if let Some(owner) = progress_owner
+            && execution::progress_marker_key(&progress.progress_token).as_ref() == Some(owner)
+            && let Some(params) = request.params.as_ref()
+            && !["total", "message", "_meta"]
+                .iter()
+                .any(|key| params.get(*key).is_some_and(serde_json::Value::is_null))
+        {
+            return Ok(Some(ModernServerNotification::Progress(Box::new(progress))));
+        }
+        self.retain_final_progress(progress)?;
+        Ok(Some(ModernServerNotification::Retained))
+    }
+
+    fn retain_final_progress(
+        &mut self,
+        progress: FinalProgressNotificationParams,
+    ) -> McpResult<()> {
         if self.final_progress_notifications.len() >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
             return Err(McpError::invalid_request(
                 FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
             ));
         }
-        self.final_progress_notifications
-            .push_back(progress.clone());
-
-        Ok(Some(ModernServerNotification::Progress(Box::new(progress))))
+        self.final_progress_notifications.push_back(progress);
+        Ok(())
     }
 
     fn retain_stream_notification(&mut self, notification: &JsonRpcRequest) -> McpResult<()> {
@@ -26123,12 +26297,7 @@ impl Client {
         })?;
         self.final_result_cache.invalidate_notification(&decoded);
         if let ServerNotification::Progress(progress) = decoded {
-            if self.final_progress_notifications.len() >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
-                return Err(McpError::invalid_request(
-                    FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
-                ));
-            }
-            self.final_progress_notifications.push_back(progress);
+            self.retain_final_progress(progress)?;
         }
         Ok(())
     }
@@ -26208,6 +26377,10 @@ impl Client {
     /// `notifications/cancelled` control and retires the correlated response.
     /// Callback time counts against the response deadline. A callback panic
     /// retires the committed request and returns a fixed internal error.
+    ///
+    /// Catalog requests can include `_meta.progressToken` in either era.
+    /// Only valid, strictly increasing updates for the outgoing token can
+    /// renew the idle timeout. The absolute deadline stays fixed.
     pub fn request_core_with_cancellation<F>(
         &mut self,
         cx: &Cx,
@@ -26282,13 +26455,7 @@ impl Client {
                     "Method is not a supported core request in the negotiated era",
                 )
             })?;
-        let mut params_value = core_request
-            .encode_params()
-            .map_err(|_| {
-                McpError::invalid_params(
-                    "Client core request could not be encoded in the negotiated protocol era",
-                )
-            })?
+        let mut params_value = Self::encode_stdio_core_params(&core_request, params_value, false)?
             .ok_or_else(|| {
                 McpError::invalid_params(
                     "Method has no parameter object in the negotiated protocol era",
@@ -26351,7 +26518,7 @@ impl Client {
         timeout_policy.validate()?;
         check_request_cancellation(cx, Some(cancellation))?;
         trace::apply_parameters(&mut params_value, self.session.outbound_trace_context.as_ref());
-        let _progress_owner =
+        let progress_owner =
             self.reserve_stdio_progress(cx, &params_value, Some(cancellation), None)?;
         // Acquire the writer before spending an ID. A caller can expire
         // behind another write without making that writer's pipe terminal.
@@ -26405,6 +26572,7 @@ impl Client {
             deadlines,
             caller,
             terminal_election,
+            progress_owner.map(|owner| StdioProgress::new(owner, None)),
         )?;
         if let Some(error) = response.error.take() {
             return Err(json_rpc_error_to_mcp(error));
@@ -26460,7 +26628,7 @@ impl Client {
         if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(request_timeout_error(RequestTimeoutSource::Absolute));
         }
-        let _progress_owner =
+        let progress_owner =
             self.reserve_stdio_progress(cx, &params_value, None, operation_deadline)?;
         let id = self.next_request_id()?;
 
@@ -26496,7 +26664,12 @@ impl Client {
             mut response,
             raw_result,
             receipt,
-        } = self.recv_response_with_cx(cx, waiter, deadlines)?;
+        } = self.recv_response_with_cx(
+            cx,
+            waiter,
+            deadlines,
+            progress_owner.map(|owner| StdioProgress::new(owner, None)),
+        )?;
 
         // Check for error response
         if let Some(error) = response.error.take() {
@@ -26725,7 +26898,7 @@ impl Client {
         if self.cancel_legacy_reverse_callback(request) {
             return Ok(None);
         }
-        match self.retain_modern_server_notification(&frame, received_at) {
+        match self.route_modern_server_notification(&frame, received_at, None) {
             Ok(Some(_)) => return Ok(None),
             Ok(None) => {}
             Err(error) => return Err(self.terminate_connection(error)),
@@ -27749,7 +27922,7 @@ impl Client {
                 return Ok(());
             }
             if self
-                .retain_modern_server_notification(&frame, received_at)?
+                .route_modern_server_notification(&frame, received_at, None)?
                 .is_some()
             {
                 return Ok(());
@@ -28115,7 +28288,7 @@ impl Client {
             if self.cancel_legacy_reverse_callback(request) {
                 return timeout;
             }
-            match self.retain_modern_server_notification(&frame, received_at) {
+            match self.route_modern_server_notification(&frame, received_at, None) {
                 Ok(Some(_)) => return timeout,
                 Ok(None) => {}
                 Err(error) => {
@@ -28158,7 +28331,7 @@ impl Client {
         deadlines: RequestDeadlines,
     ) -> McpResult<ReceivedJsonRpcResponse> {
         let cx = self.cx.clone();
-        self.recv_response_with_cx(&cx, waiter, deadlines)
+        self.recv_response_with_cx(&cx, waiter, deadlines, None)
     }
 
     fn recv_response_with_cx(
@@ -28166,6 +28339,7 @@ impl Client {
         cx: &Cx,
         waiter: ResponseWaiter,
         deadlines: RequestDeadlines,
+        progress: Option<StdioProgress<'_>>,
     ) -> McpResult<ReceivedJsonRpcResponse> {
         self.recv_response_with_request_cancellation(
             cx,
@@ -28173,6 +28347,7 @@ impl Client {
             deadlines,
             None,
             RequestCancellationTerminalElection::CancelFirst,
+            progress,
         )
     }
 
@@ -28180,11 +28355,13 @@ impl Client {
         &mut self,
         cx: &Cx,
         mut waiter: ResponseWaiter,
-        deadlines: RequestDeadlines,
+        mut deadlines: RequestDeadlines,
         caller: Option<(&Cx, &McpRequestCancellation)>,
         terminal_election: RequestCancellationTerminalElection,
+        mut progress: Option<StdioProgress<'_>>,
     ) -> McpResult<ReceivedJsonRpcResponse> {
         let expected_id = waiter.id.clone();
+        let reset_idle = self.timeout_policy.resets_idle_on_matching_progress();
 
         loop {
             if let Some(executor) = &self.multiplexed_executor {
@@ -28306,10 +28483,34 @@ impl Client {
                 if self.cancel_legacy_reverse_callback(request) {
                     continue;
                 }
-                match self.retain_modern_server_notification(&frame, received_at) {
-                    Ok(Some(_)) => continue,
+                let owner = progress.as_ref().map(|state| state.owner.as_ref());
+                match self.route_modern_server_notification(&frame, received_at, owner) {
+                    Ok(Some(ModernServerNotification::Progress(update))) => {
+                        if let Some(state) = &mut progress
+                            && state
+                                .observe_final(&update, received_at, &mut deadlines, reset_idle)
+                                .map_err(|error| {
+                                    self.finish_committed_request_locally(&expected_id, error)
+                                })?
+                        {
+                            continue;
+                        }
+                        self.retain_final_progress(*update)
+                            .map_err(|error| self.terminate_connection(error))?;
+                        continue;
+                    }
+                    Ok(Some(ModernServerNotification::Retained)) => continue,
                     Ok(None) => {}
                     Err(error) => return Err(self.terminate_connection(error)),
+                }
+                if let Some(state) = &mut progress
+                    && state
+                        .observe_legacy(request, received_at, &mut deadlines, reset_idle)
+                        .map_err(|error| {
+                            self.finish_committed_request_locally(&expected_id, error)
+                        })?
+                {
+                    continue;
                 }
                 if let JsonRpcMessage::Request(request) = frame.message() {
                     match self.retain_legacy_server_notification(request) {
@@ -28656,7 +28857,7 @@ impl Client {
                                 subscription_notification_belongs_to(&notification, &expected_id)
                                     .map_err(|error| self.terminate_connection(error))?;
                             if !belongs_to_listener {
-                                self.retain_modern_server_notification(&frame, received_at)
+                                self.route_modern_server_notification(&frame, received_at, None)
                                     .map_err(|error| self.terminate_connection(error))?;
                                 continue;
                             }
@@ -28686,7 +28887,7 @@ impl Client {
                         }
                         ServerNotification::Progress(_) | ServerNotification::Message(_) => {
                             if let Err(error) =
-                                self.retain_modern_server_notification(&frame, received_at)
+                                self.route_modern_server_notification(&frame, received_at, None)
                             {
                                 return Err(self.terminate_connection(error));
                             }
@@ -29729,7 +29930,8 @@ impl Client {
     /// Calls one tool and admits request-scoped `notifications/progress` for
     /// the supplied progress marker.
     ///
-    /// Drain those frames with [`Self::take_final_progress_notifications`].
+    /// Drain modern updates with [`Self::take_final_progress_notifications`]
+    /// and exact-2024 updates with [`Self::take_legacy_notifications`].
     pub fn call_tool_with_progress_marker(
         &mut self,
         name: &str,
@@ -29750,7 +29952,8 @@ impl Client {
     /// Reads one resource and admits request-scoped `notifications/progress`
     /// for the supplied progress marker.
     ///
-    /// Drain those frames with [`Self::take_final_progress_notifications`].
+    /// Drain modern updates with [`Self::take_final_progress_notifications`]
+    /// and exact-2024 updates with [`Self::take_legacy_notifications`].
     pub fn read_resource_with_progress_marker(
         &mut self,
         uri: &str,
@@ -29769,7 +29972,8 @@ impl Client {
     /// Gets one prompt and admits request-scoped `notifications/progress` for
     /// the supplied progress marker.
     ///
-    /// Drain those frames with [`Self::take_final_progress_notifications`].
+    /// Drain modern updates with [`Self::take_final_progress_notifications`]
+    /// and exact-2024 updates with [`Self::take_legacy_notifications`].
     pub fn get_prompt_with_progress_marker(
         &mut self,
         name: &str,
@@ -29840,16 +30044,21 @@ impl Client {
 
     /// Calls a tool with progress callback support.
     ///
-    /// This method allows you to receive progress notifications during tool execution.
     /// The callback receives matching updates for this call. Its numeric token
     /// is the allocated request ID. If a multiplexed request already owns that
     /// token, the call fails before sending and the allocated ID stays spent.
+    ///
+    /// The callback consumes matching, increasing updates without filling
+    /// the retained progress queue. If a modern progress value or total
+    /// cannot round-trip through `f64`, the exact update goes to the bounded
+    /// queue drained by [`Self::take_final_progress_notifications`]. Such an
+    /// update can still renew the idle timeout when enabled.
     ///
     /// # Arguments
     ///
     /// * `name` - The tool name to call
     /// * `arguments` - The tool arguments as JSON
-    /// * `on_progress` - Callback invoked for each progress notification
+    /// * `on_progress` - Callback invoked for increasing, matching updates
     ///
     /// # Errors
     ///
@@ -29883,14 +30092,13 @@ impl Client {
             i64::try_from(request_id).expect("request ID allocator enforces the i64 bound"),
         ));
         params.meta = Some(RequestMeta {
-            progress_marker: Some(progress_marker.clone()),
+            progress_marker: Some(progress_marker),
         });
 
         let result = convenience_tool_call(self.send_typed_core_request_with_progress(
             "tools/call",
             params,
             request_id,
-            &progress_marker,
             on_progress,
         )?)?;
 
@@ -29927,14 +30135,14 @@ impl Client {
         timeout_policy.validate()?;
         let params_value = serde_json::to_value(params)
             .map_err(|e| McpError::internal_error(format!("Failed to serialize params: {e}")))?;
-        let params_value = self.prepare_request_parameters(params_value)?;
+        let mut params_value = self.prepare_request_parameters(params_value)?;
+        // Exercise the same on-wire reservation as the public tool call.
+        params_value["_meta"]["progressToken"] = serde_json::json!(expected_marker);
         let core_request = self.prepared_core_request(method, &params_value)?;
-
         let received = self.send_prepared_request_with_progress(
             method,
             params_value,
             request_id,
-            expected_marker,
             on_progress,
         )?;
 
@@ -29958,7 +30166,6 @@ impl Client {
         method: &str,
         params: P,
         request_id: u64,
-        expected_marker: &ProgressMarker,
         on_progress: ProgressCallback<'_>,
     ) -> McpResult<CoreResult> {
         let timeout_policy = self.timeout_policy;
@@ -29989,7 +30196,6 @@ impl Client {
             method,
             params_value,
             request_id,
-            expected_marker,
             on_progress,
         )?;
         let result = decode_core_result_from_source(
@@ -30010,12 +30216,14 @@ impl Client {
         method: &str,
         params_value: serde_json::Value,
         request_id: u64,
-        expected_marker: &ProgressMarker,
         on_progress: ProgressCallback<'_>,
     ) -> McpResult<ReceivedPreparedResult> {
         let timeout_policy = self.timeout_policy;
         timeout_policy.validate()?;
-        let _progress_owner = self.reserve_stdio_progress(&self.cx, &params_value, None, None)?;
+        let cx = self.cx.clone();
+        let owner = self
+            .reserve_stdio_progress(&cx, &params_value, None, None)?
+            .ok_or_else(|| McpError::invalid_params("Missing stdio progress token"))?;
 
         let request_id = RequestId::Number(
             i64::try_from(request_id).expect("request ID allocator enforces the i64 bound"),
@@ -30041,12 +30249,11 @@ impl Client {
             mut response,
             raw_result,
             receipt,
-        } = self.recv_response_with_progress(
+        } = self.recv_response_with_cx(
+            &cx,
             waiter,
-            expected_marker,
-            on_progress,
-            timeout_policy,
             deadlines,
+            Some(StdioProgress::new(owner, Some(on_progress))),
         )?;
 
         // Check for error response
@@ -30065,212 +30272,6 @@ impl Client {
             raw_result,
             receipt,
         })
-    }
-
-    /// Receives a response from the transport, handling progress notifications.
-    fn recv_response_with_progress(
-        &mut self,
-        mut waiter: ResponseWaiter,
-        expected_marker: &ProgressMarker,
-        on_progress: ProgressCallback<'_>,
-        timeout_policy: RequestTimeoutPolicy,
-        mut deadlines: RequestDeadlines,
-    ) -> McpResult<ReceivedJsonRpcResponse> {
-        let cx = self.cx.clone();
-        let expected_id = waiter.id.clone();
-        let mut last_progress = None;
-        let mut last_final_progress = None;
-
-        loop {
-            if let Some(executor) = &self.multiplexed_executor {
-                executor
-                    .service(&cx)
-                    .map_err(|error| self.terminate_connection(error))?;
-            }
-            if let Some(response) = waiter.try_response()? {
-                debug_assert!(
-                    response
-                        .id
-                        .as_ref()
-                        .is_some_and(|response_id| response_id.correlates_with(&expected_id))
-                );
-                return Ok(response);
-            }
-
-            let (frame, received_at) = match self.recv_child_callback_slice(&cx, deadlines.next()) {
-                Ok(Some(received)) => received,
-                Ok(None) => {
-                    self.drain_completed_reverse_callbacks()
-                        .map_err(|error| self.terminate_connection(error))?;
-                    continue;
-                }
-                Err(TransportError::ReceiveDeadlineExceeded) => {
-                    let kind = deadlines
-                        .expired_at(Instant::now())
-                        .unwrap_or_else(|| deadlines.next_kind());
-                    if self.transport_is_closed() {
-                        return Err(self.finish_partial_frame_timeout(&expected_id, kind));
-                    }
-                    return Err(self.timeout_committed_request(&expected_id, kind));
-                }
-                Err(TransportError::Timeout) if !self.transport_is_closed() => {
-                    return Err(self.finish_open_context_interruption(
-                        &expected_id,
-                        McpError::internal_error("Request timed out"),
-                    ));
-                }
-                Err(TransportError::Cancelled) if !self.transport_is_closed() => {
-                    return Err(self.finish_open_context_interruption(
-                        &expected_id,
-                        McpError::request_cancelled(),
-                    ));
-                }
-                Err(error) => {
-                    let error = transport_error_to_mcp(error);
-                    return Err(self.terminate_connection(error));
-                }
-            };
-            if let Some(kind) = deadlines.expired_at(received_at) {
-                return Err(self.finish_timeout_after_complete_frame(
-                    &expected_id,
-                    frame,
-                    received_at,
-                    kind,
-                ));
-            }
-            if let Err(error) = validate_inbound_typed_message(frame.message()) {
-                return Err(self.terminate_connection(error));
-            }
-
-            if matches!(frame.message(), JsonRpcMessage::Response(_)) {
-                let route = self
-                    .route_received_response(frame, received_at)
-                    .map_err(|error| self.terminate_connection(error))?;
-                if matches!(
-                    route,
-                    ResponseRoute::InvalidEnvelope
-                        | ResponseRoute::MissingId
-                        | ResponseRoute::ConnectionClosed
-                ) {
-                    let error = self.responses.terminal_error().unwrap_or_else(|| {
-                        McpError::internal_error("Client response correlation failed")
-                    });
-                    return Err(self.terminate_connection(error));
-                }
-            } else {
-                let JsonRpcMessage::Request(request) = frame.message() else {
-                    unreachable!("a JSON-RPC message is either a request or response")
-                };
-                if let Some(executor) = self.multiplexed_executor.clone()
-                    && executor.owns_selected_stdio_notification(request)
-                {
-                    executor
-                        .drive_frame(&cx, frame, received_at)
-                        .map_err(|error| self.terminate_connection(error))?;
-                    continue;
-                }
-                if self.cancel_legacy_reverse_callback(request) {
-                    continue;
-                }
-                match self.retain_modern_server_notification(&frame, received_at) {
-                    Ok(Some(ModernServerNotification::Progress(progress))) => {
-                        if last_final_progress
-                            .as_ref()
-                            .is_none_or(|last| progress.progress.cmp(last).is_gt())
-                            && expected_marker.correlates_with(&progress.progress_token)
-                        {
-                            last_final_progress = Some(progress.progress.clone());
-                            let callback_progress = progress
-                                .progress
-                                .as_str()
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|value| value.is_finite());
-                            let callback_total =
-                                progress.total.as_ref().map_or(Some(None), |total| {
-                                    total
-                                        .as_str()
-                                        .parse::<f64>()
-                                        .ok()
-                                        .filter(|value| value.is_finite())
-                                        .map(Some)
-                                });
-                            if let (Some(callback_progress), Some(callback_total)) =
-                                (callback_progress, callback_total)
-                            {
-                                if invoke_tool_progress_callback(
-                                    &mut *on_progress,
-                                    callback_progress,
-                                    callback_total,
-                                    progress.message.as_deref(),
-                                )
-                                .is_err()
-                                {
-                                    let error =
-                                        McpError::internal_error(PROGRESS_CALLBACK_PANIC_ERROR);
-                                    return Err(
-                                        self.finish_committed_request_locally(&expected_id, error)
-                                    );
-                                }
-                            }
-                            if timeout_policy.reset_idle_on_matching_progress
-                                && let Err(error) = deadlines.reset_idle_at(received_at)
-                            {
-                                return Err(
-                                    self.finish_committed_request_locally(&expected_id, error)
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    Ok(Some(_)) => continue,
-                    Ok(None) => {}
-                    Err(error) => return Err(self.terminate_connection(error)),
-                }
-                if let Some(response) = self.server_request_response(request) {
-                    if let Err(error) = self.send_server_response_during_receive(response) {
-                        return Err(self.terminate_connection(error));
-                    }
-                    continue;
-                }
-
-                if server_notification_kind(request) == Some(ServerNotificationKind::Progress) {
-                    if let Some(params) = request.params.as_ref()
-                        && let Some(progress) = parse_valid_client_progress(params, last_progress)
-                        && expected_marker.correlates_with(&progress.marker)
-                    {
-                        if invoke_tool_progress_callback(
-                            &mut *on_progress,
-                            progress.progress,
-                            progress.total,
-                            progress.message.as_deref(),
-                        )
-                        .is_err()
-                        {
-                            let error = McpError::internal_error(PROGRESS_CALLBACK_PANIC_ERROR);
-                            return Err(self.finish_committed_request_locally(&expected_id, error));
-                        }
-                        last_progress = Some(progress.progress);
-                        if timeout_policy.reset_idle_on_matching_progress
-                            && let Err(error) = deadlines.reset_idle_at(received_at)
-                        {
-                            return Err(self.finish_committed_request_locally(&expected_id, error));
-                        }
-                    }
-                } else if server_notification_kind(request)
-                    == Some(ServerNotificationKind::LogMessage)
-                {
-                    if let Some(params) = request.params.as_ref() {
-                        if let Ok(message) =
-                            serde_json::from_value::<LogMessageParams>(params.clone())
-                        {
-                            self.emit_log_message(message);
-                        }
-                    }
-                }
-                // Continue waiting for actual response
-            }
-        }
     }
 
     fn emit_log_message(&self, message: LogMessageParams) {
@@ -31001,6 +31002,9 @@ impl Client {
 
     /// Completes one prompt or resource-template argument and admits
     /// request-scoped `notifications/progress` for the supplied marker.
+    ///
+    /// Drain modern updates with [`Self::take_final_progress_notifications`]
+    /// and exact-2024 updates with [`Self::take_legacy_notifications`].
     pub fn complete_with_progress_marker(
         &mut self,
         params: CompletionParams,
@@ -32703,6 +32707,10 @@ impl Client {
     /// not advertised. Inputs are validated before committing any bytes, and
     /// results are decoded from their admitted source with the same typed
     /// contracts as the synchronous client.
+    ///
+    /// Catalog lists preserve an explicit `_meta.progressToken` in either
+    /// era. For live delivery use [`Self::request_core_with_progress_with_cx`]
+    /// and let the client allocate the token.
     #[cfg(unix)]
     pub async fn request_core_with_cx(
         &mut self,
@@ -32814,13 +32822,11 @@ impl Client {
         }
         self.ensure_initialized_with_cancellation_until(cx, Some(cancellation), operation_deadline)
             .await?;
-        let parameters = self.prepare_ordinary_core_parameters(parameters)?;
+        let mut parameters = self.prepare_ordinary_core_parameters(parameters)?;
         let mut request = self
             .prepared_core_request(method, &parameters)?
             .ok_or_else(|| McpError::invalid_params("Unsupported selected-era core request"))?;
-        let mut legacy_progress_metadata = None;
         if on_progress.is_some() {
-            let mut parameters = parameters;
             let metadata = parameters
                 .as_object_mut()
                 .ok_or_else(|| {
@@ -32853,24 +32859,9 @@ impl Client {
             request = self
                 .prepared_core_request(method, &parameters)?
                 .ok_or_else(|| McpError::invalid_params("Unsupported selected-era core request"))?;
-            if self.session.selected_era() == Some(ProtocolEra::Legacy2024) {
-                legacy_progress_metadata = parameters.get("_meta").cloned();
-            }
         }
-        let mut parameters = request.encode_params().map_err(|error| {
-            McpError::invalid_params(format!("Invalid selected-era core parameters: {error}"))
-        })?;
-        if let Some(metadata) = legacy_progress_metadata {
-            // Legacy catalog parameter types omit metadata. Retain only the
-            // admitted progress metadata while keeping typed body encoding.
-            parameters
-                .get_or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
-                .ok_or_else(|| {
-                    McpError::invalid_params("Core request parameters must be an object")
-                })?
-                .insert("_meta".to_owned(), metadata);
-        }
+        let parameters =
+            Self::encode_stdio_core_params(&request, parameters, on_progress.is_some())?;
         self.last_core_result_receipt = None;
         let received = self
             .send_yielding_prepared_request_until_and_progress(
@@ -70083,6 +70074,382 @@ exec sleep 30
     }
 
     #[cfg(unix)]
+    #[test]
+    fn sync_stdio_live_progress_consumes_updates_past_queue_capacity() {
+        let capacity = MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS;
+        let count = capacity + 8;
+        for (token, owned) in [("2e0", true), (r#""2""#, false)] {
+            // Fill the diagnostics with string tokens before the live burst.
+            // The negative changes only the burst token to that same string.
+            let script = format!(
+                r#"IFS= read -r call || exit 1
+case "$call" in *'"progressToken":2'*) ;; *) exit 2 ;; esac
+n=0
+while [ "$n" -lt {capacity} ]; do
+  n=$((n+1))
+  printf '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"2","progress":%s}}}}\n' "$n"
+done
+n=0
+while [ "$n" -lt {count} ]; do
+  n=$((n+1))
+  printf '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":%s}}}}\n' "$n"
+done
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"resultType":"complete","content":[]}}}}'
+while IFS= read -r unexpected; do exit 3; done
+"#
+            );
+            let mut client = make_shell_scripted_initialized_client_for_version(
+                &script,
+                Duration::from_secs(5),
+                MODERN_PROTOCOL_VERSION,
+            );
+            let mut observed = Vec::new();
+            let mut callback = |v: f64, _: Option<f64>, _: Option<&str>| {
+                observed.push(v);
+            };
+            let result =
+                client.call_tool_with_progress("job", serde_json::json!({}), &mut callback);
+            if owned {
+                assert!(result.unwrap().is_empty());
+                let end = u32::try_from(count).unwrap();
+                let expected: Vec<_> = (1..=end).map(f64::from).collect();
+                assert_eq!(observed, expected);
+                assert!(client.is_initialized());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().message,
+                    FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR
+                );
+                assert!(observed.is_empty());
+                assert!(!client.is_initialized());
+            }
+            let retained = client.take_final_progress_notifications();
+            assert_eq!(retained.len(), capacity);
+            for (index, update) in retained.iter().enumerate() {
+                assert_eq!(update.progress_token, ProgressMarker::from("2"));
+                assert_eq!(update.progress.as_str(), (index + 1).to_string());
+            }
+            assert_eq!(client.responses.pending_len(), 0);
+            client.close().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_live_progress_ignores_null_members_and_preserves_exact_fallback() {
+        let script = r#"IFS= read -r call || exit 1
+for fields in '"progress":99,"total":null' '"progress":98,"message":null' '"progress":97,"_meta":null' \
+    '"progress":1e-400' '"progress":1.20' '"progress":12e-1' '"progress":1' \
+    '"progress":2,"total":1e400' '"progress":3' '"progress":9007199254740993' '"progress":1e400'; do
+  printf '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2.0,%s}}\n' "$fields"
+done
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[]}}'
+while IFS= read -r unexpected; do exit 2; done
+"#;
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            script,
+            Duration::from_secs(5),
+            MODERN_PROTOCOL_VERSION,
+        );
+        let mut observed = Vec::new();
+        client
+            .call_tool_with_progress("job", serde_json::json!({}), &mut |value, _, _| {
+                observed.push(value);
+            })
+            .unwrap();
+        assert_eq!(observed, [1.2, 3.0]);
+        let retained = client.take_final_progress_notifications();
+        let exact: Vec<_> = retained.iter().map(|p| p.progress.as_str()).collect();
+        assert_eq!(
+            exact,
+            ["99", "98", "97", "1e-400", "2", "9007199254740993", "1e400"]
+        );
+        assert_eq!(retained[4].total.as_ref().unwrap().as_str(), "1e400");
+        assert_eq!(client.responses.pending_len(), 0);
+        client.close().unwrap();
+    }
+
+    #[test]
+    fn sync_stdio_progress_exact_deadlines_require_increasing_valid_updates() {
+        let start = Instant::now();
+        let policy =
+            RequestTimeoutPolicy::new(Duration::from_millis(100), Duration::from_millis(200))
+                .unwrap();
+        let mut deadlines = RequestDeadlines::start_at(policy, start).unwrap();
+        let key = execution::progress_marker_key(&ProgressMarker::from(2_i64)).unwrap();
+        let mut state = StdioProgress::new(Arc::new(key), None);
+        for (ms, value, enabled, idle_ms) in [
+            (40, "9007199254740992", true, 140),
+            (70, "9007199254740993", true, 170),
+            (80, "90071992547409930e-1", true, 170),
+            (90, "9007199254740992", true, 170),
+            (100, "9007199254740994", false, 170),
+            (110, "1e400", true, 210),
+        ] {
+            let raw = format!(r#"{{"progressToken":2,"progress":{value}}}"#);
+            let update = serde_json::from_str(&raw).unwrap();
+            let received = start + Duration::from_millis(ms);
+            assert!(
+                !state
+                    .observe_final(&update, received, &mut deadlines, enabled)
+                    .unwrap()
+            );
+            assert_eq!(deadlines.idle, start + Duration::from_millis(idle_ms));
+            assert_eq!(deadlines.absolute, start + Duration::from_millis(200));
+        }
+        assert_eq!(deadlines.next_kind(), RequestTimeoutSource::Absolute);
+    }
+
+    #[cfg(unix)]
+    fn check_sync_stdio_progress_deadline(version: &str, cancellable: bool) {
+        let modern = version == MODERN_PROTOCOL_VERSION;
+        let result = if modern {
+            r#"{"resultType":"complete","content":[]}"#
+        } else {
+            r#"{"content":[]}"#
+        };
+        for (token, matching) in [("42e0", true), (r#""42""#, false)] {
+            // Each gap is below idle, but together they cross it. The late
+            // response in the foreign-token case must retire the tombstone
+            // while a fresh request is waiting on the same connection.
+            let script = format!(
+                r#"IFS= read -r call || exit 1
+case "$call" in *'"progressToken":42'*) ;; *) exit 2 ;; esac
+for n in 1 2; do
+  sleep 0.45
+  printf '{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{token},"progress":%s}}}}\n' "$n"
+done
+sleep 0.45
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{result}}}'
+if [ '{matching}' = false ]; then
+  IFS= read -r control || exit 3
+  case "$control" in *'"method":"notifications/cancelled"'*'"requestId":2'*) ;; *) exit 4 ;; esac
+fi
+IFS= read -r next || exit 5
+case "$next" in *'"id":3'*) ;; *) exit 6 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{result}}}'
+while IFS= read -r unexpected; do exit 7; done
+"#
+            );
+            let mut client = make_shell_scripted_initialized_client_for_version(
+                &script,
+                Duration::from_secs(5),
+                version,
+            );
+            client
+                .set_request_timeout_policy(
+                    RequestTimeoutPolicy::new(Duration::from_secs(1), Duration::from_secs(5))
+                        .unwrap(),
+                )
+                .unwrap();
+            let outcome = if cancellable {
+                let mut committed = None;
+                let response = client.request_core_with_cancellation(
+                    &Cx::for_request(),
+                    &McpRequestCancellation::new(),
+                    "tools/call",
+                    serde_json::json!({"name":"work","arguments":{},"_meta":{"progressToken":42}}),
+                    |id| committed = Some(id.clone()),
+                );
+                assert_eq!(committed, Some(RequestId::Number(2)));
+                response
+            } else {
+                client.call_tool_with_progress_marker("work", serde_json::json!({}), 42_i64.into())
+            };
+            if matching {
+                assert_eq!(outcome.unwrap().method(), "tools/call");
+            } else {
+                assert_eq!(
+                    outcome.unwrap_err().data,
+                    Some(serde_json::json!({"timeoutSource":"idle"}))
+                );
+            }
+            assert_eq!(client.responses.tombstone_len(), usize::from(!matching));
+            let next = client.call_tool("next", serde_json::json!({})).unwrap();
+            assert!(next.is_empty());
+            if modern {
+                let retained = client.take_final_progress_notifications();
+                assert_eq!(retained.len(), 2);
+                assert_eq!(retained[1].progress.as_str(), "2");
+            } else {
+                assert_eq!(client.take_legacy_notifications().len(), 2);
+            }
+            assert_eq!(client.responses.pending_len(), 0);
+            assert_eq!(client.responses.tombstone_len(), 0);
+            assert_eq!(client.responses.uncorrelated_diagnostics(), 0);
+            client.close().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_explicit_progress_renews_only_owned_idle() {
+        check_sync_stdio_progress_deadline(MODERN_PROTOCOL_VERSION, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_stdio_cancellable_progress_renews_only_owned_idle() {
+        check_sync_stdio_progress_deadline(MODERN_PROTOCOL_VERSION, true);
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn sync_stdio_legacy_explicit_progress_renews_only_owned_idle() {
+        check_sync_stdio_progress_deadline(PROTOCOL_VERSION, false);
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    const LEGACY_CATALOG_METHODS: [&str; 4] = [
+        "tools/list",
+        "resources/list",
+        "resources/templates/list",
+        "prompts/list",
+    ];
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    fn legacy_catalog_progress_peer() -> &'static str {
+        r#"
+id=2
+for field in tools resources resourceTemplates prompts; do
+  IFS= read -r request || exit 21
+  case "$request" in *'"cursor":"page"'*) ;; *) exit 22 ;; esac
+  case "$request" in *'"com.example/keep":true'*) ;; *) exit 23 ;; esac
+  case "$request" in *traceparent*|*tracestate*|*baggage*|*untyped*|*io.modelcontextprotocol/*) exit 24 ;; esac
+  case "$field:$request" in
+    prompts:*'"progressToken":"42"'*) token='"42"' ;;
+    prompts:*) exit 25 ;;
+    *'"progressToken":42,'*|*'"progressToken":42}'*) token=42 ;;
+    *) exit 26 ;;
+  esac
+  printf '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":%s,"progress":1}}\n' "$token"
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"%s":[]}}\n' "$id" "$field"
+  id=$((id + 1))
+done
+while IFS= read -r unexpected; do exit 27; done
+"#
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    fn legacy_catalog_params(method: &str, valid: bool) -> serde_json::Value {
+        let token = match (valid, method) {
+            (false, _) => serde_json::json!(42.5),
+            (true, "prompts/list") => serde_json::json!("42"),
+            (true, _) => serde_json::json!(42),
+        };
+        serde_json::json!({
+            "cursor": "page",
+            "untyped": true,
+            "_meta": {
+                "progressToken": token,
+                "com.example/keep": true,
+                "traceparent": "untrusted",
+                "tracestate": "private=untrusted",
+                "baggage": "private=untrusted"
+            }
+        })
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn sync_stdio_legacy_catalog_progress_survives_typed_encoding() {
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            legacy_catalog_progress_peer(),
+            Duration::from_secs(5),
+            PROTOCOL_VERSION,
+        );
+        let cx = Cx::for_request();
+        let cancellation = McpRequestCancellation::new();
+        for method in LEGACY_CATALOG_METHODS {
+            let next_id = client.peek_next_request_id();
+            for valid in [false, true] {
+                let params = legacy_catalog_params(method, valid);
+                let mut committed = false;
+                let on_commit = |_: &RequestId| committed = true;
+                let result = if method == "tools/list" {
+                    client.request_core_with_cancellation_without_tasks(
+                        &cx,
+                        &cancellation,
+                        method,
+                        params,
+                        on_commit,
+                    )
+                } else {
+                    client.request_core_with_cancellation(
+                        &cx,
+                        &cancellation,
+                        method,
+                        params,
+                        on_commit,
+                    )
+                };
+                assert_eq!(committed, valid);
+                if valid {
+                    assert_eq!(result.unwrap().method(), method);
+                } else {
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidParams);
+                    assert_eq!(client.peek_next_request_id(), next_id);
+                }
+            }
+            assert_eq!(client.take_legacy_notifications().len(), 1);
+            assert_eq!(client.responses.pending_len(), 0);
+        }
+        client.close().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn async_stdio_legacy_catalog_progress_survives_typed_encoding() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .blocking_threads(0, 0)
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        runtime.block_on(async {
+            let script = format!(
+                "{}{}",
+                legacy_async_progress_handshake_script(),
+                legacy_catalog_progress_peer()
+            );
+            let mut client = ClientBuilder::new()
+                .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
+                .connect_stdio_with_cx(&cx, "sh", &["-c", script.as_str()])
+                .await
+                .unwrap();
+            let executor = client.multiplexed_stdio_executor().unwrap();
+            let cancellation = McpRequestCancellation::new();
+            for method in LEGACY_CATALOG_METHODS {
+                let next_id = client.peek_next_request_id();
+                let error = client
+                    .request_core_with_cx(
+                        &cx,
+                        &cancellation,
+                        method,
+                        legacy_catalog_params(method, false),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(client.peek_next_request_id(), next_id);
+                assert!(executor.executor.pending_records().is_empty());
+                let result = client
+                    .request_core_with_cx(
+                        &cx,
+                        &cancellation,
+                        method,
+                        legacy_catalog_params(method, true),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.method(), method);
+                assert_eq!(client.take_legacy_notifications().len(), 1);
+                assert!(executor.executor.pending_records().is_empty());
+            }
+            client.close_with_cx(&cx).await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
     fn check_sync_stdio_progress_collision(version: &str, result: &str) {
         // Do not release the owner until a distinct string token is on the
         // wire. Any of the rejected calls reaching the peer fails the probe.
@@ -70397,7 +70764,9 @@ while IFS= read -r unexpected; do exit 4; done
                 None,
             )))
             .unwrap();
-        let received = client.recv_response_with_cx(&cx, waiter, deadlines).unwrap();
+        let received = client
+            .recv_response_with_cx(&cx, waiter, deadlines, None)
+            .unwrap();
         assert_eq!(received.raw_result.as_deref(), Some(r#"{"value":1.2300e+2}"#));
         assert_eq!(client.responses.pending_len(), 0);
         assert!(!client.transport_is_closed());
@@ -70510,12 +70879,14 @@ while IFS= read -r unexpected; do exit 4; done
     fn stored_context_cancellation_after_progress_commit_is_terminal() {
         let mut client =
             make_shell_scripted_initialized_client("exec sleep 2", Duration::from_secs(1));
+        let cx = client.cx.clone();
+        let params = serde_json::json!({"_meta":{"progressToken":2}});
+        let owner = client
+            .reserve_stdio_progress(&cx, &params, None, None)
+            .unwrap()
+            .unwrap();
         let request_id = RequestId::Number(2);
-        let request = JsonRpcRequest::new(
-            "test/context-cancel-progress",
-            Some(serde_json::json!({})),
-            2,
-        );
+        let request = JsonRpcRequest::new("test/context-cancel-progress", Some(params), 2);
         let waiter = client
             .responses
             .register(request_id)
@@ -70526,14 +70897,18 @@ while IFS= read -r unexpected; do exit 4; done
         let timeout_policy = client.timeout_policy;
         let deadlines = RequestDeadlines::start_at(timeout_policy, Instant::now()).unwrap();
         client.cx.set_cancel_requested(true);
-        let marker = ProgressMarker::Number(JsonInteger::from(2));
         let mut callback_invoked = false;
         let mut callback = |_progress: f64, _total: Option<f64>, _message: Option<&str>| {
             callback_invoked = true;
         };
 
         let error = client
-            .recv_response_with_progress(waiter, &marker, &mut callback, timeout_policy, deadlines)
+            .recv_response_with_cx(
+                &cx,
+                waiter,
+                deadlines,
+                Some(StdioProgress::new(owner, Some(&mut callback))),
+            )
             .expect_err("a cancelled stored context must terminate the progress connection");
 
         assert_eq!(error.code, McpErrorCode::RequestCancelled);
@@ -82243,6 +82618,7 @@ IFS= read -r end
             RequestCancellationTerminalElection::FinalToolsCallTask {
                 request: Box::new(request),
             },
+            None,
         );
         if response_wins {
             let response = received.expect(
