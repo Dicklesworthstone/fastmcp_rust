@@ -1110,6 +1110,78 @@ fn cursor_install_preview_and_list_never_default_to_the_project() {
 }
 
 #[test]
+fn relative_home_never_selects_a_project_as_a_client_registry() {
+    for (target, client_path) in CLIENTS {
+        let project = mktemp_home("relative-home-project");
+        let profile = mktemp_home("absolute-client-root");
+        let decoy = client_path(&project);
+        let actual = client_path(&profile);
+        create_secure_fixture_directory(&project, decoy.parent().unwrap());
+        write_secure_config_fixture(
+            &decoy,
+            r#"{"mcpServers":{"project-decoy":{"command":"/private-canary"}}}"#,
+        );
+        let before = registry_snapshot(&decoy);
+        let invoke = |valid_root: bool, args: &[&str]| {
+            let mut command = Command::new(get_binary_path());
+            command
+                .args(args)
+                .current_dir(&project)
+                .env("FASTMCP_CHECK_FOR_UPDATES", "0")
+                .env("HOME", ".")
+                .env("USERPROFILE", ".")
+                .env("XDG_CONFIG_HOME", ".config")
+                .env("HOMEDRIVE", "C:")
+                .env("HOMEPATH", r"\Users\other")
+                .env_remove("CLINE_MCP_SETTINGS_PATH")
+                .env_remove("CLINE_DATA_DIR")
+                .env_remove("CLINE_DIR");
+            if valid_root {
+                match target {
+                    "claude" if cfg!(target_os = "linux") => {
+                        command.env("XDG_CONFIG_HOME", profile.join(".config"));
+                    }
+                    "claude" => {
+                        command.env("HOME", &*profile);
+                    }
+                    _ => {
+                        command.env("USERPROFILE", &*profile);
+                    }
+                }
+            }
+            run_command(command)
+        };
+        let preview = preview_args(target);
+        let install = install_args(target);
+        let list = ["list", "--target", target, "--format", "json"];
+        for args in [&preview[..], &install, &list] {
+            let output = invoke(false, args);
+            assert!(!output.status.success(), "{target}");
+            assert!(output.stdout.is_empty());
+            let error = stderr_str(&output);
+            assert!(!error.contains("private-canary"));
+            assert!(!error.contains("project-decoy"));
+            assert!(error.contains("absolute") || error.contains("directory is unavailable"));
+            assert!(registry_snapshot(&decoy) == before);
+            assert_eq!(std::fs::read_dir(&project).unwrap().count(), 1);
+        }
+        let proposed = invoke(true, &preview);
+        assert!(proposed.status.success(), "{target}");
+        assert!(stdout_str(&proposed).contains(&actual.display().to_string()));
+        assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 0);
+        let installed = invoke(true, &install);
+        assert!(installed.status.success(), "{target}");
+        assert!(actual.is_file());
+        let output = invoke(true, &list);
+        assert!(output.status.success(), "{target}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["servers"][0]["name"], "probe");
+        assert!(registry_snapshot(&decoy) == before);
+    }
+}
+
+#[test]
 fn install_preview_validates_cline_destination_before_creating_parents() {
     let home = mktemp_home("cline-preview-override");
     let parent = home.join("missing");

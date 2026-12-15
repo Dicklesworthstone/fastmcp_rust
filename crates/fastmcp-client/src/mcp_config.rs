@@ -45,13 +45,13 @@
 //!
 //! # Default Locations
 //!
-//! Config files are searched in order:
+//! Project files in `.mcp/config.json` and `.vscode/mcp.json` are searched
+//! first. User locations require an absolute base directory.
+//!
 //! - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
 //! - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
 //! - Linux and other non-macOS Unix: `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json`
 //!   (falling back to `~/.config/Claude/claude_desktop_config.json`)
-//!
-//! Project-specific configs can be in `.vscode/mcp.json` or `.mcp/config.json`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1206,11 +1206,11 @@ impl ConfigLocations {
 
         Self {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            home,
+            home: home.filter(|path| path.is_absolute()),
             #[cfg(all(unix, not(target_os = "macos")))]
             unix_config,
             #[cfg(target_os = "windows")]
-            windows_data: dirs::data_dir(),
+            windows_data: dirs::data_dir().filter(|path| path.is_absolute()),
         }
     }
 }
@@ -1222,9 +1222,12 @@ fn unix_config_home(
 ) -> Option<PathBuf> {
     xdg_config_home
         .map(Path::new)
-        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+        .filter(|path| path.is_absolute())
         .map(Path::to_path_buf)
-        .or_else(|| home.map(|path| path.join(".config")))
+        .or_else(|| {
+            home.filter(|path| path.is_absolute())
+                .map(|path| path.join(".config"))
+        })
 }
 
 fn claude_desktop_config_path_from(locations: &ConfigLocations) -> Option<PathBuf> {
@@ -1967,6 +1970,27 @@ mod tests {
     }
 
     #[test]
+    fn only_declared_project_config_paths_can_be_relative() {
+        let paths = default_config_paths();
+        assert!(paths.starts_with(&PROJECT_CONFIG_PATHS.map(PathBuf::from)));
+        assert!(
+            paths
+                .iter()
+                .skip(PROJECT_CONFIG_PATHS.len())
+                .all(|path| path.is_absolute())
+        );
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        for value in ["", ".", "../other", "~", "relative"] {
+            let home = Some(Path::new(value));
+            let relative = Some(std::ffi::OsStr::new("relative-xdg"));
+            assert!(unix_config_home(home, relative).is_none());
+            let xdg = std::ffi::OsStr::new("/isolated/config");
+            assert_eq!(unix_config_home(home, Some(xdg)), Some(PathBuf::from(xdg)));
+        }
+    }
+
+    #[test]
     fn default_loader_includes_the_authoritative_claude_desktop_path() {
         let Some(claude_path) = claude_desktop_config_path() else {
             return;
@@ -2602,12 +2626,21 @@ mod tests {
 
     #[test]
     fn test_claude_desktop_config_path_is_some() {
-        // On supported/configured platforms, this should return Some when the
-        // required platform directory is available.
-        let path = claude_desktop_config_path();
-        if dirs::home_dir().is_some() || dirs::data_dir().is_some() {
-            assert!(path.is_some());
-        }
+        #[cfg(target_os = "macos")]
+        let base = dirs::home_dir().map(|home| home.join("Library/Application Support"));
+        #[cfg(windows)]
+        let base = dirs::data_dir();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")));
+        #[cfg(not(any(unix, windows)))]
+        let base: Option<PathBuf> = None;
+        let expected = base
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join("Claude/claude_desktop_config.json"));
+        assert_eq!(claude_desktop_config_path(), expected);
     }
 
     #[test]

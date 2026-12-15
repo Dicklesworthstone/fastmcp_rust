@@ -18035,22 +18035,28 @@ fn get_cursor_config_path() -> McpResult<PathBuf> {
     resolve_cursor_config_path(env::var_os("HOME"), env::var_os("USERPROFILE"))
 }
 
-fn resolve_cursor_config_path(
+// User-level defaults must not turn into paths relative to the current
+// project. Keep valid paths byte-exact, including trailing whitespace.
+fn absolute_client_home(
     home: Option<std::ffi::OsString>,
     user_profile: Option<std::ffi::OsString>,
-) -> McpResult<PathBuf> {
-    // A relative or empty home would silently select the current project's
-    // .cursor/mcp.json for a user-level install.
-    let home = [home, user_profile]
+) -> Option<PathBuf> {
+    [home, user_profile]
         .into_iter()
         .flatten()
         .map(PathBuf::from)
         .find(|path| path.is_absolute())
-        .ok_or_else(|| {
-            fastmcp_core::McpError::internal_error(
-                "Cursor configuration requires an absolute HOME or USERPROFILE directory",
-            )
-        })?;
+}
+
+fn resolve_cursor_config_path(
+    home: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+) -> McpResult<PathBuf> {
+    let home = absolute_client_home(home, user_profile).ok_or_else(|| {
+        fastmcp_core::McpError::internal_error(
+            "Cursor configuration requires an absolute HOME or USERPROFILE directory",
+        )
+    })?;
     Ok(home.join(".cursor").join("mcp.json"))
 }
 
@@ -18091,20 +18097,27 @@ fn resolve_cline_config_path(
             .join("cline_mcp_settings.json"));
     }
 
-    let home = nonempty_environment_value(home)
-        .filter(|home| home.as_os_str() != std::ffi::OsStr::new("~"))
-        .or_else(|| nonempty_environment_value(user_profile))
+    let home = absolute_client_home(home, user_profile)
         .or_else(|| {
             let mut drive = nonempty_environment_value(home_drive)?;
-            drive.push(nonempty_environment_value(home_path)?);
-            Some(drive)
+            let tail = home_path?;
+            if !matches!(tail.as_encoded_bytes().first(), Some(b'\\' | b'/')) {
+                return None;
+            }
+            drive.push(tail);
+            let path = PathBuf::from(drive);
+            #[cfg(windows)]
+            if !path.is_absolute() {
+                return None;
+            }
+            Some(path)
         })
         .ok_or_else(|| {
             fastmcp_core::McpError::internal_error(
-                "Cline configuration directory is unavailable: HOME and platform home-directory fallbacks are unset",
+                "Cline requires an absolute home directory or an explicit settings override",
             )
         })?;
-    Ok(PathBuf::from(home)
+    Ok(home
         .join(".cline")
         .join("data")
         .join("settings")
@@ -18112,14 +18125,20 @@ fn resolve_cline_config_path(
 }
 
 fn get_cline_config_path() -> McpResult<PathBuf> {
+    // A Windows drive and path joined on Unix would be a relative file name.
+    let (drive, path) = if cfg!(windows) {
+        (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH"))
+    } else {
+        (None, None)
+    };
     resolve_cline_config_path(
         env::var_os("CLINE_MCP_SETTINGS_PATH"),
         env::var_os("CLINE_DATA_DIR"),
         env::var_os("CLINE_DIR"),
         env::var_os("HOME"),
         env::var_os("USERPROFILE"),
-        env::var_os("HOMEDRIVE"),
-        env::var_os("HOMEPATH"),
+        drive,
+        path,
     )
 }
 
@@ -25806,11 +25825,12 @@ IFS= read -r end
 
         #[test]
         fn test_get_cline_config_path_format() {
+            let home = std::env::current_dir().unwrap().join("home/test");
             let path = resolve_cline_config_path(
                 None,
                 None,
                 None,
-                Some(std::ffi::OsString::from("/home/test")),
+                Some(home.as_os_str().to_owned()),
                 None,
                 None,
                 None,
@@ -25818,8 +25838,44 @@ IFS= read -r end
             .expect("default Cline config path");
             assert_eq!(
                 path,
-                Path::new("/home/test/.cline/data/settings/cline_mcp_settings.json")
+                home.join(".cline/data/settings/cline_mcp_settings.json")
             );
+        }
+
+        #[test]
+        fn cline_uses_absolute_user_roots_and_preserves_explicit_overrides() {
+            let root = std::env::current_dir().unwrap();
+            let home = root.join("home with spaces ");
+            let profile = root.join("profile");
+            let suffix = ".cline/data/settings/cline_mcp_settings.json";
+            let resolve = |home: &Path, profile: &Path| {
+                resolve_cline_config_path(
+                    None,
+                    None,
+                    None,
+                    Some(home.as_os_str().to_owned()),
+                    Some(profile.as_os_str().to_owned()),
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(resolve(&home, &profile).unwrap(), home.join(suffix));
+            for value in ["", " ", "~", ".", "relative", "../parent"] {
+                let relative = Path::new(value);
+                assert!(resolve(relative, relative).is_err());
+                assert_eq!(resolve(relative, &profile).unwrap(), profile.join(suffix));
+            }
+            let explicit = resolve_cline_config_path(
+                Some("project/settings.json".into()),
+                None,
+                None,
+                Some(".".into()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(explicit, Path::new("project/settings.json"));
         }
 
         #[test]
@@ -25868,19 +25924,20 @@ IFS= read -r end
                 Path::new("/cline-root/data/settings/cline_mcp_settings.json")
             );
 
+            let profile = std::env::current_dir().unwrap().join("profile/user");
             let home = resolve_cline_config_path(
                 None,
                 None,
                 None,
                 Some(OsString::from("~")),
-                Some(OsString::from("/profile/user")),
+                Some(profile.as_os_str().to_owned()),
                 None,
                 None,
             )
             .expect("user-profile fallback");
             assert_eq!(
                 home,
-                Path::new("/profile/user/.cline/data/settings/cline_mcp_settings.json")
+                profile.join(".cline/data/settings/cline_mcp_settings.json")
             );
 
             let drive_home = resolve_cline_config_path(
