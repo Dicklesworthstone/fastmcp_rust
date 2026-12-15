@@ -2,7 +2,8 @@
 //! way a user runs it: as a stdio server behind the modern facade client.
 //!
 //! `tests/readme/*.rs` hold the README blocks verbatim (the three servers
-//! below a lint header). They are built as this package's `readme_*` binaries.
+//! below a lint header). With `testing`, the servers are also built as this
+//! package's `readme_*` binaries and exercised over stdio.
 
 #![recursion_limit = "256"]
 
@@ -48,7 +49,111 @@ fn readme_code_blocks_are_the_compiled_sources() {
     }
 }
 
-#[cfg(unix)]
+/// Use the shipped server to read a real project file, pass it through a
+/// typed tool, and render the returned text in a prompt on the same session.
+#[cfg(all(feature = "tasks", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn shipped_stdio_reviews_a_project_source_after_rejected_requests() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
+    use fastmcp_rust::{
+        ContentBlock, Cx, EmbeddedResourceContents, McpErrorCode, RequestTimeoutPolicy, modern,
+    };
+    use serde_json::json;
+
+    let runtime = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("create client I/O reactor"))
+        .blocking_threads(0, 16)
+        .build()
+        .expect("build client runtime");
+    let policy = RequestTimeoutPolicy::new(Duration::from_secs(15), Duration::from_secs(30))
+        .expect("valid stdio liveness bounds");
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/readme");
+    let mut client = runtime.block_on(async {
+        let cx = Cx::current().expect("client context");
+        modern::client_builder()
+            .inherit_env(false)
+            .env("FASTMCP_PROTOCOL_POLICY", "modern-only")
+            .env("FASTMCP_FS_ROOT", root)
+            .env("FASTMCP_FS_PREFIX", "project")
+            .request_timeout_policy(policy)
+            .connect_stdio_with_cx(&cx, env!("CARGO_BIN_EXE_echo_server"), &[])
+            .await
+            .expect("discover the shipped echo server")
+    });
+
+    let tools = client.list_tools(None).expect("list project tools");
+    let echo = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name == "echo")
+        .expect("echo is advertised");
+    assert_eq!(echo.input_schema["properties"]["message"]["type"], "string");
+    let templates = client
+        .list_resource_templates(None)
+        .expect("list project file templates");
+    assert!(templates.resource_templates.iter().any(|template| {
+        template.uri_template == "file:///project/{+path}" && template.name == "project"
+    }));
+
+    let refused = client
+        .read_resource("file:///other/quick_start.rs")
+        .expect_err("the same file outside the mounted prefix must be refused");
+    assert_eq!(refused.code, McpErrorCode::InvalidParams);
+    let file = client
+        .read_resource("file:///project/quick_start.rs")
+        .expect("read the mounted Quick Start source");
+    let source = match file.contents.as_slice() {
+        [EmbeddedResourceContents::Text { text, .. }] => Some(text),
+        _ => None,
+    }
+    .expect("read exactly one source file as text");
+    assert_eq!(source.as_str(), include_str!("readme/quick_start.rs"));
+
+    let invalid = client
+        .call_tool("echo", json!({"message": [source]}))
+        .expect("a schema refusal is a tool result");
+    assert!(invalid.is_error, "{invalid:?}");
+    assert!(matches!(
+        invalid.content.as_slice(),
+        [ContentBlock::Text { text, .. }]
+            if text == "Tool arguments do not match the declared input schema."
+    ));
+    let result = client
+        .call_tool("echo", json!({"message": source}))
+        .expect("a valid call succeeds after the refusal");
+    assert!(!result.is_error, "{result:?}");
+    let text = match result.content.as_slice() {
+        [ContentBlock::Text { text, .. }] => Some(text),
+        _ => None,
+    }
+    .expect("receive exactly one echoed text block");
+    assert_eq!(text, source);
+
+    let review = client
+        .get_prompt(
+            "review_code",
+            HashMap::from([
+                ("code".to_owned(), text.clone()),
+                ("language".to_owned(), "Rust".to_owned()),
+            ]),
+        )
+        .expect("render a code review for the echoed source");
+    let expected = format!(
+        "Please review the following code (written in Rust) and provide feedback:\n\n\
+         ```\n{source}\n```"
+    );
+    assert_eq!(review.messages.len(), 1);
+    assert!(matches!(
+        &review.messages[0].content,
+        ContentBlock::Text { text, .. } if text == &expected
+    ));
+    client.close().expect("close the project review session");
+}
+
+#[cfg(all(unix, feature = "testing"))]
 mod live {
     use std::collections::HashMap;
     use std::time::Duration;
@@ -66,6 +171,7 @@ mod live {
             .expect("the liveness bounds form a valid policy");
         block_on(
             modern::client_builder()
+                .inherit_env(false)
                 .request_timeout_policy(policy)
                 .connect_stdio_with_cx(&Cx::for_request(), binary, &[]),
         )
@@ -204,6 +310,7 @@ mod live {
     impl RawStdioPeer {
         fn spawn(binary: &str) -> Self {
             let mut child = std::process::Command::new(binary)
+                .env_clear()
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())

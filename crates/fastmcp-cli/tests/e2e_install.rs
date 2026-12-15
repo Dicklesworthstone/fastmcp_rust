@@ -872,6 +872,94 @@ fn install_list_roundtrip_three_targets() {
     }
 }
 
+/// Read the installed entry through the public config loader before using
+/// its command and environment. A successful listing alone cannot show that
+/// the host can start an MCP server with the published settings.
+#[cfg(feature = "e2e-fixture")]
+#[test]
+fn installed_server_runs_a_tool_from_the_persisted_command() {
+    use fastmcp_client::mcp_config::McpConfig;
+    use serde_json::{Value, json};
+
+    let (home, path) = private_registry("cursor", cursor_path);
+    create_secure_fixture_directory(&home, path.parent().unwrap());
+    let binary = env!("CARGO_BIN_EXE_fastmcp_cli_echo_server");
+    let existing = json!({"command": binary, "disabled": true});
+    write_secure_config_fixture(
+        &path,
+        json!({"mcpServers": {"archived": existing}}).to_string(),
+    );
+    let install = run_cli_with_home(
+        &home,
+        &[
+            "install",
+            "--target",
+            "cursor",
+            "--protocol-policy",
+            "modern-only",
+            "workspace",
+            binary,
+        ],
+    );
+    assert!(install.status.success(), "{}", stderr_str(&install));
+    let saved = registry_snapshot(&path);
+    let document: Value = serde_json::from_slice(&saved.0).expect("installed registry is JSON");
+    assert_eq!(document["mcpServers"]["archived"], existing);
+
+    let list = run_cli_with_home(
+        &home,
+        &["list", "--target", "cursor", "--format", "json", "--verbose"],
+    );
+    assert!(list.status.success(), "{}", stderr_str(&list));
+    let catalog: Value = serde_json::from_slice(&list.stdout).expect("list emits JSON");
+    let listed = catalog["servers"]
+        .as_array()
+        .expect("server list")
+        .iter()
+        .find(|entry| entry["name"] == "workspace")
+        .expect("list finds the installed workspace");
+    assert_eq!(listed["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
+
+    let config = McpConfig::from_file(&path).expect("client loads the installed registry");
+    assert_eq!(config.enabled_servers(), ["workspace"]);
+    let server = config.get_server("workspace").expect("installed server");
+    // Admit only the freshly built executable and the one expected setting.
+    assert_eq!(server.command, binary);
+    assert!(server.args.is_empty() && server.cwd.is_none());
+    assert_eq!(server.env.len(), 1);
+    assert_eq!(server.env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+    let call = |message: Value, success: bool| {
+        let mut command = Command::new(get_binary_path());
+        command
+            .current_dir(&home)
+            .env_clear()
+            .env("HOME", home.as_ref())
+            .env("FASTMCP_CHECK_FOR_UPDATES", "0")
+            .envs(&server.env)
+            .args(["call", "echo", "--server", &server.command])
+            .args(["--protocol-policy", "modern-only"])
+            .args(["--json", "--timeout", "10"])
+            .arg("--arguments")
+            .arg(json!({"message": message}).to_string());
+        let output = run_command(command);
+        assert_eq!(output.status.success(), success, "{}", stderr_str(&output));
+        assert_eq!(registry_snapshot(&path), saved, "call changed the registry");
+        serde_json::from_slice::<Value>(&output.stdout).expect("call emits one tool result")
+    };
+
+    let message = format!("Cargo.toml — fastmcp-cli\n{}", include_str!("../Cargo.toml"));
+    let refused = call(json!([message]), false);
+    assert_eq!(refused["isError"], true);
+    assert_eq!(
+        refused["content"][0]["text"],
+        "Tool arguments do not match the declared input schema."
+    );
+    let result = call(json!(message), true);
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(result["content"][0]["type"], "text");
+    assert_eq!(result["content"][0]["text"], message);
+}
+
 #[test]
 fn install_list_repeat_is_an_exact_noop() {
     for (target, client_path) in CLIENTS {

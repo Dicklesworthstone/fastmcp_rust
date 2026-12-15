@@ -1143,14 +1143,24 @@ fn e2e_cli_run_respects_cwd() {
 #[cfg(unix)]
 #[test]
 fn e2e_cli_run_sets_env_vars_and_rejects_invalid_format() {
-    let output = run_cli(&["run", "-e", "FOO=bar", "sh", "--", "-c", "echo $FOO"]);
+    let launch = |assignment: &str| {
+        run_cli(&[
+            "run",
+            "-e",
+            assignment,
+            "/bin/sh",
+            "--",
+            "-c",
+            r#"printf 'ok:%s' "$MCP_PROJECT""#,
+        ])
+    };
+    let output = launch("MCP_PROJECT=Montréal office/phase=2");
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    assert_eq!(stdout_str(&output), "ok:Montréal office/phase=2");
 
-    assert!(output.status.success());
-    assert_eq!(stdout_str(&output).trim(), "bar");
-
-    let output = run_cli(&["run", "-e", "NOT_A_PAIR", "sh", "--", "-c", "echo ok"]);
+    let output = launch("MCP_PROJECT");
     assert!(!output.status.success());
-    assert!(!stdout_str(&output).contains("ok"));
+    assert!(output.stdout.is_empty(), "invalid input launched the child");
     assert!(
         stderr_str(&output).contains("expected KEY=VALUE"),
         "expected invalid env var error, got: {}",
@@ -1494,6 +1504,9 @@ fn e2e_cli_inspect_closed_stdout_exits_nonzero() {
 fn inspect_shipped_echo_server(cli_policy: &str, server_policy: &str) -> Output {
     let mut command = Command::new(get_binary_path());
     command
+        // Both executables use absolute paths. Never let a developer's
+        // filesystem root, task store or catalog overrides reach the child.
+        .env_clear()
         .args([
             "inspect",
             "-f",
@@ -1504,8 +1517,7 @@ fn inspect_shipped_echo_server(cli_policy: &str, server_policy: &str) -> Output 
         ])
         .env("FASTMCP_CHECK_FOR_UPDATES", "0")
         .env("FASTMCP_PROTOCOL_POLICY", server_policy)
-        .env("FASTMCP_NO_BANNER", "1")
-        .env_remove("FASTMCP_LIST_PAGE_SIZE");
+        .env("FASTMCP_NO_BANNER", "1");
     run_command(command)
 }
 
@@ -1629,6 +1641,7 @@ fn e2e_cli_durable_echo_server_task_survives_process_restart_and_enforces_reauth
     let run_against_echo = |args: &[&str], reauthorize: bool| -> Output {
         let mut command = Command::new(get_binary_path());
         command
+            .env_clear()
             .args(args)
             .args([
                 "--server",
@@ -1646,8 +1659,6 @@ fn e2e_cli_durable_echo_server_task_survives_process_restart_and_enforces_reauth
             .env("FASTMCP_NO_BANNER", "1");
         if reauthorize {
             command.env("FASTMCP_TASK_STORE_REAUTHORIZE", "1");
-        } else {
-            command.env_remove("FASTMCP_TASK_STORE_REAUTHORIZE");
         }
         run_command(command)
     };
@@ -1988,6 +1999,7 @@ fn e2e_cli_inspect_output_file_preserves_existing_on_failed_inspect() {
 
     let output_dir = TestTempDir::new("inspect-output-fail");
     let output_path = output_dir.join("existing.json");
+    let missing = output_dir.join("workspace-server");
     let seeded = b"{\"previous\":\"preserved\"}\n";
     std::fs::write(&output_path, seeded).expect("seed existing inspect output");
     let before = std::fs::metadata(&output_path).expect("inspect seeded metadata");
@@ -2000,7 +2012,7 @@ fn e2e_cli_inspect_output_file_preserves_existing_on_failed_inspect() {
         output_path
             .to_str()
             .expect("output path should be valid utf-8"),
-        "definitely_missing_server_command_abc123",
+        missing.to_str().expect("UTF-8 workspace server path"),
     ]);
 
     assert!(
@@ -2022,7 +2034,9 @@ fn e2e_cli_inspect_output_file_preserves_existing_on_failed_inspect() {
 
 #[test]
 fn e2e_cli_inspect_unreachable_server_fails_with_error() {
-    let output = run_cli(&["inspect", "definitely_missing_server_command_abc123"]);
+    let workspace = TestTempDir::new("inspect-missing");
+    let missing = workspace.join("workspace-server");
+    let output = run_cli(&["inspect", missing.to_str().expect("UTF-8 workspace path")]);
 
     assert!(!output.status.success());
 

@@ -284,8 +284,9 @@ doc = false
 [[test]]
 name = "readme_examples"
 path = "tests/readme_examples.rs"
-# Uses the three README binaries above.
-required-features = ["testing", "legacy-2024-11-05"]
+# The version checks need the exact-2024 adapter. Only the live snippet
+# tests need the three opt-in readme_* binaries above.
+required-features = ["legacy-2024-11-05"]
 
 [[example]]
 name = "bench"
