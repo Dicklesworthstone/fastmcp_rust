@@ -2812,6 +2812,70 @@ fn e2e_install_rejects_unprotected_shared_parent_without_mutation() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn install_and_preview_refuse_default_acl_before_creating_or_changing_files() {
+    // Linux UAPI linux/posix_acl{,_xattr}.h. A version 2 default ACL with
+    // owner rwx, group --- and other --- needs no named users or groups.
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, permissions) in [(0x01_u16, 7_u16), (0x04, 0), (0x20, 0)] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&permissions.to_le_bytes());
+        acl.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    let attribute = "system.posix_acl_default";
+    let target = "cursor";
+    for existing in [false, true] {
+        let (home, path) = private_registry(target, cursor_path);
+        let args = install_args(target);
+        let observed = if existing {
+            let installed = run_cli_with_home(&home, &args);
+            assert!(installed.status.success(), "{}", stderr_str(&installed));
+            path.clone()
+        } else {
+            // A missing .cursor directory must not redirect the reader to
+            // this deliberately malformed mcp.json in its parent.
+            let decoy = home.join("mcp.json");
+            write_secure_config_fixture(&decoy, b"invalid-registry-canary");
+            decoy
+        };
+        let parent = observed.parent().unwrap();
+        let before = registry_snapshot(&observed);
+        let mut change = args;
+        change[5] = "other";
+        let mut preview = change.to_vec();
+        preview.push("--dry-run");
+        let clean = run_cli_with_home(&home, &preview);
+        assert!(clean.status.success(), "{}", stderr_str(&clean));
+        assert!(stdout_str(&clean).contains("proposed update to"));
+        assert_eq!(registry_snapshot(&observed), before);
+
+        rustix::fs::setxattr(parent, attribute, &acl, rustix::fs::XattrFlags::empty())
+            .expect("the Linux test filesystem must support default POSIX ACLs");
+        for invocation in [&preview[..], &change[..]] {
+            let denied = run_cli_with_home(&home, invocation);
+            assert!(!denied.status.success());
+            assert!(denied.stdout.is_empty());
+            assert!(stderr_str(&denied).contains("default POSIX ACL"));
+            assert_eq!(registry_snapshot(&observed), before);
+        }
+        if existing {
+            for invocation in [preview_args(target), args.to_vec()] {
+                let noop = run_cli_with_home(&home, &invocation);
+                assert!(noop.status.success(), "{}", stderr_str(&noop));
+                assert!(stdout_str(&noop).contains("already configured"));
+                assert_eq!(registry_snapshot(&observed), before);
+            }
+        } else {
+            assert!(!path.parent().unwrap().exists());
+        }
+        let mut actual = vec![0_u8; acl.len()];
+        let read = rustix::fs::getxattr(parent, attribute, &mut actual).unwrap();
+        assert_eq!(read, acl.len());
+        assert_eq!(actual, acl);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn e2e_read_and_semantic_noop_accept_xattrs_but_replacement_fails_closed() {
     const VALUE: &[u8] = b"preserve-me";
 

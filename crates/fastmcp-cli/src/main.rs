@@ -13433,7 +13433,13 @@ fn preview_install(
 ) -> McpResult<()> {
     validate_atomic_destination_name(config_path, "installation target config")?;
     // Preview walks existing directories without creating or locking them.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    let (snapshot, ancestor) = portable_install::snapshot_with_ancestor(
+        config_path,
+        "installation config",
+        CONFIG_INPUT_MAX_BYTES,
+    )?;
+    #[cfg(all(unix, not(target_os = "linux")))]
     let snapshot = portable_install::read_bounded(config_path, CONFIG_INPUT_MAX_BYTES)?;
     #[cfg(not(unix))]
     let snapshot = read_destination_snapshot(
@@ -13461,6 +13467,15 @@ fn preview_install(
                     #[cfg(not(target_os = "linux"))]
                     let validate = validate_unix_replacement;
                     validate(existing, config_path, "installation config")?;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // The first new entry may be an intermediate directory.
+                    // Check the pinned ancestor that would supply its ACL.
+                    let context = "installation config";
+                    let parent = ancestor.into_readable(config_path, context)?;
+                    parent.validate_staging_policy(config_path, context)?;
+                    parent.revalidate(config_path, context)?;
                 }
                 "proposed update to"
             }
@@ -13935,6 +13950,13 @@ impl SecuredParentDirectory {
                 "Atomic parent-directory revalidation is unavailable on this platform",
             ))
         }
+    }
+
+    // O_PATH permits descriptor-relative lookups but not flistxattr or fsync.
+    #[cfg(target_os = "linux")]
+    fn into_readable(mut self, destination: &Path, context: &str) -> McpResult<Self> {
+        self.handle = open_directory_for_sync(&self.handle, destination, context)?;
+        Ok(self)
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -17227,11 +17249,13 @@ mod portable_install {
         })
     }
 
+    // AllowMissing returns the closest existing ancestor and whether we
+    // reached the immediate parent. Only the latter permits a file lookup.
     fn open_parent(
         path: &Path,
         context: &str,
         walk: ParentWalk,
-    ) -> McpResult<Option<SecuredParentDirectory>> {
+    ) -> McpResult<(SecuredParentDirectory, bool)> {
         let parent = std::path::absolute(usable_parent(path)).map_err(|error| {
             bounded_file_io_error(path, context, "resolve the parent of", &error)
         })?;
@@ -17239,15 +17263,14 @@ mod portable_install {
         let identity = ancestry.identities.last().ok_or_else(|| {
             McpError::internal_error("Missing directory identity after parent traversal")
         })?;
-        if ancestry.path != parent {
-            return Ok(None);
-        }
-        Ok(Some(SecuredParentDirectory {
+        let reached_parent = ancestry.path == parent;
+        let directory = SecuredParentDirectory {
             handle,
             device: identity.device,
             inode: identity.inode,
             ancestry,
-        }))
+        };
+        Ok((directory, reached_parent))
     }
 
     fn publication_parent(
@@ -17259,30 +17282,38 @@ mod portable_install {
             DestinationSnapshot::Missing => ParentWalk::CreateMissing,
             DestinationSnapshot::Existing(_) => ParentWalk::RequireExisting,
         };
-        let parent = open_parent(path, context, walk)?
-            .ok_or_else(|| McpError::internal_error("Missing publication parent"))?;
-        // A Linux O_PATH handle supports relative lookups but not fsync.
-        #[cfg(target_os = "linux")]
-        let parent = SecuredParentDirectory {
-            handle: super::open_directory_for_sync(&parent.handle, path, context)?,
-            ..parent
+        let (parent, true) = open_parent(path, context, walk)? else {
+            return Err(McpError::internal_error("Missing publication parent"));
         };
+        #[cfg(target_os = "linux")]
+        let parent = parent.into_readable(path, context)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         parent.lock_for_publication(path, context)?;
         parent.revalidate(path, context)?;
         Ok(parent)
     }
 
-    fn snapshot(path: &Path, context: &str, max: usize) -> McpResult<DestinationSnapshot> {
+    pub(super) fn snapshot_with_ancestor(
+        path: &Path,
+        context: &str,
+        max: usize,
+    ) -> McpResult<(DestinationSnapshot, SecuredParentDirectory)> {
         let name = path
             .file_name()
             .ok_or_else(|| McpError::invalid_params("Missing destination name"))?;
-        let Some(parent) = open_parent(path, context, ParentWalk::AllowMissing)? else {
-            return Ok(DestinationSnapshot::Missing);
+        let (ancestor, reached_parent) = open_parent(path, context, ParentWalk::AllowMissing)?;
+        let snapshot = if reached_parent {
+            read_destination_snapshot_at(&ancestor, name, path, context, max)?
+        } else {
+            DestinationSnapshot::Missing
         };
-        let result = read_destination_snapshot_at(&parent, name, path, context, max)?;
-        parent.revalidate(path, context)?;
-        Ok(result)
+        ancestor.revalidate(path, context)?;
+        Ok((snapshot, ancestor))
+    }
+
+    fn snapshot(path: &Path, context: &str, max: usize) -> McpResult<DestinationSnapshot> {
+        let (snapshot, _) = snapshot_with_ancestor(path, context, max)?;
+        Ok(snapshot)
     }
 
     pub(super) fn read_bounded(path: &Path, max: usize) -> McpResult<DestinationSnapshot> {
