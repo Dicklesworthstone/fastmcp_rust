@@ -13779,6 +13779,19 @@ enum ParentWalk {
 }
 
 impl SecuredParentDirectory {
+    #[cfg(unix)]
+    fn from_walk(ancestry: DirectoryAncestry, handle: File) -> McpResult<Self> {
+        let identity = ancestry.identities.last().ok_or_else(|| {
+            fastmcp_core::McpError::internal_error("Missing verified directory identity")
+        })?;
+        Ok(Self {
+            handle,
+            device: identity.device,
+            inode: identity.inode,
+            ancestry,
+        })
+    }
+
     fn open(parent: &Path, destination: &Path, context: &str) -> McpResult<Self> {
         ensure_atomic_replace_supported()?;
         #[cfg(target_os = "linux")]
@@ -13806,7 +13819,7 @@ impl SecuredParentDirectory {
             context,
             ParentWalk::AllowMissing,
         )?;
-        Self::finish_linux_open(&absolute_parent, destination, context, &existing, &anchor)
+        Self::finish_linux_open(&absolute_parent, destination, context, existing, &anchor)
     }
 
     #[cfg(target_os = "linux")]
@@ -13814,7 +13827,7 @@ impl SecuredParentDirectory {
         absolute_parent: &Path,
         destination: &Path,
         context: &str,
-        existing: &DirectoryAncestry,
+        existing: DirectoryAncestry,
         anchor: &File,
     ) -> McpResult<Self> {
         use std::os::unix::fs::MetadataExt as _;
@@ -13845,7 +13858,7 @@ impl SecuredParentDirectory {
                 context,
                 ParentWalk::RequireExisting,
             )?;
-            if &current != existing {
+            if current != existing {
                 return Err(invalid_bounded_file(
                     destination,
                     context,
@@ -13853,59 +13866,30 @@ impl SecuredParentDirectory {
                 ));
             }
         }
-        let (handle, created) =
-            create_missing_parent_directories_at(handle, missing, destination, context)?;
+        let (secured, created) =
+            create_missing_parent_directories_at(handle, existing, missing, destination, context)?;
         if created > 0 {
             write_cli_warning(&format!(
                 "Created {created} descriptor-anchored owner-only parent directories for {context} at {}. They are intentionally retained if a later step fails",
                 sanitize_config_path(destination)
             ));
         }
-        let (ancestry, _) = walk_directory_ancestry(
-            absolute_parent,
-            destination,
-            context,
-            ParentWalk::RequireExisting,
-        )?;
-        let parent_identity = ancestry.identities.last().ok_or_else(|| {
-            fastmcp_core::McpError::internal_error(format!(
-                "Failed to establish parent-directory ancestry for {context} at {}",
-                sanitize_config_path(destination)
-            ))
-        })?;
-
-        let opened = handle.metadata().map_err(|error| {
-            fastmcp_core::McpError::internal_error(format!(
-                "Failed to inspect opened parent directory for {context} at {} (I/O kind: {:?})",
-                sanitize_config_path(destination),
-                error.kind()
-            ))
-        })?;
-        if !ancestry.path.starts_with(&existing.path)
-            || !ancestry.identities.starts_with(&existing.identities)
-            || opened.dev() != parent_identity.device
-            || opened.ino() != parent_identity.inode
-        {
-            return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: the parent directory changed while it was being opened",
-                sanitize_config_path(destination)
-            )));
+        if secured.ancestry.path != absolute_parent {
+            return Err(invalid_bounded_file(
+                destination,
+                context,
+                "the verified path did not reach the publication parent",
+            ));
         }
-        let secured = Self {
-            handle,
-            device: opened.dev(),
-            inode: opened.ino(),
-            ancestry,
-        };
-        secured.lock_for_publication(destination, context)?;
         secured.revalidate(destination, context)?;
-        Ok(secured)
+        secured.into_publication_parent(destination, context)
     }
 
     // Keep the lock on the directory descriptor used for publication. Locking
     // the old file would leave the new inode unprotected after rename.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn lock_for_publication(&self, destination: &Path, context: &str) -> McpResult<()> {
+    #[cfg(unix)]
+    fn into_publication_parent(self, destination: &Path, context: &str) -> McpResult<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         rustix::fs::flock(
             &self.handle,
             rustix::fs::FlockOperation::NonBlockingLockExclusive,
@@ -13921,7 +13905,9 @@ impl SecuredParentDirectory {
             fastmcp_core::McpError::internal_error(format!(
                 "Failed to acquire the cooperative parent-directory transaction lock for {context} at {display} (I/O kind: {kind:?})"
             ))
-        })
+        })?;
+        self.revalidate(destination, context)?;
+        Ok(self)
     }
 
     fn revalidate(&self, destination: &Path, context: &str) -> McpResult<()> {
@@ -14241,20 +14227,26 @@ fn open_directory_for_sync(anchor: &File, destination: &Path, context: &str) -> 
 }
 
 #[cfg(target_os = "linux")]
+fn warn_retained_directories(destination: &Path, context: &str, created: usize) {
+    // A failed setup may not have finished checking permissions or syncing.
+    if created > 0 {
+        write_cli_warning(&format!(
+            "Parent setup stopped for {context} at {}. Directories created and retained: {created}. Verify their location and permissions before retrying.",
+            sanitize_config_path(destination)
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn retained_parent_creation_error(
     destination: &Path,
     context: &str,
     created: usize,
     detail: &str,
 ) -> fastmcp_core::McpError {
-    if created > 0 {
-        write_cli_warning(&format!(
-            "Created {created} owner-only parent directories for {context} at {} before parent creation stopped. They were intentionally retained and their displayed paths are last-known diagnostics only",
-            sanitize_config_path(destination)
-        ));
-    }
+    warn_retained_directories(destination, context, created);
     fastmcp_core::McpError::internal_error(format!(
-        "Failed to create descriptor-anchored owner-only parent directories for {context} at {} after creating and retaining {created} directories: {detail}",
+        "Failed to prepare parent directories for {context} at {}: {detail} (directories created and retained: {created})",
         sanitize_config_path(destination)
     ))
 }
@@ -14262,10 +14254,11 @@ fn retained_parent_creation_error(
 #[cfg(target_os = "linux")]
 fn create_missing_parent_directories_at(
     mut current: File,
+    mut ancestry: DirectoryAncestry,
     missing: &Path,
     destination: &Path,
     context: &str,
-) -> McpResult<(File, usize)> {
+) -> McpResult<(SecuredParentDirectory, usize)> {
     use rustix::fs::{AtFlags, Mode, OFlags};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -14300,28 +14293,29 @@ fn create_missing_parent_directories_at(
             ));
         }
 
-        let created_here = match rustix::fs::mkdirat(&current, component, Mode::RWXU) {
-            Ok(()) => {
-                created += 1;
-                true
+        // None of these names existed at discovery. Even a private directory
+        // created by the same user belongs to a different operation.
+        if let Err(error) = rustix::fs::mkdirat(&current, component, Mode::RWXU) {
+            if error == rustix::io::Errno::EXIST {
+                warn_retained_directories(destination, context, created);
+                return Err(invalid_bounded_file(
+                    destination,
+                    context,
+                    "a missing parent directory appeared before publication",
+                ));
             }
-            Err(error) => {
-                let error = io::Error::from(error);
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    false
-                } else {
-                    return Err(retained_parent_creation_error(
-                        destination,
-                        context,
-                        created,
-                        &format!(
-                            "descriptor-relative mkdir failed (I/O kind: {:?})",
-                            error.kind()
-                        ),
-                    ));
-                }
-            }
-        };
+            let error = io::Error::from(error);
+            return Err(retained_parent_creation_error(
+                destination,
+                context,
+                created,
+                &format!(
+                    "descriptor-relative mkdir failed (I/O kind: {:?})",
+                    error.kind()
+                ),
+            ));
+        }
+        created += 1;
         let path_handle = rustix::fs::openat(
             &current,
             component,
@@ -14352,56 +14346,31 @@ fn create_missing_parent_directories_at(
                 ),
             )
         })?;
-        if !captured.is_dir() {
+        let effective_user = rustix::process::geteuid().as_raw();
+        if !captured.is_dir() || captured.uid() != effective_user || captured.mode() & 0o077 != 0 {
             return Err(retained_parent_creation_error(
                 destination,
                 context,
                 created,
-                "a concurrently occupied parent component was not a directory",
+                "the newly captured directory was not owned by the effective user with no group/world access",
             ));
         }
-        let effective_user = rustix::process::geteuid().as_raw();
-        if created_here {
-            if captured.uid() != effective_user || captured.mode() & 0o077 != 0 {
-                return Err(retained_parent_creation_error(
+        // The umask may leave mode 000. Harden only the held inode through
+        // the procfs descriptor link, then verify both inode and name.
+        let descriptor_path = PathBuf::from(format!("/proc/self/fd/{}", path_handle.as_raw_fd()));
+        std::fs::set_permissions(&descriptor_path, Permissions::from_mode(0o700)).map_err(
+            |error| {
+                retained_parent_creation_error(
                     destination,
                     context,
                     created,
-                    "the newly captured directory was not owned by the effective user with no group/world access",
-                ));
-            }
-            // `mkdirat` is subject to the process umask and may create mode
-            // 000. Rustix 1.1.4 does not expose fchmodat2(AT_EMPTY_PATH), so
-            // harden the held O_PATH inode through procfs's descriptor magic
-            // link, then verify both the inode and its original name.
-            let descriptor_path =
-                PathBuf::from(format!("/proc/self/fd/{}", path_handle.as_raw_fd()));
-            std::fs::set_permissions(&descriptor_path, Permissions::from_mode(0o700)).map_err(
-                |error| {
-                    retained_parent_creation_error(
-                        destination,
-                        context,
-                        created,
-                        &format!(
-                            "hardening the captured directory inode through procfs failed (I/O kind: {:?})",
-                            error.kind()
-                        ),
-                    )
-                },
-            )?;
-        } else {
-            let owner = captured.uid();
-            let mode = captured.mode();
-            if (owner != 0 && owner != effective_user) || (mode & 0o022 != 0 && mode & 0o1000 == 0)
-            {
-                return Err(retained_parent_creation_error(
-                    destination,
-                    context,
-                    created,
-                    "a concurrently created directory had an untrusted owner or unsafe writable permissions",
-                ));
-            }
-        }
+                    &format!(
+                        "hardening the captured directory inode through procfs failed (I/O kind: {:?})",
+                        error.kind()
+                    ),
+                )
+            },
+        )?;
 
         let hardened = path_handle.metadata().map_err(|error| {
             retained_parent_creation_error(
@@ -14414,7 +14383,7 @@ fn create_missing_parent_directories_at(
                 ),
             )
         })?;
-        if created_here && (hardened.uid() != effective_user || hardened.mode() & 0o7777 != 0o700) {
+        if hardened.uid() != effective_user || hardened.mode() & 0o7777 != 0o700 {
             return Err(retained_parent_creation_error(
                 destination,
                 context,
@@ -14460,31 +14429,36 @@ fn create_missing_parent_directories_at(
                 "the traversable directory descriptor did not match the captured inode",
             ));
         }
-        let named = rustix::fs::statat(&current, component, AtFlags::SYMLINK_NOFOLLOW).map_err(
-            |error| {
-                let error = io::Error::from(error);
-                retained_parent_creation_error(
+        let verify_binding = || {
+            let named = rustix::fs::statat(&current, component, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| {
+                    let error = io::Error::from(error);
+                    retained_parent_creation_error(
+                        destination,
+                        context,
+                        created,
+                        &format!(
+                            "revalidating the directory name failed (I/O kind: {:?})",
+                            error.kind()
+                        ),
+                    )
+                })?;
+            let stamp = StableStatStamp::from_stat(&named);
+            if stamp.device != hardened.dev()
+                || stamp.inode != hardened.ino()
+                || stamp.owner != effective_user
+                || stamp.mode != hardened.mode()
+            {
+                return Err(retained_parent_creation_error(
                     destination,
                     context,
                     created,
-                    &format!(
-                        "revalidating the descriptor-relative directory name failed (I/O kind: {:?})",
-                        error.kind()
-                    ),
-                )
-            },
-        )?;
-        if named.st_dev != hardened.dev()
-            || named.st_ino != hardened.ino()
-            || !rustix::fs::FileType::from_raw_mode(named.st_mode).is_dir()
-        {
-            return Err(retained_parent_creation_error(
-                destination,
-                context,
-                created,
-                "the descriptor-relative directory name changed identity after capture",
-            ));
-        }
+                    "the captured directory changed identity, owner or private mode",
+                ));
+            }
+            Ok(())
+        };
+        verify_binding()?;
         let child_attributes = list_extended_attribute_names(&child).map_err(|error| {
             retained_parent_creation_error(
                 destination,
@@ -14506,10 +14480,8 @@ fn create_missing_parent_directories_at(
                 "the captured directory acquired POSIX ACL metadata that cannot be accepted safely",
             ));
         }
-        // The component was absent during discovery. Even when another actor
-        // wins mkdirat and we observe EEXIST, its directory entry may not yet
-        // be durable. Sync both the captured inode and its containing
-        // directory before descending into it.
+        // Sync both the captured inode and its containing directory before
+        // descending into it.
         child.sync_all().map_err(|error| {
             retained_parent_creation_error(
                 destination,
@@ -14532,9 +14504,18 @@ fn create_missing_parent_directories_at(
                 ),
             )
         })?;
+        verify_binding()?;
+        // Keep every observed identity. Reconstructing this portion of the
+        // chain later would miss a moved subtree with the same final inode.
+        ancestry.path.push(component);
+        ancestry.identities.push(DirectoryIdentity {
+            device: hardened.dev(),
+            inode: hardened.ino(),
+        });
         current = child;
     }
-    Ok((current, created))
+    let secured = SecuredParentDirectory::from_walk(ancestry, current)?;
+    Ok((secured, created))
 }
 
 fn atomic_replace_file(
@@ -17331,16 +17312,8 @@ mod portable_install {
             bounded_file_io_error(path, context, "resolve the parent of", &error)
         })?;
         let (ancestry, handle) = walk_directory_ancestry(&parent, path, context, walk)?;
-        let identity = ancestry.identities.last().ok_or_else(|| {
-            McpError::internal_error("Missing directory identity after parent traversal")
-        })?;
         let reached_parent = ancestry.path == parent;
-        let directory = SecuredParentDirectory {
-            handle,
-            device: identity.device,
-            inode: identity.inode,
-            ancestry,
-        };
+        let directory = SecuredParentDirectory::from_walk(ancestry, handle)?;
         Ok((directory, reached_parent))
     }
 
@@ -17356,10 +17329,7 @@ mod portable_install {
         };
         #[cfg(target_os = "linux")]
         let parent = parent.into_readable(path, context)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        parent.lock_for_publication(path, context)?;
-        parent.revalidate(path, context)?;
-        Ok(parent)
+        parent.into_publication_parent(path, context)
     }
 
     pub(super) fn snapshot_with_ancestor(
@@ -25760,6 +25730,116 @@ IFS= read -r end
 
         #[cfg(target_os = "linux")]
         #[test]
+        fn linux_parent_creation_rejects_a_newly_occupied_component() {
+            use std::fs;
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+            let root = retained_atomic_test_directory("competing-parent");
+            let first = root.join("first");
+            let parent = first.join("nested");
+            let path = parent.join("config.json");
+            let context = "installation config";
+            let (chain, anchor) =
+                walk_directory_ancestry(&parent, &path, context, ParentWalk::AllowMissing).unwrap();
+            assert_eq!(chain.path, root);
+            fs::create_dir(&first).unwrap();
+            fs::set_permissions(&first, Permissions::from_mode(0o750)).unwrap();
+            let original = fs::metadata(&first).unwrap();
+            let unrelated = first.join("other");
+            fs::write(&unrelated, b"unchanged").unwrap();
+
+            let Err(error) =
+                SecuredParentDirectory::finish_linux_open(&parent, &path, context, chain, &anchor)
+            else {
+                panic!("the writer adopted a directory created after discovery");
+            };
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+            assert!(error.message.contains("parent directory appeared"));
+            assert!(!parent.exists());
+            assert_eq!(fs::read_dir(&first).unwrap().count(), 1);
+            assert_eq!(fs::metadata(&first).unwrap().ino(), original.ino());
+            assert_eq!(fs::metadata(&first).unwrap().mode(), original.mode());
+            assert_eq!(fs::read(&unrelated).unwrap(), b"unchanged");
+
+            // Fresh discovery can use the very same trusted directory.
+            let secured = SecuredParentDirectory::open(&parent, &path, context).unwrap();
+            let nested = fs::metadata(&parent).unwrap();
+            assert_eq!(secured.handle.metadata().unwrap().ino(), nested.ino());
+            assert_eq!(nested.mode() & 0o7777, 0o700);
+            assert_eq!(fs::metadata(&first).unwrap().mode(), original.mode());
+            assert_eq!(fs::read(unrelated).unwrap(), b"unchanged");
+            assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+
+            // Force the second mkdir to fail after the first one succeeded.
+            drop(secured);
+            let partial = root.join("partial");
+            let impossible = partial.join("x".repeat(4096));
+            let path = impossible.join("config.json");
+            let Err(error) = SecuredParentDirectory::open(&impossible, &path, context) else {
+                panic!("a 4096-byte Linux directory component cannot be created");
+            };
+            assert!(error.message.contains("descriptor-relative mkdir failed"));
+            assert!(error.message.contains("directories created and retained: 1"));
+            assert_eq!(fs::metadata(&partial).unwrap().mode() & 0o7777, 0o700);
+            assert_eq!(fs::read_dir(partial).unwrap().count(), 0);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_parent_creation_binds_intermediate_directories_through_locking() {
+            use std::fs;
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+            for replace in [false, true] {
+                let root = retained_atomic_test_directory("intermediate");
+                let first = root.join("first");
+                let moved = root.join("moved");
+                let parent = first.join("nested");
+                let path = parent.join("inspect.json");
+                let context = "inspect output";
+                let (chain, anchor) =
+                    walk_directory_ancestry(&parent, &path, context, ParentWalk::AllowMissing)
+                        .unwrap();
+                let handle = open_directory_for_sync(&anchor, &path, context).unwrap();
+                let missing = parent.strip_prefix(&chain.path).unwrap();
+                let (secured, count) =
+                    create_missing_parent_directories_at(handle, chain, missing, &path, context)
+                        .unwrap();
+                assert_eq!(count, 2);
+                assert_eq!(secured.ancestry.path, parent);
+                assert_eq!(secured.ancestry.identities.len(), parent.components().count());
+                secured.revalidate(&path, context).unwrap();
+                let first_inode = fs::metadata(&first).unwrap().ino();
+                if replace {
+                    // Preserve both the original root and the last inode. Only
+                    // the intermediate directory differs after these moves.
+                    fs::rename(&first, &moved).unwrap();
+                    fs::create_dir(&first).unwrap();
+                    fs::set_permissions(&first, Permissions::from_mode(0o700)).unwrap();
+                    fs::rename(moved.join("nested"), &parent).unwrap();
+                    assert_ne!(fs::metadata(&first).unwrap().ino(), first_inode);
+                }
+                assert_eq!(fs::metadata(&parent).unwrap().ino(), secured.inode);
+                let result = secured.into_publication_parent(&path, context);
+                if replace {
+                    let Err(error) = result else {
+                        panic!("matching the last inode alone must not permit publication");
+                    };
+                    assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+                    assert!(error.message.contains("parent-directory identity changed"));
+                    assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+                } else {
+                    result.unwrap().revalidate(&path, context).unwrap();
+                }
+                assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+                // The writer releases its lock on success and on refusal.
+                let fresh = SecuredParentDirectory::open(&parent, &path, context).unwrap();
+                assert_eq!(fs::metadata(&parent).unwrap().ino(), fresh.inode);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
         fn linux_parent_creation_rejects_a_rebound_anchor_before_mkdir() {
             use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
@@ -25795,7 +25875,7 @@ IFS= read -r end
                     &parent,
                     &destination,
                     context,
-                    &chain,
+                    chain,
                     &handle,
                 ) else {
                     panic!("the parent was replaced before creation");
