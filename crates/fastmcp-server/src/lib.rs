@@ -4135,7 +4135,7 @@ fn canonical_http_error_status_response(response: &JsonRpcResponse) -> Option<Ht
 use fastmcp_transport::sse::SseServerTransport;
 use fastmcp_transport::{
     AsyncStdout, Codec, StdioTransport, Transport, TransportError, TransportRecvHalf,
-    TransportSendHalf,
+    TransportSendError, TransportSendHalf,
 };
 #[cfg(test)]
 use log::Level;
@@ -29214,16 +29214,40 @@ struct UnsplitOutput {
     failure: Arc<AtomicBool>,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum UnsplitWriterState {
+    #[default]
+    Open,
+    Failed,
+    Closed,
+}
+
 #[derive(Default)]
 struct UnsplitOutputState {
     owned: bool,
     queue: VecDeque<(GuardedTransportOutput, usize)>,
     draining: bool,
     retained_bytes: usize,
-    failed: bool,
+    writer: UnsplitWriterState,
 }
 
 impl UnsplitOutputState {
+    fn check_open(&self) -> Result<(), TransportError> {
+        match self.writer {
+            UnsplitWriterState::Open => Ok(()),
+            UnsplitWriterState::Closed => Err(TransportError::Closed),
+            UnsplitWriterState::Failed => Err(TransportError::Io(std::io::Error::other(
+                "an earlier send on this unsplit transport failed",
+            ))),
+        }
+    }
+
+    fn retire_writer(&mut self) {
+        if self.writer == UnsplitWriterState::Open {
+            self.writer = UnsplitWriterState::Failed;
+        }
+    }
+
     fn has_frame_slot(&self) -> bool {
         self.queue.len() + usize::from(self.draining) < UNSPLIT_OUTPUT_QUEUE_LIMIT
     }
@@ -29245,8 +29269,7 @@ impl UnsplitOutput {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Takes the handle for a receive or close, waiting out a writer.
-    fn claim(&self) -> UnsplitOwnership<'_> {
+    fn wait_for_idle(&self) -> std::sync::MutexGuard<'_, UnsplitOutputState> {
         let mut state = self.state();
         while state.owned {
             state = self
@@ -29254,6 +29277,10 @@ impl UnsplitOutput {
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        state
+    }
+
+    fn take_ownership(&self, state: &mut UnsplitOutputState) -> UnsplitOwnership<'_> {
         state.owned = true;
         UnsplitOwnership {
             output: self,
@@ -29261,10 +29288,16 @@ impl UnsplitOutput {
         }
     }
 
+    /// Closing must still take the handle after a failed write.
+    fn claim(&self) -> UnsplitOwnership<'_> {
+        self.take_ownership(&mut self.wait_for_idle())
+    }
+
     /// Takes the handle for a send, or queues `message` behind the current
     /// owner, which writes it before releasing the handle (`Ok(None)`).
     fn claim_or_queue(
         &self,
+        cx: &Cx,
         message: &JsonRpcMessage,
         delivery: Option<Arc<FinalSubscriptionTerminalDelivery>>,
     ) -> Result<Option<UnsplitOwnership<'_>>, TransportError> {
@@ -29275,25 +29308,24 @@ impl UnsplitOutput {
             ))
         };
         let mut state = self.state();
+        state.check_open()?;
         let mut measured = None;
-        if state.owned && !state.failed && state.has_frame_slot() {
-            // Let the owner drain while we measure. Recheck ownership,
-            // failure and both limits together before retaining a copy.
+        if state.owned {
+            // The owner drains with its own Cx. Check the caller's budget
+            // around measurement, before acknowledging a queued send.
+            let has_slot = state.has_frame_slot();
             drop(state);
+            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
+            if !has_slot {
+                return Err(full());
+            }
             measured = measure_json_bytes(message, MAX_DISPATCH_QUEUE_BYTES - 1);
+            cx.checkpoint().map_err(|_| TransportError::Cancelled)?;
             state = self.state();
-        }
-        if state.failed {
-            return Err(TransportError::Io(std::io::Error::other(
-                "an earlier queued send on this unsplit transport failed",
-            )));
+            state.check_open()?;
         }
         if !state.owned {
-            state.owned = true;
-            return Ok(Some(UnsplitOwnership {
-                output: self,
-                released: false,
-            }));
+            return Ok(Some(self.take_ownership(&mut state)));
         }
         let bytes = measured.ok_or_else(full)? + 1;
         if !state.has_frame_slot() || bytes > MAX_DISPATCH_QUEUE_BYTES - state.retained_bytes {
@@ -29310,8 +29342,25 @@ impl UnsplitOutput {
         Ok(None)
     }
 
+    fn direct_error(&self, error: TransportSendError) -> TransportError {
+        // Preserve the original error for the caller. Only a proven atomic
+        // refusal permits a later write, even when no tail is queued yet.
+        let error = match error {
+            TransportSendError::CancelledBeforeCommit => return TransportError::Cancelled,
+            TransportSendError::BackpressureBeforeCommit(error) => {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    return TransportError::Io(error);
+                }
+                TransportError::Io(error)
+            }
+            TransportSendError::Uncertain(error) => error,
+        };
+        self.state().retire_writer();
+        error
+    }
+
     fn fail(&self, error: &TransportError) {
-        self.state().failed = true;
+        self.state().retire_writer();
         self.failure.store(true, Ordering::Release);
         log::error!(
             target: targets::TRANSPORT,
@@ -29374,7 +29423,7 @@ impl Drop for UnsplitOwnership<'_> {
         state.owned = false;
         let abandoned = std::mem::take(&mut state.queue);
         if state.draining || !abandoned.is_empty() {
-            state.failed = true;
+            state.retire_writer();
             self.output.failure.store(true, Ordering::Release);
         }
         state.draining = false;
@@ -29482,7 +29531,11 @@ impl<T: Transport> SharedTransport<T> {
     }
 
     fn recv(&self, cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
-        let ownership = self.output.claim();
+        let ownership = {
+            let mut state = self.output.wait_for_idle();
+            state.check_open()?;
+            self.output.take_ownership(&mut state)
+        };
         let mut guard = self.inner.lock().map_err(|_| transport_lock_error())?;
         let result = guard
             .as_mut()
@@ -29503,7 +29556,7 @@ impl<T: Transport> SharedTransport<T> {
         message: &JsonRpcMessage,
         delivery: Option<Arc<FinalSubscriptionTerminalDelivery>>,
     ) -> Result<(), TransportError> {
-        let Some(ownership) = self.output.claim_or_queue(message, delivery.clone())? else {
+        let Some(ownership) = self.output.claim_or_queue(cx, message, delivery.clone())? else {
             return Ok(());
         };
         // Ordinary writes can borrow the message. A subscription also
@@ -29522,7 +29575,11 @@ impl<T: Transport> SharedTransport<T> {
             let result = guard
                 .as_mut()
                 .ok_or(TransportError::Closed)
-                .and_then(|transport| transport.send(cx, message));
+                .and_then(|transport| {
+                    transport
+                        .send_with_commit_status(cx, message)
+                        .map_err(|error| self.output.direct_error(error))
+                });
             if let Some(output) = &output {
                 output.complete(&result);
             }
@@ -29543,6 +29600,9 @@ impl<T: Transport> SharedTransport<T> {
     }
 
     fn close(&self, cx: &Cx) -> Result<(), TransportError> {
+        // Stop admission before waiting. The current owner still drains all
+        // previously accepted frames before handing over the I/O handle.
+        self.output.state().writer = UnsplitWriterState::Closed;
         let ownership = self.output.claim();
         let transport = {
             let mut guard = self.inner.lock().map_err(|_| transport_lock_error())?;
@@ -68282,24 +68342,142 @@ mod lib_unit_tests {
     }
 
     #[test]
+    fn shared_transport_checks_the_queued_callers_budget_before_admission() {
+        use fastmcp_transport::memory::create_memory_transport_pair;
+
+        let cancelled = Cx::for_testing();
+        cancelled.cancel_with(CancelKind::User, None);
+        for stopped in [
+            cancelled,
+            Cx::for_testing_with_budget(Budget::new().with_poll_quota(0)),
+            Cx::for_testing_with_budget(Budget::new().with_deadline(asupersync::Time::ZERO)),
+        ] {
+            let live = Cx::for_testing();
+            let (endpoint, mut peer) = create_memory_transport_pair();
+            let stats = ServerStats::new();
+            let shared = SharedTransport::with_output_failure(
+                endpoint,
+                Arc::new(AtomicBool::new(false)),
+                Some(stats.clone()),
+            );
+            let owner = shared.output.claim();
+            let first = modern_discovery_request(1);
+            let next = modern_discovery_request(2);
+            shared.send(&live, &first).unwrap();
+            let bytes = serde_json::to_vec(&first).unwrap().len() + 1;
+            assert!(matches!(
+                shared.send(&stopped, &next),
+                Err(TransportError::Cancelled)
+            ));
+            assert_eq!(shared.output.state().queue.len(), 1);
+            assert_eq!(shared.output.state().retained_bytes, bytes);
+            assert_eq!(stats.snapshot().bytes_sent, 0);
+
+            // Only the mask changes. Once accepted, the frame must survive
+            // unmasking and be delivered by the live receive owner.
+            stopped.masked(|| shared.send(&stopped, &next)).unwrap();
+            owner.release(&live, shared.inner.lock().unwrap().as_mut());
+            shared.close(&live).unwrap();
+            for expected in [&first, &next] {
+                let frame = peer.recv_with_source(&live).unwrap();
+                assert_eq!(frame.source(), serde_json::to_vec(expected).unwrap());
+            }
+            assert!(matches!(peer.recv(&live), Err(TransportError::Closed)));
+            assert_eq!(shared.output.state().retained_bytes, 0);
+            assert!(!shared.output.failure.load(Ordering::Acquire));
+            let total = bytes + serde_json::to_vec(&next).unwrap().len() + 1;
+            assert_eq!(stats.snapshot().bytes_sent, total as u64);
+        }
+    }
+
+    #[test]
+    fn shared_transport_proven_refusals_keep_memory_writer_reusable() {
+        use fastmcp_transport::memory::create_memory_transport_pair_with_capacity;
+
+        let live = Cx::for_testing();
+        let stopped = Cx::for_testing();
+        stopped.cancel_with(CancelKind::User, None);
+        let (endpoint, mut peer) = create_memory_transport_pair_with_capacity(1);
+        let shared = SharedTransport::new(endpoint);
+        let first = modern_discovery_request(1);
+        let next = modern_discovery_request(2);
+        assert!(matches!(
+            shared.send(&stopped, &next),
+            Err(TransportError::Cancelled)
+        ));
+        shared.send(&live, &first).unwrap();
+        assert!(matches!(
+            shared.send(&live, &next),
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let frame = peer.recv_with_source(&live).unwrap();
+        assert_eq!(frame.source(), serde_json::to_vec(&first).unwrap());
+        shared.send(&live, &next).unwrap();
+        shared.close(&live).unwrap();
+        let frame = peer.recv_with_source(&live).unwrap();
+        assert_eq!(frame.source(), serde_json::to_vec(&next).unwrap());
+        assert!(matches!(peer.recv(&live), Err(TransportError::Closed)));
+        assert!(!shared.output.failure.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn shared_transport_closed_writer_rejects_queued_sends() {
+        use fastmcp_transport::memory::create_memory_transport_pair;
+
+        let cx = Cx::for_testing();
+        let (endpoint, mut peer) = create_memory_transport_pair();
+        let shared = SharedTransport::new(endpoint);
+        let owner = shared.output.claim();
+        let first = modern_discovery_request(1);
+        shared.send(&cx, &first).unwrap();
+        let closer = shared.clone();
+        let closing = std::thread::spawn(move || closer.close(&Cx::for_testing()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.output.state().writer != UnsplitWriterState::Closed {
+            assert!(Instant::now() < deadline, "close did not stop admission");
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            shared.send(&cx, &modern_discovery_request(2)),
+            Err(TransportError::Closed)
+        ));
+        assert_eq!(shared.output.state().queue.len(), 1);
+        owner.release(&cx, shared.inner.lock().unwrap().as_mut());
+        closing.join().unwrap().unwrap();
+        let frame = peer.recv_with_source(&cx).unwrap();
+        assert_eq!(frame.source(), serde_json::to_vec(&first).unwrap());
+        assert!(matches!(peer.recv(&cx), Err(TransportError::Closed)));
+        assert!(!shared.output.failure.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn shared_transport_queued_cancellation_cannot_discard_accepted_tail_silently() {
         let failure = Arc::new(AtomicBool::new(false));
         let stats = ServerStats::new();
-        let shared = SharedTransport::with_output_failure(
-            CancelledNotificationTransport,
-            Arc::clone(&failure),
-            Some(stats.clone()),
-        );
+        let connection = || {
+            SharedTransport::with_output_failure(
+                CancelledNotificationTransport,
+                Arc::clone(&failure),
+                Some(stats.clone()),
+            )
+        };
+        let shared = connection();
         let cx = Cx::for_testing();
         let message =
             JsonRpcMessage::Request(JsonRpcRequest::notification("notifications/a", None));
-        // The caller sees a direct refusal and can handle it.
+        // The caller sees cancellation, but this transport gives no proof
+        // that it stopped before publishing. The stream cannot be reused.
         assert!(matches!(
             shared.send(&cx, &message),
             Err(TransportError::Cancelled)
         ));
         assert!(!failure.load(Ordering::Acquire));
+        assert!(matches!(
+            shared.send(&cx, &message),
+            Err(TransportError::Io(_))
+        ));
 
+        let shared = connection();
         let owner = shared.output.claim();
         shared.send(&cx, &message).unwrap();
         shared.send(&cx, &modern_discovery_request(42)).unwrap();
@@ -68322,7 +68500,8 @@ mod lib_unit_tests {
             let stats = ServerStats::new();
             let output = UnsplitOutput::new(Arc::clone(&failure), Some(stats.clone()));
             let owner = output.claim();
-            let pending = output.claim_or_queue(&modern_discovery_request(42), None);
+            let cx = Cx::for_testing();
+            let pending = output.claim_or_queue(&cx, &modern_discovery_request(42), None);
             assert!(pending.unwrap().is_none());
             assert!(output.state().retained_bytes > 0);
             let mut writer = ReentrantOutboxWriter {
@@ -68341,7 +68520,7 @@ mod lib_unit_tests {
             assert_eq!(writer.writes, usize::from(during_write));
             let state = output.state();
             assert!(failure.load(Ordering::Acquire));
-            assert!(state.failed && !state.owned && !state.draining);
+            assert!(state.writer == UnsplitWriterState::Failed && !state.owned && !state.draining);
             assert!(state.queue.is_empty());
             assert_eq!(state.retained_bytes, 0);
             assert_eq!(stats.snapshot().bytes_sent, 0);
@@ -68369,6 +68548,50 @@ mod lib_unit_tests {
     }
 
     #[test]
+    fn shared_transport_uncertain_direct_write_retires_even_without_a_tail() {
+        use fastmcp_transport::memory::create_memory_transport_pair;
+
+        for error in [
+            TransportError::Cancelled,
+            TransportError::Io(std::io::ErrorKind::WouldBlock.into()),
+            TransportError::Timeout,
+        ] {
+            let cx = Cx::for_testing();
+            let (mut endpoint, mut peer) = create_memory_transport_pair();
+            let first = modern_discovery_request(1);
+            let expected = error.to_string();
+            let stats = ServerStats::new();
+            let shared = SharedTransport::with_output_failure(
+                ReentrantOutboxWriter {
+                    writes: 0,
+                    first_write: Some(|| {
+                        // An error can be reported even after publication.
+                        endpoint.send(&cx, &first)?;
+                        Err(error)
+                    }),
+                },
+                Arc::new(AtomicBool::new(false)),
+                Some(stats.clone()),
+            );
+            assert_eq!(shared.send(&cx, &first).unwrap_err().to_string(), expected);
+            assert!(matches!(
+                shared.send(&cx, &modern_discovery_request(2)),
+                Err(TransportError::Io(_))
+            ));
+            assert!(matches!(shared.recv(&cx), Err(TransportError::Io(_))));
+            assert_eq!(shared.inner.lock().unwrap().as_ref().unwrap().writes, 1);
+            assert_eq!(stats.snapshot().bytes_sent, 0);
+            assert!(!shared.output.failure.load(Ordering::Acquire));
+            shared.close(&cx).unwrap();
+            drop(shared);
+            endpoint.close(&cx).unwrap();
+            let frame = peer.recv_with_source(&cx).unwrap();
+            assert_eq!(frame.source(), serde_json::to_vec(&first).unwrap());
+            assert!(matches!(peer.recv(&cx), Err(TransportError::Closed)));
+        }
+    }
+
+    #[test]
     fn shared_transport_failed_direct_write_never_publishes_queued_tail() {
         for fail in [false, true] {
             let stats = ServerStats::new();
@@ -68376,10 +68599,11 @@ mod lib_unit_tests {
             let output = Arc::new(UnsplitOutput::new(Arc::clone(&failure), Some(stats.clone())));
             let first = modern_discovery_request(1);
             let second = modern_discovery_request(2);
+            let cx = Cx::for_testing();
             let writer = ReentrantOutboxWriter {
                 writes: 0,
                 first_write: Some(|| {
-                    assert!(output.claim_or_queue(&second, None)?.is_none());
+                    assert!(output.claim_or_queue(&cx, &second, None)?.is_none());
                     if fail {
                         return Err(TransportError::Timeout);
                     }
@@ -68413,13 +68637,20 @@ mod lib_unit_tests {
         let stats = ServerStats::new();
         let output = UnsplitOutput::new(Arc::new(AtomicBool::new(false)), Some(stats.clone()));
         let owner = output.claim();
+        let cx = Cx::for_testing();
         for _ in 0..count {
-            assert!(output.claim_or_queue(message, None).unwrap().is_none());
+            assert!(output.claim_or_queue(&cx, message, None).unwrap().is_none());
         }
         let expected = (serde_json::to_vec(message).unwrap().len() + 1) * count;
         assert_eq!(output.state().retained_bytes, expected);
+        let stopped = Cx::for_testing();
+        stopped.cancel_with(CancelKind::User, None);
         assert!(matches!(
-            output.claim_or_queue(message, None),
+            output.claim_or_queue(&stopped, message, None),
+            Err(TransportError::Cancelled)
+        ));
+        assert!(matches!(
+            output.claim_or_queue(&cx, message, None),
             Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
         assert_eq!(output.state().retained_bytes, expected);
@@ -68431,7 +68662,7 @@ mod lib_unit_tests {
                 // The popped frame still occupies its slot and bytes.
                 let extra = modern_discovery_request(1);
                 assert!(matches!(
-                    output.claim_or_queue(&extra, None),
+                    output.claim_or_queue(&cx, &extra, None),
                     Err(TransportError::Io(error))
                         if error.kind() == std::io::ErrorKind::WouldBlock
                 ));
