@@ -17082,7 +17082,7 @@ fn apply_install_entry(
 /// - check the staged bytes and recheck the original file after staging
 /// - hard-link the original as a backup and verify both names before rename
 /// - create missing files without replacing a concurrent first writer
-/// - sync the staged file and its directory around publication
+/// - sync the staged file and its directory, then verify the output and backup
 ///
 /// Replacing an existing file still has a window between the last metadata
 /// check and the rename. Concurrent writers should coordinate their updates.
@@ -17327,7 +17327,7 @@ mod portable_install {
         let published = staged
             .publish_to(file_name, &original)
             .map_err(|error| io_error("publish the output file", &error))?;
-        sync_after_publication(&parent, path, context, None, &published.file)?;
+        sync_after_publication(&parent, path, context, None, &published, contents)?;
         Ok(AtomicReplaceOutcome::Committed)
     }
 
@@ -17335,38 +17335,85 @@ mod portable_install {
         parent: &SecuredParentDirectory,
         path: &Path,
         context: &str,
-        backup: Option<&Path>,
-        published: &File,
+        backup: Option<(&Path, &ExistingFileSnapshot)>,
+        published: &StagedFile<'_>,
+        contents: &[u8],
     ) -> McpResult<()> {
-        // Sync the directory we wrote into, even if another directory
-        // has appeared at its former path. Then verify both identities.
-        parent
-            .sync()
-            .and_then(|()| {
-                let name = path
-                    .file_name()
-                    .ok_or_else(|| io::Error::other("missing destination name"))?;
-                let held = rustix::fs::fstat(published)?;
-                let named = statat(&parent.handle, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                if named.st_dev != held.st_dev
-                    || named.st_ino != held.st_ino
-                    || held.st_nlink != 1
-                    || parent.revalidate(path, context).is_err()
-                {
-                    return Err(io::Error::other("publication identity changed"));
+        // The rename has committed. A late failure must never trigger cleanup
+        // of either name, which may now belong to another writer.
+        let failure = |reason: &str| {
+            let hint = backup.map_or_else(String::new, |(backup, _)| {
+                format!(" Last known backup path: {}.", sanitize_config_path(backup))
+            });
+            McpError::internal_error(format!(
+                "Published {context} at {}, but {reason}. Durability is uncertain.{hint} Inspect the files before retrying.",
+                sanitize_config_path(path)
+            ))
+        };
+        parent.sync().map_err(|error| {
+            failure(&format!("parent directory sync failed ({:?})", error.kind()))
+        })?;
+        let retained = if let Some((backup_path, original)) = backup {
+            let name = backup_path
+                .file_name()
+                .ok_or_else(|| failure("the backup name is missing"))?;
+            let snapshot = read_destination_snapshot_at(
+                parent,
+                name,
+                backup_path,
+                "installation config backup",
+                CONFIG_INPUT_MAX_BYTES,
+            );
+            // The old destination link is gone. Only the backup should remain.
+            match snapshot {
+                Ok(DestinationSnapshot::Existing(file)) if matches_original(&file, original, 1) => {
+                    Some((name, StableStatStamp::from_stamp(&file.metadata)))
                 }
-                Ok(())
-            })
-            .map_err(|error| {
-                let backup = backup.map_or_else(String::new, |backup| {
-                    format!(" Backup was created at {}.", sanitize_config_path(backup))
-                });
-                McpError::internal_error(format!(
-                    "Published {context} at {}, but parent directory sync or identity verification failed (I/O kind: {:?}). Durability is uncertain.{backup} Inspect the files before retrying.",
-                    sanitize_config_path(path),
-                    error.kind()
-                ))
-            })
+                _ => return Err(failure("backup verification failed")),
+            }
+        } else {
+            None
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| failure("the destination name is missing"))?;
+        published
+            .verify_published(name, contents)
+            .map_err(|_| failure("output verification failed"))?;
+        // Reading the output can take time. Recheck the backup name against
+        // its post-rename stamp, including ctime this time.
+        if let Some((name, stamp)) = retained
+            && named_stamp(&parent.handle, name).ok() != Some(stamp)
+        {
+            return Err(failure("backup verification failed"));
+        }
+        parent
+            .revalidate(path, context)
+            .map_err(|_| failure("parent directory verification failed"))
+    }
+
+    // Rename and hard-link operations can legitimately update ctime. Require
+    // the exact link count for this step and preserve every other field.
+    fn matches_after_link_change(
+        actual: &FileMetadataStamp,
+        original: &FileMetadataStamp,
+        links: u64,
+    ) -> bool {
+        let mut expected = original.clone();
+        expected.links = links;
+        expected.status_changed_seconds = actual.status_changed_seconds;
+        expected.status_changed_nanoseconds = actual.status_changed_nanoseconds;
+        actual == &expected
+    }
+
+    fn matches_original(
+        actual: &ExistingFileSnapshot,
+        original: &ExistingFileSnapshot,
+        links: u64,
+    ) -> bool {
+        matches_after_link_change(&actual.metadata, &original.metadata, links)
+            && actual.replacement_metadata == original.replacement_metadata
+            && actual.bytes == original.bytes
     }
 
     // Pin the staged inode until publication or cleanup. Another writer can
@@ -17403,23 +17450,38 @@ mod portable_install {
     }
 
     impl StagedFile<'_> {
-        // Compare through our open descriptor before the final destination
-        // check. A timestamp alone cannot identify a same-length rewrite.
         fn verify_contents(&self, expected: &[u8]) -> io::Result<()> {
+            self.verify_against(expected, &self.stamp)
+        }
+
+        fn verify_published(&self, name: &OsStr, expected: &[u8]) -> io::Result<()> {
+            let stamp = FileMetadataStamp::from_metadata(&self.file.metadata()?);
+            if !matches_after_link_change(&stamp, &self.stamp, 1) {
+                return Err(io::Error::other("published file metadata changed"));
+            }
+            self.verify_against(expected, &stamp)?;
+            if named_stamp(self.directory, name)? != StableStatStamp::from_stamp(&stamp) {
+                return Err(io::Error::other("published file binding changed"));
+            }
+            Ok(())
+        }
+
+        // Read through the descriptor held across rename. A timestamp alone
+        // cannot identify a same-length rewrite.
+        fn verify_against(&self, expected: &[u8], stamp: &FileMetadataStamp) -> io::Result<()> {
             let mut buffer = [0_u8; 8192];
             let mut offset = 0_u64;
             for chunk in expected.chunks(buffer.len()) {
                 let (actual, _) = buffer.split_at_mut(chunk.len());
                 self.file.read_exact_at(actual, offset)?;
                 if actual != chunk {
-                    return Err(io::Error::other("staged bytes differ from requested output"));
+                    return Err(io::Error::other("file bytes differ from requested output"));
                 }
                 offset += chunk.len() as u64;
             }
-            if self.stamp.length != offset
-                || FileMetadataStamp::from_metadata(&self.file.metadata()?) != self.stamp
-            {
-                return Err(io::Error::other("staged file changed during verification"));
+            let observed = FileMetadataStamp::from_metadata(&self.file.metadata()?);
+            if stamp.length != offset || &observed != stamp {
+                return Err(io::Error::other("file changed during verification"));
             }
             Ok(())
         }
@@ -17525,19 +17587,12 @@ mod portable_install {
         ) else {
             return false;
         };
-        let mut linked = source.metadata;
-        let backup_stamp = named_stamp(&parent.handle, backup).ok();
-        if source.bytes != original.bytes
-            || source.replacement_metadata != original.replacement_metadata
-            || original.metadata.links.checked_add(1) != Some(linked.links)
-            || backup_stamp != Some(StableStatStamp::from_stamp(&linked))
-        {
+        let Some(links) = original.metadata.links.checked_add(1) else {
             return false;
-        }
-        linked.links = original.metadata.links;
-        linked.status_changed_seconds = original.metadata.status_changed_seconds;
-        linked.status_changed_nanoseconds = original.metadata.status_changed_nanoseconds;
-        linked == original.metadata
+        };
+        matches_original(&source, original, links)
+            && named_stamp(&parent.handle, backup).ok()
+                == Some(StableStatStamp::from_stamp(&source.metadata))
     }
 
     fn discard_redundant_backup(
@@ -17652,8 +17707,9 @@ mod portable_install {
             &parent,
             path,
             context,
-            publication.backup.as_deref(),
-            &published.file,
+            publication.backup.as_deref().zip(original.existing()),
+            &published,
+            contents,
         )?;
         Ok(publication)
     }
@@ -18048,6 +18104,124 @@ mod portable_install {
                 assert!(before.matches(&read_bounded(&moved.join("config.json"), 64).unwrap()));
                 assert_eq!(fs::read_dir(&moved).unwrap().count(), usize::from(existing));
             }
+        }
+
+        #[test]
+        fn post_publish_check_rejects_same_inode_edits_without_rollback() {
+            for change_mode in [false, true] {
+                let directory = scratch("late-edit");
+                let path = directory.join("config.json");
+                fs::write(&path, b"old").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                let before = read_bounded(&path, 64).unwrap();
+                let edit = || {
+                    let inode = fs::metadata(&path).unwrap().ino();
+                    assert_eq!(fs::read(&path).unwrap(), b"new");
+                    if change_mode {
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+                    } else {
+                        fs::write(&path, b"bad").unwrap();
+                    }
+                    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+                };
+                let error = publish_staged_then(&path, &before, b"new", || {}, edit).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert!(error.message.contains("Published installation config"));
+                assert!(error.message.contains("output verification failed"));
+                assert_eq!(mode(&path), if change_mode { 0o400 } else { 0o600 });
+                let expected = if change_mode { b"new" } else { b"bad" };
+                assert_eq!(fs::read(&path).unwrap(), expected);
+                let backup = fs::read_dir(&directory)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|name| name != &path)
+                    .expect("backup retained");
+                assert_eq!(fs::read(backup).unwrap(), b"old");
+                assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+            }
+        }
+
+        #[test]
+        fn post_publish_check_rejects_a_missing_modified_or_rebound_backup() {
+            for change in ["move", "rewrite", "replace"] {
+                let directory = scratch("late-backup");
+                let path = directory.join("config.json");
+                let moved = directory.join("moved");
+                fs::write(&path, b"old").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                let before = read_bounded(&path, 64).unwrap();
+                let original_inode = fs::metadata(&path).unwrap().ino();
+                let mut backup = PathBuf::new();
+                let edit = || {
+                    backup = fs::read_dir(&directory)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|name| name != &path)
+                        .expect("backup created");
+                    assert_eq!(fs::metadata(&backup).unwrap().ino(), original_inode);
+                    if change == "rewrite" {
+                        fs::write(&backup, b"bad").unwrap();
+                    } else {
+                        fs::rename(&backup, &moved).unwrap();
+                        if change == "replace" {
+                            fs::write(&backup, b"old").unwrap();
+                            let private = fs::Permissions::from_mode(0o600);
+                            fs::set_permissions(&backup, private).unwrap();
+                        }
+                    }
+                };
+                let error = publish_staged_then(&path, &before, b"new", || {}, edit).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert!(error.message.contains("backup verification failed"));
+                assert!(error.message.contains(&sanitize_config_path(&backup)));
+                assert_eq!(fs::read(&path).unwrap(), b"new");
+                if change == "rewrite" {
+                    assert_eq!(fs::read(&backup).unwrap(), b"bad");
+                    assert_eq!(fs::metadata(&backup).unwrap().ino(), original_inode);
+                } else {
+                    assert_eq!(fs::read(&moved).unwrap(), b"old");
+                    assert_eq!(fs::metadata(&moved).unwrap().ino(), original_inode);
+                    if change == "replace" {
+                        assert_eq!(fs::read(&backup).unwrap(), b"old");
+                        assert_ne!(fs::metadata(&backup).unwrap().ino(), original_inode);
+                    } else {
+                        assert!(!backup.exists());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn standalone_output_verifies_published_bytes_and_binding_without_a_backup() {
+            let directory = scratch("late-output");
+            let path = directory.join("output.json");
+            let moved = directory.join("moved");
+            let missing = DestinationSnapshot::Missing;
+            let context = "inspect output";
+            let parent = publication_parent(&path, context, &missing).unwrap();
+            let bytes = vec![b'a'; 8193];
+            let staged = write_staged(&parent.handle, OsStr::new("stage"), &missing, &bytes)
+                .expect("stage output");
+            let name = path.file_name().unwrap();
+            let published = staged.publish_to(name, &missing).unwrap();
+            let check = |expected: &[u8]| {
+                sync_after_publication(&parent, &path, context, None, &published, expected)
+            };
+            check(&bytes).unwrap();
+            // Keep all timestamps identical and vary just the last byte.
+            let mut different = bytes.clone();
+            different[8192] = b'b';
+            let error = check(&different).unwrap_err();
+            assert!(error.message.contains("Published inspect output"));
+            assert!(error.message.contains("output verification failed"));
+            assert!(!error.message.contains("Last known backup path"));
+            fs::rename(&path, &moved).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let error = check(&bytes).unwrap_err();
+            assert!(error.message.contains("output verification failed"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read(&moved).unwrap(), bytes);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
         }
 
         #[test]
