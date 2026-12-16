@@ -1534,9 +1534,9 @@ fn send_failure_cause(error: TransportSendError) -> TransportError {
 struct ExecutorState<T> {
     transport: T,
     operator_generation: Option<u64>,
-    // An asynchronous connection owner commits writes itself. Its bounded
-    // controls remain here until an actual channel/transport commit succeeds.
-    external_writes: bool,
+    // An asynchronous connection owner commits writes itself. Its codec
+    // lets us reject impossible replies before waiting for a write slot.
+    external_codec: Option<fastmcp_transport::Codec>,
     receive_frame: Option<fn(&mut T, &Cx) -> Result<ReceivedTransportFrame, TransportError>>,
     ingress_owner: IngressOwner,
     pending: HashMap<CorrelationKey, PendingExecution>,
@@ -1609,6 +1609,10 @@ enum ExecutorTerminalDisposition {
 }
 
 impl<T> ExecutorState<T> {
+    fn has_external_writer(&self) -> bool {
+        self.external_codec.is_some()
+    }
+
     fn check_progress_available(&self, key: &CorrelationKey) -> McpResult<()> {
         if self.sequential_progress.upgrade().as_deref() == Some(key)
             || self
@@ -1997,7 +2001,7 @@ where
                 operator_generation: reserve_operator_generation(
                     &NEXT_EXECUTOR_OPERATOR_GENERATION,
                 ),
-                external_writes: false,
+                external_codec: None,
                 receive_frame,
                 ingress_owner: IngressOwner::Unclaimed,
                 pending: HashMap::new(),
@@ -2044,11 +2048,15 @@ where
     /// Selects externally owned ingress and writes before any execution exists.
     /// The connection must commit requests and deferred controls through the
     /// corresponding callbacks; no queued message counts as a successful send.
-    pub(crate) fn with_external_driver(transport: T, era: ProtocolEra) -> Self {
+    pub(crate) fn with_external_driver(
+        transport: T,
+        era: ProtocolEra,
+        outbound_codec: fastmcp_transport::Codec,
+    ) -> Self {
         let executor = Self::with_protocol_era(transport, era);
         {
             let mut state = executor.state.borrow_mut();
-            state.external_writes = true;
+            state.external_codec = Some(outbound_codec);
             state.ingress_owner = IngressOwner::ExternalDriver;
         }
         executor
@@ -2066,7 +2074,7 @@ where
         commit: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
     ) -> McpResult<Publication<RequestExecution<T>>> {
         timeout_policy.validate()?;
-        if !self.state.borrow().external_writes {
+        if !self.state.borrow().has_external_writer() {
             return Err(McpError::invalid_request(
                 "Executor does not own external writes",
             ));
@@ -2095,7 +2103,7 @@ where
     ) -> McpResult<Publication<RequestExecution<T>>> {
         timeout_policy.validate()?;
         admission.validate_request(self.protocol_era(), &request.method)?;
-        if !self.state.borrow().external_writes {
+        if !self.state.borrow().has_external_writer() {
             return Err(McpError::invalid_request(
                 "Executor does not own external writes",
             ));
@@ -2122,7 +2130,7 @@ where
         commit: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
     ) -> McpResult<Publication<RequestExecution<T>>> {
         timeout_policy.validate()?;
-        if !self.state.borrow().external_writes
+        if !self.state.borrow().has_external_writer()
             || self.protocol_era() != ProtocolEra::Modern2026
             || request.method != SUBSCRIPTIONS_LISTEN
         {
@@ -2164,7 +2172,7 @@ where
         policy: ExternalExecutionPolicy,
         stage: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
     ) -> McpResult<Publication<RequestExecution<T>>> {
-        if !self.state.borrow().external_writes {
+        if !self.state.borrow().has_external_writer() {
             return Err(McpError::invalid_request(
                 "Executor does not own external writes",
             ));
@@ -2275,7 +2283,7 @@ where
     /// Only a completed frame may consume it via `confirm_external_control`.
     pub(crate) fn next_external_control(&self) -> McpResult<Option<PreparedExternalControl>> {
         let state = self.state.borrow();
-        if !state.external_writes {
+        if !state.has_external_writer() {
             return Err(McpError::invalid_request(
                 "Executor does not own external writes",
             ));
@@ -2418,7 +2426,7 @@ where
             .encode_request(&notification)
             .map_err(|error| transport_error_to_mcp(TransportError::Codec(error)))?;
         let mut state = self.state.borrow_mut();
-        if state.external_writes != external_writes {
+        if state.has_external_writer() != external_writes {
             return Err(McpError::invalid_request(
                 "Notification publication does not own this executor's write path",
             ));
@@ -2465,7 +2473,7 @@ where
         commit: impl FnOnce(&JsonRpcMessage) -> Result<(), TransportError>,
     ) -> McpResult<bool> {
         let mut state = self.state.borrow_mut();
-        if !state.external_writes {
+        if !state.has_external_writer() {
             return Err(McpError::invalid_request(
                 "Executor does not own external writes",
             ));
@@ -2841,7 +2849,7 @@ where
         extension_result: Option<ClientExtensionResultAdmission>,
         before_commit: Option<&dyn Fn() -> McpResult<()>>,
     ) -> McpResult<RequestExecution<T>> {
-        if self.state.borrow().external_writes {
+        if self.state.borrow().has_external_writer() {
             return Err(McpError::invalid_request(
                 "External executor requires a committed publication callback",
             ));
@@ -2927,7 +2935,7 @@ where
         // to extend another execution's original lifetime.
         self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
         self.finish_control_turn_locked(cx, &mut state)?;
-        if state.external_writes && state.deferred_control_count() != 0 {
+        if state.has_external_writer() && state.deferred_control_count() != 0 {
             return Ok(ControlFlow::Continue(request));
         }
         // Servicing a deferred control can exhaust this caller's remaining
@@ -3371,7 +3379,8 @@ where
         // A fresh peer request may itself need a reply slot. Give earlier
         // replies one turn first so recovered capacity can prevent overflow.
         // Route admitted responses and notifications before servicing writes.
-        let retry_rejections = !state.external_writes && !state.deferred_rejections.is_empty();
+        let retry_rejections =
+            !state.has_external_writer() && !state.deferred_rejections.is_empty();
         let peer_request = matches!(
             frame.message(),
             JsonRpcMessage::Request(request) if !request.is_notification()
@@ -4024,7 +4033,7 @@ where
         }
         let owned_request_id = active.request_id.clone();
         let turn = ExecutionTurn::new(cx);
-        if !state.external_writes && state.deferred_control_count() != 0 {
+        if !state.has_external_writer() && state.deferred_control_count() != 0 {
             self.flush_deferred_cancellations_locked(&turn, &mut state)?;
             self.finish_control_turn_locked(&turn, &mut state)?;
         }
@@ -4321,7 +4330,7 @@ where
             }
         }
         // No later turn can deliver a control refused during shutdown.
-        if !state.external_writes && !state.deferred_cancellations.is_empty() {
+        if !state.has_external_writer() && !state.deferred_cancellations.is_empty() {
             cleanup_error.get_or_insert_with(|| {
                 McpError::internal_error("Client shutdown left an unsent cancellation")
             });
@@ -4424,12 +4433,19 @@ where
         error: McpError,
     ) -> McpResult<()> {
         let request_id = request.id.expect("reverse request has an ID");
-        let rejection =
-            JsonRpcMessage::Response(JsonRpcResponse::error(Some(request_id), error.into()));
-        if state.external_writes
-            || state.deferred_control_count() != 0
-            || cx.checkpoint().is_err()
-        {
+        let response = JsonRpcResponse::error(Some(request_id), error.into());
+        if let Some(codec) = &state.external_codec {
+            // A valid request can fit while the error echoing its ID cannot.
+            // Waiting for the external writer would never make it sendable.
+            if let Err(error) = codec.encode_response(&response) {
+                let error = transport_error_to_mcp(TransportError::Codec(error));
+                state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
+                return Err(error);
+            }
+            return state.defer_rejection(JsonRpcMessage::Response(response));
+        }
+        let rejection = JsonRpcMessage::Response(response);
+        if state.deferred_control_count() != 0 || cx.checkpoint().is_err() {
             return state.defer_rejection(rejection);
         }
         match state.transport.send_with_commit_status(cx, &rejection) {
@@ -4448,7 +4464,7 @@ where
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
     ) -> McpResult<()> {
-        if !state.external_writes && !state.deferred_cancellations.is_empty() {
+        if !state.has_external_writer() && !state.deferred_cancellations.is_empty() {
             cx.checkpoint()?;
             return Err(McpError::internal_error(
                 "Client cancellation is awaiting transport capacity",
@@ -4463,7 +4479,7 @@ where
         state: &mut ExecutorState<T>,
         may_defer: bool,
     ) -> McpResult<()> {
-        if state.external_writes || !state.deferred_cancellations.is_empty() {
+        if state.has_external_writer() || !state.deferred_cancellations.is_empty() {
             return Ok(());
         }
         while let Some(rejection) = state.deferred_rejections.front() {
@@ -4680,7 +4696,7 @@ where
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
     ) -> McpResult<()> {
-        if state.external_writes {
+        if state.has_external_writer() {
             return Ok(());
         }
         while !state.deferred_cancellations.is_empty() {
@@ -4711,7 +4727,7 @@ where
         state: &mut ExecutorState<T>,
         cancellation: PendingCancellationControl,
     ) -> McpResult<()> {
-        if state.external_writes
+        if state.has_external_writer()
             || !state.deferred_cancellations.is_empty()
             || cx.checkpoint().is_err()
         {
@@ -7084,6 +7100,14 @@ mod tests {
         io_calls: [usize; 3],
     }
 
+    fn external_executor() -> RequestExecutor<ScriptedTransport> {
+        RequestExecutor::with_external_driver(
+            ScriptedTransport::new([]),
+            ProtocolEra::Modern2026,
+            fastmcp_transport::Codec::new(),
+        )
+    }
+
     impl ScriptedTransport {
         fn new(received: impl IntoIterator<Item = Result<JsonRpcMessage, TransportError>>) -> Self {
             Self {
@@ -7233,10 +7257,7 @@ mod tests {
             ] {
                 let cx = Cx::for_testing();
                 let executor = if refusal == "wrong-writer" {
-                    RequestExecutor::with_external_driver(
-                        ScriptedTransport::new([]),
-                        ProtocolEra::Modern2026,
-                    )
+                    external_executor()
                 } else {
                     RequestExecutor::with_protocol_era(
                         ScriptedTransport::new([]),
@@ -7300,10 +7321,7 @@ mod tests {
         fn external_notification_defers_to_controls_and_checks_current_cancellation() {
             let cx = Cx::for_testing();
             let cancellation = McpRequestCancellation::new();
-            let executor = RequestExecutor::with_external_driver(
-                ScriptedTransport::new([]),
-                ProtocolEra::Modern2026,
-            );
+            let executor = external_executor();
             let owner = executor
                 .execute_external(
                     &cx,
@@ -8641,10 +8659,7 @@ mod tests {
         for staged in [false, true] {
             let cx = Cx::for_testing();
             let cancellation = McpRequestCancellation::new();
-            let executor = RequestExecutor::with_external_driver(
-                ScriptedTransport::new([]),
-                ProtocolEra::Modern2026,
-            );
+            let executor = external_executor();
             let source = serde_json::to_vec(&legacy_reverse_request(700)).unwrap();
             executor
                 .drive_frame(&cx, ReceivedTransportFrame::admit(source).unwrap())
@@ -8702,10 +8717,7 @@ mod tests {
     fn deferred_notifications_reuse_exact_params_and_publish_once() {
         let cx = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
-        let executor = RequestExecutor::with_external_driver(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let executor = external_executor();
         let source = serde_json::to_vec(&legacy_reverse_request(700)).unwrap();
         executor
             .drive_frame(&cx, ReceivedTransportFrame::admit(source).unwrap())
@@ -8745,10 +8757,7 @@ mod tests {
     fn prepared_external_drop_under_state_contention_releases_without_cancellation() {
         let cx = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
-        let executor = RequestExecutor::with_external_driver(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let executor = external_executor();
         let prepared = executor
             .prepare_external(
                 &cx,
@@ -8787,10 +8796,7 @@ mod tests {
     fn external_reverse_rejection_retains_unsent_control_and_precedes_application_admission() {
         let cx = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
-        let executor = RequestExecutor::with_external_driver(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let executor = external_executor();
         let mut committed = Vec::new();
         let first = executor
             .execute_external(
@@ -11055,10 +11061,7 @@ mod tests {
                 let caller = Cx::for_testing();
                 let cancellation = McpRequestCancellation::new();
                 let (mut sender, mut peer) = create_memory_transport_pair_with_capacity(8);
-                let executor = RequestExecutor::with_external_driver(
-                    ScriptedTransport::new([]),
-                    ProtocolEra::Modern2026,
-                );
+                let executor = external_executor();
                 let mut first = executor
                     .execute_external(
                         &live,

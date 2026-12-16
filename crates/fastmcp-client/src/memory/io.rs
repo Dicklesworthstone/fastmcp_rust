@@ -160,15 +160,21 @@ impl ClientReceiver {
 }
 
 impl ClientSender {
-    /// Reject an unsendable document before flushing controls or waiting for
-    /// capacity. The memory permit enforces both limits again at publication.
-    pub(super) fn check_request(&self, request: &JsonRpcRequest) -> McpResult<()> {
+    /// Application requests and automatic replies share the same document
+    /// ceiling for the lifetime of this sender.
+    pub(super) fn outbound_codec(&self) -> Codec {
         let mut codec = Codec::new();
         if let Self::Memory(sender) = self {
             let limit = sender.max_message_size().min(MAX_CLIENT_TRANSPORT_SOURCE_BYTES);
             codec.set_max_message_size(limit);
         }
         codec
+    }
+
+    /// Reject an unsendable document before flushing controls or waiting for
+    /// capacity. The memory permit enforces both limits again at publication.
+    pub(super) fn check_request(&self, request: &JsonRpcRequest) -> McpResult<()> {
+        self.outbound_codec()
             .encode_request(request)
             .map(|_| ())
             .map_err(|error| transport_error_to_mcp(TransportError::Codec(error)))

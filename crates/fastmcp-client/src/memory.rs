@@ -601,11 +601,12 @@ impl MemoryClient {
         .with_mcp_apps_settings(mcp_apps_settings.clone());
         let mut client = Self {
             receiver,
-            sender,
             executor: RequestExecutor::with_external_driver(
                 ExternalMemoryTransport,
                 ProtocolEra::Modern2026,
+                sender.outbound_codec(),
             ),
+            sender,
             owner: Arc::new(()),
             session,
             next_id: 1,
@@ -2976,6 +2977,96 @@ mod tests {
             assert!(client.take_cancellation_events().is_empty());
             let _peer = server.join(&cx).await.unwrap();
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_client_checks_reverse_reply_size_before_capacity() {
+        async fn check_wait<T>(operation: impl Future<Output = McpResult<T>>, fits: bool) {
+            if fits {
+                let mut waiting = pin!(operation);
+                poll_fn(|task| {
+                    assert!(waiting.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            } else {
+                assert_immediate_size_error(operation).await;
+            }
+        }
+
+        run(|cx| async move {
+            // Keep discovery and the incoming request below both limits. The
+            // peer's ID aliases our live ID but must be echoed byte for byte.
+            let id = RequestId::Integer(format!("2.{}", "0".repeat(768)));
+            let reverse = JsonRpcMessage::Request(JsonRpcRequest::new(
+                "roots/list",
+                Some(json!({})),
+                id.clone(),
+            ));
+            let expected = serde_json::to_vec(&JsonRpcResponse::error(
+                Some(id),
+                McpError::method_not_found("roots/list").into(),
+            ))
+            .unwrap();
+            assert!(serde_json::to_vec(&reverse).unwrap().len() < expected.len());
+
+            for sending in [false, true] {
+                for limit in [expected.len(), expected.len() - 1] {
+                    let fits = limit == expected.len();
+                    let builder = MemoryClient::builder(info());
+                    let (mut client, mut peer) =
+                        bounded_client(&cx, builder, discovery(), limit).await;
+                    let live = McpRequestCancellation::new();
+                    let mut first = client
+                        .execute_core(&cx, &live, "tools/list", json!({}))
+                        .await
+                        .unwrap();
+                    let original = client.executor.pending_records();
+                    peer.send_async(&cx, &reverse).await.unwrap();
+
+                    // Both drivers can consume the peer request while request
+                    // 2 still occupies the only outbound slot.
+                    if sending {
+                        let sibling = client.execute_core(&cx, &live, "tools/list", json!({}));
+                        check_wait(sibling, fits).await;
+                    } else {
+                        check_wait(client.next_event(&cx, &live, &mut first), fits).await;
+                    }
+                    assert_eq!(client.executor.has_external_controls(&cx).unwrap(), fits);
+                    if fits {
+                        assert_eq!(client.executor.pending_records(), original);
+                    } else {
+                        assert!(client.is_closed());
+                        assert!(client.executor.pending_records().is_empty());
+                        if sending {
+                            let event = client.next_event(&cx, &live, &mut first);
+                            assert_immediate_size_error(event).await;
+                        }
+                        let end = client.next_event(&cx, &live, &mut first).await.unwrap();
+                        assert!(end.is_none());
+                    }
+                    assert_eq!(client.next_id, 3);
+                    assert!(client.take_cancellation_events().is_empty());
+                    receive(&cx, &mut peer, "tools/list", Some(2)).await;
+                    if fits {
+                        client.flush_deferred_controls(&cx).await.unwrap();
+                        let reply = peer.recv_with_source_async(&cx).await.unwrap();
+                        assert_eq!(reply.source(), expected.as_slice());
+                        assert!(!client.executor.has_external_controls(&cx).unwrap());
+                        peer.send_async(&cx, &response(2, tools())).await.unwrap();
+                        assert!(matches!(
+                            result(&cx, &mut client, &mut first).await,
+                            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+                        ));
+                    }
+                    client.close(&cx).unwrap();
+                    assert!(matches!(
+                        peer.recv_async(&cx).await,
+                        Err(TransportError::Closed)
+                    ));
+                }
+            }
         });
     }
 
