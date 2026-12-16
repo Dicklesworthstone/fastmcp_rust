@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::io::Read;
+use std::os::unix::fs::DirBuilderExt as _;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,12 @@ impl TestTempDir {
             "fastmcp-cli-{prefix}-{}-{nanos}-{sequence}",
             std::process::id()
         ));
-        std::fs::create_dir(&path).expect("create temp dir");
+        // A permissive umask must not make the installed registry's
+        // ancestors group-writable.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("create temp dir");
         Self { path }
     }
 }
@@ -604,7 +610,11 @@ fn mktemp_dir(prefix: &str) -> TestTempDir {
 
 fn write_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create parent dir");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .expect("create parent dir");
     }
     std::fs::write(path, content).unwrap();
 }

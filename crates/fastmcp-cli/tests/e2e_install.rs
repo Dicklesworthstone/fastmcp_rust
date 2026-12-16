@@ -1006,6 +1006,12 @@ fn install_refuses_a_busy_parent_without_blocking_preview_or_touching_files() {
     assert_eq!(transport["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
     assert_eq!(registry_snapshot(&path), before);
 
+    let list = run_cli_with_home(&home, &["list", "--target", target, "-f", "json"]);
+    assert!(list.status.success(), "{}", stderr_str(&list));
+    let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(result["servers"], serde_json::json!([]));
+    assert_eq!(registry_snapshot(&path), before);
+
     let args = install_args(target);
     let busy = run_cli_with_home(&home, &args);
     assert!(!busy.status.success());
@@ -1231,6 +1237,7 @@ fn install_preview_validates_cline_destination_before_creating_parents() {
         run_cli_with_cline_overrides(&home, Some(path), None, None, args)
     };
     let preview = preview_args("cline");
+    let list = ["list", "--target", "cline", "-f", "json"];
     for (name, diagnostic) in [
         (
             ".fastmcp-stage-settings.json",
@@ -1243,7 +1250,7 @@ fn install_preview_validates_cline_destination_before_creating_parents() {
         ("../settings.json", "traversal components"),
         ("settings.json/", "trailing separators"),
     ] {
-        for args in [&preview[..], &install_args("cline")] {
+        for args in [&preview[..], &install_args("cline"), &list] {
             let output = invoke(&parent.join(name), args);
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
@@ -1275,7 +1282,8 @@ fn install_and_preview_refuse_traversal_before_decoding_an_existing_registry() {
     write_secure_config_fixture(&direct, r#"{"private-canary":"#);
     let before = registry_snapshot(&direct);
     let preview = preview_args("cline");
-    for args in [&preview[..], &install_args("cline")] {
+    let list = ["list", "--target", "cline", "-f", "json"];
+    for args in [&preview[..], &install_args("cline"), &list] {
         // Only the path spelling differs. Seeing the parse error on the
         // direct path proves the malformed document is otherwise reachable.
         for (path, expected, forbidden) in [
@@ -1308,7 +1316,8 @@ fn install_and_preview_refuse_a_linked_parent_before_reading_the_registry() {
     write_secure_config_fixture(&direct, r#"{"private-canary":"#);
     let before = registry_snapshot(&direct);
     let preview = preview_args("cline");
-    for args in [&preview[..], &install_args("cline")] {
+    let list = ["list", "--target", "cline", "-f", "json"];
+    for args in [&preview[..], &install_args("cline"), &list] {
         for (path, expected, forbidden) in [
             (&direct, "Failed to parse JSON", "non-symlink"),
             (&indirect, "non-symlink", "Failed to parse JSON"),
@@ -1338,8 +1347,9 @@ fn install_and_preview_refuse_fifo_without_a_writer() {
     assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
     let before = path.symlink_metadata().unwrap();
     let preview = preview_args("cursor");
+    let list = ["list", "--target", "cursor", "-f", "json"];
     // A blocking open would time out in the CLI subprocess harness.
-    for args in [&preview[..], &install_args("cursor")] {
+    for args in [&preview[..], &install_args("cursor"), &list] {
         let output = run_cli_with_home(&home, args);
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
@@ -2575,6 +2585,83 @@ fn install_list_preserves_unrelated_environment_without_printing_values() {
             assert!(!stdout_str(&output).contains("private-value"));
             assert!(!stderr_str(&output).contains("private-value"));
         }
+    }
+}
+
+#[test]
+fn list_isolates_redirected_installed_registries() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        let parent = path.parent().unwrap();
+        create_secure_fixture_directory(&home, parent);
+        let launch = serde_json::json!({"type":"stdio","command":"/bin/echo"});
+        let entry = if target == "cline" {
+            serde_json::json!({"transport":launch})
+        } else {
+            launch
+        };
+        let document = serde_json::json!({"mcpServers":{"private-canary":entry}});
+        write_secure_config_fixture(&path, document.to_string());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let project = home.join("mcp.json");
+        write_secure_config_fixture(
+            &project,
+            r#"{"servers":{"local":{"command":"/bin/echo"}}}"#,
+        );
+        let before = registry_snapshot(&path);
+        let list = ["list", "--target", target, "-f", "json"];
+        let direct = run_cli_with_home(&home, &list);
+        assert!(direct.status.success(), "{target}");
+        let result: serde_json::Value = serde_json::from_slice(&direct.stdout).unwrap();
+        assert_eq!(result["servers"][0]["name"], "private-canary");
+        assert_eq!(registry_snapshot(&path), before);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let shared = run_cli_with_home(&home, &list);
+        assert_eq!(shared.status.code(), Some(1), "{target}");
+        assert!(shared.stdout.is_empty());
+        assert!(stderr_str(&shared).contains("writable by another group"));
+        assert!(!stderr_str(&shared).contains("private-canary"));
+        assert_eq!(registry_snapshot(&path), before);
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Change only how the installed path reaches this same registry.
+        let moved = home.join("moved");
+        let detached = home.join("detached");
+        std::fs::rename(parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, parent).unwrap();
+        for dangling in [false, true] {
+            let location = if dangling {
+                std::fs::rename(&moved, &detached).unwrap();
+                &detached
+            } else {
+                &moved
+            };
+            let explicit = run_cli_with_home(&home, &list);
+            assert_eq!(explicit.status.code(), Some(1), "{target}");
+            assert!(explicit.stdout.is_empty());
+            let all = run_cli_with_home(&home, &["list", "-f", "json"]);
+            assert!(all.status.success(), "{target}");
+            assert!(stderr_str(&all).contains("failed to load"));
+            for output in [&explicit, &all] {
+                let diagnostic = stderr_str(output);
+                assert!(diagnostic.contains("non-symlink"), "{diagnostic}");
+                assert!(!diagnostic.contains("Refusing to write"));
+                assert!(!diagnostic.contains("private-canary"));
+                assert!(!stdout_str(output).contains("private-canary"));
+            }
+            let result: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+            assert_eq!(result["servers"].as_array().unwrap().len(), 1);
+            assert_eq!(result["servers"][0]["name"], "local");
+            let actual = location.join(path.file_name().unwrap());
+            assert_eq!(registry_snapshot(&actual), before);
+            assert_eq!(actual.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+            assert_eq!(std::fs::read_link(parent).unwrap(), moved);
+        }
+        assert!(!moved.exists());
     }
 }
 

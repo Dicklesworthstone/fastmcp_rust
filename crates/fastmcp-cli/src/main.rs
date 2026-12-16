@@ -2776,6 +2776,15 @@ enum DestinationSnapshot {
 }
 
 impl DestinationSnapshot {
+    fn into_config_text(self, path: &Path, source_name: &str) -> McpResult<Option<String>> {
+        let Self::Existing(snapshot) = self else {
+            return Ok(None);
+        };
+        String::from_utf8(snapshot.bytes).map(Some).map_err(|_| {
+            invalid_config_document(path, source_name, "file must contain valid UTF-8")
+        })
+    }
+
     fn bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Missing => None,
@@ -3375,13 +3384,8 @@ fn read_destination_snapshot_at(
 
 fn read_optional_config(path: &Path, source_name: &str) -> McpResult<Option<String>> {
     let context = format!("{} config", sanitize_terminal_text(source_name));
-    let snapshot = read_destination_snapshot(path, &context, CONFIG_INPUT_MAX_BYTES)?;
-    let DestinationSnapshot::Existing(snapshot) = snapshot else {
-        return Ok(None);
-    };
-    String::from_utf8(snapshot.bytes)
-        .map(Some)
-        .map_err(|_| invalid_config_document(path, source_name, "file must contain valid UTF-8"))
+    read_destination_snapshot(path, &context, CONFIG_INPUT_MAX_BYTES)?
+        .into_config_text(path, source_name)
 }
 
 fn read_bounded_config(path: &Path, source_name: &str) -> McpResult<String> {
@@ -4664,9 +4668,19 @@ fn load_servers_from_client_config(
     target: InstallTarget,
     servers: &mut Vec<ServerEntry>,
 ) -> McpResult<()> {
-    // A client need not be installed. Use one bounded read so lookup errors
-    // and dangling links cannot masquerade as an absent registry.
-    let Some(content) = read_optional_config(path, source_name)? else {
+    // Use the installer's read-only lookup for installed clients. A missing
+    // directory means the client may be absent. A redirected one is an error.
+    let context = format!("{} config", sanitize_terminal_text(source_name));
+    #[cfg(unix)]
+    let snapshot = {
+        validate_atomic_destination_name(path, &context)?;
+        let (snapshot, _) =
+            portable_install::snapshot_with_ancestor(path, &context, CONFIG_INPUT_MAX_BYTES)?;
+        snapshot
+    };
+    #[cfg(not(unix))]
+    let snapshot = read_destination_snapshot(path, &context, CONFIG_INPUT_MAX_BYTES)?;
+    let Some(content) = snapshot.into_config_text(path, source_name)? else {
         return Ok(());
     };
 
@@ -13935,10 +13949,11 @@ impl SecuredParentDirectory {
                 || opened.ino() != self.inode
                 || ancestry != self.ancestry
             {
-                return Err(fastmcp_core::McpError::invalid_params(format!(
-                    "Refusing to write {context} at {}: the secured parent-directory identity changed",
-                    sanitize_config_path(destination)
-                )));
+                return Err(invalid_bounded_file(
+                    destination,
+                    context,
+                    "the secured parent-directory identity changed",
+                ));
             }
             Ok(())
         }
@@ -14027,24 +14042,27 @@ fn walk_directory_ancestry(
 
     let validate_opened = |metadata: &Metadata| -> McpResult<()> {
         if !metadata.is_dir() {
-            return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: every parent component must be a real directory",
-                sanitize_config_path(destination)
-            )));
+            return Err(invalid_bounded_file(
+                destination,
+                context,
+                "every parent component must be a real directory",
+            ));
         }
         let owner = metadata.uid();
         if owner != 0 && owner != effective_user {
-            return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: a parent directory is controlled by an untrusted non-root user",
-                sanitize_config_path(destination)
-            )));
+            return Err(invalid_bounded_file(
+                destination,
+                context,
+                "a parent directory is controlled by an untrusted non-root user",
+            ));
         }
         let mode = metadata.mode();
         if mode & 0o022 != 0 && mode & 0o1000 == 0 {
-            return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: a parent directory is writable by another group or user without sticky-directory protection",
-                sanitize_config_path(destination)
-            )));
+            return Err(invalid_bounded_file(
+                destination,
+                context,
+                "a parent directory is writable by another group or user without sticky-directory protection",
+            ));
         }
         Ok(())
     };
@@ -14114,10 +14132,11 @@ fn walk_directory_ancestry(
                 let invalid_directory = matches!(error, Errno::NOTDIR | Errno::LOOP);
                 let error = io::Error::from(error);
                 if invalid_directory {
-                    return Err(fastmcp_core::McpError::invalid_params(format!(
-                        "Refusing to write {context} at {}: every parent component must be a real, non-symlink directory",
-                        sanitize_config_path(destination)
-                    )));
+                    return Err(invalid_bounded_file(
+                        destination,
+                        context,
+                        "every parent component must be a real, non-symlink directory",
+                    ));
                 }
                 return Err(fastmcp_core::McpError::internal_error(format!(
                     "Failed to open a descriptor-relative parent component while validating {context} at {} (I/O kind: {:?})",
@@ -14153,10 +14172,11 @@ fn walk_directory_ancestry(
             || stamp.inode != metadata.ino()
             || (creating && (stamp.owner != effective_user || stamp.mode & 0o7777 != 0o700))
         {
-            return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: a parent component changed identity or private permissions during descriptor traversal",
-                sanitize_config_path(destination)
-            )));
+            return Err(invalid_bounded_file(
+                destination,
+                context,
+                "a parent component changed identity or private permissions during descriptor traversal",
+            ));
         }
         // AllowMissing must leave the first absent component out of both
         // the path and the identity chain.
@@ -15116,10 +15136,11 @@ fn validate_atomic_parent(parent: &Path, destination: &Path, context: &str) -> M
         .components()
         .any(|component| matches!(component, std::path::Component::ParentDir))
     {
-        return Err(fastmcp_core::McpError::invalid_params(format!(
-            "Refusing to write {context} at {}: parent-directory traversal components are not accepted for atomic publication",
-            sanitize_config_path(destination)
-        )));
+        return Err(invalid_bounded_file(
+            destination,
+            context,
+            "parent-directory traversal components are not accepted",
+        ));
     }
     Ok(())
 }
@@ -15132,32 +15153,32 @@ fn validate_atomic_destination_name(path: &Path, context: &str) -> McpResult<()>
         let raw = path.as_os_str().as_bytes();
         let terminal = raw.rsplit(|byte| *byte == b'/').next().unwrap_or(raw);
         if raw.ends_with(b"/") || matches!(terminal, b"." | b"..") {
-            return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: trailing separators and terminal . or .. components are not valid atomic file destinations",
-                sanitize_config_path(path)
-            )));
+            return Err(invalid_bounded_file(
+                path,
+                context,
+                "trailing separators and terminal . or .. components are not accepted",
+            ));
         }
     }
     let Some(name) = path.file_name() else {
-        return Err(fastmcp_core::McpError::invalid_params(format!(
-            "Cannot write {context}: destination has no file name"
-        )));
+        return Err(invalid_bounded_file(path, context, "destination has no file name"));
     };
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt as _;
 
-        // Preview and portable installation read the destination without
-        // opening a Linux publication parent. Check before either can read.
+        // Check before any reader can open an installed registry, even when
+        // the command will not publish anything.
         validate_atomic_parent(usable_parent(path), path, context)?;
         if let Some(prefix) = [RETAINED_STAGE_PREFIX, PORTABLE_STAGE_PREFIX]
             .into_iter()
             .find(|prefix| name.as_bytes().starts_with(prefix.as_bytes()))
         {
-            return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: destination names beginning with the reserved {prefix} prefix are not accepted",
-                sanitize_config_path(path)
-            )));
+            return Err(invalid_bounded_file(
+                path,
+                context,
+                &format!("file names with the reserved {prefix} prefix are not accepted"),
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -27143,6 +27164,22 @@ IFS= read -r end
             assert!(error.message.contains("traversal components"));
             assert!(!missing_component.exists());
             assert!(!directory.join("normalized-target.json").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn installed_registry_rejects_staging_names_before_lookup() {
+            let mut servers = Vec::new();
+            for prefix in [RETAINED_STAGE_PREFIX, PORTABLE_STAGE_PREFIX] {
+                // A missing file would otherwise be treated as an absent client.
+                let path = PathBuf::from(format!("{prefix}settings.json"));
+                let target = InstallTarget::Cline;
+                let result = load_servers_from_client_config(&path, "Cline", target, &mut servers);
+                let error = result.unwrap_err();
+                assert!(error.message.contains(&format!("reserved {prefix} prefix")));
+                assert!(!error.message.contains("write"));
+                assert!(servers.is_empty());
+            }
         }
 
         #[test]
