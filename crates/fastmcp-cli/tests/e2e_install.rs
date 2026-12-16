@@ -984,6 +984,48 @@ fn installed_server_runs_a_tool_from_the_persisted_command() {
 }
 
 #[test]
+fn install_refuses_a_busy_parent_without_blocking_preview_or_touching_files() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let target = "cursor";
+    let (home, path) = private_registry(target, cursor_path);
+    let parent = path.parent().unwrap();
+    create_secure_fixture_directory(&home, parent);
+    write_secure_config_fixture(&path, r#"{"mcpServers":{}}"#);
+    let before = registry_snapshot(&path);
+    let mode = path.metadata().unwrap().mode();
+    let directory = std::fs::File::open(parent).unwrap();
+    rustix::fs::flock(
+        &directory,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .expect("hold the registry directory lock across CLI processes");
+
+    let preview = run_cli_with_home(&home, &preview_args(target));
+    let transport = preview_transport(&preview, target);
+    assert_eq!(transport["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
+    assert_eq!(registry_snapshot(&path), before);
+
+    let args = install_args(target);
+    let busy = run_cli_with_home(&home, &args);
+    assert!(!busy.status.success());
+    assert!(stderr_str(&busy).contains("parent directory is locked"));
+    assert_eq!(registry_snapshot(&path), before);
+    assert_eq!(path.metadata().unwrap().mode(), mode);
+
+    drop(directory);
+    let retry = run_cli_with_home(&home, &args);
+    assert!(retry.status.success(), "{}", stderr_str(&retry));
+    let after = registry_snapshot(&path);
+    assert_ne!(after.1, before.1);
+    assert_eq!(after.3.len(), 2);
+    let saved: serde_json::Value = serde_json::from_slice(&after.0).unwrap();
+    let entry = &saved["mcpServers"]["probe"];
+    assert_eq!(entry["command"], "/bin/echo");
+    assert_eq!(entry["env"]["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+}
+
+#[test]
 fn install_update_preserves_original_backup_and_modes() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 

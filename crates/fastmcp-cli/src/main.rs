@@ -13863,25 +13863,37 @@ impl SecuredParentDirectory {
                 sanitize_config_path(destination)
             )));
         }
-        rustix::fs::flock(
-            &handle,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        )
-        .map_err(|error| {
-            fastmcp_core::McpError::internal_error(format!(
-                "Failed to acquire the cooperative parent-directory transaction lock for {context} at {} (I/O kind: {:?})",
-                sanitize_config_path(destination),
-                io::Error::from(error).kind()
-            ))
-        })?;
         let secured = Self {
             handle,
             device: opened.dev(),
             inode: opened.ino(),
             ancestry,
         };
+        secured.lock_for_publication(destination, context)?;
         secured.revalidate(destination, context)?;
         Ok(secured)
+    }
+
+    // Keep the lock on the directory descriptor used for publication. Locking
+    // the old file would leave the new inode unprotected after rename.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn lock_for_publication(&self, destination: &Path, context: &str) -> McpResult<()> {
+        rustix::fs::flock(
+            &self.handle,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .map_err(|error| {
+            let kind = io::Error::from(error).kind();
+            let display = sanitize_config_path(destination);
+            if kind == io::ErrorKind::WouldBlock {
+                return fastmcp_core::McpError::internal_error(format!(
+                    "Cannot write {context} at {display} because the parent directory is locked. Retry after the other writer finishes."
+                ));
+            }
+            fastmcp_core::McpError::internal_error(format!(
+                "Failed to acquire the cooperative parent-directory transaction lock for {context} at {display} (I/O kind: {kind:?})"
+            ))
+        })
     }
 
     fn revalidate(&self, destination: &Path, context: &str) -> McpResult<()> {
@@ -17090,8 +17102,9 @@ fn apply_install_entry(
 /// - create missing files without replacing a concurrent first writer
 /// - sync the staged file and its directory, then verify the output and backup
 ///
-/// Replacing an existing file still has a window between the last metadata
-/// check and the rename. Concurrent writers should coordinate their updates.
+/// Linux and macOS serialize cooperating writers with an advisory directory
+/// lock. Other writers can still edit an existing file between the last
+/// metadata check and the rename.
 ///
 /// The new file does not inherit the previous file's extended attributes; when
 /// any were present the command says so and points at the backup that keeps
@@ -17254,6 +17267,8 @@ mod portable_install {
             handle: super::open_directory_for_sync(&parent.handle, path, context)?,
             ..parent
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        parent.lock_for_publication(path, context)?;
         parent.revalidate(path, context)?;
         Ok(parent)
     }
@@ -18143,6 +18158,43 @@ mod portable_install {
                 assert!(before.matches(&read_bounded(&moved.join("config.json"), 64).unwrap()));
                 assert_eq!(fs::read_dir(&moved).unwrap().count(), usize::from(existing));
             }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn portable_writers_hold_the_parent_lock_through_sync_and_release_on_exit() {
+            let directory = scratch("busy");
+            let path = directory.join("config.json");
+            let output = directory.join("inspect.json");
+            let missing = DestinationSnapshot::Missing;
+            let context = "inspect output";
+            let contend = || {
+                let current = read_bounded(&path, 64).unwrap();
+                let install = publish(&path, &current, b"competing").unwrap_err();
+                let inspect = replace_file(&output, b"report", context, 64).unwrap_err();
+                for error in [install, inspect] {
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert!(error.message.contains("parent directory is locked"));
+                }
+                assert!(current.matches(&read_bounded(&path, 64).unwrap()));
+                assert!(!output.exists());
+            };
+            // Contend both before the first destination exists and after its
+            // inode has been published. Neither check needs sleeps or threads.
+            let result = publish_staged_then(&path, &missing, b"new", contend, contend).unwrap();
+            assert!(result.backup.is_none());
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+
+            // A stale snapshot fails after acquiring the lock. The next
+            // writer should be able to take it immediately.
+            let error = publish(&path, &missing, b"stale").unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            let outcome = replace_file(&output, b"report", context, 64).unwrap();
+            assert_eq!(outcome, AtomicReplaceOutcome::Committed);
+            assert_eq!(fs::read(&output).unwrap(), b"report");
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
         }
 
         #[test]
