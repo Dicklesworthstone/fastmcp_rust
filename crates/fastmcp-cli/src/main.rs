@@ -4647,9 +4647,7 @@ fn validate_stdio_server_entry(
         ));
     }
     if config.env.as_ref().is_some_and(|env| {
-        env.iter().any(|(key, value)| {
-            !fastmcp_client::mcp_config::is_valid_stdio_environment_entry(key, value)
-        })
+        fastmcp_client::mcp_config::validate_configured_stdio_environment(env).is_err()
     }) {
         return Err(invalid_server_entry(
             path,
@@ -13145,7 +13143,8 @@ fn install_config_with_preserved_environment(
         let environment = merged.env.get_or_insert_with(HashMap::new);
         for (key, value) in env.as_object().ok_or_else(malformed)? {
             let value = value.as_str().ok_or_else(malformed)?;
-            // Validate even the policy entry that this install will replace.
+            // Require a representable entry even for the policy. A new install
+            // can repair its spelling because it always replaces that value.
             if !fastmcp_client::mcp_config::is_valid_stdio_environment_entry(key, value) {
                 return Err(fastmcp_core::McpError::invalid_params(
                     "Refusing to replace an invalid stdio environment entry",

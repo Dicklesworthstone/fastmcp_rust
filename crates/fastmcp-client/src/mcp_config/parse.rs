@@ -83,7 +83,7 @@ where
         deserializer,
         "duplicate environment variable in server configuration",
     )?;
-    super::validate_stdio_environment(&env).map_err(D::Error::custom)?;
+    let _ = super::validate_configured_stdio_environment(&env).map_err(D::Error::custom)?;
     Ok(Some(env))
 }
 
@@ -783,6 +783,69 @@ args = ["", "private-argument\u0000suffix"]"#;
                     [mcp_servers.workspace.env]\n'MCP_PROJECT=private-key' = 'private-value'";
         let error = McpConfig::from_toml(toml).unwrap_err();
         assert!(!error.to_string().contains("private-"));
+    }
+
+    #[test]
+    fn configured_stdio_policy_round_trips_exact_launch_values_only() {
+        const KEY: &str = "FASTMCP_PROTOCOL_POLICY";
+        for value in ["modern-only", "legacy-only", "auto"] {
+            let server = ServerConfig::new("probe")
+                .with_env(KEY, value)
+                .with_env("OTHER_POLICY", "private-canary");
+            let mut config = McpConfig::new();
+            config.add_server("local", server);
+            for loaded in [
+                McpConfig::from_json(&config.to_json().unwrap()),
+                McpConfig::from_toml(&config.to_toml().unwrap()),
+            ] {
+                let loaded = loaded.unwrap();
+                let local = loaded.get_server("local").unwrap();
+                assert_eq!(local.env[KEY], value);
+                assert_eq!(local.env["OTHER_POLICY"], "private-canary");
+            }
+        }
+
+        for value in ["", "modern-only ", "ModernOnly", "private-canary"] {
+            let launch = serde_json::json!({
+                "type": "stdio", "command": "probe", "env": {(KEY): value}
+            });
+            let nested = serde_json::json!({"transport": launch});
+            for entry in [&launch, &nested] {
+                let error = ServerConfig::deserialize(entry).unwrap_err();
+                assert!(error.to_string().contains(KEY));
+                assert!(!error.to_string().contains("private-canary"));
+            }
+            for (registry, entry) in [
+                ("mcpServers", &launch),
+                ("mcp_servers", &nested),
+                ("servers", &launch),
+            ] {
+                let json = serde_json::json!({(registry): {"local": entry}}).to_string();
+                for decode in [McpConfig::from_json, McpConfig::from_jsonc] {
+                    let error = decode(&json).unwrap_err();
+                    assert!(!error.to_string().contains("private-canary"));
+                }
+            }
+            let toml = format!("[mcp_servers.local]\ncommand='probe'\nenv.{KEY}='{value}'");
+            let error = McpConfig::from_toml(&toml).unwrap_err();
+            assert!(!error.to_string().contains("private-canary"));
+
+            let mut config = McpConfig::new();
+            config.add_server("local", ServerConfig::new("probe").with_env(KEY, value));
+            let server = config.get_server("local").unwrap();
+            let error = serde_json::to_value(server).unwrap_err();
+            assert!(error.to_string().contains(KEY));
+            assert!(!error.to_string().contains("private-canary"));
+            assert!(matches!(
+                config.to_json(),
+                Err(ConfigError::SerializationFailed)
+            ));
+            assert!(matches!(
+                config.to_toml(),
+                Err(ConfigError::SerializationFailed)
+            ));
+            assert_eq!(server.env[KEY], value);
+        }
     }
 
     #[test]

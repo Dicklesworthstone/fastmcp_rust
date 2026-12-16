@@ -122,7 +122,7 @@ pub fn is_valid_stdio_environment_entry(name: &str, value: &str) -> bool {
 }
 
 pub(crate) fn validate_stdio_environment(
-    env: &HashMap<String, String>,
+    env: &HashMap<String, String, impl std::hash::BuildHasher>,
 ) -> Result<(), &'static str> {
     if env
         .iter()
@@ -133,6 +133,26 @@ pub(crate) fn validate_stdio_environment(
         // Both names and values can contain credentials.
         Err("Invalid stdio environment entry")
     }
+}
+
+/// Validates a configured stdio environment and returns the explicit launch
+/// policy, if present. A registry can be shared between builds, so feature
+/// availability is checked only when connecting.
+///
+/// # Errors
+///
+/// Returns a diagnostic without input data for an unrepresentable entry or
+/// an invalid `FASTMCP_PROTOCOL_POLICY` spelling.
+pub fn validate_configured_stdio_environment(
+    env: &HashMap<String, String, impl std::hash::BuildHasher>,
+) -> Result<Option<ProtocolPolicy>, &'static str> {
+    validate_stdio_environment(env)?;
+    env.get(FASTMCP_PROTOCOL_POLICY_ENV)
+        .map(|value| {
+            ProtocolPolicy::from_launch_value(value)
+                .ok_or("FASTMCP_PROTOCOL_POLICY must be auto, modern-only, or legacy-only")
+        })
+        .transpose()
 }
 
 // ============================================================================
@@ -189,7 +209,8 @@ pub struct ServerConfig {
     /// Arguments to pass to the command.
     pub args: Vec<String>,
 
-    /// Environment variables to set.
+    /// Environment variables to set. An explicit `FASTMCP_PROTOCOL_POLICY`
+    /// must be `auto`, `modern-only`, or `legacy-only` on import and export.
     pub env: HashMap<String, String>,
 
     /// Working directory for the server process.
@@ -228,7 +249,7 @@ impl Serialize for ServerConfig {
                 self.cwd.as_deref().map(Path::new),
             )
             .map_err(S::Error::custom)?;
-            validate_stdio_environment(&self.env).map_err(S::Error::custom)?;
+            let _ = validate_configured_stdio_environment(&self.env).map_err(S::Error::custom)?;
         }
         let mut state = serializer
             .serialize_struct("ServerConfig", if self.stdio_configured { 6 } else { 2 })?;
@@ -1085,12 +1106,10 @@ async fn spawn_client_from_config(
     let mut builder = ClientBuilder::new()
         .client_info(format!("fastmcp-client:{name}"), env!("CARGO_PKG_VERSION"))
         .request_timeout_policy(timeout_policy);
-    if let Some(value) = config.env.get(FASTMCP_PROTOCOL_POLICY_ENV) {
-        let policy = ProtocolPolicy::from_launch_value(value).ok_or_else(|| {
-            ConfigError::ClientError(McpError::invalid_params(
-                "FASTMCP_PROTOCOL_POLICY must be auto, modern-only, or legacy-only",
-            ))
-        })?;
+    // Public fields can change after import or be assembled without Serde.
+    if let Some(policy) = validate_configured_stdio_environment(&config.env)
+        .map_err(|reason| ConfigError::ClientError(McpError::invalid_params(reason)))?
+    {
         builder = builder.protocol_plan(ClientProtocolPlan::stdio(policy));
     }
     if let Some(cwd) = config.cwd.as_deref() {
@@ -2390,7 +2409,9 @@ mod tests {
             let (server, trace) = legacy_fallback_config_fixture(1);
             let mut config = McpConfig::new();
             config.add_server("peer", server.with_env(FASTMCP_PROTOCOL_POLICY_ENV, value));
-            let before = config.to_json().unwrap();
+            // An invalid spelling cannot be serialized. Snapshot the actual
+            // launch fields so even this refusal must leave them untouched.
+            let before = config.get_server("peer").unwrap().clone();
             let error = match config.client(&cx, "peer").await {
                 Err(ConfigError::ClientError(error)) => error,
                 Err(other) => panic!("unexpected configuration error: {other}"),
@@ -2403,7 +2424,15 @@ mod tests {
             assert!(error.message.contains(diagnostic));
             assert!(!error.to_string().contains("private-canary"));
             assert!(std::fs::read(trace).unwrap().is_empty());
-            assert_eq!(config.to_json().unwrap(), before);
+            assert_eq!(config.mcp_servers.len(), 1);
+            let after = config.get_server("peer").unwrap();
+            assert_eq!(after.command, before.command);
+            assert_eq!(after.args, before.args);
+            assert_eq!(after.cwd, before.cwd);
+            assert_eq!(after.env, before.env);
+            assert_eq!(after.disabled, before.disabled);
+            assert_eq!(after.http, before.http);
+            assert_eq!(after.stdio_configured, before.stdio_configured);
         });
     }
 
