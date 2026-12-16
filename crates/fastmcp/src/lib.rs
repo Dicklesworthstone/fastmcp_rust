@@ -966,14 +966,15 @@ pub use fastmcp_transport::http::{
 };
 pub use fastmcp_transport::sse::SseEvent;
 pub use fastmcp_transport::{
-    AsyncLineReader, AsyncStdin, AsyncStdioTransport, AsyncStdout, ClientTransportRecvHalf, Codec,
-    CodecError, HttpError, HttpHandlerConfig, HttpMethod, HttpRequest, HttpRequestHandler,
-    HttpResponse, HttpResponseRepresentation, HttpStatus, InvalidMessageKind, MemoryRecvHalf,
-    MemorySendHalf, ModernHttpRequestAdmission, ModernSseDecoder, ModernSseEndOfStream,
-    ModernSseLimits, ModernSseParseError, ReceivedTransportFrame, SendPermit, StdioTransport,
-    StreamableHttpRequestCancellation, StreamableHttpRequestResponseStream,
-    StreamableHttpResponseStream, StreamableHttpTransport, Transport, TransportError,
-    TransportRecvHalf, TransportSendError, TransportSendHalf, TwoPhaseTransport,
+    AsyncLineReader, AsyncStdin, AsyncStdioTransport, AsyncStdout, ChannelFrame, ChannelReceiver,
+    ChannelSender, ClientTransportRecvHalf, Codec, CodecError, HttpError, HttpHandlerConfig,
+    HttpMethod, HttpRequest, HttpRequestHandler, HttpResponse, HttpResponseRepresentation,
+    HttpStatus, InvalidMessageKind, MemoryRecvHalf, MemorySendHalf, ModernHttpRequestAdmission,
+    ModernSseDecoder, ModernSseEndOfStream, ModernSseLimits, ModernSseParseError,
+    ReceivedTransportFrame, SendPermit, StdioTransport, StreamableHttpRequestCancellation,
+    StreamableHttpRequestResponseStream, StreamableHttpResponseStream, StreamableHttpTransport,
+    Transport, TransportError, TransportRecvHalf, TransportSendError, TransportSendHalf,
+    TwoPhaseTransport,
 };
 
 /// Direct transport APIs exposed by the facade.
@@ -985,8 +986,9 @@ pub mod transport {
     #[cfg(feature = "websocket-experimental")]
     pub use fastmcp_transport::websocket;
     pub use fastmcp_transport::{
-        MemoryRecvHalf, MemorySendHalf, ModernSseDecoder, ModernSseEndOfStream, ModernSseLimits,
-        ModernSseParseError, TransportError,
+        ChannelFrame, ChannelReceiver, ChannelSender, MemoryRecvHalf, MemorySendHalf,
+        ModernSseDecoder, ModernSseEndOfStream, ModernSseLimits, ModernSseParseError,
+        TransportError,
     };
     pub use fastmcp_transport::{http, memory, sse};
 }

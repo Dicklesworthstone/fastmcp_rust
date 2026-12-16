@@ -112,7 +112,7 @@ pub use http::{
     ModernHttpSseCollectorError, NativeGuardedResolver, StreamableHttpRequestCancellation,
     StreamableHttpRequestResponseStream, StreamableHttpResponseStream, StreamableHttpTransport,
 };
-pub use memory::{MemoryRecvHalf, MemorySendHalf};
+pub use memory::{ChannelFrame, ChannelReceiver, ChannelSender, MemoryRecvHalf, MemorySendHalf};
 pub use sse::{ModernSseDecoder, ModernSseEndOfStream, ModernSseLimits, ModernSseParseError};
 pub use stdio::{
     AsyncStdioRecvHalf, AsyncStdioSendHalf, AsyncStdioTransport, StdioRecvHalf, StdioSendHalf,
