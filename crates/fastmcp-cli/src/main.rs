@@ -62,7 +62,9 @@ use fastmcp_client::{
 };
 use fastmcp_console::console::{is_credential_key, redact_free_text_credentials_with};
 use fastmcp_core::McpResult;
-use fastmcp_protocol::protocol_policy::{ProtocolEra, ProtocolPolicy, ProtocolVersion};
+use fastmcp_protocol::protocol_policy::{
+    FASTMCP_PROTOCOL_POLICY_ENV, ProtocolEra, ProtocolPolicy, ProtocolVersion,
+};
 use fastmcp_protocol::{RawJsonTopLevel, admit_raw_json_for_value};
 
 const MAX_TEST_IDLE_TIMEOUT_SECS: u64 = 5 * 60;
@@ -73,7 +75,6 @@ const MAX_TASK_WATCH_RECONNECTS: u64 = 3;
 const MAX_HTTP_TASK_POLL_RETRIES: u8 = 3;
 const CLIENT_CLEANUP_UNVERIFIED_DATA_KEY: &str = "fastmcpCleanupUnverified";
 const CLIENT_CLEANUP_DURATION_MS_DATA_KEY: &str = "cleanupDurationMs";
-const FASTMCP_PROTOCOL_POLICY_ENV: &str = "FASTMCP_PROTOCOL_POLICY";
 const LEGACY_PROTOCOL_POLICY_FEATURE: &str = "legacy-2024-11-05";
 const LEGACY_PROTOCOL_POLICY_ENABLED: bool = cfg!(feature = "legacy-2024-11-05");
 #[cfg(feature = "legacy-2024-11-05")]
@@ -854,7 +855,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Protocol-policy selection for the installed FastMCP server.
+        /// Protocol policy for the installed server and FastMCP config clients.
         #[arg(long, value_enum, default_value_t = CliProtocolPolicy::default())]
         protocol_policy: CliProtocolPolicy,
     },
@@ -1493,11 +1494,7 @@ impl CliProtocolPolicy {
     }
 
     const fn server_launch_value(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::ModernOnly => "modern-only",
-            Self::LegacyOnly => "legacy-only",
-        }
+        self.protocol_policy().display_name()
     }
 }
 

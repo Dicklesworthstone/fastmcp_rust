@@ -67,7 +67,8 @@ use crate::{
     Client, ClientBuilder, ClientProtocolPlan, HttpClient, HttpClientError, RequestTimeoutPolicy,
 };
 use fastmcp_protocol::protocol_policy::{
-    HttpEndpointBundle, HttpEndpointBundleError, HttpRouteKind, ProtocolPolicy,
+    FASTMCP_PROTOCOL_POLICY_ENV, HttpEndpointBundle, HttpEndpointBundleError, HttpRouteKind,
+    ProtocolPolicy,
 };
 
 mod input;
@@ -964,6 +965,13 @@ impl McpConfig {
     /// the default [`RequestTimeoutPolicy`]. Use
     /// [`Self::client_with_timeout_policy`] to select different bounds.
     ///
+    /// An explicit `FASTMCP_PROTOCOL_POLICY` in the server's environment
+    /// selects the same policy for client negotiation and child launch.
+    /// Accepted values are `modern-only`, `legacy-only`, and `auto`. The latter
+    /// two require the `legacy-2024-11-05` feature. Without this setting the
+    /// client keeps its compiled default. The host process environment does
+    /// not select the client's protocol policy.
+    ///
     /// # Errors
     ///
     /// Returns an error if the server is not found, disabled, or fails to start
@@ -987,7 +995,8 @@ impl McpConfig {
     ///
     /// The policy applies to initialization as well as subsequent ordinary
     /// requests. Use this path when the default 30-second idle and 120-second
-    /// absolute initialization limits are not appropriate.
+    /// absolute initialization limits are not appropriate. Protocol selection
+    /// follows [`Self::client`] and rejects invalid settings before spawning.
     ///
     /// # Errors
     ///
@@ -1070,13 +1079,21 @@ async fn spawn_client_from_config(
 ) -> Result<Client, ConfigError> {
     let mut builder = ClientBuilder::new()
         .client_info(format!("fastmcp-client:{name}"), env!("CARGO_PKG_VERSION"))
-        .request_timeout_policy(timeout_policy)
-        .envs(config.env.clone());
+        .request_timeout_policy(timeout_policy);
+    if let Some(value) = config.env.get(FASTMCP_PROTOCOL_POLICY_ENV) {
+        let policy = ProtocolPolicy::from_launch_value(value).ok_or_else(|| {
+            ConfigError::ClientError(McpError::invalid_params(
+                "FASTMCP_PROTOCOL_POLICY must be auto, modern-only, or legacy-only",
+            ))
+        })?;
+        builder = builder.protocol_plan(ClientProtocolPlan::stdio(policy));
+    }
     if let Some(cwd) = config.cwd.as_deref() {
         builder = builder.working_dir(cwd);
     }
     let arguments = config.args.iter().map(String::as_str).collect::<Vec<_>>();
     builder
+        .envs(&config.env)
         .connect_stdio_with_cx(cx, &config.command, &arguments)
         .await
         .map_err(ConfigError::ClientError)
@@ -2346,6 +2363,114 @@ mod tests {
                 trace.to_str().expect("test trace path is UTF-8"),
             );
         (server, trace)
+    }
+
+    #[cfg(unix)]
+    fn assert_launch_policy_refused_before_spawn(value: &str, diagnostic: &str) {
+        run_config_client_test(async {
+            let cx = Cx::current().unwrap();
+            let (server, trace) = legacy_fallback_config_fixture(1);
+            let mut config = McpConfig::new();
+            config.add_server("peer", server.with_env(FASTMCP_PROTOCOL_POLICY_ENV, value));
+            let before = config.to_json().unwrap();
+            let error = match config.client(&cx, "peer").await {
+                Err(ConfigError::ClientError(error)) => error,
+                Err(other) => panic!("unexpected configuration error: {other}"),
+                Ok(mut client) => {
+                    let _ = client.close_with_cx(&cx).await;
+                    panic!("invalid launch policy reached the child");
+                }
+            };
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::InvalidParams);
+            assert!(error.message.contains(diagnostic));
+            assert!(!error.to_string().contains("private-canary"));
+            assert!(std::fs::read(trace).unwrap().is_empty());
+            assert_eq!(config.to_json().unwrap(), before);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_client_refuses_invalid_launch_policy_without_starting_a_child() {
+        for value in ["", "modern-only ", "ModernOnly", "private-canary"] {
+            assert_launch_policy_refused_before_spawn(value, "FASTMCP_PROTOCOL_POLICY");
+        }
+    }
+
+    #[cfg(all(unix, not(feature = "legacy-2024-11-05")))]
+    #[test]
+    fn config_client_refuses_unavailable_launch_policies_before_spawn() {
+        for value in ["legacy-only", "auto"] {
+            assert_launch_policy_refused_before_spawn(
+                value,
+                "FeatureUnavailable: legacy-2024-11-05",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_client_modern_only_never_reopens_a_legacy_child() {
+        run_config_client_test(async {
+            let cx = Cx::current().unwrap();
+            let (server, trace) = legacy_fallback_config_fixture(1);
+            let mut config = McpConfig::new();
+            let server = server.with_env(FASTMCP_PROTOCOL_POLICY_ENV, "modern-only");
+            config.add_server("peer", server);
+            let before = config.to_json().unwrap();
+            // The same correlated discovery error permits a fresh child under Auto.
+            let error = match config.client(&cx, "peer").await {
+                Err(ConfigError::ClientError(error)) => error,
+                Err(other) => panic!("unexpected configuration error: {other}"),
+                Ok(mut client) => {
+                    let _ = client.close_with_cx(&cx).await;
+                    panic!("pinned modern client fell back to legacy");
+                }
+            };
+            assert_eq!(error.code, fastmcp_core::McpErrorCode::MethodNotFound);
+            let events = std::fs::read_to_string(trace).unwrap();
+            assert_eq!(events.lines().count(), 1);
+            assert!(events.starts_with("spawn:"));
+            assert_eq!(config.to_json().unwrap(), before);
+        });
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn config_client_selects_legacy_directly_only_when_pinned() {
+        run_config_client_test(async {
+            let cx = Cx::current().unwrap();
+            for (launch, policy, children) in [
+                ("legacy-only", ProtocolPolicy::LegacyOnly, 1),
+                ("auto", ProtocolPolicy::Auto, 2),
+            ] {
+                let (server, trace) = legacy_fallback_config_fixture(1);
+                let mut config = McpConfig::new();
+                config.add_server("peer", server.with_env(FASTMCP_PROTOCOL_POLICY_ENV, launch));
+                let before = config.to_json().unwrap();
+                let mut client = config.client(&cx, "peer").await.unwrap();
+                let negotiated = client.protocol_policy();
+                let version = client.protocol_version().to_owned();
+                let ping = client
+                    .ping_with_cx(&cx, &fastmcp_core::McpRequestCancellation::new())
+                    .await;
+                client.close_with_cx(&cx).await.unwrap();
+                assert_eq!(negotiated, policy);
+                assert_eq!(version, "2024-11-05");
+                ping.expect("the selected legacy peer answers ping");
+                let trace = std::fs::read_to_string(trace).unwrap();
+                let events: Vec<_> = trace.lines().collect();
+                assert_eq!(events.len(), children + 1, "{launch}: {trace}");
+                assert!(
+                    events[..children]
+                        .iter()
+                        .all(|line| line.starts_with("spawn:"))
+                );
+                let peer = events[children - 1].strip_prefix("spawn:").unwrap();
+                assert_eq!(events[children], format!("ping:{peer}"));
+                assert_eq!(config.to_json().unwrap(), before);
+            }
+        });
     }
 
     #[cfg(all(unix, feature = "legacy-2024-11-05"))]

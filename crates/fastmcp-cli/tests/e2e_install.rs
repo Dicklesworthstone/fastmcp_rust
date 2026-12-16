@@ -966,6 +966,81 @@ fn installed_cline_server_runs_a_tool_from_the_persisted_command() {
     check_installed_server_call("cline", cline_path);
 }
 
+#[cfg(feature = "e2e-fixture")]
+#[test]
+fn installed_cline_policy_drives_real_client_negotiation() {
+    use fastmcp_client::mcp_config::McpConfig;
+    use fastmcp_client::{ProtocolPolicy, RequestTimeoutPolicy};
+    use serde_json::json;
+
+    let (home, path) = private_registry("cline", cline_path);
+    create_secure_fixture_directory(&home, path.parent().unwrap());
+    let binary = env!("CARGO_BIN_EXE_fastmcp_cli_echo_server");
+    // The library inherits the host environment. Keep the example away
+    // from any host task store or filesystem resource directory.
+    let seed = json!({"mcpServers":{"workspace":{"transport":{
+        "type": "stdio",
+        "command": binary,
+        "env": {"FASTMCP_TASK_STORE_DIR":"", "FASTMCP_FS_ROOT":"", "FASTMCP_LIST_PAGE_SIZE":"1"}
+    }}}});
+    write_secure_config_fixture(&path, seed.to_string());
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .build()
+        .unwrap();
+    for (value, expected, version) in [
+        ("modern-only", ProtocolPolicy::ModernOnly, "2026-07-28"),
+        #[cfg(feature = "legacy-2024-11-05")]
+        ("legacy-only", ProtocolPolicy::LegacyOnly, "2024-11-05"),
+    ] {
+        let installed = run_cli_with_home(
+            &home,
+            &[
+                "install",
+                "--target",
+                "cline",
+                "--protocol-policy",
+                value,
+                "workspace",
+                binary,
+            ],
+        );
+        assert!(installed.status.success(), "{}", stderr_str(&installed));
+        let saved = registry_snapshot(&path);
+        let config = McpConfig::from_file(&path).unwrap();
+        let server = config.get_server("workspace").unwrap();
+        assert_eq!(server.command, binary);
+        assert!(server.args.is_empty() && server.cwd.is_none());
+        assert_eq!(server.env.len(), 4);
+        assert_eq!(server.env["FASTMCP_TASK_STORE_DIR"], "");
+        assert_eq!(server.env["FASTMCP_FS_ROOT"], "");
+        assert_eq!(server.env["FASTMCP_LIST_PAGE_SIZE"], "1");
+        assert_eq!(server.env["FASTMCP_PROTOCOL_POLICY"], value);
+
+        runtime.block_on(async {
+            let cx = asupersync::Cx::current().unwrap();
+            let idle = Duration::from_secs(10);
+            let timeout = RequestTimeoutPolicy::new(idle, Duration::from_secs(30)).unwrap();
+            let mut client = config
+                .client_with_timeout_policy(&cx, "workspace", timeout)
+                .await
+                .expect("connect through the installed configuration");
+            let negotiated = client.protocol_policy();
+            let revision = client.protocol_version().to_owned();
+            let configured_timeout = client.request_timeout_policy();
+            let ping = client
+                .ping_with_cx(&cx, &fastmcp_core::McpRequestCancellation::new())
+                .await;
+            client.close_with_cx(&cx).await.unwrap();
+            assert_eq!(negotiated, expected);
+            assert_eq!(revision, version);
+            assert_eq!(configured_timeout, timeout);
+            ping.expect("the negotiated echo server answers a liveness probe");
+        });
+        assert_eq!(registry_snapshot(&path), saved);
+    }
+}
+
 /// Read the installed entry through the public config loader before using
 /// its command and environment. A successful listing alone cannot show that
 /// the host can start an MCP server with the published settings.

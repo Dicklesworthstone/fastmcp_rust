@@ -19,6 +19,9 @@ pub const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 /// The exact legacy MCP protocol revision supported by this policy surface.
 pub const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Reserved setting shared by FastMCP stdio launchers and their child servers.
+pub const FASTMCP_PROTOCOL_POLICY_ENV: &str = "FASTMCP_PROTOCOL_POLICY";
+
 /// A protocol era selected from one exact, supported protocol revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProtocolEra {
@@ -160,12 +163,23 @@ const AUTO_SUPPORTED_VERSIONS: [ProtocolVersion; 2] =
 const NO_MODERN_DISCOVERY_VERSIONS: [ProtocolVersion; 0] = [];
 
 impl ProtocolPolicy {
-    const fn display_name(self) -> &'static str {
+    /// Exact spelling used by the CLI and `FASTMCP_PROTOCOL_POLICY`.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::ModernOnly => "modern-only",
             Self::LegacyOnly => "legacy-only",
         }
+    }
+
+    /// Parses a reserved stdio launch setting without accepting whitespace,
+    /// aliases, or the distinct Serde spellings of HTTP bundle policies.
+    #[must_use]
+    pub fn from_launch_value(value: &str) -> Option<Self> {
+        [Self::Auto, Self::ModernOnly, Self::LegacyOnly]
+            .into_iter()
+            .find(|policy| policy.display_name() == value)
     }
 
     /// Returns whether this immutable policy admits a version.
@@ -1059,6 +1073,23 @@ impl HttpEraCache {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn stdio_launch_policy_round_trips_only_exact_spellings() {
+        for (policy, launch, bundle) in [
+            (ProtocolPolicy::Auto, "auto", "Auto"),
+            (ProtocolPolicy::ModernOnly, "modern-only", "ModernOnly"),
+            (ProtocolPolicy::LegacyOnly, "legacy-only", "LegacyOnly"),
+        ] {
+            assert_eq!(policy.display_name(), launch);
+            assert_eq!(ProtocolPolicy::from_launch_value(launch), Some(policy));
+            assert_eq!(serde_json::to_value(policy).unwrap(), bundle);
+            assert_eq!(ProtocolPolicy::from_launch_value(bundle), None);
+        }
+        for invalid in ["", "AUTO", " auto", "legacy-only ", "modern_only", "2026-07-28"] {
+            assert_eq!(ProtocolPolicy::from_launch_value(invalid), None);
+        }
+    }
 
     #[test]
     fn protocol_version_serde_uses_only_exact_wire_versions() {

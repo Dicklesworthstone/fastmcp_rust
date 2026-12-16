@@ -17,7 +17,7 @@ use fastmcp_protocol::extensions::{
 };
 #[cfg(feature = "proxy")]
 use fastmcp_protocol::protocol_policy::ProtocolEra;
-use fastmcp_protocol::protocol_policy::ProtocolPolicy;
+use fastmcp_protocol::protocol_policy::{FASTMCP_PROTOCOL_POLICY_ENV, ProtocolPolicy};
 use fastmcp_protocol::{
     FinalResourceTemplate, LoggingCapability, PromptsCapability, ResourceTemplate,
     ResourcesCapability, ServerCapabilities, ServerExtensionDiscovery, ServerInfo, ToolsCapability,
@@ -62,9 +62,6 @@ use crate::{ProxyCatalog, ProxyClient};
 
 /// Default request timeout in seconds.
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
-
-/// Reserved launch setting written by `fastmcp run` for FastMCP server targets.
-const FASTMCP_PROTOCOL_POLICY_ENV: &str = "FASTMCP_PROTOCOL_POLICY";
 
 /// The selected launch policy is malformed, not valid Unicode, or unavailable
 /// in the compiled server feature set.
@@ -192,16 +189,13 @@ fn registration_name(name: impl FnOnce() -> String) -> String {
 fn protocol_policy_from_server_launch_value(
     value: Option<&OsStr>,
 ) -> Result<Option<ProtocolPolicy>, ServerLaunchPolicyError> {
-    match value {
-        None => Ok(None),
-        Some(value) => match value.to_str() {
-            Some("auto") => Ok(Some(ProtocolPolicy::Auto)),
-            Some("modern-only") => Ok(Some(ProtocolPolicy::ModernOnly)),
-            Some("legacy-only") => Ok(Some(ProtocolPolicy::LegacyOnly)),
-            Some(_) => Err(ServerLaunchPolicyError::InvalidValue),
-            None => Err(ServerLaunchPolicyError::NonUnicode),
-        },
-    }
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.to_str().ok_or(ServerLaunchPolicyError::NonUnicode)?;
+    ProtocolPolicy::from_launch_value(value)
+        .map(Some)
+        .ok_or(ServerLaunchPolicyError::InvalidValue)
 }
 
 fn protocol_policy_from_server_launch_environment()
