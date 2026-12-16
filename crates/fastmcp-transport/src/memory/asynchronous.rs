@@ -18,7 +18,9 @@ mod wait;
 use asupersync::{Cx, channel::mpsc};
 use fastmcp_protocol::JsonRpcMessage;
 
-use super::{MemoryQueuedMessage, MemoryRecvHalf, MemorySendHalf, MemoryTransport};
+use super::{
+    ChannelFrame, MemoryRecvHalf, MemorySendHalf, MemoryTransport, admit_memory_source,
+};
 use crate::{Codec, MAX_CLIENT_TRANSPORT_SOURCE_BYTES, ReceivedTransportFrame, TransportError};
 use wait::await_channel;
 
@@ -26,7 +28,7 @@ use wait::await_channel;
 pub(super) fn encode_message(
     codec: &Codec,
     message: &JsonRpcMessage,
-) -> Result<MemoryQueuedMessage, TransportError> {
+) -> Result<ChannelFrame, TransportError> {
     let mut source = match message {
         JsonRpcMessage::Request(request) => codec.encode_request(request)?,
         JsonRpcMessage::Response(response) => codec.encode_response(response)?,
@@ -41,7 +43,7 @@ pub(super) fn encode_message(
             source.len(),
         )));
     }
-    Ok(MemoryQueuedMessage {
+    Ok(ChannelFrame {
         source: source.into_boxed_slice(),
     })
 }
@@ -95,7 +97,7 @@ fn reservation_error(error: mpsc::CheckedSendError<()>) -> TransportError {
 }
 
 async fn send_message(
-    sender: &mut Option<mpsc::Sender<MemoryQueuedMessage>>,
+    sender: &mut Option<mpsc::Sender<ChannelFrame>>,
     codec: &Codec,
     closed: &mut bool,
     cx: &Cx,
@@ -128,7 +130,7 @@ async fn send_message(
 }
 
 async fn recv_source(
-    receiver: &mut mpsc::Receiver<MemoryQueuedMessage>,
+    receiver: &mut mpsc::Receiver<ChannelFrame>,
     closed: &mut bool,
     cx: &Cx,
 ) -> Result<Box<[u8]>, TransportError> {
@@ -169,7 +171,7 @@ async fn recv_source(
 /// releases its capacity without publishing anything.
 #[must_use = "send or abort the reserved message; dropping releases capacity"]
 pub struct MemorySendPermit<'a> {
-    permit: mpsc::SendPermit<'a, MemoryQueuedMessage>,
+    permit: mpsc::SendPermit<'a, ChannelFrame>,
     codec: &'a Codec,
     closed: &'a mut bool,
 }
@@ -205,14 +207,11 @@ impl MemorySendPermit<'_> {
     pub fn send_frame(self, frame: ReceivedTransportFrame) -> Result<(), TransportError> {
         check_frame_size(self.codec, frame.source().len())?;
         let (_, source) = frame.into_parts();
-        self.commit(MemoryQueuedMessage { source })
+        self.commit(ChannelFrame { source })
             .map_err(|(error, _)| error)
     }
 
-    fn commit(
-        self,
-        queued: MemoryQueuedMessage,
-    ) -> Result<(), (TransportError, MemoryQueuedMessage)> {
+    fn commit(self, queued: ChannelFrame) -> Result<(), (TransportError, ChannelFrame)> {
         let result = self.permit.try_send(queued).map_err(send_error);
         if matches!(result, Err((TransportError::Closed, _))) {
             *self.closed = true;
@@ -227,7 +226,7 @@ impl MemorySendPermit<'_> {
 }
 
 async fn reserve_send<'a>(
-    sender: &'a Option<mpsc::Sender<MemoryQueuedMessage>>,
+    sender: &'a Option<mpsc::Sender<ChannelFrame>>,
     codec: &'a Codec,
     closed: &'a mut bool,
     cx: &'a Cx,
@@ -311,7 +310,7 @@ impl MemoryTransport {
         cx: &Cx,
     ) -> Result<ReceivedTransportFrame, TransportError> {
         let source = recv_source(&mut self.receiver, &mut self.closed, cx).await?;
-        ReceivedTransportFrame::admit(source)
+        admit_memory_source(source, self.codec.max_message_size())
     }
 }
 
@@ -333,8 +332,8 @@ impl MemoryRecvHalf {
             slot @ None => {
                 let receiver = self.receiver.as_mut().ok_or(TransportError::Closed)?;
                 let source = recv_source(receiver, &mut self.closed, cx).await?;
-                let (_, source) = ReceivedTransportFrame::admit(source)?.into_parts();
-                slot.insert(MemoryQueuedMessage { source })
+                let (_, source) = admit_memory_source(source, self.max_message_size)?.into_parts();
+                slot.insert(ChannelFrame { source })
             }
         };
         Ok(&frame.source)
@@ -414,11 +413,11 @@ impl MemoryRecvHalf {
         cx: &Cx,
     ) -> Result<ReceivedTransportFrame, TransportError> {
         if let Some(frame) = self.take_staged(cx)? {
-            return ReceivedTransportFrame::admit(frame.source);
+            return admit_memory_source(frame.source, self.max_message_size);
         }
         let receiver = self.receiver.as_mut().ok_or(TransportError::Closed)?;
         let source = recv_source(receiver, &mut self.closed, cx).await?;
-        ReceivedTransportFrame::admit(source)
+        admit_memory_source(source, self.max_message_size)
     }
 }
 

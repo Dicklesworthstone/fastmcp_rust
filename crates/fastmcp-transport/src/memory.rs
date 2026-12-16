@@ -82,7 +82,7 @@ fn normalize_poll_interval(interval: Duration) -> Duration {
 }
 
 fn send_memory_message(
-    sender: &mut Option<mpsc::Sender<MemoryQueuedMessage>>,
+    sender: &mut Option<mpsc::Sender<ChannelFrame>>,
     codec: &Codec,
     closed: &mut bool,
     cx: &Cx,
@@ -124,19 +124,32 @@ fn send_memory_message(
     }
 }
 
+pub(super) fn admit_memory_source(
+    source: Box<[u8]>,
+    max_message_size: usize,
+) -> Result<ReceivedTransportFrame, TransportError> {
+    if source.len() > max_message_size {
+        return Err(TransportError::Codec(crate::CodecError::MessageTooLarge(
+            source.len(),
+        )));
+    }
+    ReceivedTransportFrame::admit(source)
+}
+
 fn recv_memory_message(
-    receiver: &mut mpsc::Receiver<MemoryQueuedMessage>,
+    receiver: &mut mpsc::Receiver<ChannelFrame>,
+    max_message_size: usize,
     closed: &mut bool,
     poll_interval: Duration,
     cx: &Cx,
 ) -> Result<JsonRpcMessage, TransportError> {
     recv_memory_source(receiver, closed, poll_interval, cx)
-        .and_then(ReceivedTransportFrame::admit)
+        .and_then(|source| admit_memory_source(source, max_message_size))
         .map(ReceivedTransportFrame::into_message)
 }
 
 fn recv_memory_source(
-    receiver: &mut mpsc::Receiver<MemoryQueuedMessage>,
+    receiver: &mut mpsc::Receiver<ChannelFrame>,
     closed: &mut bool,
     poll_interval: Duration,
     cx: &Cx,
@@ -182,10 +195,10 @@ impl std::task::Wake for MemoryReceiveWake {
 }
 
 fn wait_for_memory_frame(
-    receiver: &mut mpsc::Receiver<MemoryQueuedMessage>,
+    receiver: &mut mpsc::Receiver<ChannelFrame>,
     cx: &Cx,
     poll_interval: Duration,
-) -> Result<MemoryQueuedMessage, mpsc::RecvError> {
+) -> Result<ChannelFrame, mpsc::RecvError> {
     use std::task::{Context, Poll, Waker};
 
     let (signal, wakeups) = std::sync::mpsc::sync_channel(1);
@@ -220,7 +233,7 @@ fn wait_for_memory_frame(
 }
 
 fn close_memory_receiver(
-    receiver: &mut Option<mpsc::Receiver<MemoryQueuedMessage>>,
+    receiver: &mut Option<mpsc::Receiver<ChannelFrame>>,
     closed: &mut bool,
 ) {
     *closed = true;
@@ -235,13 +248,144 @@ fn close_memory_receiver(
     while receiver.try_recv().is_ok() {}
 }
 
-/// One bounded memory queue entry with the source committed by its sender.
+/// One validated JSON-RPC frame carried across a caller-supplied or in-memory
+/// bounded channel.
 ///
 /// A typed send commits the bounded encoding of its message. Forwarding an
 /// admitted frame commits its original document instead. The receiver derives
 /// the message and exact body token from the same immutable bytes in both cases.
-struct MemoryQueuedMessage {
-    source: Box<[u8]>,
+///
+/// Callers integrating an external bounded channel pair (such as an in-process
+/// IPC or Nerve bus built on `asupersync::channel::mpsc`) can construct
+/// [`ChannelFrame`] values directly and wire endpoints via
+/// [`MemoryTransport::from_channels`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelFrame {
+    pub(super) source: Box<[u8]>,
+}
+
+impl ChannelFrame {
+    /// Encodes a typed JSON-RPC message into a validated channel frame using
+    /// the default maximum message size.
+    pub fn encode(message: &JsonRpcMessage) -> Result<Self, TransportError> {
+        let codec = Codec::new();
+        asynchronous::encode_message(&codec, message)
+    }
+
+    /// Encodes a typed JSON-RPC message into a validated channel frame with an
+    /// explicit maximum document size in bytes.
+    pub fn encode_with_max_size(
+        message: &JsonRpcMessage,
+        max_message_size: usize,
+    ) -> Result<Self, TransportError> {
+        let mut codec = Codec::new();
+        codec.set_max_message_size(max_message_size);
+        asynchronous::encode_message(&codec, message)
+    }
+
+    /// Converts an already-admitted [`ReceivedTransportFrame`] into a
+    /// [`ChannelFrame`] without reserializing its JSON bytes.
+    #[must_use]
+    pub fn from_frame(frame: ReceivedTransportFrame) -> Self {
+        let (_, source) = frame.into_parts();
+        Self { source }
+    }
+
+    /// Validates and frames raw JSON-RPC document bytes under the default
+    /// maximum message size.
+    ///
+    /// Rejects empty inputs, embedded CR/LF line breaks, oversized payloads,
+    /// and malformed JSON-RPC envelopes before queueing.
+    pub fn from_json_bytes(bytes: impl Into<Box<[u8]>>) -> Result<Self, TransportError> {
+        Self::from_json_bytes_with_max_size(bytes, Codec::new().max_message_size())
+    }
+
+    /// Validates and frames raw JSON-RPC document bytes under an explicit
+    /// maximum document size in bytes.
+    ///
+    /// Rejects empty inputs, embedded CR/LF line breaks, payloads exceeding
+    /// either `max_message_size` or [`crate::MAX_CLIENT_TRANSPORT_SOURCE_BYTES`],
+    /// and malformed JSON-RPC envelopes before queueing.
+    pub fn from_json_bytes_with_max_size(
+        bytes: impl Into<Box<[u8]>>,
+        max_message_size: usize,
+    ) -> Result<Self, TransportError> {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "channel frame must not be empty",
+            )));
+        }
+        if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+            return Err(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "channel frame must not contain embedded CR/LF line breaks",
+            )));
+        }
+        if bytes.len() > max_message_size {
+            return Err(TransportError::Codec(crate::CodecError::MessageTooLarge(
+                bytes.len(),
+            )));
+        }
+        let admitted = ReceivedTransportFrame::admit(bytes)?;
+        Ok(Self::from_frame(admitted))
+    }
+
+    /// Returns the exact committed JSON document bytes without a trailing
+    /// newline.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// Consumes this frame and returns its committed JSON document bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Box<[u8]> {
+        self.source
+    }
+
+    /// Returns the byte length of the framed JSON document.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.source.len()
+    }
+
+    /// Returns whether the framed document is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.source.is_empty()
+    }
+
+    /// Decodes this frame into a typed [`JsonRpcMessage`].
+    pub fn decode(&self) -> Result<JsonRpcMessage, TransportError> {
+        ReceivedTransportFrame::admit(self.source.clone()).map(ReceivedTransportFrame::into_message)
+    }
+
+    /// Converts this frame into a [`ReceivedTransportFrame`] preserving exact
+    /// source spans.
+    pub fn into_received_frame(self) -> Result<ReceivedTransportFrame, TransportError> {
+        ReceivedTransportFrame::admit(self.source)
+    }
+}
+
+/// Bounded sender half carrying [`ChannelFrame`] values.
+pub type ChannelSender = mpsc::Sender<ChannelFrame>;
+
+/// Bounded receiver half carrying [`ChannelFrame`] values.
+pub type ChannelReceiver = mpsc::Receiver<ChannelFrame>;
+
+/// Creates one bounded directional channel for [`ChannelFrame`] values.
+///
+/// Use two directional channels with [`MemoryTransport::from_channels`] when
+/// wiring MCP client and server endpoints onto caller-owned channels.
+///
+/// # Panics
+///
+/// Panics if `capacity` is zero.
+#[must_use]
+pub fn channel(capacity: usize) -> (ChannelSender, ChannelReceiver) {
+    mpsc::channel(capacity)
 }
 
 /// In-memory transport using channels for message passing.
@@ -266,9 +410,9 @@ struct MemoryQueuedMessage {
 /// methods instead await channel readiness without blocking the executor.
 pub struct MemoryTransport {
     /// Channel for sending messages to the peer.
-    sender: Option<mpsc::Sender<MemoryQueuedMessage>>,
+    sender: Option<mpsc::Sender<ChannelFrame>>,
     /// Channel for receiving messages from the peer.
-    receiver: mpsc::Receiver<MemoryQueuedMessage>,
+    receiver: mpsc::Receiver<ChannelFrame>,
     /// Codec for typed validation and serialized-size admission.
     codec: Codec,
     /// Whether the transport has been closed.
@@ -287,14 +431,16 @@ impl std::fmt::Debug for MemoryTransport {
 }
 
 impl MemoryTransport {
-    /// Creates a new memory transport from channel endpoints.
+    /// Creates a new memory transport from caller-supplied bounded channel
+    /// endpoints.
     ///
-    /// This is an internal constructor. Use [`create_memory_transport_pair`]
-    /// to create a connected pair of transports.
-    fn new(
-        sender: mpsc::Sender<MemoryQueuedMessage>,
-        receiver: mpsc::Receiver<MemoryQueuedMessage>,
-    ) -> Self {
+    /// Both halves carry validated [`ChannelFrame`] documents. The transport
+    /// preserves the caller channels' backpressure capacity, enforces the
+    /// configured [`Self::with_max_message_size`] ceiling symmetrically on
+    /// send and receive, and propagates peer disconnection and `Cx`
+    /// cancellation without spawning background tasks.
+    #[must_use]
+    pub fn from_channels(sender: ChannelSender, receiver: ChannelReceiver) -> Self {
         Self {
             sender: Some(sender),
             receiver,
@@ -315,6 +461,23 @@ impl MemoryTransport {
         self
     }
 
+    /// Sets the maximum document bytes admitted on outbound and inbound frames.
+    ///
+    /// Outbound sends and inbound receives exceeding either this bound or
+    /// [`crate::MAX_CLIENT_TRANSPORT_SOURCE_BYTES`] fail with
+    /// [`crate::CodecError::MessageTooLarge`].
+    #[must_use]
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.codec.set_max_message_size(max_message_size);
+        self
+    }
+
+    /// Returns the configured maximum document size in bytes.
+    #[must_use]
+    pub fn max_message_size(&self) -> usize {
+        self.codec.max_message_size()
+    }
+
     /// Returns whether this transport has been closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
@@ -330,7 +493,7 @@ impl MemoryTransport {
     pub fn recv_with_source(&mut self, cx: &Cx) -> Result<ReceivedTransportFrame, TransportError> {
         let source =
             recv_memory_source(&mut self.receiver, &mut self.closed, self.poll_interval, cx)?;
-        ReceivedTransportFrame::admit(source)
+        admit_memory_source(source, self.codec.max_message_size())
     }
 
     /// Separates bounded memory ingress from independently owned egress.
@@ -348,11 +511,13 @@ impl MemoryTransport {
             closed,
             poll_interval,
         } = self;
+        let max_message_size = codec.max_message_size();
 
         (
             MemoryRecvHalf {
                 receiver: Some(receiver),
                 staged: None,
+                max_message_size,
                 closed,
                 poll_interval,
             },
@@ -389,7 +554,13 @@ impl Transport for MemoryTransport {
     }
 
     fn recv(&mut self, cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
-        recv_memory_message(&mut self.receiver, &mut self.closed, self.poll_interval, cx)
+        recv_memory_message(
+            &mut self.receiver,
+            self.codec.max_message_size(),
+            &mut self.closed,
+            self.poll_interval,
+            cx,
+        )
     }
 
     fn close(&mut self, _cx: &Cx) -> Result<(), TransportError> {
@@ -410,10 +581,11 @@ impl Transport for MemoryTransport {
 /// closing it releases the underlying receiver, so the peer's matching send
 /// half observes a terminal channel on its next send attempt.
 pub struct MemoryRecvHalf {
-    receiver: Option<mpsc::Receiver<MemoryQueuedMessage>>,
+    receiver: Option<mpsc::Receiver<ChannelFrame>>,
     // An inspected frame stays here while a relay waits for outbound capacity.
     // Keep just its admitted bytes, and deliver it before the next queue entry.
-    staged: Option<MemoryQueuedMessage>,
+    staged: Option<ChannelFrame>,
+    max_message_size: usize,
     closed: bool,
     poll_interval: Duration,
 }
@@ -434,7 +606,7 @@ impl MemoryRecvHalf {
         self.closed || self.receiver.is_none()
     }
 
-    fn take_staged(&mut self, cx: &Cx) -> Result<Option<MemoryQueuedMessage>, TransportError> {
+    fn take_staged(&mut self, cx: &Cx) -> Result<Option<ChannelFrame>, TransportError> {
         if self.is_closed() {
             return Err(TransportError::Closed);
         }
@@ -461,12 +633,12 @@ impl TransportRecvHalf for MemoryRecvHalf {
 impl ClientTransportRecvHalf for MemoryRecvHalf {
     fn recv_with_source(&mut self, cx: &Cx) -> Result<ReceivedTransportFrame, TransportError> {
         if let Some(frame) = self.take_staged(cx)? {
-            return ReceivedTransportFrame::admit(frame.source);
+            return admit_memory_source(frame.source, self.max_message_size);
         }
 
         let receiver = self.receiver.as_mut().ok_or(TransportError::Closed)?;
         let source = recv_memory_source(receiver, &mut self.closed, self.poll_interval, cx)?;
-        ReceivedTransportFrame::admit(source)
+        admit_memory_source(source, self.max_message_size)
     }
 }
 
@@ -476,7 +648,7 @@ impl ClientTransportRecvHalf for MemoryRecvHalf {
 /// caller context before the nonblocking channel commit, retaining the exact
 /// cancellation contract of [`MemoryTransport::send`].
 pub struct MemorySendHalf {
-    sender: Option<mpsc::Sender<MemoryQueuedMessage>>,
+    sender: Option<mpsc::Sender<ChannelFrame>>,
     codec: Codec,
     closed: bool,
 }
@@ -572,8 +744,8 @@ pub fn create_memory_transport_pair_with_capacity(
     let (client_to_server_tx, client_to_server_rx) = mpsc::channel(capacity);
     let (server_to_client_tx, server_to_client_rx) = mpsc::channel(capacity);
 
-    let client = MemoryTransport::new(client_to_server_tx, server_to_client_rx);
-    let server = MemoryTransport::new(server_to_client_tx, client_to_server_rx);
+    let client = MemoryTransport::from_channels(client_to_server_tx, server_to_client_rx);
+    let server = MemoryTransport::from_channels(server_to_client_tx, client_to_server_rx);
 
     (client, server)
 }
@@ -1653,5 +1825,126 @@ mod tests {
             panic!("the dropped pending sender must leave the endpoint usable");
         };
         assert_eq!(json(&received), json(&first));
+    }
+
+    #[test]
+    fn channel_frame_validates_explicit_framing_and_roundtrips() {
+        let request = JsonRpcMessage::Request(JsonRpcRequest::new(
+            "tools/call",
+            Some(serde_json::json!({"name": "echo"})),
+            7_i64,
+        ));
+        let frame = ChannelFrame::encode(&request).expect("valid request encodes");
+        assert!(!frame.is_empty());
+        assert_eq!(frame.len(), frame.as_bytes().len());
+        assert!(!frame.as_bytes().contains(&b'\n'));
+        assert!(!frame.as_bytes().contains(&b'\r'));
+
+        let decoded = frame.decode().expect("frame decodes cleanly");
+        assert_eq!(json(&decoded), json(&request));
+
+        let reparsed = ChannelFrame::from_json_bytes(frame.as_bytes().to_vec())
+            .expect("single-line JSON-RPC document is admitted");
+        assert_eq!(reparsed, frame);
+
+        // Reject empty input.
+        assert!(matches!(
+            ChannelFrame::from_json_bytes(Vec::new()),
+            Err(TransportError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+
+        // Reject embedded LF and CR line breaks.
+        let mut with_lf = frame.as_bytes().to_vec();
+        with_lf.push(b'\n');
+        assert!(matches!(
+            ChannelFrame::from_json_bytes(with_lf),
+            Err(TransportError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+        let mut with_cr = frame.as_bytes().to_vec();
+        with_cr.push(b'\r');
+        assert!(matches!(
+            ChannelFrame::from_json_bytes(with_cr),
+            Err(TransportError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+
+        // Reject malformed JSON-RPC envelope.
+        assert!(matches!(
+            ChannelFrame::from_json_bytes(br#"{"not":"jsonrpc"}"#.to_vec()),
+            Err(TransportError::Codec(_))
+        ));
+
+        // Enforce explicit size ceiling.
+        let too_small = frame.len() - 1;
+        assert!(matches!(
+            ChannelFrame::encode_with_max_size(&request, too_small),
+            Err(TransportError::Codec(crate::CodecError::MessageTooLarge(_)))
+        ));
+        assert!(matches!(
+            ChannelFrame::from_json_bytes_with_max_size(frame.as_bytes().to_vec(), too_small),
+            Err(TransportError::Codec(crate::CodecError::MessageTooLarge(n))) if n == frame.len()
+        ));
+    }
+
+    #[test]
+    fn from_channels_carries_bidirectional_frames_with_ingress_bounds_and_disconnect() {
+        let cx = Cx::for_testing();
+        let (c2s_tx, c2s_rx) = channel(1);
+        let (s2c_tx, s2c_rx) = channel(1);
+
+        let request =
+            JsonRpcRequest::new("nerve/ping", Some(serde_json::json!({"seq": 1})), 11_i64);
+        let encoded_len = serde_json::to_vec(&request).unwrap().len();
+
+        let mut client =
+            MemoryTransport::from_channels(c2s_tx, s2c_rx).with_max_message_size(encoded_len);
+        let mut server = MemoryTransport::from_channels(s2c_tx.clone(), c2s_rx)
+            .with_max_message_size(encoded_len);
+        assert_eq!(client.max_message_size(), encoded_len);
+        assert_eq!(server.max_message_size(), encoded_len);
+
+        // Bidirectional exchange across caller-supplied channels.
+        client.send_request(&cx, &request).unwrap();
+        let JsonRpcMessage::Request(received_req) = server.recv(&cx).unwrap() else {
+            panic!("expected request");
+        };
+        assert_eq!(received_req.method, "nerve/ping");
+        assert_eq!(received_req.id, Some(RequestId::Number(11)));
+
+        // Capacity-1 backpressure observed before commit on caller-supplied channel.
+        let reply_small =
+            JsonRpcResponse::success(RequestId::Number(11), serde_json::json!({"ok": 1}));
+        server.send_response(&cx, &reply_small).unwrap();
+        let second_reply = JsonRpcMessage::Response(JsonRpcResponse::success(
+            RequestId::Number(12),
+            serde_json::json!({"ok": 2}),
+        ));
+        assert!(matches!(
+            server.send_with_commit_status(&cx, &second_reply),
+            Err(TransportSendError::BackpressureBeforeCommit(_))
+        ));
+        let JsonRpcMessage::Response(received_resp) = client.recv(&cx).unwrap() else {
+            panic!("expected response");
+        };
+        assert_eq!(received_resp.id, Some(RequestId::Number(11)));
+
+        // Direct caller injection exceeding receiver's configured max_message_size
+        // is rejected symmetrically on ingress without closing the endpoint.
+        let oversized = ChannelFrame::encode(&JsonRpcMessage::Response(JsonRpcResponse::success(
+            RequestId::Number(99),
+            serde_json::json!({"blob": "x".repeat(encoded_len + 16)}),
+        )))
+        .unwrap();
+        s2c_tx.try_send(oversized).unwrap();
+        assert!(matches!(
+            client.recv(&cx),
+            Err(TransportError::Codec(crate::CodecError::MessageTooLarge(n))) if n > encoded_len
+        ));
+        assert!(!client.is_closed());
+
+        // Dropping all peer senders surfaces clean disconnect.
+        drop(s2c_tx);
+        drop(server);
+        assert!(matches!(client.recv(&cx), Err(TransportError::Closed)));
+        assert!(client.is_closed());
     }
 }
