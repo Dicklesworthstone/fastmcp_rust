@@ -4149,7 +4149,11 @@ fn classify_client_server_field(
         (InstallTarget::Cline, "oauth" | "metadata") if is_bounded_client_json(value) => {
             ClientServerFieldClass::Local
         }
-        (InstallTarget::Claude | InstallTarget::Cursor, "oauth") => ClientServerFieldClass::Remote,
+        (InstallTarget::Claude | InstallTarget::Cursor, "oauth")
+            if is_bounded_optional_client_object(value) =>
+        {
+            ClientServerFieldClass::Remote
+        }
         _ => ClientServerFieldClass::Unsupported,
     }
 }
@@ -4189,15 +4193,14 @@ fn remote_endpoint_identity(endpoint: &str) -> Result<(String, bool), &'static s
 fn remote_credentials_configured(
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<bool, &'static str> {
+    // The target profile already checked OAuth metadata. Cline permits
+    // bounded JSON on the server, including when the transport is flat.
     if fields
         .get("headers")
         .is_some_and(|headers| !is_bounded_string_map(headers))
         || fields
             .get("auth")
             .is_some_and(|auth| !is_bounded_optional_client_object(auth))
-        || fields
-            .get("oauth")
-            .is_some_and(|oauth| !is_bounded_optional_client_object(oauth))
     {
         return Err("schema validation failed");
     }
@@ -13236,7 +13239,6 @@ fn has_valid_install_profile_fields(
         "url" => value.as_str().is_some_and(|url| !url.trim().is_empty()),
         "headers" => is_bounded_string_map(value),
         "auth" => is_bounded_optional_client_object(value),
-        "oauth" if target != InstallTarget::Cline => is_bounded_optional_client_object(value),
         _ => {
             classify_client_server_field(target, field, value) != ClientServerFieldClass::Unsupported
         }
@@ -22958,6 +22960,78 @@ IFS= read -r end
                     }
                 }
             }
+        }
+
+        #[test]
+        fn cline_remote_oauth_metadata_uses_the_client_profile_in_both_shapes() {
+            use serde_json::{Value, json};
+
+            let parse = |entry: &Value, target| {
+                parse_json_server_entry(Path::new("client.json"), "test", "peer", entry, target)
+            };
+            let url = "https://example.test/";
+            let transport = json!({"type":"sse", "url":url});
+            for oauth in [
+                Value::Null,
+                json!(false),
+                json!(17),
+                json!("private-state"),
+                json!(["private-state", null]),
+                json!({"private-key":"private-state"}),
+            ] {
+                let flat = json!({"type":"sse", "url":url, "oauth":oauth});
+                let nested = json!({"transport":transport, "oauth":oauth});
+                for entry in [&flat, &nested] {
+                    assert!(has_valid_install_profile_fields(
+                        InstallTarget::Cline,
+                        entry.as_object().unwrap()
+                    ));
+                    let peer = parse(entry, Some(InstallTarget::Cline)).unwrap();
+                    assert_eq!(peer.endpoint.as_deref(), Some(url));
+                    assert_eq!(peer.transport, "sse");
+                    assert_eq!(peer.credentials_configured, Some(!oauth.is_null()));
+                    let peers = std::slice::from_ref(&peer);
+                    let bounded = bounded_server_entries(peers);
+                    assert_eq!(bounded.mutation.redacted, !oauth.is_null());
+                    let output = serde_json::to_string(&bounded).unwrap();
+                    assert!(!output.contains("private-"));
+                    assert!(!format_list_table(peers, true).contains("private-"));
+                }
+                for target in [None, Some(InstallTarget::Claude), Some(InstallTarget::Cursor)] {
+                    if let Some(client) = target {
+                        assert_eq!(
+                            has_valid_install_profile_fields(client, flat.as_object().unwrap()),
+                            oauth.is_null() || oauth.is_object()
+                        );
+                    }
+                    if oauth.is_null() || oauth.is_object() {
+                        let peer = parse(&flat, target).unwrap();
+                        assert_eq!(peer.credentials_configured, Some(!oauth.is_null()));
+                    } else {
+                        let error = parse(&flat, target).unwrap_err();
+                        assert!(!error.message.contains("private-"));
+                    }
+                }
+            }
+
+            // The array itself consumes one node from the metadata budget.
+            for mut entry in [json!({"transport":transport}), transport] {
+                entry["oauth"] = json!(vec![Value::Null; CLI_OUTPUT_MAX_ITEMS - 1]);
+                let peer = parse(&entry, Some(InstallTarget::Cline)).unwrap();
+                assert_eq!(peer.credentials_configured, Some(true));
+                entry["oauth"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("private-state"));
+                assert!(!has_valid_install_profile_fields(
+                    InstallTarget::Cline,
+                    entry.as_object().unwrap()
+                ));
+                let error = parse(&entry, Some(InstallTarget::Cline)).unwrap_err();
+                assert!(!error.message.contains("private-"));
+            }
+            let bad_auth = json!({"type":"sse", "url":url, "auth":["private-state"]});
+            assert!(parse(&bad_auth, Some(InstallTarget::Cline)).is_err());
         }
 
         #[test]

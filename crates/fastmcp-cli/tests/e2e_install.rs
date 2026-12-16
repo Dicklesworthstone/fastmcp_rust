@@ -1760,6 +1760,81 @@ fn install_checks_remote_siblings_before_preview_or_publication() {
 }
 
 #[test]
+fn flat_cline_oauth_metadata_survives_install_and_is_redacted_by_list() {
+    use serde_json::{Value, json};
+
+    let (home, path) = private_registry("cline", cline_path);
+    create_secure_fixture_directory(&home, path.parent().unwrap());
+    let remote = json!({
+        "type":"sse", "url":"https://example.invalid/",
+        "oauth":["private-state", {"private-key":true}]
+    });
+    let seed = |peer: &Value| {
+        let document = json!({"mcpServers":{"remote":peer}});
+        write_secure_config_fixture(&path, document.to_string());
+        registry_snapshot(&path)
+    };
+    let preview = preview_args("cline");
+    let install = install_args("cline");
+    let list = ["list", "--target", "cline", "-f", "json"];
+    let mut invalid = remote.clone();
+    invalid["oauth"] = json!(vec!["private-state"; 256]);
+    let before = seed(&invalid);
+    for args in [&preview[..], &install, &list] {
+        let output = run_cli_with_home(&home, args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-"));
+        assert_eq!(registry_snapshot(&path), before);
+    }
+
+    let before = seed(&remote);
+    let output = run_cli_with_home(&home, &preview);
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    assert!(stdout_str(&output).starts_with("Dry-run: proposed update"));
+    assert!(!stdout_str(&output).contains("private-"));
+    assert!(!stderr_str(&output).contains("private-"));
+    assert_eq!(registry_snapshot(&path), before);
+    let output = run_cli_with_home(&home, &install);
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    assert!(!stdout_str(&output).contains("private-"));
+    assert!(!stderr_str(&output).contains("private-"));
+    let saved = registry_snapshot(&path);
+    let document: Value = serde_json::from_slice(&saved.0).unwrap();
+    assert_eq!(document["mcpServers"]["remote"], remote);
+    assert_eq!(document["mcpServers"]["probe"]["transport"]["type"], "stdio");
+    for format in ["json", "yaml", "table"] {
+        let output = run_cli_with_home(
+            &home,
+            &["list", "--target", "cline", "-f", format, "--verbose"],
+        );
+        assert!(output.status.success(), "{format} {}", stderr_str(&output));
+        let rendered = stdout_str(&output);
+        assert!(rendered.contains("https://example.invalid/"));
+        assert!(!rendered.contains("private-"));
+        assert!(!stderr_str(&output).contains("private-"));
+        if format == "table" {
+            assert!(rendered.lines().any(|line| {
+                line.contains("remote | sse") && line.ends_with("| configured")
+            }));
+        } else {
+            let catalog: Value = if format == "json" {
+                serde_json::from_str(&rendered).unwrap()
+            } else {
+                serde_yaml::from_str(&rendered).unwrap()
+            };
+            let rows = catalog["servers"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            let peer = rows.iter().find(|row| row["name"] == "remote").unwrap();
+            assert_eq!(peer["credentials_configured"], true);
+            assert_eq!(peer["transport"], "sse");
+            assert!(peer.get("oauth").is_none());
+        }
+        assert_eq!(registry_snapshot(&path), saved);
+    }
+}
+
+#[test]
 fn list_requires_named_entries_across_installed_and_custom_files() {
     for (target, client_path) in CLIENTS {
         let (home, path) = private_registry(target, client_path);
