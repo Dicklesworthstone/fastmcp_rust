@@ -116,6 +116,15 @@ impl TestConsole {
         &self.inner
     }
 
+    /// Create an independently configured renderer writing into this capture.
+    ///
+    /// Use this with APIs that take ownership, such as
+    /// [`crate::logging::RichSubscriberBuilder::with_console`].
+    #[must_use]
+    pub fn owned_console(&self) -> FastMcpConsole {
+        FastMcpConsole::with_writer(BufferWriter(Arc::clone(&self.buffer)), self.report_as_rich)
+    }
+
     /// Get all captured output (ANSI codes stripped)
     #[must_use]
     pub fn output(&self) -> Vec<String> {
@@ -331,6 +340,25 @@ mod tests {
         assert!(tc.is_rich());
         assert!(tc.console().is_rich());
         assert_eq!(tc.is_rich(), tc.console().is_rich());
+    }
+
+    #[test]
+    fn owned_console_shares_only_the_selected_capture() {
+        let plain = TestConsole::new();
+        let rich = TestConsole::new_rich();
+        let owned = rich.owned_console();
+        assert!(owned.is_rich());
+        assert!(!plain.owned_console().is_rich());
+        rich.console().print_plain("first");
+        owned.print("[bold]second[/]");
+        assert_eq!(rich.output(), ["first", "second"]);
+        assert!(rich.raw_output()[1].contains('\x1b'));
+        assert!(plain.output().is_empty());
+
+        rich.clear();
+        owned.print_plain("third");
+        assert_eq!(rich.output(), ["third"]);
+        assert!(plain.output().is_empty());
     }
 
     #[test]

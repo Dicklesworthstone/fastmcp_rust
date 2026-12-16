@@ -12,7 +12,7 @@ use crate::detection::DisplayContext;
 use crate::theme::FastMcpTheme;
 use rich_rust::prelude::*;
 
-const MAX_LOG_FIELDS: usize = 64;
+pub(super) const MAX_LOG_FIELDS: usize = 64;
 
 /// Formats tracing events into rich, styled output.
 ///
@@ -81,6 +81,10 @@ impl RichLogFormatter {
     #[must_use]
     pub fn should_use_rich(&self) -> bool {
         self.context.is_human()
+    }
+
+    pub(super) fn file_to_display<'a>(&self, file: Option<&'a str>) -> Option<&'a str> {
+        file.filter(|_| self.show_file_line)
     }
 
     /// Get the style for a given log level.
@@ -258,6 +262,16 @@ impl RichLogFormatter {
     /// Format a complete log event.
     #[must_use]
     pub fn format_event(&self, event: &LogEvent) -> FormattedLog {
+        self.format_collected_event(event, false)
+    }
+
+    // A tracing visitor may have stopped collecting before display formatting.
+    // Count that omission in the same budget as fields omitted for width.
+    pub(super) fn format_collected_event(
+        &self,
+        event: &LogEvent,
+        omitted_fields: bool,
+    ) -> FormattedLog {
         let level_badge = self.format_level_badge(event.level);
         let timestamp = event
             .timestamp
@@ -269,22 +283,22 @@ impl RichLogFormatter {
         let component_limit = self
             .effective_max_width()
             .min(DEFAULT_TERMINAL_FIELD_MAX_CHARS);
-        let file_line = if self.show_file_line {
-            event.file.as_deref().map(|file| {
-                let file = bounded_redacted_terminal_text(file, component_limit);
-                let file_line = if let Some(line) = event.line {
-                    format!("{file}:{line}")
-                } else {
-                    file
-                };
-                bounded_redacted_terminal_text(&file_line, component_limit)
-            })
-        } else {
-            None
-        };
+        let file_line = self.file_to_display(event.file.as_deref()).map(|file| {
+            let file = bounded_redacted_terminal_text(file, component_limit);
+            let file_line = if let Some(line) = event.line {
+                format!("{file}:{line}")
+            } else {
+                file
+            };
+            bounded_redacted_terminal_text(&file_line, component_limit)
+        });
         let reserved_file_fields = usize::from(file_line.is_some());
         let event_field_limit = MAX_LOG_FIELDS.saturating_sub(reserved_file_fields);
-        let total_fields = event.fields.len().saturating_add(reserved_file_fields);
+        let total_fields = event
+            .fields
+            .len()
+            .saturating_add(reserved_file_fields)
+            .saturating_add(usize::from(omitted_fields));
         let fields = self.format_field_pairs(
             event
                 .fields

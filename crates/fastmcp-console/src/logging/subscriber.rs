@@ -15,14 +15,14 @@ use tracing_subscriber::registry::LookupSpan;
 
 use crate::console::{
     DEFAULT_LOG_MESSAGE_MAX_CHARS, DEFAULT_TERMINAL_FIELD_MAX_CHARS, FastMcpConsole,
-    bounded_redacted_terminal_text, strip_markup,
+    REDACTED_VALUE, bounded_redacted_terminal_text, is_credential_key, strip_markup,
 };
 use crate::detection::DisplayContext;
 use crate::theme::FastMcpTheme;
 
+use super::formatter::MAX_LOG_FIELDS;
 use super::{LogEvent, LogLevel, RichLogFormatter};
 
-const MAX_CAPTURE_FIELDS: usize = 64;
 const LOG_SOURCE_CAPTURE_MULTIPLIER: usize = 4;
 
 struct BoundedValueWriter {
@@ -93,26 +93,27 @@ pub struct RichLayer {
 }
 
 enum LayerConsole {
-    Global(&'static FastMcpConsole),
+    Global,
     Owned(Box<FastMcpConsole>),
 }
 
 impl LayerConsole {
     fn get(&self) -> &FastMcpConsole {
         match self {
-            Self::Global(console) => console,
+            Self::Global => crate::console::console(),
             Self::Owned(console) => console,
         }
     }
 }
 
 impl RichLayer {
-    /// Create a new rich layer.
+    /// Create a rich layer. The first event uses the global console unless
+    /// an owned console was supplied with [`Self::with_console`].
     #[must_use]
     pub fn new(formatter: RichLogFormatter, include_timestamps: bool) -> Self {
         Self {
             formatter,
-            console: LayerConsole::Global(crate::console::console()),
+            console: LayerConsole::Global,
             include_timestamps,
         }
     }
@@ -145,63 +146,62 @@ impl RichLayer {
 struct FieldCollector {
     message: Option<String>,
     fields: Vec<(String, String)>,
+    reserve_file: bool,
+    omitted_fields: bool,
 }
 
 impl FieldCollector {
-    fn record_value(&mut self, field: &Field, value: &str) {
-        let display_limit = if field.name() == "message" {
-            DEFAULT_LOG_MESSAGE_MAX_CHARS
-        } else {
-            DEFAULT_TERMINAL_FIELD_MAX_CHARS
-        };
-        let capture_limit = display_limit.saturating_mul(LOG_SOURCE_CAPTURE_MULTIPLIER);
-        let value = bounded_source_text(value, capture_limit);
+    fn is_full(&self) -> bool {
+        self.fields.len() >= MAX_LOG_FIELDS - usize::from(self.reserve_file)
+    }
+
+    fn record_with(&mut self, field: &Field, capture: impl FnOnce(usize) -> String) {
+        // User Debug/Display implementations can do work of their own.
+        // Only invoke them for values that can contribute to this event.
         if field.name() == "message" {
-            if self.message.is_none() {
-                self.message = Some(value);
-            }
-        } else if self.fields.len() < MAX_CAPTURE_FIELDS {
-            let key = bounded_redacted_terminal_text(
-                field.name(),
-                DEFAULT_TERMINAL_FIELD_MAX_CHARS.saturating_mul(LOG_SOURCE_CAPTURE_MULTIPLIER),
-            );
-            self.fields.push((key, value));
+            self.message.get_or_insert_with(|| {
+                capture(DEFAULT_LOG_MESSAGE_MAX_CHARS * LOG_SOURCE_CAPTURE_MULTIPLIER)
+            });
+            return;
         }
+        if self.is_full() {
+            self.omitted_fields = true;
+            return;
+        }
+        let limit = DEFAULT_TERMINAL_FIELD_MAX_CHARS * LOG_SOURCE_CAPTURE_MULTIPLIER;
+        let value = if is_credential_key(field.name()) {
+            REDACTED_VALUE.to_owned()
+        } else {
+            capture(limit)
+        };
+        let key = bounded_redacted_terminal_text(field.name(), limit);
+        self.fields.push((key, value));
     }
 }
 
 impl Visit for FieldCollector {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let display_limit = if field.name() == "message" {
-            DEFAULT_LOG_MESSAGE_MAX_CHARS
-        } else {
-            DEFAULT_TERMINAL_FIELD_MAX_CHARS
-        };
-        let value = bounded_debug_value(
-            value,
-            display_limit.saturating_mul(LOG_SOURCE_CAPTURE_MULTIPLIER),
-        );
-        self.record_value(field, &value);
+        self.record_with(field, |limit| bounded_debug_value(value, limit));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.record_value(field, value);
+        self.record_with(field, |limit| bounded_source_text(value, limit));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.record_value(field, if value { "true" } else { "false" });
+        self.record_with(field, |_| value.to_string());
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.record_value(field, &value.to_string());
+        self.record_with(field, |_| value.to_string());
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.record_value(field, &value.to_string());
+        self.record_with(field, |_| value.to_string());
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.record_value(field, &value.to_string());
+        self.record_with(field, |_| value.to_string());
     }
 }
 
@@ -211,19 +211,33 @@ where
 {
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let metadata = event.metadata();
-        let mut collector = FieldCollector::default();
+        let file = self.formatter.file_to_display(metadata.file());
+        let mut collector = FieldCollector {
+            reserve_file: file.is_some(),
+            ..FieldCollector::default()
+        };
         event.record(&mut collector);
 
-        if let Some(scope) = ctx.event_scope(event) {
-            let spans: Vec<String> = scope
-                .from_root()
-                .take(MAX_CAPTURE_FIELDS)
-                .map(|span| bounded_source_text(span.name(), DEFAULT_TERMINAL_FIELD_MAX_CHARS))
-                .collect();
-            if !spans.is_empty() && collector.fields.len() < MAX_CAPTURE_FIELDS {
-                collector
-                    .fields
-                    .push(("span".to_string(), spans.join("::")));
+        if let Some(mut scope) = ctx.event_scope(event) {
+            if collector.is_full() {
+                collector.omitted_fields = true;
+            } else {
+                // from_root() collects every ancestor before applying take().
+                // Bound the walk from the event, then restore display order.
+                let mut spans: Vec<_> = scope
+                    .by_ref()
+                    .take(MAX_LOG_FIELDS)
+                    .map(|span| bounded_source_text(span.name(), DEFAULT_TERMINAL_FIELD_MAX_CHARS))
+                    .collect();
+                if scope.next().is_some() {
+                    spans.push("...".to_owned());
+                }
+                if !spans.is_empty() {
+                    spans.reverse();
+                    collector
+                        .fields
+                        .push(("span".to_string(), spans.join("::")));
+                }
             }
         }
 
@@ -244,18 +258,21 @@ where
         if let Some(ts) = self.timestamp_string() {
             log_event = log_event.with_timestamp(ts);
         }
-        if let Some(file) = metadata.file() {
+        if let Some(file) = file {
             log_event = log_event.with_file(bounded_redacted_terminal_text(
                 file,
                 DEFAULT_TERMINAL_FIELD_MAX_CHARS.saturating_mul(LOG_SOURCE_CAPTURE_MULTIPLIER),
             ));
-        }
-        if let Some(line) = metadata.line() {
-            log_event = log_event.with_line(line);
+            if let Some(line) = metadata.line() {
+                log_event = log_event.with_line(line);
+            }
         }
         log_event.fields = collector.fields;
 
-        let line = self.formatter.format_line(&log_event);
+        let line = self
+            .formatter
+            .format_collected_event(&log_event, collector.omitted_fields)
+            .to_line();
         let console = self.console.get();
         if console.is_rich() && self.formatter.should_use_rich() {
             console.print(&line);
@@ -403,7 +420,7 @@ impl RichSubscriberBuilder {
         } else if explicit_context.is_some() {
             LayerConsole::Owned(Box::new(FastMcpConsole::with_enabled(context.is_human())))
         } else {
-            LayerConsole::Global(crate::console::console())
+            LayerConsole::Global
         };
         let layer = RichLayer {
             formatter,
@@ -449,6 +466,7 @@ impl fmt::Debug for RichSubscriberBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestConsole;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tracing::{Level, debug, event, info, info_span};
 
@@ -491,7 +509,45 @@ mod tests {
 
     #[test]
     fn test_builder_builds() {
-        let _subscriber = RichSubscriberBuilder::new().build();
+        use crate::console::init_console;
+
+        // Exercise global initialization in a fresh process so other console
+        // tests cannot choose the global mode before this test runs.
+        const TEST: &str = "logging::subscriber::tests::test_builder_builds";
+        const CHILD: &str = "FASTMCP_CONSOLE_SUBSCRIBER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, TEST)
+                .env("FASTMCP_PLAIN", "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{stderr}");
+            assert_eq!(stderr.matches("global-event").count(), 1, "{stderr}");
+            assert!(!stderr.contains("private-event"));
+            assert!(!stderr.contains("filtered-event"));
+            assert!(!stderr.contains('\x1b'));
+            return;
+        }
+        assert_eq!(std::env::var(CHILD).unwrap(), TEST);
+        assert!(std::env::args_os().any(|arg| arg == TEST));
+        let capture = TestConsole::new();
+        let formatter = RichLogFormatter::new(crate::theme::theme(), DisplayContext::new_agent())
+            .with_target(false);
+        let layer = RichLayer::new(formatter, false).with_console(capture.owned_console());
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            info!(message = "private-event");
+        });
+        assert_eq!(capture.output(), ["[INFO ] private-event"]);
+        let subscriber = RichSubscriberBuilder::new().build();
+        tracing::subscriber::with_default(subscriber, || {
+            debug!(message = "filtered-event");
+            init_console(false).expect("no event has used the global console yet");
+            info!(message = "global-event");
+            assert!(init_console(true).is_err());
+        });
+        assert_eq!(capture.output(), ["[INFO ] private-event"]);
     }
 
     #[test]
@@ -583,12 +639,13 @@ mod tests {
 
     #[test]
     fn test_layer_processes_event_without_span_scope() {
+        let capture = TestConsole::new();
         let formatter = RichLogFormatter::new(crate::theme::theme(), DisplayContext::new_agent())
             .with_timestamp(false)
             .with_target(true)
             .with_file_line(true)
             .with_max_width(Some(80));
-        let layer = RichLayer::new(formatter, false);
+        let layer = RichLayer::new(formatter, false).with_console(capture.owned_console());
         let subscriber = tracing_subscriber::registry().with(layer);
 
         tracing::subscriber::with_default(subscriber, || {
@@ -600,16 +657,22 @@ mod tests {
                 ok = true
             );
         });
+        let lines = capture.output();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("action=sync"));
+        assert!(lines[1].contains("plain_event user=alice retries=2 ok=true"));
+        assert!(lines.iter().all(|line| !line.contains("span=")));
     }
 
     #[test]
     fn test_layer_processes_event_with_span_scope_and_all_field_types() {
+        let capture = TestConsole::new();
         let formatter = RichLogFormatter::new(crate::theme::theme(), DisplayContext::new_agent())
             .with_timestamp(true)
             .with_target(true)
             .with_file_line(true)
             .with_max_width(Some(120));
-        let layer = RichLayer::new(formatter, true);
+        let layer = RichLayer::new(formatter, true).with_console(capture.owned_console());
         let subscriber = tracing_subscriber::registry().with(layer);
 
         tracing::subscriber::with_default(subscriber, || {
@@ -627,11 +690,147 @@ mod tests {
 
             debug!(message = "second_message");
         });
+        let lines = capture.output();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("[INFO ]"));
+        assert!(lines[0].contains("structured flag=true count_i=-5 count_u=42 ratio=3.5"));
+        assert!(lines[0].contains("debug_val=[1, 2, 3] span=subscriber_scope"));
+        assert!(lines[1].contains("[DEBUG]"));
+        assert!(lines[1].contains("second_message span=subscriber_scope"));
     }
 
     // =========================================================================
     // Additional coverage tests (bd-i167)
     // =========================================================================
+
+    #[test]
+    fn sensitive_fields_are_redacted_before_formatting_in_both_modes() {
+        struct Counted<'a>(&'a AtomicUsize, &'static str);
+
+        impl fmt::Debug for Counted<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                f.write_str(self.1)
+            }
+        }
+
+        for capture in [TestConsole::new(), TestConsole::new_rich()] {
+            let hidden = AtomicUsize::new(0);
+            let visible = AtomicUsize::new(0);
+            let subscriber = RichSubscriberBuilder::new()
+                .with_console(capture.owned_console())
+                .with_targets(false)
+                .with_timestamps(false)
+                .build();
+            tracing::subscriber::with_default(subscriber, || {
+                info!(
+                    message = "connected",
+                    access_token = ?Counted(&hidden, "private-debug"),
+                    token_hint = ?Counted(&visible, "public-hint"),
+                    password = "private-string"
+                );
+            });
+            assert_eq!(hidden.load(Ordering::Relaxed), 0);
+            assert_eq!(visible.load(Ordering::Relaxed), 1);
+            let lines = capture.output();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("connected access_token=[REDACTED]"));
+            assert!(lines[0].contains("token_hint=public-hint password=[REDACTED]"));
+            assert!(!capture.raw_output().join("\n").contains("private-"));
+        }
+    }
+
+    #[test]
+    fn field_budget_skips_discarded_values_and_preserves_the_first_message() {
+        use tracing::field::{FieldSet, Value};
+
+        // Dispatch a real event, including duplicate message fields that the
+        // normal event macro would not emit. Only the last slots vary.
+        const NAMES: [&str; MAX_LOG_FIELDS + 3] = {
+            let mut names = ["k"; MAX_LOG_FIELDS + 3];
+            names[MAX_LOG_FIELDS + 1] = "message";
+            names[MAX_LOG_FIELDS + 2] = "message";
+            names
+        };
+        static META: tracing::Metadata<'static> = tracing::Metadata::new(
+            "budget",
+            "test",
+            Level::INFO,
+            Some("source.rs"),
+            Some(42),
+            None,
+            FieldSet::new(&NAMES, tracing::callsite::Identifier(&NOP_CALLSITE)),
+            tracing::metadata::Kind::EVENT,
+        );
+        let visits = AtomicUsize::new(0);
+        let discarded = tracing::field::debug(EndlessDebugIterator { visits: &visits });
+        let mut values = [Some(&1_u64 as &dyn Value); NAMES.len()];
+        values[MAX_LOG_FIELDS] = None;
+        values[MAX_LOG_FIELDS + 1] = Some(&"first");
+        values[MAX_LOG_FIELDS + 2] = Some(&discarded);
+        let capture = TestConsole::new();
+        let subscriber = |file| {
+            RichSubscriberBuilder::new()
+                .with_console(capture.owned_console())
+                .with_timestamps(false)
+                .with_targets(false)
+                .with_file_line(file)
+                .build()
+        };
+        tracing::subscriber::with_default(subscriber(false), || {
+            Event::dispatch(&META, &META.fields().value_set_all(&values));
+            let span = info_span!("omitted");
+            span.in_scope(|| Event::dispatch(&META, &META.fields().value_set_all(&values)));
+            values[MAX_LOG_FIELDS] = Some(&discarded);
+            Event::dispatch(&META, &META.fields().value_set_all(&values));
+        });
+        tracing::subscriber::with_default(subscriber(true), || {
+            values[MAX_LOG_FIELDS] = None;
+            values[MAX_LOG_FIELDS - 1] = None;
+            Event::dispatch(&META, &META.fields().value_set_all(&values));
+            values[MAX_LOG_FIELDS - 1] = Some(&discarded);
+            Event::dispatch(&META, &META.fields().value_set_all(&values));
+        });
+        assert_eq!(visits.load(Ordering::Relaxed), 0);
+        let prefix = format!("[INFO ] first{}", " k=1".repeat(MAX_LOG_FIELDS - 1));
+        assert_eq!(
+            capture.output(),
+            [
+                format!("{prefix} k=1"),
+                format!("{prefix} k=1 ..."),
+                format!("{prefix} k=1 ..."),
+                format!("{prefix} file=source.rs:42"),
+                format!("{prefix} file=source.rs:42 ..."),
+            ]
+        );
+    }
+
+    #[test]
+    fn deep_scope_keeps_the_nearest_spans_and_marks_missing_ancestors() {
+        let capture = TestConsole::new();
+        let subscriber = RichSubscriberBuilder::new()
+            .with_console(capture.owned_console())
+            .with_timestamps(false)
+            .with_targets(false)
+            .build();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut parent = info_span!("root");
+            for _ in 1..MAX_LOG_FIELDS {
+                parent = info_span!(parent: &parent, "s");
+            }
+            info!(parent: &parent, message = "full");
+            let leaf = info_span!(parent: &parent, "leaf");
+            info!(parent: &leaf, message = "overflow");
+        });
+        let chain = "::s".repeat(MAX_LOG_FIELDS - 1);
+        assert_eq!(
+            capture.output(),
+            [
+                format!("[INFO ] full span=root{chain}"),
+                format!("[INFO ] overflow span=...{chain}::leaf"),
+            ]
+        );
+    }
 
     #[test]
     fn field_collector_default_is_empty() {
