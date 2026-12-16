@@ -1593,6 +1593,83 @@ fn install_and_preview_require_object_siblings() {
 }
 
 #[test]
+fn install_and_preview_refuse_invalid_sibling_launch_without_writing() {
+    use fastmcp_client::mcp_config::McpConfig;
+    use serde_json::{Value, json};
+
+    for (target, client_path) in CLIENTS {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        let seed = |name: &str, environment: &Value| {
+            let launch = json!({"type":"stdio", "command":"/bin/echo", "env":environment});
+            let entry = if target == "cline" {
+                json!({"transport":launch})
+            } else {
+                launch
+            };
+            let document = json!({"mcpServers":{(name):entry}});
+            write_secure_config_fixture(&path, document.to_string());
+            document
+        };
+        let preview = preview_args(target);
+        let install = install_args(target);
+        let list = ["list", "--target", target, "-f", "json", "--verbose"];
+        for (name, environment) in [
+            ("private-sibling", json!({"FASTMCP_PROTOCOL_POLICY":"private-typo"})),
+            ("private-sibling", Value::Null),
+            ("probe", Value::Null),
+        ] {
+            seed(name, &environment);
+            let before = registry_snapshot(&path);
+            assert!(McpConfig::from_file(&path).is_err());
+            for args in [&preview[..], &install, &list] {
+                let output = run_cli_with_home(&home, args);
+                assert!(!output.status.success(), "{target} {args:?}");
+                assert!(output.stdout.is_empty());
+                let error = stderr_str(&output);
+                assert!(!error.contains("private-typo"));
+                if name != "probe" && args[0] == "install" {
+                    assert!(error.contains("invalid stdio settings in another server"));
+                    assert!(!error.contains(name));
+                }
+                assert_eq!(registry_snapshot(&path), before);
+            }
+        }
+
+        let document = seed(
+            "private-sibling",
+            &json!({"FASTMCP_PROTOCOL_POLICY":"modern-only"}),
+        );
+        let before = registry_snapshot(&path);
+        let output = run_cli_with_home(&home, &preview);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(!stdout_str(&output).contains("private-sibling"));
+        assert_eq!(registry_snapshot(&path), before);
+        let output = run_cli_with_home(&home, &install);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let saved = registry_snapshot(&path);
+        let installed: Value = serde_json::from_slice(&saved.0).unwrap();
+        assert_eq!(
+            installed["mcpServers"]["private-sibling"],
+            document["mcpServers"]["private-sibling"]
+        );
+        let config = McpConfig::from_file(&path).unwrap();
+        let output = run_cli_with_home(&home, &list);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = listed["servers"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for name in ["private-sibling", "probe"] {
+            let server = config.get_server(name).unwrap();
+            assert_eq!(server.env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+            let row = rows.iter().find(|row| row["name"] == name).unwrap();
+            assert_eq!(row["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
+        }
+        assert_eq!(registry_snapshot(&path), saved);
+    }
+}
+
+#[test]
 fn list_requires_named_entries_across_installed_and_custom_files() {
     for (target, client_path) in CLIENTS {
         let (home, path) = private_registry(target, client_path);

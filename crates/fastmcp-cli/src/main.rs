@@ -13072,12 +13072,27 @@ struct McpServerConfig {
     command: String,
     #[serde(default)]
     args: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_stdio_environment",
+        skip_serializing_if = "Option::is_none"
+    )]
     env: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cwd: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     disabled: bool,
+}
+
+// Match the client loader. Omitting env is valid, but an explicit null
+// cannot stand in for a string map.
+fn present_stdio_environment<'de, D>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    HashMap::deserialize(deserializer).map(Some)
 }
 
 fn server_configs_semantically_equal(left: &McpServerConfig, right: &McpServerConfig) -> bool {
@@ -13137,7 +13152,7 @@ fn install_config_with_preserved_environment(
             .map(Path::new);
         fastmcp_client::mcp_config::validate_stdio_launch(command, args, cwd)
             .map_err(fastmcp_core::McpError::invalid_params)?;
-        let Some(env) = fields.get("env").filter(|value| !value.is_null()) else {
+        let Some(env) = fields.get("env") else {
             continue;
         };
         let environment = merged.env.get_or_insert_with(HashMap::new);
@@ -13245,6 +13260,38 @@ fn has_valid_install_profile_fields(
     })
 }
 
+// Inspect only the launch and its outer disabled flag. Keep client-owned
+// metadata out of both no-op detection and sibling validation.
+fn nested_stdio_config(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Option<McpServerConfig> {
+    if fields.keys().any(|field| {
+        matches!(
+            field.as_str(),
+            "type"
+                | "transportType"
+                | "command"
+                | "args"
+                | "env"
+                | "cwd"
+                | "url"
+                | "headers"
+                | "auth"
+        )
+    }) {
+        return None;
+    }
+    let transport = fields.get("transport")?;
+    if classify_cline_transport(transport) != ClientServerFieldClass::Local {
+        return None;
+    }
+    let mut config = McpServerConfig::deserialize(transport).ok()?;
+    if let Some(disabled) = fields.get("disabled") {
+        config.disabled = disabled.as_bool()?;
+    }
+    Some(config)
+}
+
 fn effective_installed_server_config(
     target: InstallTarget,
     entry: &serde_json::Value,
@@ -13259,46 +13306,12 @@ fn effective_installed_server_config(
         return None;
     }
     if target == InstallTarget::Cline && fields.contains_key("transport") {
-        if fields.keys().any(|field| {
-            matches!(
-                field.as_str(),
-                "type"
-                    | "transportType"
-                    | "command"
-                    | "args"
-                    | "env"
-                    | "cwd"
-                    | "url"
-                    | "headers"
-                    | "auth"
-            )
-        }) {
-            return None;
-        }
-        let transport = fields.get("transport")?.as_object()?;
-        if transport
-            .keys()
-            .any(|field| !matches!(field.as_str(), "type" | "command" | "args" | "cwd" | "env"))
-            || install_entry_has_remote_transport(transport)
-            || transport.get("type").and_then(serde_json::Value::as_str) != Some("stdio")
-        {
-            return None;
-        }
-        let mut normalized = serde_json::Map::new();
-        for field in ["command", "args", "cwd", "env"] {
-            if let Some(value) = transport.get(field) {
-                normalized.insert(field.to_owned(), value.clone());
-            }
-        }
-        if let Some(disabled) = fields.get("disabled") {
-            normalized.insert("disabled".to_owned(), disabled.clone());
-        }
-        return McpServerConfig::deserialize(serde_json::Value::Object(normalized)).ok();
+        return nested_stdio_config(fields);
     }
     if install_entry_has_remote_transport(fields) {
         return None;
     }
-    McpServerConfig::deserialize(entry.clone()).ok()
+    McpServerConfig::deserialize(entry).ok()
 }
 
 fn merge_install_server_entry(
@@ -17025,11 +17038,68 @@ where
     ))
 }
 
+// A single invalid launch prevents list from reading any row. Check shared
+// launch fields without requiring ownership of other clients' metadata.
+fn validate_sibling_stdio(
+    path: &Path,
+    registry_name: &str,
+    target: InstallTarget,
+    entry: &serde_json::Map<String, serde_json::Value>,
+) -> McpResult<()> {
+    let invalid = || {
+        invalid_config_document(
+            path,
+            registry_name,
+            "invalid stdio settings in another server",
+        )
+    };
+    let declares_stdio = |fields: &serde_json::Map<String, serde_json::Value>| {
+        fields.contains_key("command")
+            || ["type", "transportType"]
+                .into_iter()
+                .any(|key| fields.get(key).and_then(serde_json::Value::as_str) == Some("stdio"))
+    };
+    let config = if entry
+        .get("transport")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(declares_stdio)
+    {
+        if target != InstallTarget::Cline {
+            return Err(invalid());
+        }
+        nested_stdio_config(entry).ok_or_else(invalid)?
+    } else if declares_stdio(entry) {
+        // The launch projection ignores extra fields. Reject conflicting
+        // transport controls first, using the same profile as list.
+        for key in [
+            "type",
+            "transportType",
+            "transport",
+            "url",
+            "headers",
+            "auth",
+            "oauth",
+        ] {
+            if let Some(value) = entry.get(key)
+                && classify_client_server_field(target, key, value)
+                    != ClientServerFieldClass::Local
+            {
+                return Err(invalid());
+            }
+        }
+        McpServerConfig::deserialize(entry).map_err(|_| invalid())?
+    } else {
+        return Ok(());
+    };
+    validate_stdio_server_entry(path, registry_name, "<sibling>", &config).map_err(|_| invalid())
+}
+
 fn validate_install_registry(
     config_path: &Path,
     registry_name: &str,
     registry: &serde_json::Map<String, serde_json::Value>,
     inserted_name: &str,
+    target: InstallTarget,
 ) -> McpResult<()> {
     if registry.len() > CLI_OUTPUT_MAX_ITEMS
         || (registry.len() == CLI_OUTPUT_MAX_ITEMS && !registry.contains_key(inserted_name))
@@ -17077,6 +17147,11 @@ fn validate_install_registry(
                     sanitize_config_path(config_path)
                 )));
             }
+        }
+        // The selected row is validated after merging, so install can still
+        // repair the reserved policy or migrate a flat Cline entry.
+        if name != inserted_name {
+            validate_sibling_stdio(config_path, registry_name, target, entry)?;
         }
     }
     Ok(())
@@ -17132,7 +17207,7 @@ fn apply_install_entry(
         })?;
     let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
     let config_path_display = sanitize_config_path(config_path);
-    validate_install_registry(config_path, registry_name, registry, &config.0)?;
+    validate_install_registry(config_path, registry_name, registry, &config.0, target)?;
     let entry_existed = if let Some(entry) = registry.get_mut(&config.0) {
         let effective = effective_installed_server_config(target, entry);
         let existing = entry.as_object_mut().ok_or_else(|| {
@@ -21960,6 +22035,100 @@ IFS= read -r end
         }
 
         #[test]
+        fn install_checks_sibling_stdio_before_insert_update_or_noop() {
+            use serde_json::{Value, json};
+
+            let config = generate_server_config(
+                "selected",
+                "new",
+                &[],
+                None,
+                CliProtocolPolicy::ModernOnly,
+            )
+            .unwrap();
+            let apply = |document: &mut Value| {
+                apply_install_entry(
+                    document,
+                    Path::new("client.json"),
+                    "mcpServers",
+                    &config,
+                    InstallTarget::Cline,
+                )
+            };
+            let launch = json!({
+                "type":"stdio", "command":"server", "args":[""], "cwd":"workspace",
+                "env":{"FASTMCP_PROTOCOL_POLICY":"auto", "KEEP":"private-value"}
+            });
+            for nested in [false, true] {
+                let sibling = |fields: &Value| {
+                    if nested {
+                        json!({"disabled":true, "transport":fields, "metadata":{"keep":true}})
+                    } else {
+                        let mut flat = fields.clone();
+                        flat["oauth"] = json!({"clientId":"preserved"});
+                        flat
+                    }
+                };
+                let mut insert = json!({"mcpServers":{
+                    "private-name": sibling(&launch),
+                    "remote": {"type":"sse", "url":"https://example.test/events"}
+                }});
+                let original = insert.clone();
+                assert_eq!(
+                    apply(&mut insert).unwrap(),
+                    InstallDocumentChange::Updated { entry_existed: false }
+                );
+                for name in ["private-name", "remote"] {
+                    assert_eq!(insert["mcpServers"][name], original["mcpServers"][name]);
+                }
+                let mut update = original.clone();
+                update["mcpServers"]["selected"] = json!({"command":"old"});
+                assert_eq!(
+                    apply(&mut insert).unwrap(),
+                    InstallDocumentChange::AlreadyConfigured
+                );
+                if nested {
+                    for conflict in [
+                        json!({"transport":launch, "command":"duplicate"}),
+                        json!({"transport":launch, "disabled":"false"}),
+                        json!({"transport":{"command":"missing-type"}}),
+                    ] {
+                        let mut document = original.clone();
+                        document["mcpServers"]["private-name"] = conflict;
+                        let before = document.clone();
+                        assert!(apply(&mut document).is_err());
+                        assert_eq!(document, before);
+                    }
+                }
+                for base in [original, update, insert] {
+                    for (key, value) in [
+                        ("command", json!(" ")),
+                        ("url", json!("https://example.test/private-route")),
+                        ("type", json!("sse")),
+                        ("args", json!(["private-arg\0"])),
+                        ("cwd", json!("")),
+                        ("env", Value::Null),
+                        ("env", json!({"INVALID=NAME":"private-value"})),
+                        ("env", json!({"KEEP":true})),
+                        ("env", json!({"FASTMCP_PROTOCOL_POLICY":"private-typo"})),
+                    ] {
+                        let mut bad = launch.clone();
+                        bad[key] = value;
+                        let mut document = base.clone();
+                        document["mcpServers"]["private-name"] = sibling(&bad);
+                        let before = document.clone();
+                        let error = apply(&mut document).unwrap_err();
+                        assert!(
+                            error.message.contains("invalid stdio settings in another server")
+                        );
+                        assert!(!error.message.contains("private-"));
+                        assert_eq!(document, before);
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn native_transport_limit_is_atomic_for_a_final_stdio_row() {
             let mut registry = serde_json::Map::from_iter([(
                 "a".to_owned(),
@@ -22024,6 +22193,7 @@ IFS= read -r end
                 "mcpServers",
                 &nested_arguments,
                 "replacement",
+                InstallTarget::Cline,
             )
             .expect_err("oversized nested arguments must be rejected");
             assert!(arguments_error.message.contains("argument list exceeds"));
@@ -22045,6 +22215,7 @@ IFS= read -r end
                 "mcpServers",
                 &nested_environment,
                 "replacement",
+                InstallTarget::Cline,
             )
             .expect_err("oversized nested environment must be rejected");
             assert!(environment_error.message.contains("environment exceeds"));
