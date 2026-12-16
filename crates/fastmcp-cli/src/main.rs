@@ -13282,15 +13282,14 @@ fn effective_installed_server_config(
     entry: &serde_json::Value,
 ) -> Option<McpServerConfig> {
     let fields = entry.as_object()?;
-    // A FastMCP local install owns neither remote-sync membership nor OAuth
-    // state from the previous transport. Their presence must force a real
-    // rewrite so merge can clear them before a later semantic no-op.
-    if target == InstallTarget::Cline
-        && (fields.contains_key("remoteConfigured") || fields.contains_key("oauth"))
-    {
-        return None;
-    }
-    if target == InstallTarget::Cline && fields.contains_key("transport") {
+    if target == InstallTarget::Cline {
+        // List accepts flat Cline input, but install emits a nested launch.
+        // A flat projection can hide legacy fields such as transportType
+        // that prevent the Rust client from loading the installed file.
+        // Also clear transport-owned state before allowing a no-op.
+        if fields.contains_key("remoteConfigured") || fields.contains_key("oauth") {
+            return None;
+        }
         return nested_stdio_config(fields);
     }
     if install_entry_has_remote_transport(fields) {
@@ -21888,6 +21887,56 @@ IFS= read -r end
                     existing["transport"]["env"][FASTMCP_PROTOCOL_POLICY_ENV],
                     "legacy-only"
                 );
+            }
+        }
+
+        #[test]
+        fn cline_install_converts_matching_flat_launches_once() {
+            use serde_json::{Value, json};
+
+            let config = generate_server_config(
+                "server",
+                "command",
+                &[],
+                None,
+                CliProtocolPolicy::ModernOnly,
+            )
+            .unwrap();
+            let apply = |document: &mut Value| {
+                apply_install_entry(
+                    document,
+                    Path::new("client.json"),
+                    "mcpServers",
+                    &config,
+                    InstallTarget::Cline,
+                )
+            };
+            let launch = json!({
+                "type":"stdio", "command":"command", "args":[],
+                "env":{"KEEP":"private-value", "FASTMCP_PROTOCOL_POLICY":"modern-only"}
+            });
+            let expected = json!({"mcpServers":{"server":{
+                "transport":launch, "autoApprove":["echo"], "metadata":{"owner":"local"}
+            }}});
+            for discriminator in [None, Some("type"), Some("transportType")] {
+                let mut flat = json!({
+                    "command":"command", "args":[], "env":launch["env"],
+                    "autoApprove":["echo"], "metadata":{"owner":"local"}
+                });
+                if let Some(key) = discriminator {
+                    flat[key] = json!("stdio");
+                }
+                let mut document = json!({"mcpServers":{"server":flat}});
+                assert_eq!(
+                    apply(&mut document).unwrap(),
+                    InstallDocumentChange::Updated { entry_existed: true }
+                );
+                assert_eq!(document, expected);
+                assert_eq!(
+                    apply(&mut document).unwrap(),
+                    InstallDocumentChange::AlreadyConfigured
+                );
+                assert_eq!(document, expected);
             }
         }
 

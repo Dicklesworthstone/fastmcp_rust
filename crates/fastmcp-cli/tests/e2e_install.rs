@@ -902,6 +902,76 @@ fn install_list_roundtrip_three_targets() {
 }
 
 #[test]
+fn cline_install_repairs_matching_legacy_transport_for_the_client() {
+    use fastmcp_client::mcp_config::McpConfig;
+    use serde_json::{Value, json};
+
+    let (home, path) = private_registry("cline", cline_path);
+    let parent = path.parent().unwrap();
+    create_secure_fixture_directory(&home, parent);
+    let legacy = json!({"mcpServers":{"probe":{
+        "transportType":"stdio", "command":"/bin/echo",
+        "env":{"FASTMCP_PROTOCOL_POLICY":"modern-only", "KEEP":"private-value"}
+    }}});
+    write_secure_config_fixture(&path, legacy.to_string());
+    let before = registry_snapshot(&path);
+    assert!(McpConfig::from_file(&path).is_err());
+    let list = ["list", "--target", "cline", "-f", "json"];
+    let read = || {
+        let output = run_cli_with_home(&home, &list);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(!stdout_str(&output).contains("private-"));
+        assert!(!stderr_str(&output).contains("private-"));
+        let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(catalog["servers"].as_array().unwrap().len(), 1);
+        catalog["servers"][0].clone()
+    };
+    let original = read();
+    assert_eq!(original["command"], "/bin/echo");
+    let preview = run_cli_with_home(&home, &preview_args("cline"));
+    let projected = preview_transport(&preview, "cline");
+    assert!(stdout_str(&preview).starts_with("Dry-run: proposed update"));
+    assert!(!stdout_str(&preview).contains("private-"));
+    assert!(!stderr_str(&preview).contains("private-"));
+    assert_eq!(projected["env"]["KEEP"], "<redacted>");
+    assert_eq!(projected["env"], original["env"]);
+    assert_eq!(registry_snapshot(&path), before);
+
+    let install = run_cli_with_home(&home, &install_args("cline"));
+    assert!(install.status.success(), "{}", stderr_str(&install));
+    assert!(!stdout_str(&install).contains("private-"));
+    assert!(!stderr_str(&install).contains("private-"));
+    let saved = registry_snapshot(&path);
+    assert_eq!(saved.3.len(), 2);
+    let backup = saved
+        .3
+        .iter()
+        .map(|name| parent.join(name))
+        .find(|candidate| candidate != &path)
+        .unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), before.0);
+    let config = McpConfig::from_file(&path).unwrap();
+    let local = config.get_server("probe").unwrap();
+    assert_eq!(local.command, "/bin/echo");
+    assert_eq!(local.env["KEEP"], "private-value");
+    assert_eq!(local.env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+    let document: Value = serde_json::from_slice(&saved.0).unwrap();
+    let entry = &document["mcpServers"]["probe"];
+    assert_eq!(entry["transport"]["type"], "stdio");
+    assert!(entry.get("transportType").is_none());
+    assert_eq!(read(), original);
+    for args in [preview_args("cline"), install_args("cline").to_vec()] {
+        let repeat = run_cli_with_home(&home, &args);
+        assert!(repeat.status.success(), "{}", stderr_str(&repeat));
+        assert!(stdout_str(&repeat).contains("already configured"));
+        assert!(!stdout_str(&repeat).contains("private-"));
+        assert!(!stderr_str(&repeat).contains("private-"));
+        assert_eq!(registry_snapshot(&path), saved);
+        assert_eq!(std::fs::read(&backup).unwrap(), before.0);
+    }
+}
+
+#[test]
 fn list_loads_installed_cline_stdio_and_refuses_conflicting_commands() {
     use fastmcp_client::mcp_config::McpConfig;
     use serde_json::{Value, json};
