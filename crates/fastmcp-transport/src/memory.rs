@@ -247,9 +247,18 @@ fn close_memory_receiver(
 /// IPC or Nerve bus built on `asupersync::channel::mpsc`) can construct
 /// [`ChannelFrame`] values directly and wire endpoints via
 /// [`MemoryTransport::from_channels`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChannelFrame {
     pub(super) source: Box<[u8]>,
+}
+
+// Channel send errors retain the unsent frame and include it in Debug output.
+impl std::fmt::Debug for ChannelFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelFrame")
+            .field("source_bytes", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ChannelFrame {
@@ -1939,6 +1948,22 @@ mod tests {
             panic!("the dropped pending sender must leave the endpoint usable");
         };
         assert_eq!(json(&received), json(&first));
+    }
+
+    #[test]
+    fn channel_frame_debug_reports_only_source_size() {
+        let first = br#"{"jsonrpc":"2.0","id":1,"result":{"text":"alpha"}}"#;
+        let second = br#"{"jsonrpc":"2.0","id":2,"result":{"text":"bravo"}}"#;
+        let raw = ChannelFrame::from_json_bytes(first.as_slice()).unwrap();
+        let admitted = ReceivedTransportFrame::admit(second.as_slice()).unwrap();
+        let forwarded = ChannelFrame::from_frame(admitted);
+        assert_ne!(raw, forwarded);
+        assert_eq!(raw.len(), forwarded.len());
+        assert_eq!(format!("{raw:?}"), format!("{forwarded:?}"));
+        assert_eq!(format!("{raw:#?}"), format!("{forwarded:#?}"));
+        assert!(format!("{raw:?}").contains(&format!("source_bytes: {}", first.len())));
+        assert_eq!(raw.as_bytes(), first);
+        assert_eq!(forwarded.into_received_frame().unwrap().source(), second);
     }
 
     #[test]

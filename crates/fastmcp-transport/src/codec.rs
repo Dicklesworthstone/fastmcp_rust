@@ -10,12 +10,20 @@ use fastmcp_protocol::{
 use std::collections::BTreeSet;
 
 /// Codec for encoding/decoding JSON-RPC messages.
-#[derive(Debug)]
 pub struct Codec {
     /// Buffer for incomplete messages.
     buffer: Vec<u8>,
     /// Maximum allowed message size in bytes.
     max_message_size: usize,
+}
+
+impl std::fmt::Debug for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Codec")
+            .field("buffered_bytes", &self.buffer.len())
+            .field("max_message_size", &self.max_message_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Codec {
@@ -1304,6 +1312,29 @@ mod tests {
 
         let result = codec.decode(&line);
         assert!(matches!(result, Err(CodecError::MessageTooLarge(_))));
+    }
+
+    #[test]
+    fn codec_debug_preserves_partial_documents_without_printing_them() {
+        let inspect = |method: &str| {
+            let mut codec = Codec::new();
+            codec.set_max_message_size(128);
+            let partial = format!(r#"{{"jsonrpc":"2.0","method":"{method}""#);
+            assert!(codec.decode(partial.as_bytes()).unwrap().is_empty());
+            let summary = format!("{codec:?}");
+            let pretty = format!("{codec:#?}");
+            assert!(summary.contains(&format!("buffered_bytes: {}", partial.len())));
+            assert!(summary.contains("max_message_size: 128"));
+
+            let messages = codec.decode(b",\"id\":1}\n").unwrap();
+            assert!(matches!(
+                messages.as_slice(),
+                [JsonRpcMessage::Request(request)] if request.method == method
+            ));
+            assert!(format!("{codec:?}").contains("buffered_bytes: 0"));
+            (summary, pretty)
+        };
+        assert_eq!(inspect("alpha"), inspect("bravo"));
     }
 
     #[test]

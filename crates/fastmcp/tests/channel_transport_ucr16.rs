@@ -215,6 +215,46 @@ fn make_caller_channel_pair(capacity: usize) -> (MemoryTransport, MemoryTranspor
 }
 
 #[test]
+fn ucr16_channel_errors_keep_unsent_documents_private_and_recoverable() {
+    use asupersync::channel::mpsc::SendError;
+
+    fn inspect(value: &str) -> Result<[String; 4], &'static str> {
+        let (sender, mut receiver) = channel(1);
+        let first = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        let queued = ChannelFrame::from_json_bytes(first.as_slice()).unwrap();
+        sender.try_send(queued).unwrap();
+
+        let source = json!({"jsonrpc":"2.0","id":2,"result":{"text":value}}).to_string();
+        let frame = ChannelFrame::from_json_bytes(source.as_bytes()).unwrap();
+        let full = sender.try_send(frame).unwrap_err();
+        let compact = format!("{full:?}");
+        let pretty = format!("{full:#?}");
+        let SendError::Full(unsent) = full else {
+            return Err("the occupied slot must refuse the second send");
+        };
+        assert_eq!(unsent.as_bytes(), source.as_bytes());
+        assert_eq!(receiver.try_recv().unwrap().as_bytes(), first);
+        sender.try_send(unsent).unwrap();
+        let received = receiver.try_recv().unwrap();
+        assert_eq!(received.as_bytes(), source.as_bytes());
+
+        drop(receiver);
+        let lost = sender.try_send(received).unwrap_err();
+        let diagnostics = [compact, pretty, format!("{lost:?}"), format!("{lost:#?}")];
+        assert!(matches!(
+            lost,
+            SendError::Disconnected(frame) if frame.as_bytes() == source.as_bytes()
+        ));
+        assert!(diagnostics.iter().all(|text| text.len() < 256));
+        Ok(diagnostics)
+    }
+
+    let left = inspect(&"a".repeat(4096)).unwrap();
+    let right = inspect(&"b".repeat(4096)).unwrap();
+    assert_eq!(left, right);
+}
+
+#[test]
 fn ucr16_caller_supplied_channel_framing_backpressure_and_disconnect() {
     let runtime = RuntimeBuilder::current_thread()
         .blocking_threads(0, 0)
