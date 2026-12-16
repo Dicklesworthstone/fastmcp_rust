@@ -8,7 +8,7 @@ mod region;
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
-use std::io::{self, Write};
+use std::io;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
@@ -393,23 +393,7 @@ impl Drop for OutputFrame {
 /// Count encoded bytes without allocating another maximum-sized payload.
 /// The retained charge includes the NDJSON newline.
 fn output_frame_bytes(message: &JsonRpcMessage) -> Option<usize> {
-    struct Counter(usize);
-    impl Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .filter(|size| *size <= DOCUMENT_BYTES)
-                .ok_or_else(|| io::Error::other("async stdio output exceeds frame bound"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Counter(0);
-    serde_json::to_writer(&mut count, message).ok()?;
-    count.0.checked_add(1)
+    measure_json_bytes(message, DOCUMENT_BYTES)?.checked_add(1)
 }
 
 #[derive(Default)]
@@ -978,6 +962,8 @@ fn receive<R: ConnectionReader>(mut reader: R, cx: Cx) -> ReadWork<R> {
 }
 
 enum WriteAttempt {
+    // Settles the queue charge without committing a frame to the transport.
+    Suppressed,
     Complete(Result<(), TransportError>),
     #[cfg(feature = "legacy-2024-11-05")]
     RequestDeadline,
@@ -1023,13 +1009,13 @@ async fn send_frame<W: ConnectionWriter>(
         // poison closes the connection if any bytes were already committed.
         #[cfg(not(feature = "tasks"))]
         if !frame.provider_allows_write() {
-            return Poll::Ready(WriteAttempt::Complete(Ok(())));
+            return Poll::Ready(WriteAttempt::Suppressed);
         }
         if frame.suppressed() {
             if let Some(delivery) = frame.terminal_delivery() {
                 delivery.mark_failed();
             }
-            return Poll::Ready(WriteAttempt::Complete(Ok(())));
+            return Poll::Ready(WriteAttempt::Suppressed);
         }
         if cancelled
             .as_mut()
@@ -1043,7 +1029,7 @@ async fn send_frame<W: ConnectionWriter>(
                 if let Some(delivery) = frame.terminal_delivery() {
                     delivery.mark_failed();
                 }
-                return Poll::Ready(WriteAttempt::Complete(Ok(())));
+                return Poll::Ready(WriteAttempt::Suppressed);
             }
         }
         #[cfg(feature = "legacy-2024-11-05")]
@@ -1076,7 +1062,7 @@ async fn send_frame<W: ConnectionWriter>(
             // bounds storage admission while this frame owns the writer.
             match provider_check.as_mut().poll(task) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(false) => return Poll::Ready(WriteAttempt::Complete(Ok(()))),
+                Poll::Ready(false) => return Poll::Ready(WriteAttempt::Suppressed),
                 Poll::Ready(true) => {}
             }
             provider_check.set(frame.provider_allows_write_async(false));
@@ -1142,10 +1128,9 @@ fn write<W: ConnectionWriter>(
             if let Some(delivery) = frame.terminal_delivery() {
                 delivery.mark_failed();
             }
-            let bytes = frame.bytes;
             drop(frame);
             drop(charge);
-            return (writer, Ok(()), bytes);
+            return (writer, Ok(()), 0);
         }
         let write_deadline = cx.now().saturating_add_nanos(
             u64::try_from(STDIO_OUTPUT_COMMIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
@@ -1162,17 +1147,11 @@ fn write<W: ConnectionWriter>(
             true,
         )
         .await;
-        // This match is single-armed only when `legacy-2024-11-05` is off, so
-        // `clippy::infallible_destructuring_match` fires in that projection
-        // alone. Taking its suggestion -- `let WriteAttempt::Complete(result)
-        // = attempt;` -- would not compile in the default build, where the
-        // `RequestDeadline` arm below is present and the match is genuinely
-        // fallible. A lint cannot see the arm a `cfg` removed, so this one is
-        // right about the code it was given and wrong about the code that
-        // ships. See bd-yhx86.
-        #[allow(clippy::infallible_destructuring_match)]
+        // Charge the queue for everything retained, but report bytes only
+        // for the actual frame that finished writing (possibly a replacement).
         let result = match attempt {
-            WriteAttempt::Complete(result) => result,
+            WriteAttempt::Suppressed => Ok(0),
+            WriteAttempt::Complete(result) => result.map(|()| frame.bytes),
             #[cfg(feature = "legacy-2024-11-05")]
             WriteAttempt::RequestDeadline => {
                 // The pending send was dropped before examining the writer.
@@ -1197,13 +1176,14 @@ fn write<W: ConnectionWriter>(
                                 )
                                 .await
                                 {
-                                    WriteAttempt::Complete(result) => result,
+                                    WriteAttempt::Suppressed => Ok(0),
+                                    WriteAttempt::Complete(result) => result.map(|()| frame.bytes),
                                     // Never re-arm the expired request timer
                                     // while draining its terminal error.
                                     WriteAttempt::RequestDeadline => Err(TransportError::Timeout),
                                 }
                             } else {
-                                Ok(())
+                                Ok(0)
                             }
                         }
                         Err(error) => Err(error),
@@ -1218,6 +1198,7 @@ fn write<W: ConnectionWriter>(
         } else {
             result
         };
+        let committed = result.as_ref().copied().unwrap_or_default();
         if let Some(owner) = &frame.owner {
             if result.is_err() {
                 if let Some(delivery) = &owner.subscription_terminal {
@@ -1226,18 +1207,21 @@ fn write<W: ConnectionWriter>(
             } else if let Some(delivery) = frame.terminal_delivery() {
                 // Queue admission is not delivery: only a fully flushed
                 // control settles the shutdown receipt.
-                delivery.mark_drained();
+                if committed > 0 {
+                    delivery.mark_drained();
+                } else {
+                    delivery.mark_failed();
+                }
             }
         }
-        if result.is_ok() && matches!(frame.message, JsonRpcMessage::Response(_)) {
+        if committed > 0 && matches!(frame.message, JsonRpcMessage::Response(_)) {
             if let Some(owner) = &frame.owner {
                 let _ = owner.reservation.cancellation.begin_finalization();
             }
         }
-        let bytes = frame.bytes;
         drop(frame);
         drop(charge);
-        (writer, result, bytes)
+        (writer, result.map(|_| ()), committed)
     })
 }
 
@@ -3432,6 +3416,11 @@ impl Server {
                     reading = None;
                     match result {
                         Ok(frame) => {
+                            // Transport sources exclude framing. Preserve the
+                            // original lexemes and count one logical delimiter.
+                            if let Some(stats) = &lifetime.server.stats {
+                                stats.add_bytes_received(frame.source().len() as u64 + 1);
+                            }
                             #[cfg(feature = "legacy-2024-11-05")]
                             let admission = protocol.prepare(&lifetime, cx, frame);
                             #[cfg(not(feature = "legacy-2024-11-05"))]
@@ -3555,13 +3544,17 @@ impl Server {
                         }
                     }
                 }
-                Event::Written(writer, result, _bytes) => {
+                Event::Written(writer, result, committed) => {
                     writing = None;
                     available_writer = Some(writer);
                     if let Err(failure) = result {
                         lifetime.output.record_failure(true);
                         error.get_or_insert(transport_run_error("send", &failure));
                         stop = true;
+                    } else if committed > 0
+                        && let Some(stats) = &lifetime.server.stats
+                    {
+                        stats.add_bytes_sent(committed as u64);
                     }
                 }
                 Event::Completed(index, result) => {
@@ -5920,11 +5913,42 @@ mod tests {
     }
 
     #[test]
+    fn native_byte_counters_follow_source_and_committed_output() {
+        run(|cx| async move {
+            let io = Arc::new(IoProbe::default());
+            io.allow(usize::MAX);
+            let service = server(&Arc::new(Gate::default()));
+            let stats = service.stats_collector().unwrap().clone();
+            // Leading whitespace makes the admitted document longer than
+            // reserializing its typed request. Count the original exactly.
+            let mut source = b"   ".to_vec();
+            source.extend(encoded(&discover(19)));
+            io.feed(&source);
+            io.eof();
+            service
+                .serve_stdio_io(
+                    &cx,
+                    ProbeReader(Arc::clone(&io)),
+                    ProbeWriter(Arc::clone(&io)),
+                )
+                .await
+                .unwrap();
+            let snapshot = stats.snapshot();
+            assert!(io.response(19).unwrap().error.is_none());
+            assert_eq!(snapshot.bytes_received, source.len() as u64);
+            let sent = io.0.lock().unwrap().outbound.len() as u64;
+            assert_eq!(snapshot.bytes_sent, sent);
+            assert_eq!(snapshot.active_connections, 0);
+        });
+    }
+
+    #[test]
     fn async_stdio_server_backpressure_cancellation_suppresses_queued_final_result() {
         run(|cx| async move {
             let gate = Arc::new(Gate::default());
             let io = Arc::new(IoProbe::default());
             let service = server(&gate);
+            let stats = service.stats_collector().unwrap().clone();
             let stream = Arc::clone(&io);
             let mut serving = cx
                 .spawn(move |server_cx| async move {
@@ -5946,6 +5970,7 @@ mod tests {
             io.feed(&encoded(&cancel(21)));
             io.feed(&encoded(&call(22, false)));
             until(&cx, || gate.dropped.load(Ordering::Acquire) == 2).await;
+            assert_eq!(stats.snapshot().bytes_sent, 0);
             io.allow(usize::MAX);
             until(&cx, || io.response(22).is_some()).await;
             assert!(io.response(20).unwrap().error.is_none());
@@ -5953,6 +5978,8 @@ mod tests {
             assert!(io.response(22).unwrap().error.is_none());
             io.eof();
             serving.join(&cx).await.unwrap().unwrap();
+            let sent = io.0.lock().unwrap().outbound.len() as u64;
+            assert_eq!(stats.snapshot().bytes_sent, sent);
         });
     }
 
@@ -5963,6 +5990,7 @@ mod tests {
             let io = Arc::new(IoProbe::default());
             io.allow(1);
             let service = server(&gate);
+            let stats = service.stats_collector().unwrap().clone();
             let stream = Arc::clone(&io);
             let mut serving = cx
                 .spawn(move |server_cx| async move {
@@ -5980,6 +6008,7 @@ mod tests {
             io.feed(&encoded(&cancel(30)));
             let result = serving.join(&cx).await.unwrap();
             assert!(result.is_err());
+            assert_eq!(stats.snapshot().bytes_sent, 0);
             let state = io.0.lock().unwrap();
             assert_eq!(state.outbound.len(), 1);
             assert!(state.writer_dropped && state.reader_dropped);
@@ -6252,6 +6281,7 @@ mod tests {
         #[test]
         fn withdrawn_synchronous_terminal_cannot_leave_an_enqueued_receipt() {
             let cx = Cx::for_testing();
+            let stats = ServerStats::new();
             let cancellation = McpRequestCancellation::new();
             let delivery = Arc::new(FinalSubscriptionTerminalDelivery::default());
             assert!(delivery.mark_cancellation_enqueued());
@@ -6270,8 +6300,10 @@ mod tests {
                 Arc::clone(&delivery),
                 None,
                 &send,
+                Some(&stats),
             )
             .unwrap();
+            assert_eq!(stats.snapshot().bytes_sent, 0);
             assert_eq!(
                 delivery.state.load(Ordering::Acquire),
                 FINAL_TERMINAL_FAILED
@@ -6288,6 +6320,7 @@ mod tests {
             let service = Server::new("native-provider-delivery", "1")
                 .resource(Provider(Arc::clone(&policy)))
                 .build();
+            let stats = service.stats_collector().unwrap().clone();
             let subscriptions = Arc::clone(&service.final_subscriptions);
             let stream = Arc::clone(&io);
             let mut serving = cx
@@ -6362,6 +6395,7 @@ mod tests {
                 assert!(result.is_err());
                 let state = io.0.lock().unwrap();
                 assert_eq!(state.outbound.len(), before + 1);
+                assert_eq!(stats.snapshot().bytes_sent, before as u64);
                 assert!(state.reader_dropped && state.writer_dropped);
                 return;
             }
@@ -6381,6 +6415,8 @@ mod tests {
             io.feed(&encoded(&cancel(57)));
             io.eof();
             serving.join(&cx).await.unwrap().unwrap();
+            let sent = io.0.lock().unwrap().outbound.len() as u64;
+            assert_eq!(stats.snapshot().bytes_sent, sent);
             assert!(cx.checkpoint().is_ok());
         }
 
@@ -6579,7 +6615,7 @@ mod tests {
                     Arc::clone(&output),
                 );
                 let caller = Cx::set_current(Some(cx.clone()));
-                let Poll::Ready((writer, result, _bytes)) = writing
+                let Poll::Ready((writer, result, committed)) = writing
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
                 else {
@@ -6587,6 +6623,12 @@ mod tests {
                 };
                 assert_eq!(writer.sends, 1);
                 assert_eq!(result.is_ok(), matches!(case, GuardCase::Live), "{case:?}");
+                let expected = if matches!(case, GuardCase::Live) {
+                    encoded(&control()).len()
+                } else {
+                    0
+                };
+                assert_eq!(committed, expected, "{case:?}");
                 assert_eq!(
                     delivery.state.load(Ordering::Acquire),
                     if matches!(case, GuardCase::Live) {
@@ -8480,6 +8522,7 @@ mod tests {
                         .request_timeout(1)
                         .tool(LogTool(Arc::clone(&logs)))
                         .build();
+                    let stats = service.stats_collector().unwrap().clone();
                     let serving = start(&cx, service, &io);
                     handshake(&cx, &io).await;
                     // A successful tool also generates a server info log.
@@ -8531,6 +8574,8 @@ mod tests {
                     assert_legacy_result(&io, 142, "executed");
                     assert_eq!(gate.entered.load(Ordering::Acquire), 2);
                     stop(&cx, &io, serving).await;
+                    let sent = io.0.lock().unwrap().outbound.len() as u64;
+                    assert_eq!(stats.snapshot().bytes_sent, sent);
                 }
             });
         }
@@ -8689,7 +8734,9 @@ mod tests {
         fn memory_server_input_half_close_drains_accepted_responses() {
             run_native(|cx| async move {
                 let gate = Arc::new(Gate::default());
-                let (peer, mut serving) = connect(&cx, server(&gate));
+                let service = server(&gate);
+                let stats = service.stats_collector().unwrap().clone();
+                let (peer, mut serving) = connect(&cx, service);
                 let (mut input, mut output) = peer.into_split();
                 output.send_async(&cx, &call(20, true)).await.unwrap();
                 until(&cx, || gate.entered.load(Ordering::Acquire) == 1).await;
@@ -8708,6 +8755,11 @@ mod tests {
                 ));
                 serving.join(&cx).await.unwrap().unwrap();
                 assert_eq!(gate.dropped.load(Ordering::Acquire), 1);
+                let snapshot = stats.snapshot();
+                let request = encoded(&call(20, true));
+                let response = encoded(&JsonRpcMessage::Response(result));
+                assert_eq!(snapshot.bytes_received, request.len() as u64);
+                assert_eq!(snapshot.bytes_sent, response.len() as u64);
             });
         }
 

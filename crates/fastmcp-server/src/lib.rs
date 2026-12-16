@@ -1989,18 +1989,18 @@ fn require_exact_modern_extension_metadata(request: &JsonRpcRequest) -> McpResul
     }
 }
 
-#[derive(Default)]
-struct DispatchRequestByteCounter {
+struct JsonByteCounter {
     bytes: usize,
+    limit: usize,
 }
 
-impl Write for DispatchRequestByteCounter {
+impl Write for JsonByteCounter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let prospective = self
             .bytes
             .checked_add(buffer.len())
             .ok_or_else(|| std::io::Error::other(DISPATCH_QUEUE_CAPACITY_MESSAGE))?;
-        if prospective > MAX_DISPATCH_QUEUE_BYTES {
+        if prospective > self.limit {
             return Err(std::io::Error::other(DISPATCH_QUEUE_CAPACITY_MESSAGE));
         }
         self.bytes = prospective;
@@ -2012,11 +2012,43 @@ impl Write for DispatchRequestByteCounter {
     }
 }
 
-fn measure_dispatch_request(request: &JsonRpcRequest) -> Option<usize> {
-    let mut counter = DispatchRequestByteCounter::default();
-    serde_json::to_writer(&mut counter, request)
+fn measure_json_bytes(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
+    let mut counter = JsonByteCounter { bytes: 0, limit };
+    serde_json::to_writer(&mut counter, value)
         .ok()
         .map(|()| counter.bytes)
+}
+
+fn measure_dispatch_request(request: &JsonRpcRequest) -> Option<usize> {
+    measure_json_bytes(request, MAX_DISPATCH_QUEUE_BYTES)
+}
+
+// Typed transports do not retain the source document. Count the compact
+// JSON representation plus one logical NDJSON delimiter without copying it.
+fn logical_frame_bytes(value: &impl serde::Serialize) -> Option<u64> {
+    let bytes = measure_json_bytes(value, usize::MAX)?;
+    (bytes as u64).checked_add(1)
+}
+
+// The caller holds the writer across cancellation election and transport
+// commit. Release it before walking a potentially large payload for stats.
+fn send_pump_frame<S>(
+    mut writer: std::sync::MutexGuard<'_, S>,
+    cx: &Cx,
+    message: &JsonRpcMessage,
+    stats: Option<&ServerStats>,
+) -> Result<(), TransportError>
+where
+    S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError>,
+{
+    writer(cx, message)?;
+    drop(writer);
+    if let Some(stats) = stats
+        && let Some(bytes) = logical_frame_bytes(message)
+    {
+        stats.add_bytes_sent(bytes);
+    }
+    Ok(())
 }
 
 const MODERN_PROTOCOL_VERSION_METADATA_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -3668,6 +3700,7 @@ fn send_guarded_subscription<S>(
     delivery: Arc<FinalSubscriptionTerminalDelivery>,
     subscription_sender: Option<&SubscriptionDeliverySender>,
     send: &Arc<Mutex<S>>,
+    stats: Option<&ServerStats>,
 ) -> Result<(), TransportError>
 where
     S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError>,
@@ -3715,6 +3748,12 @@ where
             let result = writer(cx, &output.message);
             drop(writer);
             output.complete(&result);
+            if result.is_ok()
+                && let Some(stats) = stats
+                && let Some(bytes) = logical_frame_bytes(&output.message)
+            {
+                stats.add_bytes_sent(bytes);
+            }
             return result;
         }
         if Instant::now() >= deadline {
@@ -4382,52 +4421,43 @@ fn combined_operation_and_cleanup_error(
     )
 }
 
-fn send_uncorrelated_parse_error<S>(send: &Arc<Mutex<S>>, cx: &Cx) -> Result<(), TransportError>
+// Admission errors bypass dispatch, but still commit real response frames.
+fn pump_response_sender<S>(
+    send: &Mutex<S>,
+    cx: &Cx,
+    stats: Option<&ServerStats>,
+) -> impl Fn(JsonRpcResponse) -> Result<(), TransportError>
 where
     S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError>,
 {
-    send_jsonrpc_error(send, cx, None, McpErrorCode::ParseError, "Parse error")
+    move |response| {
+        let writer = send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        send_pump_frame(writer, cx, &JsonRpcMessage::Response(response), stats)
+    }
 }
 
-fn send_invalid_request<S>(
-    send: &Arc<Mutex<S>>,
-    cx: &Cx,
-    request_id: Option<RequestId>,
-) -> Result<(), TransportError>
-where
-    S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError>,
-{
-    send_jsonrpc_error(
-        send,
-        cx,
-        request_id,
-        McpErrorCode::InvalidRequest,
-        "Invalid Request",
+fn uncorrelated_parse_error() -> JsonRpcResponse {
+    JsonRpcResponse::error(
+        None,
+        JsonRpcError {
+            code: McpErrorCode::ParseError.into(),
+            message: "Parse error".to_string(),
+            data: None,
+        },
     )
 }
 
-fn send_jsonrpc_error<S>(
-    send: &Arc<Mutex<S>>,
-    cx: &Cx,
-    request_id: Option<RequestId>,
-    code: McpErrorCode,
-    message: &'static str,
-) -> Result<(), TransportError>
-where
-    S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError>,
-{
-    let response = JsonRpcResponse::error(
+fn invalid_request_response(request_id: Option<RequestId>) -> JsonRpcResponse {
+    JsonRpcResponse::error(
         request_id,
         JsonRpcError {
-            code: code.into(),
-            message: message.to_string(),
+            code: McpErrorCode::InvalidRequest.into(),
+            message: "Invalid Request".to_string(),
             data: None,
         },
-    );
-    let mut guard = send
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard(cx, &JsonRpcMessage::Response(response))
+    )
 }
 
 /// Type alias for startup hook function.
@@ -20057,6 +20087,10 @@ impl Server {
 
     /// Returns a point-in-time snapshot of server statistics.
     ///
+    /// Stream byte counters use logical NDJSON sizes, including one delimiter
+    /// per frame. Native inputs retain the size of the original JSON source.
+    /// Typed inputs use compact JSON. Transport framing overhead is excluded.
+    ///
     /// Returns `None` if statistics collection is disabled.
     #[must_use]
     pub fn stats(&self) -> Option<StatsSnapshot> {
@@ -20098,6 +20132,27 @@ impl Server {
         renderer.show_params = show_bodies;
         renderer.show_result = show_bodies;
         Some(renderer)
+    }
+
+    fn send_pump_reply<S>(
+        &self,
+        writer: std::sync::MutexGuard<'_, S>,
+        cx: &Cx,
+        response: JsonRpcResponse,
+        #[cfg(feature = "console")] preview: Option<(&RequestResponseRenderer, Instant)>,
+    ) -> Result<(), TransportError>
+    where
+        S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError>,
+    {
+        let message = JsonRpcMessage::Response(response);
+        send_pump_frame(writer, cx, &message, self.stats.as_ref())?;
+        #[cfg(feature = "console")]
+        if let Some((renderer, started)) = preview
+            && let JsonRpcMessage::Response(response) = &message
+        {
+            renderer.render_response(response, Some(started.elapsed()), &self.console);
+        }
+        Ok(())
     }
 
     /// Returns the console configuration.
@@ -21946,6 +22001,7 @@ impl Server {
                             Arc::clone(&notification_terminal),
                             subscription_sender.as_ref(),
                             &notification_send,
+                            None,
                         ) {
                             if let Err(error) = returning_send_result(&error) {
                                 notification_failure
@@ -23719,7 +23775,10 @@ impl Server {
             };
 
         let modern_connection = ModernConnection::new();
+        #[cfg(feature = "console")]
+        let traffic_renderer = server.configured_traffic_renderer();
         let send = Arc::new(Mutex::new(send));
+        let send_refusal = pump_response_sender(&send, cx, server.stats.as_ref());
         let mut classifier = StdioEraClassifier::new(runtime_stdio_policy(server.protocol_policy));
         #[cfg(feature = "tasks")]
         let worker_failed = hosted_task_service.as_ref().map_or_else(
@@ -23783,6 +23842,11 @@ impl Server {
                 exit_code = 1;
                 break;
             }
+            if let Some(stats) = &server.stats
+                && let Some(bytes) = logical_frame_bytes(&message)
+            {
+                stats.add_bytes_received(bytes);
+            }
             let JsonRpcMessage::Request(request) = message else {
                 continue;
             };
@@ -23801,12 +23865,7 @@ impl Server {
                     }
                     Ok(ProtocolEra::Legacy2024) | Err(_) => {
                         if let Some(response) = protocol_era_refusal(&request) {
-                            let _ = send
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                cx,
-                                &JsonRpcMessage::Response(response),
-                            );
+                            let _ = send_refusal(response);
                         }
                         exit_code = i32::from(owns_server_lifecycle);
                         drain_responses = true;
@@ -23820,13 +23879,7 @@ impl Server {
                 // Stateless per-request admission: answer this request and
                 // keep serving the stream.
                 if let Some(response) = modern_request_version_refusal(&request)
-                    && send
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                        cx,
-                        &JsonRpcMessage::Response(response),
-                    )
-                    .is_err()
+                    && send_refusal(response).is_err()
                 {
                     exit_code = 1;
                     break;
@@ -23835,12 +23888,7 @@ impl Server {
             }
             if negotiated_era != Some(ProtocolEra::Modern2026) {
                 if let Some(response) = protocol_era_refusal(&request) {
-                    let _ = send
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                        cx,
-                        &JsonRpcMessage::Response(response),
-                    );
+                    let _ = send_refusal(response);
                 }
                 exit_code = i32::from(owns_server_lifecycle);
                 drain_responses = true;
@@ -23882,14 +23930,7 @@ impl Server {
                 Err(error) => {
                     if let Some(id) = request.id {
                         let response = JsonRpcResponse::error(Some(id), error);
-                        if send
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                            cx,
-                            &JsonRpcMessage::Response(response),
-                        )
-                        .is_err()
-                        {
+                        if send_refusal(response).is_err() {
                             exit_code = 1;
                             break;
                         }
@@ -23913,14 +23954,7 @@ impl Server {
                             data: None,
                         },
                     );
-                    if send
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                        cx,
-                        &JsonRpcMessage::Response(response),
-                    )
-                    .is_err()
-                    {
+                    if send_refusal(response).is_err() {
                         exit_code = 1;
                         break;
                     }
@@ -23948,14 +23982,7 @@ impl Server {
                                 data: error.data,
                             },
                         );
-                        if send
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                            cx,
-                            &JsonRpcMessage::Response(response),
-                        )
-                        .is_err()
-                        {
+                        if send_refusal(response).is_err() {
                             exit_code = 1;
                             break;
                         }
@@ -23969,6 +23996,8 @@ impl Server {
             let listen_opened = unsplit_listen.then(|| Arc::new(UnsplitListenOpened::default()));
             let listen_opened_by_dispatch = listen_opened.clone();
             let request_subscription_sender = io_mode.subscription_sender();
+            #[cfg(feature = "console")]
+            let request_renderer = traffic_renderer.clone();
             let dispatch = move |request_cx: Cx| async move {
                 let mut reservation = reservation;
                 let cancellation = reservation.cancellation();
@@ -23982,6 +24011,7 @@ impl Server {
                 let notification_cx = request_cx.clone();
                 let notification_cancellation = cancellation.clone();
                 let notification_failed = Arc::clone(&reservation.failed);
+                let notification_stats = request_server.stats.clone();
                 let notification_opened = listen_opened_by_dispatch;
                 #[cfg(test)]
                 let notification_request_id = request_id_to_u64(request.id.as_ref());
@@ -23998,15 +24028,21 @@ impl Server {
                             Arc::clone(delivery),
                             request_subscription_sender.as_ref(),
                             &notification_send,
+                            notification_stats.as_ref(),
                         )
                     } else {
-                        let mut writer = notification_send
+                        let writer = notification_send
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if notification_cancellation.is_cancel_requested() {
                             Ok(())
                         } else {
-                            writer(&notification_cx, &JsonRpcMessage::Request(notification))
+                            send_pump_frame(
+                                writer,
+                                &notification_cx,
+                                &JsonRpcMessage::Request(notification),
+                                notification_stats.as_ref(),
+                            )
                         }
                     };
                     if result.is_err() {
@@ -24016,6 +24052,11 @@ impl Server {
                     if acknowledgement && let Some(opened) = &notification_opened {
                         opened.fire();
                     }
+                });
+                #[cfg(feature = "console")]
+                let preview = request_renderer.as_ref().map(|renderer| {
+                    renderer.render_request(&request, &request_server.console);
+                    (renderer, Instant::now())
                 });
                 let response = match reservation.queue.begin_modern_dispatch(request.id.as_ref()) {
                     ModernDispatchStart::Stopping => None,
@@ -24049,7 +24090,7 @@ impl Server {
                     }
                 };
                 if let Some(mut response) = response {
-                    let mut writer = request_send
+                    let writer = request_send
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if reservation
@@ -24090,7 +24131,15 @@ impl Server {
                         );
                     }
                     if !suppress_peer_cancelled
-                        && writer(&request_cx, &JsonRpcMessage::Response(response)).is_err()
+                        && request_server
+                            .send_pump_reply(
+                                writer,
+                                &request_cx,
+                                response,
+                                #[cfg(feature = "console")]
+                                preview,
+                            )
+                            .is_err()
                     {
                         return;
                     }
@@ -24256,6 +24305,7 @@ impl Server {
         let session_id = session.id();
         let session_principal = session.principal_binding();
         let send = Arc::new(Mutex::new(send));
+        let send_refusal = pump_response_sender(&send, cx, server.stats.as_ref());
         let queue_state = Arc::new(DispatchQueueState::default());
         #[cfg(feature = "tasks")]
         let worker_failed = hosted_task_service.as_ref().map_or_else(
@@ -24273,11 +24323,13 @@ impl Server {
         let legacy_request_sender = RequestSender::new(Arc::clone(&pending_requests), {
             let send = Arc::clone(&send);
             let request_cx = dispatch_cx.clone();
+            let stats = server.stats.clone();
             Arc::new(move |message| {
-                let mut send_guard = send
+                let send_guard = send
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                send_guard(&request_cx, message).map_err(|error| error.to_string())
+                send_pump_frame(send_guard, &request_cx, message, stats.as_ref())
+                    .map_err(|error| error.to_string())
             })
         });
         let legacy_runtime = LiveLegacy2024ConnectionRuntime::new(
@@ -24417,12 +24469,15 @@ impl Server {
                                 data: None,
                             },
                         );
-                        let mut send_guard = worker_send
+                        let send_guard = worker_send
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let send_result =
-                            send_guard(&worker_cx, &JsonRpcMessage::Response(cancelled));
-                        drop(send_guard);
+                        let send_result = send_pump_frame(
+                            send_guard,
+                            &worker_cx,
+                            &JsonRpcMessage::Response(cancelled),
+                            worker_server.stats.as_ref(),
+                        );
                         worker_queue_state.discard(id);
                         if let Err(send_error) = send_result {
                             if send_error.is_cancelled() {
@@ -24460,6 +24515,7 @@ impl Server {
                     let notification_send = Arc::clone(&worker_send);
                     let notification_cx = worker_cx.clone();
                     let notification_cancellation = request_cancellation.clone();
+                    let notification_stats = worker_server.stats.clone();
                     let notification_sender: NotificationSender = Arc::new(move |notification| {
                         if let Some(delivery) = &notification_delivery {
                             if send_guarded_subscription(
@@ -24469,6 +24525,7 @@ impl Server {
                                 Arc::clone(delivery),
                                 subscription_sender.as_ref(),
                                 &notification_send,
+                                notification_stats.as_ref(),
                             )
                             .is_err()
                             {
@@ -24476,15 +24533,20 @@ impl Server {
                             }
                             return;
                         }
-                        let mut send_guard = notification_send
+                        let send_guard = notification_send
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         // The receive side claims cancellation through this
                         // same writer lock. Once it has won, never commit a
                         // trailing progress or final-log notification.
                         if !notification_cancellation.is_cancel_requested()
-                            && send_guard(&notification_cx, &JsonRpcMessage::Request(notification))
-                                .is_err()
+                            && send_pump_frame(
+                                send_guard,
+                                &notification_cx,
+                                &JsonRpcMessage::Request(notification),
+                                notification_stats.as_ref(),
+                            )
+                            .is_err()
                         {
                             notification_cancellation.cancel();
                         }
@@ -24505,10 +24567,16 @@ impl Server {
                         ),
                     );
                     let send_result = response.map_or(Ok(()), |response| {
-                        let mut send_guard = worker_send
+                        let send_guard = worker_send
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        send_guard(&worker_cx, &JsonRpcMessage::Response(response))
+                        worker_server.send_pump_reply(
+                            send_guard,
+                            &worker_cx,
+                            response,
+                            #[cfg(feature = "console")]
+                            worker_renderer.as_ref().map(|renderer| (renderer, start_time)),
+                        )
                     });
                     if let Some(id) = request_id.as_ref() {
                         worker_queue_state.discard(id);
@@ -24600,9 +24668,9 @@ impl Server {
                         renderer.render_response(response, Some(duration), &worker_server.console);
                     }
                     if let Some(ref stats) = worker_server.stats
-                        && let Ok(json) = serde_json::to_string(response)
+                        && let Some(bytes) = logical_frame_bytes(response)
                     {
-                        stats.add_bytes_sent(json.len() as u64 + 1);
+                        stats.add_bytes_sent(bytes);
                     }
                 }
                 if let Some(id) = request_id.as_ref() {
@@ -24671,10 +24739,10 @@ impl Server {
                         let _ = reject_initial_stdio_malformed(&mut era_classifier);
                         let _ = match disposition {
                             ReceiveErrorDisposition::ReplyWithParseError => {
-                                send_uncorrelated_parse_error(&send, cx)
+                                send_refusal(uncorrelated_parse_error())
                             }
                             ReceiveErrorDisposition::ReplyWithInvalidRequest(request_id) => {
-                                send_invalid_request(&send, cx, request_id)
+                                send_refusal(invalid_request_response(request_id))
                             }
                             ReceiveErrorDisposition::Terminate => unreachable!(
                                 "only recoverable malformed input reaches the Auto opening rejection"
@@ -24685,14 +24753,14 @@ impl Server {
                     }
                     match disposition {
                         ReceiveErrorDisposition::ReplyWithParseError => {
-                            if send_uncorrelated_parse_error(&send, cx).is_err() {
+                            if send_refusal(uncorrelated_parse_error()).is_err() {
                                 exit_code = 1;
                                 break;
                             }
                             continue;
                         }
                         ReceiveErrorDisposition::ReplyWithInvalidRequest(request_id) => {
-                            if send_invalid_request(&send, cx, request_id).is_err() {
+                            if send_refusal(invalid_request_response(request_id)).is_err() {
                                 exit_code = 1;
                                 break;
                             }
@@ -24715,6 +24783,13 @@ impl Server {
                 break;
             }
 
+            // Count every accepted frame, including an opening request
+            // refused before dispatch and bidirectional replies.
+            if let Some(stats) = &server.stats
+                && let Some(bytes) = logical_frame_bytes(&message)
+            {
+                stats.add_bytes_received(bytes);
+            }
             if enforce_runtime_era && negotiated_era.is_none() {
                 match classify_initial_stdio_envelope(&mut era_classifier, &message) {
                     Ok(era) => negotiated_era = Some(era),
@@ -24722,13 +24797,9 @@ impl Server {
                         negotiated_era = Some(ProtocolEra::Modern2026);
                         if let JsonRpcMessage::Request(request) = &message {
                             let sent = if request.validate().is_err() {
-                                send_invalid_request(&send, cx, request.id.clone())
+                                send_refusal(invalid_request_response(request.id.clone()))
                             } else if let Some(response) = modern_request_version_refusal(request) {
-                                send.lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                    cx,
-                                    &JsonRpcMessage::Response(response),
-                                )
+                                send_refusal(response)
                             } else {
                                 Ok(())
                             };
@@ -24742,15 +24813,11 @@ impl Server {
                     Err(_) => {
                         if let JsonRpcMessage::Request(request) = &message {
                             let _ = if request.validate().is_err() {
-                                send_invalid_request(&send, cx, request.id.clone())
+                                send_refusal(invalid_request_response(request.id.clone()))
                             } else if let Some(response) =
                                 era_admission_refusal(server.protocol_policy, request)
                             {
-                                send.lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                    cx,
-                                    &JsonRpcMessage::Response(response),
-                                )
+                                send_refusal(response)
                             } else {
                                 Ok(())
                             };
@@ -24759,15 +24826,6 @@ impl Server {
                         break;
                     }
                 }
-            }
-
-            // Account at the receive boundary so queued, rejected, cancelled,
-            // and bidirectional-response frames are not omitted from traffic
-            // totals merely because they never reach a dispatch worker.
-            if let Some(ref stats) = server.stats
-                && let Ok(json) = serde_json::to_string(&message)
-            {
-                stats.add_bytes_received(json.len() as u64 + 1);
             }
 
             match message {
@@ -24901,7 +24959,7 @@ impl Server {
                 }
                 JsonRpcMessage::Request(request) => {
                     if request.validate().is_err() {
-                        if send_invalid_request(&send, cx, request.id).is_err() {
+                        if send_refusal(invalid_request_response(request.id)).is_err() {
                             exit_code = 1;
                             break 'receive;
                         }
@@ -24920,13 +24978,7 @@ impl Server {
                                     // Stateless per-request admission: answer
                                     // this request and keep serving the stream.
                                     if let Some(response) = modern_request_version_refusal(&request)
-                                        && send
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                            cx,
-                                            &JsonRpcMessage::Response(response),
-                                        )
-                                        .is_err()
+                                        && send_refusal(response).is_err()
                                     {
                                         exit_code = 1;
                                         break 'receive;
@@ -24937,12 +24989,7 @@ impl Server {
                             Some(ProtocolEra::Legacy2024) => {
                                 if modern_protocol_version(&request).is_some() {
                                     if let Some(response) = protocol_era_refusal(&request) {
-                                        let _ = send
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                            cx,
-                                            &JsonRpcMessage::Response(response),
-                                        );
+                                        let _ = send_refusal(response);
                                     }
                                     exit_code = i32::from(owns_server_lifecycle);
                                     break 'receive;
@@ -24969,13 +25016,7 @@ impl Server {
                                 decision if opening_rejection_selected_modern(&decision) => {
                                     negotiated_era = Some(ProtocolEra::Modern2026);
                                     if let Some(response) = modern_request_version_refusal(&request)
-                                        && send
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                            cx,
-                                            &JsonRpcMessage::Response(response),
-                                        )
-                                        .is_err()
+                                        && send_refusal(response).is_err()
                                     {
                                         exit_code = 1;
                                         break 'receive;
@@ -24984,12 +25025,7 @@ impl Server {
                                 }
                                 _ => {
                                     if let Some(response) = protocol_era_refusal(&request) {
-                                        let _ = send
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                            cx,
-                                            &JsonRpcMessage::Response(response),
-                                        );
+                                        let _ = send_refusal(response);
                                     }
                                     exit_code = i32::from(owns_server_lifecycle);
                                     break 'receive;
@@ -25020,14 +25056,7 @@ impl Server {
                                 data: None,
                             },
                         );
-                        if send
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                            cx,
-                            &JsonRpcMessage::Response(duplicate),
-                        )
-                        .is_err()
-                        {
+                        if send_refusal(duplicate).is_err() {
                             exit_code = 1;
                             break;
                         }
@@ -25046,14 +25075,7 @@ impl Server {
                                     data: None,
                                 },
                             );
-                            if send
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                cx,
-                                &JsonRpcMessage::Response(overloaded),
-                            )
-                            .is_err()
-                            {
+                            if send_refusal(overloaded).is_err() {
                                 exit_code = 1;
                                 break;
                             }
@@ -25077,14 +25099,7 @@ impl Server {
                                     data: None,
                                 },
                             );
-                            if send
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                cx,
-                                &JsonRpcMessage::Response(overloaded),
-                            )
-                            .is_err()
-                            {
+                            if send_refusal(overloaded).is_err() {
                                 exit_code = 1;
                                 break;
                             }
@@ -25157,14 +25172,16 @@ impl Server {
                                                         data: None,
                                                     },
                                                 );
-                                                let mut send_guard = request_send
+                                                let send_guard = request_send
                                                     .lock()
                                                     .unwrap_or_else(
                                                         std::sync::PoisonError::into_inner,
                                                     );
-                                                return send_guard(
+                                                return send_pump_frame(
+                                                    send_guard,
                                                     &request_cx,
                                                     &JsonRpcMessage::Response(response),
+                                                    request_server.stats.as_ref(),
                                                 );
                                             }
                                         },
@@ -25191,12 +25208,14 @@ impl Server {
                                                     data: None,
                                                 },
                                             );
-                                            let mut send_guard = request_send
+                                            let send_guard = request_send
                                                 .lock()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                            send_guard(
+                                            send_pump_frame(
+                                                send_guard,
                                                 &request_cx,
                                                 &JsonRpcMessage::Response(response),
+                                                request_server.stats.as_ref(),
                                             )
                                         }
                                         ModernDispatchStart::Ready => {
@@ -25217,6 +25236,7 @@ impl Server {
                                             let started = Instant::now();
                                             let notification_send = Arc::clone(&request_send);
                                             let notification_cx = request_cx.clone();
+                                            let notification_stats = request_server.stats.clone();
                                             let notification_cancellation =
                                                 request_cancellation.clone();
                                             let notification_failed =
@@ -25239,13 +25259,14 @@ impl Server {
                                                             Arc::clone(delivery),
                                                             subscription_sender.as_ref(),
                                                             &notification_send,
+                                                            notification_stats.as_ref(),
                                                         ).is_err() {
                                                             notification_failed.store(true, Ordering::Release);
                                                             notification_cancellation.cancel();
                                                         }
                                                         return;
                                                     }
-                                                    let mut send_guard = notification_send
+                                                    let send_guard = notification_send
                                                         .lock()
                                                         .unwrap_or_else(
                                                             std::sync::PoisonError::into_inner,
@@ -25260,9 +25281,11 @@ impl Server {
                                                     // progress and final logs.
                                                     if !notification_cancellation
                                                         .is_cancel_requested()
-                                                        && send_guard(
+                                                        && send_pump_frame(
+                                                            send_guard,
                                                             &notification_cx,
                                                             &JsonRpcMessage::Request(notification),
+                                                            notification_stats.as_ref(),
                                                         )
                                                         .is_err()
                                                     {
@@ -25295,7 +25318,7 @@ impl Server {
                                                     ),
                                             );
                                             response.map_or(Ok(()), |mut response| {
-                                                let mut send_guard = request_send
+                                                let send_guard = request_send
                                                     .lock()
                                                     .unwrap_or_else(
                                                         std::sync::PoisonError::into_inner,
@@ -25345,24 +25368,13 @@ impl Server {
                                                 if suppress_peer_cancelled {
                                                     return Ok(());
                                                 }
-                                                send_guard(
+                                                request_server.send_pump_reply(
+                                                    send_guard,
                                                     &request_cx,
-                                                    &JsonRpcMessage::Response(response.clone()),
-                                                )?;
-                                                #[cfg(feature = "console")]
-                                                if let Some(renderer) = &request_renderer {
-                                                    renderer.render_response(
-                                                        &response,
-                                                        Some(started.elapsed()),
-                                                        &request_server.console,
-                                                    );
-                                                }
-                                                if let Some(stats) = &request_server.stats
-                                                    && let Ok(json) = serde_json::to_string(&response)
-                                                {
-                                                    stats.add_bytes_sent(json.len() as u64 + 1);
-                                                }
-                                                Ok(())
+                                                    response,
+                                                    #[cfg(feature = "console")]
+                                                    request_renderer.as_ref().map(|r| (r, started)),
+                                                )
                                             })
                                         }
                                     }
@@ -25400,14 +25412,7 @@ impl Server {
                                         data: error.data,
                                     },
                                 );
-                                if send
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                    cx,
-                                    &JsonRpcMessage::Response(rejected),
-                                )
-                                .is_err()
-                                {
+                                if send_refusal(rejected).is_err() {
                                     exit_code = 1;
                                     break;
                                 }
@@ -25422,14 +25427,7 @@ impl Server {
                                     data: None,
                                 },
                             );
-                            if send
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                cx,
-                                &JsonRpcMessage::Response(unavailable),
-                            )
-                            .is_err()
-                            {
+                            if send_refusal(unavailable).is_err() {
                                 exit_code = 1;
                                 break;
                             }
@@ -25451,14 +25449,7 @@ impl Server {
                                         data: None,
                                     },
                                 );
-                                if send
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                    cx,
-                                    &JsonRpcMessage::Response(overloaded),
-                                )
-                                .is_err()
-                                {
+                                if send_refusal(overloaded).is_err() {
                                     exit_code = 1;
                                     break;
                                 }
@@ -25520,14 +25511,7 @@ impl Server {
                                         data: error.data,
                                     },
                                 );
-                                if send
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                    cx,
-                                    &JsonRpcMessage::Response(rejected),
-                                )
-                                .is_err()
-                                {
+                                if send_refusal(rejected).is_err() {
                                     exit_code = 1;
                                     break;
                                 }
@@ -25547,14 +25531,7 @@ impl Server {
                                         data: None,
                                     },
                                 );
-                                if send
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                    cx,
-                                    &JsonRpcMessage::Response(overloaded),
-                                )
-                                .is_err()
-                                {
+                                if send_refusal(overloaded).is_err() {
                                     exit_code = 1;
                                     break;
                                 }
@@ -25802,6 +25779,7 @@ impl Server {
             // Create traffic renderer if enabled
             #[cfg(feature = "console")]
             let traffic_renderer = server.configured_traffic_renderer();
+            let send_refusal = pump_response_sender(&send, cx, server.stats.as_ref());
 
             // Main request loop
             loop {
@@ -25868,7 +25846,7 @@ impl Server {
                             // response shape is era-independent and the following
                             // complete message remains admissible.
                             error!(target: targets::TRANSPORT, "Rejected malformed transport message");
-                            if let Err(send_error) = send_uncorrelated_parse_error(&send, cx) {
+                            if let Err(send_error) = send_refusal(uncorrelated_parse_error()) {
                                 error!(target: targets::TRANSPORT, "Failed to send parse-error response; terminating transport");
                                 return returning_send_result_with_connection_failure(
                                     &send_error,
@@ -25879,7 +25857,9 @@ impl Server {
                         }
                         ReceiveErrorDisposition::ReplyWithInvalidRequest(request_id) => {
                             error!(target: targets::TRANSPORT, "Rejected invalid JSON-RPC request");
-                            if let Err(send_error) = send_invalid_request(&send, cx, request_id) {
+                            if let Err(send_error) =
+                                send_refusal(invalid_request_response(request_id))
+                            {
                                 error!(target: targets::TRANSPORT, "Failed to send invalid-request response; terminating transport");
                                 return returning_send_result_with_connection_failure(
                                     &send_error,
@@ -25895,6 +25875,11 @@ impl Server {
                     },
                 };
 
+                if let Some(stats) = &server.stats
+                    && let Some(bytes) = logical_frame_bytes(&message)
+                {
+                    stats.add_bytes_received(bytes);
+                }
                 // Log request traffic
                 #[cfg(feature = "console")]
                 if let Some(renderer) = &traffic_renderer {
@@ -25910,21 +25895,15 @@ impl Server {
                 let response_opt = match message {
                     JsonRpcMessage::Request(request) => {
                         if request.validate().is_err() {
-                            if let Err(send_error) = send_invalid_request(&send, cx, request.id) {
+                            if let Err(send_error) =
+                                send_refusal(invalid_request_response(request.id))
+                            {
                                 return returning_send_result_with_connection_failure(
                                     &send_error,
                                     &connection_failure,
                                 );
                             }
                             continue;
-                        }
-                        // Track bytes received (approximate from serialized request size)
-                        if let Some(ref stats) = server.stats {
-                            // Estimate request size by serializing back to JSON
-                            // This is approximate but accurate enough for statistics
-                            if let Ok(json) = serde_json::to_string(&request) {
-                                stats.add_bytes_received(json.len() as u64 + 1); // +1 for newline
-                            }
                         }
                         let era = match negotiated_era {
                             Some(ProtocolEra::Modern2026)
@@ -25943,12 +25922,7 @@ impl Server {
                                 // Stateless per-request admission: answer this
                                 // request and keep serving the stream.
                                 if let Some(response) = modern_request_version_refusal(&request)
-                                    && let Err(send_error) = send
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                        cx,
-                                        &JsonRpcMessage::Response(response),
-                                    )
+                                    && let Err(send_error) = send_refusal(response)
                                 {
                                     return returning_send_result_with_connection_failure(
                                         &send_error,
@@ -25959,12 +25933,7 @@ impl Server {
                             }
                             Some(_) => {
                                 if let Some(response) = protocol_era_refusal(&request)
-                                    && let Err(send_error) = send
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                        cx,
-                                        &JsonRpcMessage::Response(response),
-                                    )
+                                    && let Err(send_error) = send_refusal(response)
                                 {
                                     return returning_send_result_with_connection_failure(
                                         &send_error,
@@ -25999,12 +25968,7 @@ impl Server {
                                         negotiated_era = Some(ProtocolEra::Modern2026);
                                         if let Some(response) =
                                             modern_request_version_refusal(&request)
-                                            && let Err(send_error) = send
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                                cx,
-                                                &JsonRpcMessage::Response(response),
-                                            )
+                                            && let Err(send_error) = send_refusal(response)
                                         {
                                             return returning_send_result_with_connection_failure(
                                                 &send_error,
@@ -26015,12 +25979,7 @@ impl Server {
                                     }
                                     _ => {
                                         if let Some(response) = protocol_era_refusal(&request)
-                                            && let Err(send_error) = send
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)(
-                                                cx,
-                                                &JsonRpcMessage::Response(response),
-                                            )
+                                            && let Err(send_error) = send_refusal(response)
                                         {
                                             return returning_send_result_with_connection_failure(
                                                 &send_error,
@@ -26257,9 +26216,9 @@ impl Server {
                             renderer.render_response(response, Some(duration), &server.console);
                         }
                         if let Some(ref stats) = server.stats
-                            && let Ok(json) = serde_json::to_string(response)
+                            && let Some(bytes) = logical_frame_bytes(response)
                         {
-                            stats.add_bytes_sent(json.len() as u64 + 1);
+                            stats.add_bytes_sent(bytes);
                         }
                     }
                     if let Err(send_error) = send_result {
@@ -66757,6 +66716,131 @@ mod lib_unit_tests {
         assert_eq!(responses.response_count(101), 1);
     }
 
+    fn exercise_split_discovery(
+        server: Server,
+        version: &str,
+        refuse_output: bool,
+    ) -> StatsSnapshot {
+        use fastmcp_transport::ClientTransportRecvHalf;
+        use fastmcp_transport::memory::create_memory_transport_pair;
+
+        let stats = server.stats_collector().unwrap().clone();
+        let cx = Cx::for_testing();
+        let (client, endpoint) = create_memory_transport_pair();
+        let (mut replies, mut requests) = client.into_split();
+        let (recv, send) = endpoint.into_split();
+        let opening = JsonRpcMessage::Request(JsonRpcRequest::new(
+            SERVER_DISCOVER_METHOD,
+            Some(serde_json::json!({
+                "_meta": {
+                    MODERN_PROTOCOL_VERSION_METADATA_KEY: version,
+                    FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                },
+                "password": "private-canary",
+            })),
+            905,
+        ));
+        let received = serde_json::to_vec(&opening).unwrap().len() as u64 + 1;
+        if refuse_output {
+            replies.close(&cx).unwrap();
+        }
+        requests.send(&cx, &opening).unwrap();
+        requests.close(&cx).unwrap();
+
+        let result = run_live_split_transport(
+            Duration::from_nanos(LIVE_HTTP_TEST_TIMEOUT_NANOS),
+            server,
+            recv,
+            send,
+        );
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.bytes_received, received);
+        assert_eq!(snapshot.active_connections, 0);
+        if refuse_output {
+            let error = result.unwrap_err();
+            assert!(error.contains("Server transport loop failed"), "{error}");
+            assert_eq!(snapshot.bytes_sent, 0);
+        } else {
+            result.unwrap();
+            let frame = replies.recv_with_source(&cx).unwrap();
+            let JsonRpcMessage::Response(response) = frame.message() else {
+                panic!("expected a discovery response");
+            };
+            assert_eq!(response.id, Some(RequestId::Number(905)));
+            if version == MODERN_PROTOCOL_VERSION {
+                assert!(response.error.is_none());
+                assert!(response.result.is_some());
+            } else {
+                let error = response.error.as_ref().expect("unsupported version");
+                assert_eq!(error.code, fastmcp_protocol::JsonInteger::from(-32022));
+                assert!(response.result.is_none());
+            }
+            assert_eq!(snapshot.bytes_sent, frame.source().len() as u64 + 1);
+            assert!(matches!(replies.recv(&cx), Err(TransportError::Closed)));
+        }
+        snapshot
+    }
+
+    #[test]
+    fn modern_split_counts_received_and_only_successfully_sent_bytes() {
+        let server = || {
+            Server::new("split-stats", "1.0")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .without_banner()
+                .build()
+        };
+        let success = exercise_split_discovery(server(), MODERN_PROTOCOL_VERSION, false);
+        let closed = exercise_split_discovery(server(), MODERN_PROTOCOL_VERSION, true);
+        let refused = exercise_split_discovery(server(), "2099-01-01", false);
+        assert_eq!(success.bytes_received, closed.bytes_received);
+        assert_eq!(success.bytes_received, refused.bytes_received);
+        assert!(success.bytes_sent > 0 && refused.bytes_sent > 0);
+        assert_eq!(closed.bytes_sent, 0);
+    }
+
+    #[cfg(feature = "console")]
+    #[test]
+    fn modern_split_traffic_observes_verbosity_and_only_successful_output() {
+        use fastmcp_console::testing::TestConsole;
+
+        for (verbosity, refuse_output) in [
+            (TrafficVerbosity::None, false),
+            (TrafficVerbosity::Summary, false),
+            (TrafficVerbosity::Full, false),
+            (TrafficVerbosity::Full, true),
+        ] {
+            let capture = TestConsole::new();
+            let mut server = Server::new("split-preview", "1.0")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .without_banner()
+                .plain_mode()
+                .with_traffic_logging(verbosity)
+                .build();
+            server.console = capture.owned_console();
+            exercise_split_discovery(server, MODERN_PROTOCOL_VERSION, refuse_output);
+            let output = capture.raw_output().join("\n");
+            let enabled = verbosity != TrafficVerbosity::None;
+            let full = verbosity == TrafficVerbosity::Full;
+            assert_eq!(
+                output.matches("-> server/discover (id=905)").count(),
+                usize::from(enabled),
+                "{output}"
+            );
+            assert_eq!(
+                output.matches("<- ok (id=905)").count(),
+                usize::from(enabled && !refuse_output),
+                "{output}"
+            );
+            assert_eq!(output.contains("Params:"), full);
+            assert_eq!(output.contains("[REDACTED]"), full);
+            assert_eq!(output.contains("Result:"), full && !refuse_output);
+            assert!(!output.contains("private-canary"));
+            assert!(!output.contains('\x1b'));
+        }
+    }
+
     #[test]
     fn live_modern_split_transport_requests_overlap_and_emit_one_response_per_id() {
         let control = Arc::new(LiveModernControl::default());
@@ -67287,15 +67371,17 @@ mod lib_unit_tests {
         let phase = Arc::new(AtomicUsize::new(0));
         let phase_for_receive = Arc::clone(&phase);
 
+        let server = Server::new("public-stdio-final-progress", "1.0.0")
+            .protocol_policy(build_default_protocol_policy())
+            .expect("the build's default policy must be available")
+            .log_level(Level::Debug)
+            .tool(LiveModernControlledTool {
+                control: Arc::clone(&control),
+            })
+            .build();
+        let stats = server.stats_collector().unwrap().clone();
         let exit_code = run_live_modern_pump(
-            Server::new("public-stdio-final-progress", "1.0.0")
-                .protocol_policy(build_default_protocol_policy())
-                .expect("the build's default policy must be available")
-                .log_level(Level::Debug)
-                .tool(LiveModernControlledTool {
-                    control: Arc::clone(&control),
-                })
-                .build(),
+            server,
             move |_cx, _worker_failed| match phase_for_receive.fetch_add(1, Ordering::AcqRel) {
                 0 => Ok(modern_discovery_opening_request()),
                 1 => Ok(modern_controlled_tool_progress_request(REQUEST_ID)),
@@ -67325,6 +67411,11 @@ mod lib_unit_tests {
 
         assert_eq!(exit_code, 0);
         let messages = responses.messages();
+        let sent: u64 = messages
+            .iter()
+            .map(|message| serde_json::to_vec(message).unwrap().len() as u64 + 1)
+            .sum();
+        assert_eq!(stats.snapshot().bytes_sent, sent);
         let progress = messages
             .iter()
             .enumerate()
