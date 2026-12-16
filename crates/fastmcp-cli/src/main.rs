@@ -13717,21 +13717,27 @@ fn ensure_atomic_replace_supported() -> McpResult<()> {
 }
 
 struct SecuredParentDirectory {
-    #[cfg(unix)]
-    path: PathBuf,
     handle: File,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
-    ancestry: Vec<DirectoryIdentity>,
+    ancestry: DirectoryAncestry,
 }
 
 #[cfg(unix)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DirectoryIdentity {
+#[derive(Debug, PartialEq, Eq)]
+struct DirectoryAncestry {
+    // Store the verified prefix once. Copying it at every level makes
+    // deep descriptor-relative walks consume quadratic space.
     path: PathBuf,
+    identities: Vec<DirectoryIdentity>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectoryIdentity {
     device: u64,
     inode: u64,
 }
@@ -13772,20 +13778,20 @@ impl SecuredParentDirectory {
             context,
             ParentWalk::AllowMissing,
         )?;
-        Self::finish_linux_open(absolute_parent, destination, context, &existing, &anchor)
+        Self::finish_linux_open(&absolute_parent, destination, context, &existing, &anchor)
     }
 
     #[cfg(target_os = "linux")]
     fn finish_linux_open(
-        absolute_parent: PathBuf,
+        absolute_parent: &Path,
         destination: &Path,
         context: &str,
-        existing: &[DirectoryIdentity],
+        existing: &DirectoryAncestry,
         anchor: &File,
     ) -> McpResult<Self> {
         use std::os::unix::fs::MetadataExt as _;
 
-        let last = existing.last().ok_or_else(|| {
+        let last = existing.identities.last().ok_or_else(|| {
             fastmcp_core::McpError::internal_error("Missing verified parent directory")
         })?;
         let handle = open_directory_for_sync(anchor, destination, context)?;
@@ -13801,17 +13807,17 @@ impl SecuredParentDirectory {
         }
         // Derive the missing suffix from the walk, never by resolving a
         // second path that might lead to a different existing ancestor.
-        let missing = absolute_parent.strip_prefix(&last.path).map_err(|_| {
+        let missing = absolute_parent.strip_prefix(&existing.path).map_err(|_| {
             invalid_bounded_file(destination, context, "parent is outside its verified anchor")
         })?;
         if !missing.as_os_str().is_empty() {
             let (current, _) = walk_directory_ancestry(
-                &last.path,
+                &existing.path,
                 destination,
                 context,
                 ParentWalk::RequireExisting,
             )?;
-            if current.as_slice() != existing {
+            if &current != existing {
                 return Err(invalid_bounded_file(
                     destination,
                     context,
@@ -13828,12 +13834,12 @@ impl SecuredParentDirectory {
             ));
         }
         let (ancestry, _) = walk_directory_ancestry(
-            &absolute_parent,
+            absolute_parent,
             destination,
             context,
             ParentWalk::RequireExisting,
         )?;
-        let parent_identity = ancestry.last().ok_or_else(|| {
+        let parent_identity = ancestry.identities.last().ok_or_else(|| {
             fastmcp_core::McpError::internal_error(format!(
                 "Failed to establish parent-directory ancestry for {context} at {}",
                 sanitize_config_path(destination)
@@ -13847,7 +13853,8 @@ impl SecuredParentDirectory {
                 error.kind()
             ))
         })?;
-        if !ancestry.starts_with(existing)
+        if !ancestry.path.starts_with(&existing.path)
+            || !ancestry.identities.starts_with(&existing.identities)
             || opened.dev() != parent_identity.device
             || opened.ino() != parent_identity.inode
         {
@@ -13868,7 +13875,6 @@ impl SecuredParentDirectory {
             ))
         })?;
         let secured = Self {
-            path: absolute_parent,
             handle,
             device: opened.dev(),
             inode: opened.ino(),
@@ -13891,12 +13897,12 @@ impl SecuredParentDirectory {
                 ))
             })?;
             let (ancestry, _) = walk_directory_ancestry(
-                &self.path,
+                &self.ancestry.path,
                 destination,
                 context,
                 ParentWalk::RequireExisting,
             )?;
-            let parent_identity = ancestry.last();
+            let parent_identity = ancestry.identities.last();
             if parent_identity.is_none_or(|identity| {
                 identity.device != self.device || identity.inode != self.inode
             }) || opened.dev() != self.device
@@ -13967,7 +13973,7 @@ fn walk_directory_ancestry(
     destination: &Path,
     context: &str,
     walk: ParentWalk,
-) -> McpResult<(Vec<DirectoryIdentity>, File)> {
+) -> McpResult<(DirectoryAncestry, File)> {
     use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat};
     use rustix::io::Errno;
     use std::os::unix::fs::MetadataExt as _;
@@ -13981,7 +13987,7 @@ fn walk_directory_ancestry(
     validate_atomic_parent(parent, destination, context)?;
     let effective_user = rustix::process::geteuid().as_raw();
     let mut identities = Vec::new();
-    let mut current_path = PathBuf::from("/");
+    let mut path = PathBuf::from("/");
     #[cfg(target_os = "linux")]
     let access = OFlags::PATH;
     #[cfg(not(target_os = "linux"))]
@@ -14031,7 +14037,6 @@ fn walk_directory_ancestry(
     })?;
     validate_opened(&root_metadata)?;
     identities.push(DirectoryIdentity {
-        path: current_path.clone(),
         device: root_metadata.dev(),
         inode: root_metadata.ino(),
     });
@@ -14040,7 +14045,6 @@ fn walk_directory_ancestry(
         let std::path::Component::Normal(name) = component else {
             continue;
         };
-        current_path.push(name);
         let open_child = || openat(&current, name, flags, Mode::empty());
         let mut child = open_child();
         if matches!(child, Err(Errno::NOENT)) {
@@ -14108,14 +14112,16 @@ fn walk_directory_ancestry(
                 sanitize_config_path(destination)
             )));
         }
+        // AllowMissing must leave the first absent component out of both
+        // the path and the identity chain.
+        path.push(name);
         identities.push(DirectoryIdentity {
-            path: current_path.clone(),
             device: metadata.dev(),
             inode: metadata.ino(),
         });
         current = child;
     }
-    Ok((identities, current))
+    Ok((DirectoryAncestry { path, identities }, current))
 }
 
 // O_PATH supports lookups but not fsync. Reopen "." on the verified
@@ -15497,7 +15503,7 @@ fn create_retained_same_directory_temp(
                 }
             };
             let mut staged = RetainedStage {
-                diagnostic_path: parent.path.join(&relative_name),
+                diagnostic_path: parent.ancestry.path.join(&relative_name),
                 relative_name,
                 file,
                 staging_owner: rustix::process::geteuid().as_raw(),
@@ -17217,14 +17223,13 @@ mod portable_install {
             bounded_file_io_error(path, context, "resolve the parent of", &error)
         })?;
         let (ancestry, handle) = walk_directory_ancestry(&parent, path, context, walk)?;
-        let identity = ancestry.last().ok_or_else(|| {
+        let identity = ancestry.identities.last().ok_or_else(|| {
             McpError::internal_error("Missing directory identity after parent traversal")
         })?;
-        if identity.path != parent {
+        if ancestry.path != parent {
             return Ok(None);
         }
         Ok(Some(SecuredParentDirectory {
-            path: parent,
             handle,
             device: identity.device,
             inode: identity.inode,
@@ -18027,6 +18032,40 @@ mod portable_install {
             assert!(error.message.contains("verify the staged config"));
             assert!(before.matches(&read_bounded(&path, 64).unwrap()));
             assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn deep_parent_walk_retains_each_component_once_and_stops_before_missing() {
+            let mut anchor = scratch("deep");
+            for depth in 0..64 {
+                anchor.push(format!("d{depth}"));
+                fs::create_dir(&anchor).unwrap();
+                fs::set_permissions(&anchor, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let parent = anchor.join("missing/nested");
+            let path = parent.join("config.json");
+            let walk = |policy| {
+                walk_directory_ancestry(&parent, &path, "installation config", policy).unwrap()
+            };
+            let (existing, handle) = walk(ParentWalk::AllowMissing);
+            assert_eq!(existing.path.as_os_str(), anchor.as_os_str());
+            assert_eq!(existing.identities.len(), anchor.components().count());
+            let anchor_inode = fs::metadata(&anchor).unwrap().ino();
+            assert_eq!(handle.metadata().unwrap().ino(), anchor_inode);
+            assert!(open_parent(&path, "test", ParentWalk::RequireExisting).is_err());
+            let before = read_bounded(&path, 64).unwrap();
+            assert!(matches!(before, DestinationSnapshot::Missing));
+            assert!(!anchor.join("missing").exists());
+
+            let publication = publish(&path, &before, b"new").unwrap();
+            assert!(publication.backup.is_none());
+            let (complete, handle) = walk(ParentWalk::RequireExisting);
+            assert!(complete.identities.starts_with(&existing.identities));
+            assert_eq!(complete.identities.len(), existing.identities.len() + 2);
+            assert_eq!(complete.path.as_os_str(), parent.as_os_str());
+            let parent_inode = fs::metadata(&parent).unwrap().ino();
+            assert_eq!(handle.metadata().unwrap().ino(), parent_inode);
+            assert_eq!(fs::read(&path).unwrap(), b"new");
         }
 
         #[test]
@@ -25425,7 +25464,7 @@ IFS= read -r end
                     ParentWalk::AllowMissing,
                 )
                 .unwrap();
-                assert_eq!(chain.last().unwrap().path, anchor);
+                assert_eq!(chain.path, anchor);
                 std::fs::rename(&anchor, &moved).unwrap();
                 if use_link {
                     create(&replacement);
@@ -25434,7 +25473,7 @@ IFS= read -r end
                     create(&anchor);
                 }
                 let Err(error) = SecuredParentDirectory::finish_linux_open(
-                    parent,
+                    &parent,
                     &destination,
                     context,
                     &chain,
