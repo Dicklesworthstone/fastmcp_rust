@@ -4162,7 +4162,7 @@ struct RemoteServerProjection {
 }
 
 enum NormalizedClineServerEntry {
-    Stdio(serde_json::Map<String, serde_json::Value>),
+    Stdio(McpServerConfig),
     Remote(RemoteServerProjection),
 }
 
@@ -4311,7 +4311,7 @@ fn normalize_cline_nested_server_entry(
         .get("type")
         .and_then(serde_json::Value::as_str)
         .ok_or("schema validation failed")?;
-    if normalized_remote_transport(InstallTarget::Cline, transport_type).is_some() {
+    if let Some(kind) = normalized_remote_transport(InstallTarget::Cline, transport_type) {
         let endpoint = transport
             .get("url")
             .and_then(serde_json::Value::as_str)
@@ -4326,28 +4326,15 @@ fn normalize_cline_nested_server_entry(
             None => true,
         };
         return Ok(NormalizedClineServerEntry::Remote(RemoteServerProjection {
-            transport: normalized_remote_transport(InstallTarget::Cline, transport_type)
-                .ok_or("schema validation failed")?
-                .to_owned(),
+            transport: kind.to_owned(),
             endpoint,
             credentials_configured,
             enabled,
         }));
     }
-    if transport_type != "stdio" {
-        return Err("schema validation failed");
-    }
-
-    let mut normalized = serde_json::Map::new();
-    for field in ["command", "args", "cwd", "env"] {
-        if let Some(value) = transport.get(field) {
-            normalized.insert(field.to_owned(), value.clone());
-        }
-    }
-    if let Some(disabled) = outer.get("disabled") {
-        normalized.insert("disabled".to_owned(), disabled.clone());
-    }
-    Ok(NormalizedClineServerEntry::Stdio(normalized))
+    nested_stdio_config(outer)
+        .map(NormalizedClineServerEntry::Stdio)
+        .ok_or("schema validation failed")
 }
 
 fn server_entry_from_remote(
@@ -4379,26 +4366,22 @@ fn parse_json_server_entry(
     // Serde also accepts positional stdio fields. Require an object before
     // choosing a profile and keep it as a map through normalization.
     let invalid = || invalid_server_entry(path, source_name, name, "schema validation failed");
-    let outer = config.as_object().ok_or_else(invalid)?;
+    let fields = config.as_object().ok_or_else(invalid)?;
     let cline = client_target == Some(InstallTarget::Cline);
     let credentials_configured =
-        (cline && outer.get("oauth").is_some_and(|oauth| !oauth.is_null())).then_some(true);
-    let normalized;
-    let fields = if cline && outer.contains_key("transport") {
-        match normalize_cline_nested_server_entry(outer)
+        (cline && fields.get("oauth").is_some_and(|oauth| !oauth.is_null())).then_some(true);
+    if cline && fields.contains_key("transport") {
+        return match normalize_cline_nested_server_entry(fields)
             .map_err(|detail| invalid_server_entry(path, source_name, name, detail))?
         {
             NormalizedClineServerEntry::Stdio(config) => {
-                normalized = config;
-                &normalized
+                stdio_server_entry(path, source_name, name, config, credentials_configured)
             }
             NormalizedClineServerEntry::Remote(remote) => {
-                return Ok(server_entry_from_remote(source_name, name, remote));
+                Ok(server_entry_from_remote(source_name, name, remote))
             }
-        }
-    } else {
-        outer
-    };
+        };
+    }
 
     if let Some(remote) = normalize_flat_remote_entry(fields, client_target)
         .map_err(|detail| invalid_server_entry(path, source_name, name, detail))?
@@ -13261,7 +13244,7 @@ fn has_valid_install_profile_fields(
 }
 
 // Inspect only the launch and its outer disabled flag. Keep client-owned
-// metadata out of both no-op detection and sibling validation.
+// metadata out of the comparison with the requested installation.
 fn nested_stdio_config(
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<McpServerConfig> {
@@ -17038,60 +17021,64 @@ where
     ))
 }
 
-// A single invalid launch prevents list from reading any row. Check shared
-// launch fields without requiring ownership of other clients' metadata.
-fn validate_sibling_stdio(
+// A malformed sibling prevents list from reading any row. Apply the same
+// target parser to every transport, keeping opaque outer client metadata
+// out of the projection. The original object is never rewritten.
+fn validate_install_sibling(
     path: &Path,
     registry_name: &str,
     target: InstallTarget,
-    entry: &serde_json::Map<String, serde_json::Value>,
+    entry: &serde_json::Value,
 ) -> McpResult<()> {
-    let invalid = || {
-        invalid_config_document(
-            path,
-            registry_name,
-            "invalid stdio settings in another server",
-        )
+    let known = |field: &str| {
+        is_supported_server_config_field(field)
+            || matches!(
+                field,
+                "type"
+                    | "transportType"
+                    | "transport"
+                    | "url"
+                    | "headers"
+                    | "auth"
+                    | "oauth"
+                    | "envFile"
+                    | "autoApprove"
+                    | "timeout"
+                    | "remoteConfigured"
+                    | "metadata"
+            )
     };
-    let declares_stdio = |fields: &serde_json::Map<String, serde_json::Value>| {
-        fields.contains_key("command")
-            || ["type", "transportType"]
-                .into_iter()
-                .any(|key| fields.get(key).and_then(serde_json::Value::as_str) == Some("stdio"))
-    };
-    let config = if entry
-        .get("transport")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(declares_stdio)
+    let projected;
+    let candidate = if let Some(fields) = entry.as_object()
+        && fields.keys().any(|field| !known(field))
     {
-        if target != InstallTarget::Cline {
-            return Err(invalid());
-        }
-        nested_stdio_config(entry).ok_or_else(invalid)?
-    } else if declares_stdio(entry) {
-        // The launch projection ignores extra fields. Reject conflicting
-        // transport controls first, using the same profile as list.
-        for key in [
-            "type",
-            "transportType",
-            "transport",
-            "url",
-            "headers",
-            "auth",
-            "oauth",
-        ] {
-            if let Some(value) = entry.get(key)
-                && classify_client_server_field(target, key, value)
-                    != ClientServerFieldClass::Local
-            {
-                return Err(invalid());
-            }
-        }
-        McpServerConfig::deserialize(entry).map_err(|_| invalid())?
+        projected = serde_json::Value::Object(
+            fields
+                .iter()
+                .filter(|(field, _)| known(field))
+                .map(|(field, value)| (field.clone(), value.clone()))
+                .collect(),
+        );
+        &projected
     } else {
-        return Ok(());
+        entry
     };
-    validate_stdio_server_entry(path, registry_name, "<sibling>", &config).map_err(|_| invalid())
+    parse_json_server_entry(path, registry_name, "<sibling>", candidate, Some(target))
+        .map(|_| ())
+        .map_err(|_| {
+            let stdio = |fields: &serde_json::Value| {
+                fields.get("command").is_some()
+                    || ["type", "transportType"].into_iter().any(|key| {
+                        fields.get(key).and_then(serde_json::Value::as_str) == Some("stdio")
+                    })
+            };
+            let detail = if stdio(entry) || entry.get("transport").is_some_and(stdio) {
+                "invalid stdio settings in another server"
+            } else {
+                "invalid transport settings in another server"
+            };
+            invalid_config_document(path, registry_name, detail)
+        })
 }
 
 fn validate_install_registry(
@@ -17113,7 +17100,7 @@ fn validate_install_registry(
     for (name, entry) in registry {
         // A positional sibling makes the whole registry unreadable by list.
         // The selected entry has a more specific error in apply_install_entry.
-        let Some(entry) = entry.as_object() else {
+        let Some(fields) = entry.as_object() else {
             if name == inserted_name {
                 continue;
             }
@@ -17123,10 +17110,10 @@ fn validate_install_registry(
                 "each server entry must be a JSON object",
             ));
         };
-        let nested_transport = entry
+        let nested_transport = fields
             .get("transport")
             .and_then(serde_json::Value::as_object);
-        for transport_fields in std::iter::once(entry).chain(nested_transport) {
+        for transport_fields in std::iter::once(fields).chain(nested_transport) {
             if transport_fields
                 .get("args")
                 .and_then(serde_json::Value::as_array)
@@ -17151,7 +17138,7 @@ fn validate_install_registry(
         // The selected row is validated after merging, so install can still
         // repair the reserved policy or migrate a flat Cline entry.
         if name != inserted_name {
-            validate_sibling_stdio(config_path, registry_name, target, entry)?;
+            validate_install_sibling(config_path, registry_name, target, entry)?;
         }
     }
     Ok(())
@@ -22129,6 +22116,103 @@ IFS= read -r end
         }
 
         #[test]
+        fn install_sibling_checks_match_list_for_client_profiles() {
+            use serde_json::{Value, json};
+
+            let path = Path::new("client.json");
+            let config = generate_server_config(
+                "selected",
+                "new",
+                &[],
+                None,
+                CliProtocolPolicy::ModernOnly,
+            )
+            .unwrap();
+            for (target, valid, key, bad) in [
+                (
+                    InstallTarget::Claude,
+                    json!({"type":"http", "url":"https://example.test/mcp"}),
+                    "url",
+                    json!("private-invalid"),
+                ),
+                (
+                    InstallTarget::Cursor,
+                    json!({"url":"https://example.test/mcp", "disabled":true}),
+                    "headers",
+                    json!({"Authorization":["private-token"]}),
+                ),
+                (
+                    InstallTarget::Cursor,
+                    json!({"command":"tool", "envFile":".env"}),
+                    "envFile",
+                    json!(" "),
+                ),
+                (
+                    InstallTarget::Cline,
+                    json!({"transport":{"type":"sse","url":"https://example.test/sse"}}),
+                    "timeout",
+                    json!(3601),
+                ),
+                (
+                    InstallTarget::Cline,
+                    json!({"transport":{"type":"stdio","command":"tool"}}),
+                    "autoApprove",
+                    json!([false]),
+                ),
+                (
+                    InstallTarget::Cline,
+                    json!({"transportType":"streamableHttp","url":"https://example.test/mcp"}),
+                    "type",
+                    json!("sse"),
+                ),
+            ] {
+                let apply = |document: &mut Value| {
+                    apply_install_entry(document, path, "mcpServers", &config, target)
+                };
+                let parse = |entry: &Value| {
+                    parse_json_server_entry(path, "test", "peer", entry, Some(target))
+                };
+                let parsed = parse(&valid).unwrap();
+                assert_eq!(parsed.enabled, valid["disabled"] != true);
+                let mut invalid = valid.clone();
+                invalid[key] = bad;
+                assert!(parse(&invalid).is_err());
+                // A sibling can carry opaque client metadata. It must neither
+                // disappear on update nor hide a malformed known field.
+                for extra in [false, true] {
+                    let decorate = |mut entry: Value| {
+                        if extra {
+                            entry["clientMetadata"] = json!({"owner":"private-owner"});
+                        }
+                        entry
+                    };
+                    let sibling = decorate(valid.clone());
+                    let mut document = json!({"mcpServers":{
+                        "selected":{"command":"old"}, "private-peer":sibling
+                    }});
+                    let original = document.clone();
+                    assert_eq!(
+                        apply(&mut document).unwrap(),
+                        InstallDocumentChange::Updated { entry_existed: true }
+                    );
+                    assert_eq!(document["mcpServers"]["private-peer"], sibling);
+                    assert_eq!(
+                        apply(&mut document).unwrap(),
+                        InstallDocumentChange::AlreadyConfigured
+                    );
+                    for mut candidate in [original, document] {
+                        candidate["mcpServers"]["private-peer"] = decorate(invalid.clone());
+                        let before = candidate.clone();
+                        let error = apply(&mut candidate).unwrap_err();
+                        assert!(error.message.contains("settings in another server"));
+                        assert!(!error.message.contains("private-"));
+                        assert_eq!(candidate, before);
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn native_transport_limit_is_atomic_for_a_final_stdio_row() {
             let mut registry = serde_json::Map::from_iter([(
                 "a".to_owned(),
@@ -22842,8 +22926,9 @@ IFS= read -r end
                         "command".to_owned(),
                         serde_json::json!("server"),
                     )]);
+                    let credentials = (field == "oauth" && !value.is_null()).then_some(true);
                     flat.insert(field.to_owned(), value.clone());
-                    parse_json_server_entry(
+                    let flat = parse_json_server_entry(
                         path,
                         "Cline",
                         "flat-server",
@@ -22857,7 +22942,7 @@ IFS= read -r end
                         serde_json::json!({"type": "stdio", "command": "server"}),
                     )]);
                     nested.insert(field.to_owned(), value);
-                    parse_json_server_entry(
+                    let nested = parse_json_server_entry(
                         path,
                         "Cline",
                         "nested-server",
@@ -22865,6 +22950,12 @@ IFS= read -r end
                         Some(InstallTarget::Cline),
                     )
                     .expect("bounded nested Cline unknown value");
+                    for entry in [flat, nested] {
+                        assert_eq!(entry.command, "server");
+                        assert_eq!(entry.transport, "stdio");
+                        assert_eq!(entry.credentials_configured, credentials);
+                        assert!(entry.enabled);
+                    }
                 }
             }
         }

@@ -1670,6 +1670,96 @@ fn install_and_preview_refuse_invalid_sibling_launch_without_writing() {
 }
 
 #[test]
+fn install_checks_remote_siblings_before_preview_or_publication() {
+    use serde_json::{Value, json};
+
+    let url = "https://example.invalid/private-route";
+    let headers = json!({"Authorization":"private-token"});
+    for (target, client_path, mut valid, pointer, bad) in [
+        (
+            "claude",
+            claude_path as ClientPath,
+            json!({"type":"http", "url":url, "headers":headers}),
+            "/url",
+            Value::Null,
+        ),
+        (
+            "cursor",
+            cursor_path as ClientPath,
+            json!({"url":url, "headers":headers}),
+            "/headers/Authorization",
+            json!(["private-token"]),
+        ),
+        (
+            "cline",
+            cline_path as ClientPath,
+            json!({
+                "transport":{"type":"streamableHttp", "url":url, "headers":headers},
+                "timeout":60
+            }),
+            "/timeout",
+            json!(0),
+        ),
+    ] {
+        let (home, path) = private_registry(target, client_path);
+        create_secure_fixture_directory(&home, path.parent().unwrap());
+        valid["disabled"] = json!(true);
+        let mut invalid = valid.clone();
+        *invalid.pointer_mut(pointer).expect("existing control") = bad;
+        let seed = |entry: &Value| {
+            let document = json!({"mcpServers":{"remote":entry}});
+            write_secure_config_fixture(&path, document.to_string());
+            registry_snapshot(&path)
+        };
+        let preview = preview_args(target);
+        let install = install_args(target);
+        let list = ["list", "--target", target, "-f", "json", "--verbose"];
+        let before = seed(&invalid);
+        for args in [&preview[..], &install, &list] {
+            let output = run_cli_with_home(&home, args);
+            assert!(!output.status.success(), "{target} {args:?}");
+            assert!(output.stdout.is_empty());
+            let error = stderr_str(&output);
+            assert!(!error.contains("private-"));
+            if args[0] == "install" {
+                assert!(error.contains("invalid transport settings in another server"));
+            }
+            assert_eq!(registry_snapshot(&path), before);
+        }
+
+        let before = seed(&valid);
+        let output = run_cli_with_home(&home, &preview);
+        let projected = preview_transport(&output, target);
+        assert_eq!(projected["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
+        assert!(!stdout_str(&output).contains("private-"));
+        assert!(!stderr_str(&output).contains("private-"));
+        assert_eq!(registry_snapshot(&path), before);
+        let output = run_cli_with_home(&home, &install);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(!stdout_str(&output).contains("private-"));
+        assert!(!stderr_str(&output).contains("private-"));
+        let saved = registry_snapshot(&path);
+        let document: Value = serde_json::from_slice(&saved.0).unwrap();
+        assert_eq!(document["mcpServers"]["remote"], valid);
+        let output = run_cli_with_home(&home, &list);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(!stdout_str(&output).contains("private-"));
+        assert!(!stderr_str(&output).contains("private-"));
+        let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = catalog["servers"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let local = rows.iter().find(|row| row["name"] == "probe").unwrap();
+        assert_eq!(local["command"], "/bin/echo");
+        let peer = rows.iter().find(|row| row["name"] == "remote").unwrap();
+        assert_eq!(peer["transport"], "streamable-http");
+        assert_eq!(peer["endpoint"], "https://example.invalid/<redacted-route>");
+        assert_eq!(peer["credentials_configured"], true);
+        assert_eq!(peer["enabled"], false);
+        assert_eq!(registry_snapshot(&path), saved);
+    }
+}
+
+#[test]
 fn list_requires_named_entries_across_installed_and_custom_files() {
     for (target, client_path) in CLIENTS {
         let (home, path) = private_registry(target, client_path);
