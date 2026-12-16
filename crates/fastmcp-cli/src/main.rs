@@ -13758,11 +13758,10 @@ struct DirectoryIdentity {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum ParentWalk {
     RequireExisting,
     AllowMissing,
-    CreateMissing,
+    CreateMissing(SecuredParentDirectory),
 }
 
 impl SecuredParentDirectory {
@@ -14020,23 +14019,11 @@ fn walk_directory_ancestry(
     }
     validate_atomic_parent(parent, destination, context)?;
     let effective_user = rustix::process::geteuid().as_raw();
-    let mut identities = Vec::new();
-    let mut path = PathBuf::from("/");
     #[cfg(target_os = "linux")]
     let access = OFlags::PATH;
     #[cfg(not(target_os = "linux"))]
     let access = OFlags::RDONLY | OFlags::NONBLOCK;
     let flags = access | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
-    let mut current = rustix::fs::open("/", flags, Mode::empty())
-        .map(File::from)
-        .map_err(|error| {
-            let error = io::Error::from(error);
-            fastmcp_core::McpError::internal_error(format!(
-                "Failed to open the filesystem root while validating directory ancestry for {context} at {} (I/O kind: {:?})",
-                sanitize_config_path(destination),
-                error.kind()
-            ))
-        })?;
 
     let validate_opened = |metadata: &Metadata| -> McpResult<()> {
         if !metadata.is_dir() {
@@ -14062,48 +14049,67 @@ fn walk_directory_ancestry(
         Ok(())
     };
 
-    let root_metadata = current.metadata().map_err(|error| {
-        fastmcp_core::McpError::internal_error(format!(
-            "Failed to inspect the filesystem root while validating directory ancestry for {context} at {} (I/O kind: {:?})",
-            sanitize_config_path(destination),
-            error.kind()
-        ))
-    })?;
-    validate_opened(&root_metadata)?;
-    identities.push(DirectoryIdentity {
-        device: root_metadata.dev(),
-        inode: root_metadata.ino(),
-    });
+    let allow_missing = matches!(walk, ParentWalk::AllowMissing);
+    let creating = matches!(walk, ParentWalk::CreateMissing(_));
+    let (mut current, mut ancestry) = if let ParentWalk::CreateMissing(anchor) = walk {
+        // Keep the descriptor captured by the original read. A fresh walk
+        // alone could accept a different directory with the same missing file.
+        if !parent.starts_with(&anchor.ancestry.path) {
+            return Err(invalid_bounded_file(
+                destination,
+                context,
+                "parent is outside its verified anchor",
+            ));
+        }
+        (anchor.handle, anchor.ancestry)
+    } else {
+        let root = rustix::fs::open("/", flags, Mode::empty())
+            .map(File::from)
+            .map_err(|error| {
+                bounded_file_io_error(destination, context, "open the root for", &error.into())
+            })?;
+        let metadata = root.metadata().map_err(|error| {
+            bounded_file_io_error(destination, context, "inspect the root for", &error)
+        })?;
+        validate_opened(&metadata)?;
+        let identity = DirectoryIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        let ancestry = DirectoryAncestry {
+            path: PathBuf::from("/"),
+            identities: vec![identity],
+        };
+        (root, ancestry)
+    };
 
-    for component in parent.components() {
+    // The root and each verified normal component have one identity.
+    for component in parent.components().skip(ancestry.identities.len()) {
         let std::path::Component::Normal(name) = component else {
             continue;
         };
-        let open_child = || openat(&current, name, flags, Mode::empty());
-        let mut child = open_child();
-        let mut created = false;
-        if matches!(child, Err(Errno::NOENT)) {
-            match walk {
-                ParentWalk::AllowMissing => break,
-                ParentWalk::RequireExisting => {}
-                ParentWalk::CreateMissing => {
-                    // Never create intermediate directories through a path
-                    // that another writer could redirect between lookups.
-                    mkdirat(&current, name, Mode::RWXU).map_err(|error| {
-                        bounded_file_io_error(
-                            destination,
-                            context,
-                            "create a private parent directory for",
-                            &error.into(),
-                        )
-                    })?;
-                    created = true;
-                    child = open_child();
+        if creating {
+            // Everything after the anchor was absent. Never adopt a
+            // concurrent creator's directory as a new publication target.
+            mkdirat(&current, name, Mode::RWXU).map_err(|error| {
+                if error == Errno::EXIST {
+                    return invalid_bounded_file(
+                        destination,
+                        context,
+                        "a missing parent directory appeared before publication",
+                    );
                 }
-            }
+                bounded_file_io_error(
+                    destination,
+                    context,
+                    "create a private parent directory for",
+                    &error.into(),
+                )
+            })?;
         }
-        let child = match child {
+        let child = match openat(&current, name, flags, Mode::empty()) {
             Ok(child) => File::from(child),
+            Err(Errno::NOENT) if allow_missing => break,
             Err(error) => {
                 let invalid_directory = matches!(error, Errno::NOTDIR | Errno::LOOP);
                 let error = io::Error::from(error);
@@ -14120,7 +14126,7 @@ fn walk_directory_ancestry(
                 )));
             }
         };
-        if created {
+        if creating {
             sync_new_parent_directory(&current, &child, destination, context)?;
         }
         let metadata = child.metadata().map_err(|error| {
@@ -14145,7 +14151,7 @@ fn walk_directory_ancestry(
         if !rustix::fs::FileType::from_raw_mode(named.st_mode).is_dir()
             || stamp.device != metadata.dev()
             || stamp.inode != metadata.ino()
-            || (created && (stamp.owner != effective_user || stamp.mode & 0o7777 != 0o700))
+            || (creating && (stamp.owner != effective_user || stamp.mode & 0o7777 != 0o700))
         {
             return Err(fastmcp_core::McpError::invalid_params(format!(
                 "Refusing to write {context} at {}: a parent component changed identity or private permissions during descriptor traversal",
@@ -14154,14 +14160,14 @@ fn walk_directory_ancestry(
         }
         // AllowMissing must leave the first absent component out of both
         // the path and the identity chain.
-        path.push(name);
-        identities.push(DirectoryIdentity {
+        ancestry.path.push(name);
+        ancestry.identities.push(DirectoryIdentity {
             device: metadata.dev(),
             inode: metadata.ino(),
         });
         current = child;
     }
-    Ok((DirectoryAncestry { path, identities }, current))
+    Ok((ancestry, current))
 }
 
 // A later sync of the directory containing the published file cannot flush
@@ -17242,13 +17248,15 @@ mod portable_install {
         target: InstallTarget,
     ) -> McpResult<()> {
         validate_atomic_destination_name(config_path, "installation target config")?;
-        let read = || read_bounded(config_path, CONFIG_INPUT_MAX_BYTES);
-        let original = read()?;
+        let context = "installation config";
+        let (original, anchor) =
+            snapshot_with_ancestor(config_path, context, CONFIG_INPUT_MAX_BYTES)?;
         let mut document = install_document(original.bytes(), config_path)?;
         let name = sanitize_peer_text(&config.0, PEER_FIELD_LIMIT);
         let display = sanitize_config_path(config_path);
         let unchanged = || {
-            if !original.matches(&read()?) {
+            let current = recheck_existing(&anchor, config_path, context, CONFIG_INPUT_MAX_BYTES)?;
+            if !original.matches(&current) {
                 return Err(McpError::invalid_params(format!(
                     "Installation config at {display} changed while verifying the existing entry"
                 )));
@@ -17266,7 +17274,7 @@ mod portable_install {
         if original.bytes() == Some(prepared.as_slice()) {
             return unchanged();
         }
-        let publication = publish(config_path, &original, &prepared)?;
+        let publication = publish(config_path, &original, anchor, &prepared)?;
         if publication.dropped_extended_attributes
             && let Some(backup) = &publication.backup
         {
@@ -17318,12 +17326,10 @@ mod portable_install {
     fn publication_parent(
         path: &Path,
         context: &str,
-        original: &DestinationSnapshot,
+        anchor: SecuredParentDirectory,
     ) -> McpResult<SecuredParentDirectory> {
-        let walk = match original {
-            DestinationSnapshot::Missing => ParentWalk::CreateMissing,
-            DestinationSnapshot::Existing(_) => ParentWalk::RequireExisting,
-        };
+        anchor.revalidate(path, context)?;
+        let walk = ParentWalk::CreateMissing(anchor);
         let (parent, true) = open_parent(path, context, walk)? else {
             return Err(McpError::internal_error("Missing publication parent"));
         };
@@ -17353,13 +17359,25 @@ mod portable_install {
         Ok((snapshot, ancestor))
     }
 
-    fn snapshot(path: &Path, context: &str, max: usize) -> McpResult<DestinationSnapshot> {
-        let (snapshot, _) = snapshot_with_ancestor(path, context, max)?;
-        Ok(snapshot)
+    // Only an existing file can produce a no-op, so the original descriptor
+    // names its immediate parent. Check that binding after the second read.
+    fn recheck_existing(
+        parent: &SecuredParentDirectory,
+        path: &Path,
+        context: &str,
+        max: usize,
+    ) -> McpResult<DestinationSnapshot> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| McpError::invalid_params("Missing destination name"))?;
+        let current = read_destination_snapshot_at(parent, name, path, context, max)?;
+        parent.revalidate(path, context)?;
+        Ok(current)
     }
 
     pub(super) fn read_bounded(path: &Path, max: usize) -> McpResult<DestinationSnapshot> {
-        snapshot(path, "installation config", max)
+        let (snapshot, _) = snapshot_with_ancestor(path, "installation config", max)?;
+        Ok(snapshot)
     }
 
     /// Atomically replaces a standalone CLI output file (such as `fastmcp
@@ -17390,9 +17408,9 @@ mod portable_install {
                 "Cannot write {context} at {display}: destination has no relative file name"
             ))
         })?;
-        let original = snapshot(path, context, max_bytes)?;
+        let (original, anchor) = snapshot_with_ancestor(path, context, max_bytes)?;
         if original.bytes() == Some(contents) {
-            if !original.matches(&snapshot(path, context, max_bytes)?) {
+            if !original.matches(&recheck_existing(&anchor, path, context, max_bytes)?) {
                 return Err(McpError::invalid_params(format!(
                     "Refusing to report {context} at {display} unchanged: the destination changed while the no-op was verified"
                 )));
@@ -17402,7 +17420,13 @@ mod portable_install {
         if let Some(existing) = original.existing() {
             validate_unix_replacement(existing, path, context)?;
         }
-        let parent = publication_parent(path, context, &original)?;
+        let parent = publication_parent(path, context, anchor)?;
+        let read = || read_destination_snapshot_at(&parent, file_name, path, context, max_bytes);
+        if !original.matches(&read()?) {
+            return Err(McpError::invalid_params(format!(
+                "{context} at {display} changed before staging. The output was not published."
+            )));
+        }
         let nonce = next_sibling_nonce();
         let stage = sibling_name(super::PORTABLE_STAGE_PREFIX, file_name, &nonce);
         let staged = write_staged(&parent.handle, &stage, &original, contents)
@@ -17410,8 +17434,7 @@ mod portable_install {
         staged
             .verify_contents(contents)
             .map_err(|error| io_error("verify the staged output file", &error))?;
-        let current = read_destination_snapshot_at(&parent, file_name, path, context, max_bytes)?;
-        if !original.matches(&current) {
+        if !original.matches(&read()?) {
             return Err(McpError::invalid_params(format!(
                 "{context} at {display} changed during staging. The output was not published."
             )));
@@ -17707,9 +17730,10 @@ mod portable_install {
     fn publish(
         path: &Path,
         original: &DestinationSnapshot,
+        anchor: SecuredParentDirectory,
         contents: &[u8],
     ) -> McpResult<Publication> {
-        publish_staged_then(path, original, contents, || {}, || {})
+        publish_staged_then(path, original, anchor, contents, || {}, || {})
     }
 
     /// Run deterministic filesystem mutations at the two publication
@@ -17717,6 +17741,7 @@ mod portable_install {
     fn publish_staged_then(
         path: &Path,
         original: &DestinationSnapshot,
+        anchor: SecuredParentDirectory,
         contents: &[u8],
         after_stage: impl FnOnce(),
         before_sync: impl FnOnce(),
@@ -17735,7 +17760,7 @@ mod portable_install {
             validate_unix_replacement(existing, path, "installation config")?;
         }
         let context = "installation config";
-        let parent = publication_parent(path, context, original)?;
+        let parent = publication_parent(path, context, anchor)?;
         let dir = &parent.handle;
         let read = || {
             read_destination_snapshot_at(&parent, file_name, path, context, CONFIG_INPUT_MAX_BYTES)
@@ -17833,13 +17858,18 @@ mod portable_install {
             fs::metadata(path).expect("metadata").permissions().mode() & 0o7777
         }
 
+        fn observe(path: &Path) -> (DestinationSnapshot, SecuredParentDirectory) {
+            snapshot_with_ancestor(path, "installation config", CONFIG_INPUT_MAX_BYTES).unwrap()
+        }
+
         #[test]
         fn publish_creates_a_missing_config_privately_without_backup() {
             let directory = scratch("create");
             let path = directory.join("Claude").join("claude_desktop_config.json");
-            let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+            let (original, anchor) = observe(&path);
             assert!(matches!(original, DestinationSnapshot::Missing));
-            let publication = publish(&path, &original, br#"{"mcpServers":{}}"#).expect("publish");
+            let publication =
+                publish(&path, &original, anchor, br#"{"mcpServers":{}}"#).expect("publish");
             assert!(publication.backup.is_none());
             assert_eq!(fs::read(&path).expect("read"), br#"{"mcpServers":{}}"#);
             assert_eq!(mode(&path), 0o600);
@@ -17854,9 +17884,9 @@ mod portable_install {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
             let original_inode = fs::metadata(&path).expect("metadata").ino();
 
-            let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+            let (original, anchor) = observe(&path);
             assert_eq!(original.bytes(), Some(&b"old"[..]));
-            let publication = publish(&path, &original, b"new").expect("publish");
+            let publication = publish(&path, &original, anchor, b"new").expect("publish");
 
             let backup = publication.backup.expect("a previous file is backed up");
             assert_eq!(fs::read(&path).expect("read"), b"new");
@@ -17888,9 +17918,9 @@ mod portable_install {
             let path = directory.join("config.json");
             fs::write(&path, b"what-we-read").expect("seed");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+            let (original, anchor) = observe(&path);
             fs::write(&path, b"edited-elsewhere").expect("concurrent edit");
-            let error = publish(&path, &original, b"new")
+            let error = publish(&path, &original, anchor, b"new")
                 .expect_err("a concurrent edit must be refused");
 
             assert_eq!(error.code, McpErrorCode::InvalidParams);
@@ -17946,13 +17976,13 @@ mod portable_install {
             let path = directory.join("config.json");
             fs::write(&target, b"old").expect("seed target");
             fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-            let original = read_bounded(&target, CONFIG_INPUT_MAX_BYTES).unwrap();
+            let (original, anchor) = observe(&target);
             std::os::unix::fs::symlink(&target, &path).expect("link config to target");
 
             let read = read_bounded(&path, 64).expect_err("a symbolic link is refused");
             assert_eq!(read.code, McpErrorCode::InvalidParams);
-            let published =
-                publish(&path, &original, b"new").expect_err("a symbolic link is not replaced");
+            let published = publish(&path, &original, anchor, b"new")
+                .expect_err("a symbolic link is not replaced");
             assert_eq!(published.code, McpErrorCode::InvalidParams);
 
             assert!(
@@ -17978,11 +18008,11 @@ mod portable_install {
             fs::write(&path, b"what-we-read").expect("seed");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-            let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+            let (original, anchor) = observe(&path);
             let edit = || {
                 fs::write(&path, b"edited-elsewhere").expect("concurrent edit");
             };
-            let error = publish_staged_then(&path, &original, b"new", edit, || {})
+            let error = publish_staged_then(&path, &original, anchor, b"new", edit, || {})
                 .expect_err("an edit racing the publication must be refused");
 
             assert_eq!(error.code, McpErrorCode::InvalidParams);
@@ -18008,7 +18038,7 @@ mod portable_install {
                     let path = directory.join("config.json");
                     fs::write(&path, b"old").unwrap();
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-                    let original = read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap();
+                    let (original, anchor) = observe(&path);
                     let mut expected = None;
                     let mut change = || {
                         if replace {
@@ -18022,10 +18052,10 @@ mod portable_install {
                         expected = Some(read_bounded(&path, CONFIG_INPUT_MAX_BYTES).unwrap());
                     };
                     let result = if late {
-                        publish_staged_then(&path, &original, b"new", change, || {})
+                        publish_staged_then(&path, &original, anchor, b"new", change, || {})
                     } else {
                         change();
-                        publish(&path, &original, b"new")
+                        publish(&path, &original, anchor, b"new")
                     };
                     assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidParams);
                     let expected = expected.expect("the edit was exercised");
@@ -18054,7 +18084,7 @@ mod portable_install {
                 if permissions == 0o640 {
                     fs::hard_link(&path, directory.join("alias")).unwrap();
                 }
-                let before = read_bounded(&path, 64).unwrap();
+                let (before, anchor) = observe(&path);
                 let count = fs::read_dir(&directory).unwrap().count();
                 assert!(matches!(
                     replace_file(&path, b"old", "inspect output", 64),
@@ -18062,7 +18092,7 @@ mod portable_install {
                 ));
                 for error in [
                     replace_file(&path, b"new", "inspect output", 64).unwrap_err(),
-                    publish(&path, &before, b"new").unwrap_err(),
+                    publish(&path, &before, anchor, b"new").unwrap_err(),
                 ] {
                     assert_eq!(error.code, McpErrorCode::InvalidParams);
                     assert!(error.message.contains(reason));
@@ -18078,7 +18108,7 @@ mod portable_install {
             let path = directory.join("config.json");
             fs::write(&path, b"old").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-            let before = read_bounded(&path, 64).unwrap();
+            let (before, anchor) = observe(&path);
             let stage = directory.join("stage");
             let dir = File::open(&directory).unwrap();
             let name = stage.file_name().unwrap();
@@ -18116,7 +18146,8 @@ mod portable_install {
                     .expect("stage exists");
                 fs::write(candidate, &different).unwrap();
             };
-            let error = publish_staged_then(&path, &before, &bytes, corrupt, || {}).unwrap_err();
+            let error =
+                publish_staged_then(&path, &before, anchor, &bytes, corrupt, || {}).unwrap_err();
             assert!(error.message.contains("verify the staged config"));
             assert!(before.matches(&read_bounded(&path, 64).unwrap()));
             assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
@@ -18198,11 +18229,11 @@ mod portable_install {
             let anchor_inode = fs::metadata(&anchor).unwrap().ino();
             assert_eq!(handle.metadata().unwrap().ino(), anchor_inode);
             assert!(open_parent(&path, "test", ParentWalk::RequireExisting).is_err());
-            let before = read_bounded(&path, 64).unwrap();
+            let (before, held) = observe(&path);
             assert!(matches!(before, DestinationSnapshot::Missing));
             assert!(!anchor.join("missing").exists());
 
-            let publication = publish(&path, &before, b"new").unwrap();
+            let publication = publish(&path, &before, held, b"new").unwrap();
             assert!(publication.backup.is_none());
             let (complete, handle) = walk(ParentWalk::RequireExisting);
             assert!(complete.identities.starts_with(&existing.identities));
@@ -18218,14 +18249,15 @@ mod portable_install {
             let root = scratch("redirected");
             let direct = root.join("real");
             let linked = root.join("link");
-            fs::create_dir(&direct).unwrap();
-            fs::set_permissions(&direct, fs::Permissions::from_mode(0o700)).unwrap();
-            std::os::unix::fs::symlink(&direct, &linked).unwrap();
-            let missing = DestinationSnapshot::Missing;
+            fs::create_dir(&linked).unwrap();
+            fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
             let path = linked.join("nested/config.json");
+            let (missing, anchor) = observe(&path);
+            fs::rename(&linked, &direct).unwrap();
+            std::os::unix::fs::symlink(&direct, &linked).unwrap();
             for error in [
                 read_bounded(&path, 64).unwrap_err(),
-                publish(&path, &missing, b"new").unwrap_err(),
+                publish(&path, &missing, anchor, b"new").unwrap_err(),
                 replace_file(&path, b"new", "inspect output", 64).unwrap_err(),
             ] {
                 assert_eq!(error.code, McpErrorCode::InvalidParams);
@@ -18233,19 +18265,98 @@ mod portable_install {
                 assert_eq!(fs::read_dir(&direct).unwrap().count(), 0);
             }
             let real = direct.join("nested/config.json");
-            assert!(read_bounded(&real, 64).unwrap().existing().is_none());
+            let (missing, anchor) = observe(&real);
+            assert!(missing.existing().is_none());
             assert!(!direct.join("nested").exists());
-            assert!(publish(&real, &missing, b"new").unwrap().backup.is_none());
+            let result = publish(&real, &missing, anchor, b"new").unwrap();
+            assert!(result.backup.is_none());
             assert_eq!(mode(&direct.join("nested")), 0o700);
-            let before = read_bounded(&real, 64).unwrap();
+            let (before, anchor) = observe(&real);
             assert_eq!(before.bytes(), Some(&b"new"[..]));
             // Refuse even a no-op through a redirected parent.
             assert!(read_bounded(&path, 64).is_err());
             assert!(replace_file(&path, b"new", "inspect output", 64).is_err());
-            assert!(publish(&path, &before, b"replace").is_err());
+            assert!(publish(&path, &before, anchor, b"replace").is_err());
             assert!(before.matches(&read_bounded(&real, 64).unwrap()));
             assert_eq!(fs::read_dir(direct.join("nested")).unwrap().count(), 1);
             assert_eq!(fs::read_link(linked).unwrap(), direct);
+        }
+
+        #[test]
+        fn portable_publication_rejects_parent_changes_since_the_initial_read() {
+            for nested in [false, true] {
+                let root = scratch("before-stage");
+                let directory = root.join("parent");
+                let moved = root.join("moved");
+                let create = || {
+                    fs::create_dir(&directory).unwrap();
+                    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+                };
+                create();
+                let path = if nested {
+                    directory.join("missing/nested/config.json")
+                } else {
+                    directory.join("config.json")
+                };
+                let (before, anchor) = observe(&path);
+                assert!(matches!(before, DestinationSnapshot::Missing));
+                fs::rename(&directory, &moved).unwrap();
+                create();
+                let (current, replacement) = observe(&path);
+                assert!(before.matches(&current));
+                assert_ne!(anchor.inode, replacement.inode);
+                let error = publish(&path, &before, anchor, b"stale").unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains("parent-directory identity changed"));
+                assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+                assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+
+                // A writer that actually observed the replacement may publish.
+                let result = publish(&path, &current, replacement, b"new").unwrap();
+                assert!(result.backup.is_none());
+                assert_eq!(fs::read(&path).unwrap(), b"new");
+                assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
+
+                // An otherwise valid no-op cannot use a detached directory.
+                let (existing, held) = observe(&path);
+                let check = || recheck_existing(&held, &path, "inspect output", 64);
+                assert!(existing.matches(&check().unwrap()));
+                let detached = root.join("detached");
+                let parent = path.parent().unwrap();
+                fs::rename(parent, &detached).unwrap();
+                fs::create_dir(parent).unwrap();
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+                let error = check().unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains("parent-directory identity changed"));
+                assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+                assert_eq!(fs::read(detached.join("config.json")).unwrap(), b"new");
+            }
+        }
+
+        #[test]
+        fn portable_publication_refuses_a_newly_occupied_missing_ancestor() {
+            let root = scratch("late-directory");
+            let directory = root.join("first");
+            let path = directory.join("second/config.json");
+            let (missing, anchor) = observe(&path);
+            assert!(!directory.exists());
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
+            let other = directory.join("unrelated");
+            fs::write(&other, b"unchanged").unwrap();
+            let error = publish(&path, &missing, anchor, b"stale").unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert!(error.message.contains("parent directory appeared"));
+            assert_eq!(mode(&directory), 0o750);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+            assert_eq!(fs::read(&other).unwrap(), b"unchanged");
+            assert!(!directory.join("second").exists());
+            let result = replace_file(&path, b"report", "inspect output", 64).unwrap();
+            assert_eq!(result, AtomicReplaceOutcome::Committed);
+            assert_eq!(fs::read(&path).unwrap(), b"report");
+            assert_eq!(fs::read(&other).unwrap(), b"unchanged");
+            assert_eq!(mode(&directory), 0o750);
         }
 
         #[test]
@@ -18261,7 +18372,7 @@ mod portable_install {
                     fs::write(&path, b"old").unwrap();
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
                 }
-                let before = read_bounded(&path, 64).unwrap();
+                let (before, anchor) = observe(&path);
                 let rebind = || {
                     fs::rename(&directory, &moved).unwrap();
                     fs::create_dir(&directory).unwrap();
@@ -18276,7 +18387,7 @@ mod portable_install {
                     let mut other = File::create_new(directory.join(stage)).unwrap();
                     other.write_all(b"unrelated").unwrap();
                 };
-                let error = publish_staged_then(&path, &before, b"new", rebind, || {})
+                let error = publish_staged_then(&path, &before, anchor, b"new", rebind, || {})
                     .expect_err("the parent was replaced before rename");
                 assert_eq!(error.code, McpErrorCode::InvalidParams);
                 assert!(error.message.contains("parent-directory identity changed"));
@@ -18296,11 +18407,12 @@ mod portable_install {
             let directory = scratch("busy");
             let path = directory.join("config.json");
             let output = directory.join("inspect.json");
-            let missing = DestinationSnapshot::Missing;
+            let (missing, anchor) = observe(&path);
+            let (stale, stale_anchor) = observe(&path);
             let context = "inspect output";
             let contend = || {
-                let current = read_bounded(&path, 64).unwrap();
-                let install = publish(&path, &current, b"competing").unwrap_err();
+                let (current, held) = observe(&path);
+                let install = publish(&path, &current, held, b"competing").unwrap_err();
                 let inspect = replace_file(&output, b"report", context, 64).unwrap_err();
                 for error in [install, inspect] {
                     assert_eq!(error.code, McpErrorCode::InternalError);
@@ -18311,14 +18423,15 @@ mod portable_install {
             };
             // Contend both before the first destination exists and after its
             // inode has been published. Neither check needs sleeps or threads.
-            let result = publish_staged_then(&path, &missing, b"new", contend, contend).unwrap();
+            let result =
+                publish_staged_then(&path, &missing, anchor, b"new", contend, contend).unwrap();
             assert!(result.backup.is_none());
             assert_eq!(fs::read(&path).unwrap(), b"new");
             assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
 
             // A stale snapshot fails after acquiring the lock. The next
             // writer should be able to take it immediately.
-            let error = publish(&path, &missing, b"stale").unwrap_err();
+            let error = publish(&path, &stale, stale_anchor, b"stale").unwrap_err();
             assert_eq!(error.code, McpErrorCode::InvalidParams);
             let outcome = replace_file(&output, b"report", context, 64).unwrap();
             assert_eq!(outcome, AtomicReplaceOutcome::Committed);
@@ -18334,7 +18447,7 @@ mod portable_install {
                 let path = directory.join("config.json");
                 fs::write(&path, b"old").unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-                let before = read_bounded(&path, 64).unwrap();
+                let (before, anchor) = observe(&path);
                 let edit = || {
                     let inode = fs::metadata(&path).unwrap().ino();
                     assert_eq!(fs::read(&path).unwrap(), b"new");
@@ -18345,7 +18458,8 @@ mod portable_install {
                     }
                     assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
                 };
-                let error = publish_staged_then(&path, &before, b"new", || {}, edit).unwrap_err();
+                let error =
+                    publish_staged_then(&path, &before, anchor, b"new", || {}, edit).unwrap_err();
                 assert_eq!(error.code, McpErrorCode::InternalError);
                 assert!(error.message.contains("Published installation config"));
                 assert!(error.message.contains("output verification failed"));
@@ -18370,7 +18484,7 @@ mod portable_install {
                 let moved = directory.join("moved");
                 fs::write(&path, b"old").unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-                let before = read_bounded(&path, 64).unwrap();
+                let (before, anchor) = observe(&path);
                 let original_inode = fs::metadata(&path).unwrap().ino();
                 let mut backup = PathBuf::new();
                 let edit = || {
@@ -18391,7 +18505,8 @@ mod portable_install {
                         }
                     }
                 };
-                let error = publish_staged_then(&path, &before, b"new", || {}, edit).unwrap_err();
+                let error =
+                    publish_staged_then(&path, &before, anchor, b"new", || {}, edit).unwrap_err();
                 assert_eq!(error.code, McpErrorCode::InternalError);
                 assert!(error.message.contains("backup verification failed"));
                 assert!(error.message.contains(&sanitize_config_path(&backup)));
@@ -18417,9 +18532,9 @@ mod portable_install {
             let directory = scratch("late-output");
             let path = directory.join("output.json");
             let moved = directory.join("moved");
-            let missing = DestinationSnapshot::Missing;
+            let (missing, anchor) = observe(&path);
             let context = "inspect output";
-            let parent = publication_parent(&path, context, &missing).unwrap();
+            let parent = publication_parent(&path, context, anchor).unwrap();
             let bytes = vec![b'a'; 8193];
             let staged = write_staged(&parent.handle, OsStr::new("stage"), &missing, &bytes)
                 .expect("stage output");
@@ -18456,7 +18571,7 @@ mod portable_install {
                 let path = directory.join("config.json");
                 fs::write(&path, b"old").unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-                let before = read_bounded(&path, 64).unwrap();
+                let (before, anchor) = observe(&path);
                 let move_parent = || {
                     fs::rename(&directory, &moved).unwrap();
                     if replace {
@@ -18465,8 +18580,9 @@ mod portable_install {
                         fs::write(&path, b"new").unwrap();
                     }
                 };
-                let error = publish_staged_then(&path, &before, b"new", || {}, move_parent)
-                    .expect_err("the original publication is no longer at its path");
+                let error =
+                    publish_staged_then(&path, &before, anchor, b"new", || {}, move_parent)
+                        .expect_err("the original publication is no longer at its path");
                 assert_eq!(error.code, McpErrorCode::InternalError);
                 assert!(error.message.contains("Published installation config"));
                 assert!(error.message.contains("Durability is uncertain"));
@@ -18501,8 +18617,8 @@ mod portable_install {
                 let backup = directory.join("backup");
                 let other = directory.join("other");
                 fs::write(&path, b"original").unwrap();
-                let original = read_bounded(&path, 64).unwrap();
-                let parent = publication_parent(&path, "test", &original).unwrap();
+                let (original, anchor) = observe(&path);
+                let parent = publication_parent(&path, "test", anchor).unwrap();
                 let file = original.existing().unwrap();
                 let backup_name = backup.file_name().unwrap();
                 fs::hard_link(&path, &backup).unwrap();
