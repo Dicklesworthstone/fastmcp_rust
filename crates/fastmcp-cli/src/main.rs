@@ -14081,6 +14081,7 @@ fn walk_directory_ancestry(
         };
         let open_child = || openat(&current, name, flags, Mode::empty());
         let mut child = open_child();
+        let mut created = false;
         if matches!(child, Err(Errno::NOENT)) {
             match walk {
                 ParentWalk::AllowMissing => break,
@@ -14096,6 +14097,7 @@ fn walk_directory_ancestry(
                             &error.into(),
                         )
                     })?;
+                    created = true;
                     child = open_child();
                 }
             }
@@ -14118,6 +14120,9 @@ fn walk_directory_ancestry(
                 )));
             }
         };
+        if created {
+            sync_new_parent_directory(&current, &child, destination, context)?;
+        }
         let metadata = child.metadata().map_err(|error| {
             fastmcp_core::McpError::internal_error(format!(
                 "Failed to inspect a descriptor-relative parent component while validating {context} at {} (I/O kind: {:?})",
@@ -14140,9 +14145,10 @@ fn walk_directory_ancestry(
         if !rustix::fs::FileType::from_raw_mode(named.st_mode).is_dir()
             || stamp.device != metadata.dev()
             || stamp.inode != metadata.ino()
+            || (created && (stamp.owner != effective_user || stamp.mode & 0o7777 != 0o700))
         {
             return Err(fastmcp_core::McpError::invalid_params(format!(
-                "Refusing to write {context} at {}: a parent component changed identity during descriptor traversal",
+                "Refusing to write {context} at {}: a parent component changed identity or private permissions during descriptor traversal",
                 sanitize_config_path(destination)
             )));
         }
@@ -14156,6 +14162,42 @@ fn walk_directory_ancestry(
         current = child;
     }
     Ok((DirectoryAncestry { path, identities }, current))
+}
+
+// A later sync of the directory containing the published file cannot flush
+// an entry in its own parent. Finish each mkdir before descending, then let
+// the walk recheck the descriptor and its name after both syncs.
+#[cfg(unix)]
+fn sync_new_parent_directory(
+    parent: &File,
+    child: &File,
+    destination: &Path,
+    context: &str,
+) -> McpResult<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = child.metadata().map_err(|error| {
+        bounded_file_io_error(destination, context, "inspect the new parent of", &error)
+    })?;
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(invalid_bounded_file(
+            destination,
+            context,
+            "a new parent directory must belong to the current user and have owner-only mode 0700",
+        ));
+    }
+    let sync = |directory: &File, action: &str| {
+        #[cfg(target_os = "linux")]
+        let directory = open_directory_for_sync(directory, destination, context)?;
+        directory
+            .sync_all()
+            .map_err(|error| bounded_file_io_error(destination, context, action, &error))
+    };
+    sync(child, "sync the newly created directory for")?;
+    sync(parent, "sync the directory containing the new parent of")
 }
 
 // O_PATH supports lookups but not fsync. Reopen "." on the verified
@@ -18078,6 +18120,63 @@ mod portable_install {
             assert!(error.message.contains("verify the staged config"));
             assert!(before.matches(&read_bounded(&path, 64).unwrap()));
             assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn portable_creation_checks_new_directories_and_keeps_existing_modes() {
+            let root = scratch("parent-modes");
+            let existing = root.join("existing");
+            fs::create_dir(&existing).unwrap();
+            fs::set_permissions(&existing, fs::Permissions::from_mode(0o750)).unwrap();
+            let first = existing.join("first");
+            let second = first.join("second");
+            let path = second.join("report.json");
+            let context = "inspect output";
+            let root_handle = File::open(&root).unwrap();
+            let existing_handle = File::open(&existing).unwrap();
+            // This mode is allowed on an existing ancestor, but a newly
+            // created directory must have the requested private mode.
+            let check = crate::sync_new_parent_directory;
+            let error = check(&root_handle, &existing_handle, &path, context).unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert!(error.message.contains("owner-only"));
+            assert_eq!(mode(&existing), 0o750);
+            assert!(!first.exists());
+
+            let outcome = replace_file(&path, b"report", context, 64).unwrap();
+            assert_eq!(outcome, AtomicReplaceOutcome::Committed);
+            assert_eq!(mode(&existing), 0o750);
+            assert_eq!(mode(&first), 0o700);
+            assert_eq!(mode(&second), 0o700);
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(fs::read(&path).unwrap(), b"report");
+            assert_eq!(fs::read_dir(&second).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn portable_creation_propagates_directory_sync_errors() {
+            use std::os::fd::OwnedFd;
+
+            let root = scratch("parent-sync");
+            let child = root.join("created");
+            fs::create_dir(&child).unwrap();
+            fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = child.join("config.json");
+            let context = "installation config";
+            let parent = File::open(&root).unwrap();
+            let directory = File::open(&child).unwrap();
+            crate::sync_new_parent_directory(&parent, &directory, &path, context).unwrap();
+            // A pipe cannot supply a syncable directory descriptor. Keep the
+            // same child so the failure is specific to the containing entry.
+            let (reader, _writer) = std::io::pipe().unwrap();
+            let pipe = File::from(OwnedFd::from(reader));
+            let error = crate::sync_new_parent_directory(&pipe, &directory, &path, context)
+                .expect_err("the containing directory could not be synced");
+            assert_eq!(error.code, McpErrorCode::InternalError);
+            assert!(error.message.contains(context));
+            assert!(error.message.contains(&sanitize_config_path(&path)));
+            assert_eq!(mode(&child), 0o700);
+            assert_eq!(fs::read_dir(&child).unwrap().count(), 0);
         }
 
         #[test]
