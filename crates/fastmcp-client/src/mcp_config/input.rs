@@ -1,6 +1,6 @@
 //! Bounded file intake shared by explicit and discovered configuration paths.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -20,14 +20,63 @@ pub(super) fn load(path: &Path, max_bytes: usize) -> Result<McpConfig, ConfigErr
             limit_bytes: max_bytes,
         });
     }
-    let bytes = read_bounded(file, max_bytes, read_limit)?;
-    let content = std::str::from_utf8(&bytes).map_err(|_| {
+    let bytes = read_bounded(&file, max_bytes, read_limit)?;
+    decode_read(path, &file, &metadata, &bytes)
+}
+
+fn decode_read(
+    path: &Path,
+    file: &File,
+    before: &Metadata,
+    bytes: &[u8],
+) -> Result<McpConfig, ConfigError> {
+    // Keep the original descriptor alive through the name check. Once a
+    // candidate was opened, even a missing name must stop discovery.
+    let after = file.metadata().map_err(ConfigError::ReadError)?;
+    if usize::try_from(before.len()) != Ok(bytes.len()) || !same_file_state(before, &after) {
+        return Err(invalid_file());
+    }
+    if let Some((parent, _)) = project_file_parts(path)?
+        && !std::fs::symlink_metadata(parent)
+            .map_err(ConfigError::ReadError)?
+            .is_dir()
+    {
+        return Err(invalid_file());
+    }
+    let named = std::fs::symlink_metadata(path).map_err(ConfigError::ReadError)?;
+    if !same_file_state(before, &named) {
+        return Err(invalid_file());
+    }
+    let content = std::str::from_utf8(bytes).map_err(|_| {
         ConfigError::ReadError(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Configuration file is not valid UTF-8",
         ))
     })?;
     parse::from_path_content(path, content)
+}
+
+fn same_file_state(before: &Metadata, current: &Metadata) -> bool {
+    // Reading may advance atime. Only compare content and identity signals.
+    if !current.is_file()
+        || current.len() != before.len()
+        || current.modified().ok() != before.modified().ok()
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        before.dev() == current.dev()
+            && before.ino() == current.ino()
+            && before.ctime() == current.ctime()
+            && before.ctime_nsec() == current.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        before.created().ok() == current.created().ok()
+    }
 }
 
 fn invalid_file() -> ConfigError {
@@ -147,6 +196,111 @@ fn read_bounded(
 mod tests {
     use super::*;
     use std::io::{self, Cursor};
+
+    #[cfg(unix)]
+    fn read_project_fixture() -> (std::path::PathBuf, File, Metadata, Vec<u8>) {
+        use std::io::Write as _;
+
+        let root = crate::mcp_config::tests::config_test_directory();
+        let project = root.join(".mcp");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join("config.json");
+        let mut writer = File::create_new(&path).unwrap();
+        writer
+            .write_all(br#"{"mcpServers":{"local":{"command":"old"}}} "#)
+            .unwrap();
+        // Use whole seconds so the replacement can reproduce this time
+        // even when the filesystem and timestamp setter differ in precision.
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        writer.set_modified(modified).unwrap();
+        drop(writer);
+        let file = open_regular(&path).unwrap();
+        let before = file.metadata().unwrap();
+        let bytes = read_bounded(&file, 1024, checked_read_limit(1024).unwrap()).unwrap();
+        let config = decode_read(&path, &file, &before, &bytes).unwrap();
+        assert_eq!(config.get_server("local").unwrap().command, "old");
+        (path, file, before, bytes)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_read_refuses_missing_or_replaced_file_before_decode() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (path, file, before, bytes) = read_project_fixture();
+        let parent = path.parent().unwrap();
+        // Moving the whole directory leaves the opened file untouched.
+        std::fs::rename(parent, parent.with_file_name("original")).unwrap();
+        assert!(matches!(
+            decode_read(&path, &file, &before, &bytes),
+            Err(ConfigError::ReadError(_))
+        ));
+        std::fs::create_dir(parent).unwrap();
+        let mut replacement = File::create_new(&path).unwrap();
+        replacement
+            .write_all(br#"{"mcpServers":{"local":{"command":"new"}}} "#)
+            .unwrap();
+        replacement.set_modified(before.modified().unwrap()).unwrap();
+        let current = replacement.metadata().unwrap();
+        assert_ne!(before.ino(), current.ino());
+        assert_eq!(before.len(), current.len());
+        assert_eq!(before.modified().unwrap(), current.modified().unwrap());
+        assert!(same_file_state(&before, &file.metadata().unwrap()));
+        assert!(matches!(
+            decode_read(&path, &file, &before, &bytes),
+            Err(ConfigError::ReadError(_))
+        ));
+        let fresh = McpConfig::from_file(&path).unwrap();
+        assert_eq!(fresh.get_server("local").unwrap().command, "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_read_refuses_a_rebound_project_symlink_to_the_same_file() {
+        let (path, file, before, bytes) = read_project_fixture();
+        let parent = path.parent().unwrap();
+        let moved = parent.with_file_name("moved");
+        std::fs::rename(parent, &moved).unwrap();
+        std::os::unix::fs::symlink("moved", parent).unwrap();
+        assert!(same_file_state(&before, &std::fs::metadata(&path).unwrap()));
+        assert!(matches!(
+            decode_read(&path, &file, &before, &bytes),
+            Err(ConfigError::ReadError(_))
+        ));
+        assert!(matches!(
+            McpConfig::from_file(&path),
+            Err(ConfigError::ReadError(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_read_refuses_short_and_in_place_changed_input() {
+        use std::os::unix::fs::FileExt as _;
+
+        let (path, file, before, bytes) = read_project_fixture();
+        let short = bytes.strip_suffix(b" ").unwrap();
+        assert!(serde_json::from_slice::<McpConfig>(short).is_ok());
+        assert!(matches!(
+            decode_read(&path, &file, &before, short),
+            Err(ConfigError::ReadError(_))
+        ));
+        let writer = File::options().write(true).open(&path).unwrap();
+        writer
+            .write_all_at(br#"{"mcpServers":{"local":{"command":"new"}}} "#, 0)
+            .unwrap();
+        // Force a distinct timestamp even on a coarse clock, without sleeping.
+        let changed = before.modified().unwrap() + std::time::Duration::from_secs(60);
+        writer.set_modified(changed).unwrap();
+        assert_eq!(before.len(), file.metadata().unwrap().len());
+        assert!(matches!(
+            decode_read(&path, &file, &before, &bytes),
+            Err(ConfigError::ReadError(_))
+        ));
+        let fresh = McpConfig::from_file(&path).unwrap();
+        assert_eq!(fresh.get_server("local").unwrap().command, "new");
+    }
 
     #[test]
     fn exact_byte_bound_is_accepted_and_one_more_byte_is_refused() {

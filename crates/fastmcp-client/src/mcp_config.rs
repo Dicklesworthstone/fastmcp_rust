@@ -849,6 +849,11 @@ impl McpConfig {
     /// A file that grows during the read cannot bypass the bound through stale
     /// metadata. An oversized file is refused, never parsed as a prefix.
     ///
+    /// Before decoding, the loader rechecks the file and its path for observed
+    /// changes, including Unix device and inode identity. A missing or changed
+    /// file at this point is a read error. This does not lock out writers or
+    /// guarantee that the path remains unchanged after the check.
+    ///
     /// # Errors
     ///
     /// Returns [`ConfigError::InvalidFileByteLimit`] for zero or a limit whose
@@ -1350,6 +1355,26 @@ pub fn claude_desktop_config_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn config_test_directory() -> PathBuf {
+        let base = std::env::temp_dir();
+        for attempt in 0..1024 {
+            let path = base.join(format!("fastmcp-config-{}-{attempt}", std::process::id()));
+            #[cfg(unix)]
+            let result = {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let result = std::fs::create_dir(&path);
+            match result {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("cannot create a private config test directory: {error}"),
+            }
+        }
+        panic!("config test directory names exhausted")
+    }
 
     fn run_config_client_test(test: impl std::future::Future<Output = ()>) {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
@@ -2324,14 +2349,7 @@ mod tests {
 
     #[cfg(unix)]
     fn legacy_fallback_config_fixture(discovery_error_id: u64) -> (ServerConfig, PathBuf) {
-        let trace = std::env::temp_dir().join(format!(
-            "fastmcp-config-auto-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("test clock follows Unix epoch")
-                .as_nanos()
-        ));
+        let trace = config_test_directory().join("spawn.log");
         std::fs::File::create_new(&trace).expect("reserve a unique child trace");
         let script = r#"printf 'spawn:%s\n' "$$" >> "$FASTMCP_CONFIG_SPAWN_TRACE" || exit 90;
             IFS= read -r first || exit 1;
@@ -2760,16 +2778,7 @@ mod tests {
 
     #[test]
     fn config_loader_load_all_surfaces_an_existing_malformed_file() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("fixture clock is after the epoch")
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "fastmcp-config-loader-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).expect("exclusively create the runtime fixture directory");
-        let path = directory.join("config.json");
+        let path = config_test_directory().join("config.json");
         std::fs::write(&path, r#"{"mcpServers":{"fixture":{"command":"echo"}}}"#)
             .expect("write a valid config at the runtime path");
         let loader = ConfigLoader::from_path(&path);
