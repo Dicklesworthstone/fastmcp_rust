@@ -617,25 +617,41 @@ mod tests {
 
     #[test]
     fn test_log_and_flush_paths() {
-        let logger = RichLoggerBuilder::new()
-            .level(Level::Info)
-            .with_timestamps(false)
-            .build();
-
         let debug_record = log::Record::builder()
             .args(format_args!("ignored debug"))
             .level(Level::Debug)
             .target("fastmcp_rust::logger")
             .build();
-        logger.log(&debug_record);
-
         let error_record = log::Record::builder()
             .args(format_args!("emitted error"))
             .level(Level::Error)
             .target("fastmcp_rust::logger")
             .build();
-        logger.log(&error_record);
 
-        logger.flush();
+        for context in [DisplayContext::new_agent(), DisplayContext::new_human()] {
+            let mut logger = RichLoggerBuilder::new()
+                .level(Level::Info)
+                .with_context(context)
+                .with_timestamps(false)
+                .build();
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let writer = SharedWriter(Arc::clone(&output));
+            logger.console = FastMcpConsole::with_writer(writer, context.is_human());
+
+            logger.log(&debug_record);
+            assert!(output.lock().unwrap().is_empty());
+            logger.log(&error_record);
+            let emitted = std::mem::take(&mut *output.lock().unwrap());
+            if context.is_human() {
+                assert_eq!(
+                    strip_ansi_escapes::strip(&emitted).as_slice(),
+                    b"ERROR logger emitted error\n"
+                );
+            } else {
+                assert_eq!(emitted.as_slice(), b"[ERROR] logger emitted error\n");
+            }
+            logger.flush();
+            assert!(output.lock().unwrap().is_empty());
+        }
     }
 }

@@ -18,7 +18,7 @@ use crate::theme::FastMcpTheme;
 use rich_rust::prelude::*;
 use rich_rust::renderables::Renderable;
 use std::io::{self, Write};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
 
 pub(crate) const DEFAULT_TERMINAL_FIELD_MAX_CHARS: usize = 512;
 pub(crate) const DEFAULT_LOG_MESSAGE_MAX_CHARS: usize = 2_048;
@@ -918,43 +918,26 @@ fn bounded_terminal_text_impl(text: &str, max_chars: usize, escape_markup: bool)
     rendered
 }
 
-static STDERR_RICH_CONSOLE: OnceLock<Mutex<Console>> = OnceLock::new();
-static STDERR_PLAIN_CONSOLE: OnceLock<Mutex<Console>> = OnceLock::new();
-
-fn build_stderr_console(enabled: bool) -> Console {
+fn build_console(writer: Box<dyn Write + Send>, enabled: bool) -> Console {
+    let builder = Console::builder()
+        .file(writer)
+        .markup(enabled)
+        .emoji(enabled)
+        .highlight(false)
+        .force_terminal(enabled);
     if enabled {
-        Console::builder()
-            .file(Box::new(io::stderr()))
-            .force_terminal(true)
-            .color_system(ColorSystem::TrueColor)
-            .markup(true)
-            .emoji(true)
-            .highlight(false)
-            .build()
+        builder.color_system(ColorSystem::TrueColor).build()
     } else {
-        Console::builder()
-            .file(Box::new(io::stderr()))
-            .no_color()
-            .force_terminal(false)
-            .markup(false)
-            .emoji(false)
-            .highlight(false)
-            .build()
+        builder.no_color().build()
     }
-}
-
-enum ConsoleInner {
-    // Lazily initialized, process-shared stderr consoles (one per enabled mode)
-    // so building a server or logger does not repeatedly compile `rich_rust`'s
-    // unused default highlighter regexes before any output is written.
-    SharedStderr(&'static OnceLock<Mutex<Console>>),
-    Custom(Box<Mutex<Console>>),
 }
 
 /// FastMCP console for rich output to stderr.
 ///
 /// This type centralizes rich-vs-plain output behavior and exposes
 /// convenience methods for printing tables, panels, and styled text.
+/// Each instance owns its renderer, including capture and theme state.
+/// When sharing an instance, coordinate any capture spanning multiple calls.
 ///
 /// # Example
 ///
@@ -966,22 +949,18 @@ enum ConsoleInner {
 /// console.print_styled("Server started", Style::new().bold());
 /// ```
 pub struct FastMcpConsole {
-    inner: ConsoleInner,
+    // Defer the renderer and its highlighter setup for silent servers.
+    inner: OnceLock<Box<Console>>,
     enabled: bool,
     theme: &'static FastMcpTheme,
 }
 
 impl FastMcpConsole {
-    fn lock_inner(&self) -> MutexGuard<'_, Console> {
-        let mutex = match &self.inner {
-            ConsoleInner::SharedStderr(cell) => {
-                cell.get_or_init(|| Mutex::new(build_stderr_console(self.enabled)))
-            }
-            ConsoleInner::Custom(mutex) => mutex.as_ref(),
-        };
-        mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn inner(&self) -> &Console {
+        // rich_rust synchronizes its writer internally. Holding another lock
+        // across a render callback would prevent it from using this console.
+        self.inner
+            .get_or_init(|| Box::new(build_console(Box::new(io::stderr()), self.enabled)))
     }
 
     /// Create with automatic detection
@@ -994,14 +973,8 @@ impl FastMcpConsole {
     /// Create with explicit enable/disable
     #[must_use]
     pub fn with_enabled(enabled: bool) -> Self {
-        let cell = if enabled {
-            &STDERR_RICH_CONSOLE
-        } else {
-            &STDERR_PLAIN_CONSOLE
-        };
-
         Self {
-            inner: ConsoleInner::SharedStderr(cell),
+            inner: OnceLock::new(),
             enabled,
             theme: crate::theme::theme(),
         }
@@ -1010,27 +983,9 @@ impl FastMcpConsole {
     /// Create with custom writer (for testing)
     #[must_use]
     pub fn with_writer<W: Write + Send + 'static>(writer: W, enabled: bool) -> Self {
-        let mut builder = Console::builder()
-            .file(Box::new(writer))
-            .markup(enabled)
-            .emoji(enabled)
-            .highlight(false);
-
-        if !enabled {
-            builder = builder.no_color().force_terminal(false);
-        }
-
-        let inner = if enabled {
-            builder
-                .force_terminal(true)
-                .color_system(ColorSystem::TrueColor)
-                .build()
-        } else {
-            builder.build()
-        };
-
+        let inner = build_console(Box::new(writer), enabled);
         Self {
-            inner: ConsoleInner::Custom(Box::new(Mutex::new(inner))),
+            inner: OnceLock::from(Box::new(inner)),
             enabled,
             theme: crate::theme::theme(),
         }
@@ -1052,12 +1007,12 @@ impl FastMcpConsole {
 
     /// Get the configured terminal width.
     pub fn width(&self) -> usize {
-        self.lock_inner().width()
+        self.inner().width()
     }
 
     /// Get the configured terminal height.
     pub fn height(&self) -> usize {
-        self.lock_inner().height()
+        self.inner().height()
     }
 
     // ─────────────────────────────────────────────────
@@ -1070,7 +1025,7 @@ impl FastMcpConsole {
     /// [`Self::print_untrusted`] for any peer-, user-, or network-controlled
     /// value.
     pub fn print(&self, content: &str) {
-        let console = self.lock_inner();
+        let console = self.inner();
         if self.enabled {
             console.print(content);
         } else {
@@ -1086,13 +1041,13 @@ impl FastMcpConsole {
         // Use the dependency's markup-disabled path directly. Escaping and
         // then parsing is both unnecessary and unsafe for attacker-controlled
         // backslash runs immediately before `[`.
-        self.lock_inner().print_plain(text);
+        self.inner().print_plain(text);
     }
 
     /// Sanitize, redact, bound, and print an untrusted value as plain text.
     pub fn print_untrusted(&self, text: &str) {
         let safe = UntrustedDisplayText::new(text);
-        self.lock_inner().print_plain(safe.as_str());
+        self.inner().print_plain(safe.as_str());
     }
 
     /// Print a renderable.
@@ -1100,7 +1055,7 @@ impl FastMcpConsole {
     /// Non-rich consoles export the value as plain text before writing it so
     /// structured content is preserved without terminal styling.
     pub fn render<R: Renderable>(&self, renderable: &R) {
-        let console = self.lock_inner();
+        let console = self.inner();
         if self.enabled {
             console.print_renderable(renderable);
         } else {
@@ -1121,11 +1076,10 @@ impl FastMcpConsole {
     where
         F: FnOnce(&Console),
     {
-        let console = self.lock_inner();
         if self.enabled {
-            render_op(&console);
+            render_op(self.inner());
         } else {
-            console.print_plain(plain_fallback);
+            self.print_plain(plain_fallback);
         }
     }
 
@@ -1134,12 +1088,10 @@ impl FastMcpConsole {
     where
         F: FnOnce(&Console),
     {
-        let console = self.lock_inner();
         if self.enabled {
-            render_op(&console);
+            render_op(self.inner());
         } else {
-            let safe = UntrustedDisplayText::new(plain_fallback);
-            console.print_plain(safe.as_str());
+            self.print_untrusted(plain_fallback);
         }
     }
 
@@ -1151,7 +1103,7 @@ impl FastMcpConsole {
     ///
     /// Use [`Self::rule_untrusted`] for an untrusted title.
     pub fn rule(&self, title: Option<&str>) {
-        let console = self.lock_inner();
+        let console = self.inner();
         if self.enabled {
             match title {
                 Some(t) => {
@@ -1178,14 +1130,14 @@ impl FastMcpConsole {
 
     /// Print a blank line.
     pub fn newline(&self) {
-        self.lock_inner().print_plain("");
+        self.inner().print_plain("");
     }
 
     /// Print trusted text with a specific style.
     ///
     /// Use [`Self::print_untrusted_styled`] for an untrusted value.
     pub fn print_styled(&self, text: &str, style: Style) {
-        let console = self.lock_inner();
+        let console = self.inner();
         if self.enabled {
             console.print_styled(text, style);
         } else {
@@ -1203,7 +1155,7 @@ impl FastMcpConsole {
     ///
     /// Use [`Self::print_table_untrusted`] when the fallback is untrusted.
     pub fn print_table(&self, table: &Table, plain_fallback: &str) {
-        let console = self.lock_inner();
+        let console = self.inner();
         if self.enabled {
             console.print_renderable(table);
         } else {
@@ -1221,7 +1173,7 @@ impl FastMcpConsole {
     ///
     /// Use [`Self::print_panel_untrusted`] when the fallback is untrusted.
     pub fn print_panel(&self, panel: &Panel, plain_fallback: &str) {
-        let console = self.lock_inner();
+        let console = self.inner();
         if self.enabled {
             console.print_renderable(panel);
         } else {
@@ -1427,6 +1379,109 @@ mod tests {
     fn test_console_with_enabled_false() {
         let console = FastMcpConsole::with_enabled(false);
         assert!(!console.is_rich());
+    }
+
+    #[test]
+    fn stderr_consoles_initialize_lazily_and_keep_capture_local() {
+        let first = FastMcpConsole::with_enabled(true);
+        let second = FastMcpConsole::with_enabled(true);
+        assert!(first.is_rich());
+        assert!(first.inner.get().is_none());
+        first.render_or(Console::begin_capture, "unused");
+        assert!(first.inner.get().is_some());
+        assert!(second.inner.get().is_none());
+        second.render_or(Console::begin_capture, "unused");
+
+        // Record real rendered segments without writing test data to stderr.
+        for (console, text) in [(&first, "first"), (&second, "second")] {
+            console.render_or(
+                |renderer| {
+                    let options = rich_rust::console::PrintOptions::new().with_no_newline(true);
+                    renderer.print_to(&mut io::sink(), text, &options).unwrap();
+                },
+                "unused",
+            );
+        }
+        for (console, expected) in [(&first, "first"), (&second, "second")] {
+            let mut captured = String::new();
+            console.render_or(
+                |renderer| {
+                    for segment in renderer.end_capture() {
+                        captured.push_str(&segment.text);
+                    }
+                },
+                "unused",
+            );
+            assert_eq!(captured, expected);
+        }
+    }
+
+    #[test]
+    fn render_callbacks_can_reenter_console_output() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const TEST: &str = "console::tests::render_callbacks_can_reenter_console_output";
+        const CHILD: &str = "FASTMCP_CONSOLE_REENTRANT_RENDER_CHILD";
+        const PROOF: &str = "nested console output verified";
+
+        // Bound the actual lock regression without leaving a stuck worker
+        // in this test process. Require evidence from the exact child test.
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, TEST)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    result => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("render callback child failed to finish: {result:?}");
+                    }
+                }
+            }
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success(), "{stdout}");
+            assert_eq!(stdout.matches(PROOF).count(), 1, "{stdout}");
+            return;
+        }
+
+        assert_eq!(std::env::var(CHILD).unwrap(), TEST);
+        assert!(std::env::args_os().any(|arg| arg == TEST));
+        let first = FastMcpConsole::with_enabled(true);
+        let second = FastMcpConsole::with_enabled(true);
+        first.render_or(|_| assert!(second.width() > 0), "unused");
+        assert!(second.inner.get().is_some());
+        for enabled in [true, false] {
+            let (writer, captured) = SharedWriter::new();
+            let console = FastMcpConsole::with_writer(writer, enabled);
+            console.render_or(
+                |outer| {
+                    outer.print_plain("outer");
+                    console.render_or_untrusted(
+                        |_| console.print_plain("nested"),
+                        "unexpected fallback",
+                    );
+                },
+                "plain",
+            );
+            let bytes = captured.lock().unwrap();
+            if enabled {
+                assert_eq!(bytes.as_slice(), b"outer\nnested\n");
+            } else {
+                assert_eq!(bytes.as_slice(), b"plain\n");
+            }
+        }
+        println!("{PROOF}");
     }
 
     #[test]
@@ -2069,7 +2124,7 @@ mod tests {
 
             let stderr_console = FastMcpConsole::with_enabled(false);
             assert!(
-                !stderr_console.lock_inner().is_terminal(),
+                !stderr_console.inner().is_terminal(),
                 "explicitly disabled stderr console must remain non-terminal when FORCE_COLOR={force_color}",
             );
 
@@ -2080,7 +2135,7 @@ mod tests {
             let (writer, captured) = SharedWriter::new();
             let console = FastMcpConsole::with_writer(writer, false);
             assert!(
-                !console.lock_inner().is_terminal(),
+                !console.inner().is_terminal(),
                 "explicitly disabled writer console must remain non-terminal when FORCE_COLOR={force_color}",
             );
             let panel = Panel::from_text(&canary)
