@@ -49632,6 +49632,7 @@ mod lib_unit_tests {
         case: ShutdownNotificationCase,
     ) -> McpResult<()> {
         use ShutdownNotificationCase::{Cancelled, Disconnected, TimeoutAndDisconnect};
+        use fastmcp_transport::ClientTransportRecvHalf;
         use fastmcp_transport::memory::create_memory_transport_pair;
 
         let cx = Cx::for_testing();
@@ -49642,49 +49643,37 @@ mod lib_unit_tests {
         }
         let failure = Arc::new(AtomicBool::new(false));
         let stats = ServerStats::new();
-        let (endpoint, mut peer) = create_memory_transport_pair();
+        let (endpoint, client) = create_memory_transport_pair();
+        let (mut peer, mut requests) = client.into_split();
+        // The same peer ends input and observes the shutdown notification.
+        requests.close(&cx).unwrap();
         let disconnect = matches!(case, Disconnected | TimeoutAndDisconnect);
         if disconnect {
             peer.close(&cx).unwrap();
         }
-        let notify = if split {
-            let (_, writer) = endpoint.into_split();
-            create_split_transport_notification_sender(
-                SharedSendHalf::new(writer),
+        let notification = JsonRpcRequest::notification("notifications/message", None);
+        let expected = serde_json::to_vec(&notification).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::clone(&calls);
+        let server = |on_shutdown: NotificationSender| {
+            Server::new("shutdown-notification", "1")
+                .without_banner()
+                .on_shutdown(move || {
+                    on_shutdown(notification);
+                    completed.fetch_add(1, Ordering::Release);
+                })
+                .build()
+        };
+        let result = if split {
+            let (mut reader, writer) = endpoint.into_split();
+            let writer = SharedSendHalf::new(writer);
+            let notify = create_split_transport_notification_sender(
+                writer.clone(),
                 sender_cx,
                 Arc::clone(&failure),
                 Some(stats.clone()),
-            )
-        } else {
-            create_transport_notification_sender(
-                SharedTransport::with_output_failure(
-                    endpoint,
-                    Arc::clone(&failure),
-                    Some(stats.clone()),
-                ),
-                sender_cx,
-                Arc::clone(&failure),
-            )
-        };
-        let notification = JsonRpcRequest::notification("notifications/message", None);
-        let expected = serde_json::to_vec(&notification).unwrap();
-        let on_shutdown = Arc::clone(&notify);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let completed = Arc::clone(&calls);
-        let server = Server::new("shutdown-notification", "1")
-            .without_banner()
-            .on_shutdown(move || {
-                on_shutdown(notification);
-                completed.fetch_add(1, Ordering::Release);
-            })
-            .build();
-        // Deliver EOF independently of the notification channel.
-        let (input, mut client) = create_memory_transport_pair();
-        client.close(&cx).unwrap();
-        let (mut reader, writer) = input.into_split();
-        let writer = SharedSendHalf::new(writer);
-        let result = if split {
-            server.run_loop_returning_with_dispatch_cx(
+            );
+            server(Arc::clone(&notify)).run_loop_returning_with_dispatch_cx(
                 &cx,
                 &cx,
                 |cx, _| reader.recv(cx),
@@ -49694,7 +49683,18 @@ mod lib_unit_tests {
                 "split-test",
             )
         } else {
-            server.run_loop_returning(
+            let reader = SharedTransport::with_output_failure(
+                endpoint,
+                Arc::clone(&failure),
+                Some(stats.clone()),
+            );
+            let writer = reader.clone();
+            let notify = create_transport_notification_sender(
+                reader.clone(),
+                sender_cx,
+                Arc::clone(&failure),
+            );
+            server(Arc::clone(&notify)).run_loop_returning(
                 &cx,
                 |cx| {
                     if matches!(case, TimeoutAndDisconnect) {
@@ -67028,6 +67028,62 @@ mod lib_unit_tests {
             assert!(matches!(replies.recv(&cx), Err(TransportError::Closed)));
         }
         snapshot
+    }
+
+    #[test]
+    fn unsplit_memory_drains_accepted_output_at_peer_eof() {
+        use fastmcp_transport::ClientTransportRecvHalf;
+        use fastmcp_transport::memory::create_memory_transport_pair;
+
+        for close_replies in [false, true] {
+            let cx = Cx::for_testing();
+            let (client, endpoint) = create_memory_transport_pair();
+            let (mut replies, mut requests) = client.into_split();
+            let failure = Arc::new(AtomicBool::new(false));
+            let stats = ServerStats::new();
+            let shared = SharedTransport::with_output_failure(
+                endpoint,
+                Arc::clone(&failure),
+                Some(stats.clone()),
+            );
+            let receiver = shared.clone();
+            let pump = std::thread::spawn(move || {
+                let deadline = Cx::for_testing().now().saturating_add_nanos(10_000_000_000);
+                let budget = Budget::new().with_deadline(deadline);
+                receiver.recv(&Cx::for_testing_with_budget(budget))
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !shared.output.state().owned {
+                assert!(Instant::now() < deadline, "receive did not take ownership");
+                std::thread::yield_now();
+            }
+            let reply = JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Number(7),
+                serde_json::json!({"ok": true}),
+            ));
+            shared.send(&cx, &reply).unwrap();
+            assert_eq!(shared.output.state().queue.len(), 1);
+            assert_eq!(stats.snapshot().bytes_sent, 0);
+
+            // EOF releases the receive owner in both cases. Only the
+            // availability of the peer's reply channel differs.
+            if close_replies {
+                replies.close(&cx).unwrap();
+            }
+            requests.close(&cx).unwrap();
+            assert!(matches!(pump.join().unwrap(), Err(TransportError::Closed)));
+            shared.close(&cx).unwrap();
+            assert_eq!(failure.load(Ordering::Acquire), close_replies);
+            assert_eq!(shared.output.state().retained_bytes, 0);
+            if close_replies {
+                assert_eq!(stats.snapshot().bytes_sent, 0);
+            } else {
+                let expected = serde_json::to_vec(&reply).unwrap();
+                assert_eq!(replies.recv_with_source(&cx).unwrap().source(), expected);
+                assert_eq!(stats.snapshot().bytes_sent, expected.len() as u64 + 1);
+            }
+            assert!(matches!(replies.recv(&cx), Err(TransportError::Closed)));
+        }
     }
 
     #[test]

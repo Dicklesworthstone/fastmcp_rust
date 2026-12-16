@@ -186,7 +186,7 @@ impl MemorySendPermit<'_> {
     /// There is no cancellation check after reservation. Even when the context
     /// is cancelled in the meantime, a successful commit returns success. An
     /// encoding error releases the slot and leaves the endpoint usable; a peer
-    /// disconnect releases the slot and latches the endpoint closed.
+    /// disconnect releases the slot and closes the send direction.
     pub fn send(self, message: &JsonRpcMessage) -> Result<(), TransportError> {
         let queued = encode_message(self.codec, message)?;
         self.commit(queued).map_err(|(error, _)| error)
@@ -272,7 +272,8 @@ impl MemoryTransport {
         &'a mut self,
         cx: &'a Cx,
     ) -> Result<MemorySendPermit<'a>, TransportError> {
-        reserve_send(&self.sender, &self.codec, &mut self.closed, cx).await
+        self.check_open()?;
+        reserve_send(&self.sender, &self.codec, &mut self.send_closed, cx).await
     }
 
     /// Sends one bounded message, asynchronously waiting for channel capacity.
@@ -287,7 +288,15 @@ impl MemoryTransport {
         cx: &Cx,
         message: &JsonRpcMessage,
     ) -> Result<(), TransportError> {
-        send_message(&mut self.sender, &self.codec, &mut self.closed, cx, message).await
+        self.check_open()?;
+        send_message(
+            &mut self.sender,
+            &self.codec,
+            &mut self.send_closed,
+            cx,
+            message,
+        )
+        .await
     }
 
     /// Receives one message without blocking the executor thread.
@@ -310,7 +319,8 @@ impl MemoryTransport {
         &mut self,
         cx: &Cx,
     ) -> Result<ReceivedTransportFrame, TransportError> {
-        let source = recv_source(&mut self.receiver, &mut self.closed, cx).await?;
+        self.check_open()?;
+        let source = recv_source(&mut self.receiver, &mut self.recv_closed, cx).await?;
         ReceivedTransportFrame::admit(source)
     }
 }
@@ -681,6 +691,82 @@ mod tests {
             Err(TransportError::Closed)
         ));
         assert!(server.is_closed());
+    }
+
+    #[test]
+    fn async_eof_preserves_live_sends_and_reservations() {
+        let (client, mut server) = create_memory_transport_pair_with_capacity(1);
+        let (mut replies, mut requests) = client.into_split();
+        let cx = Cx::for_testing();
+        let stopped = Cx::for_testing();
+        stopped.set_cancel_requested(true);
+        requests.close(&cx).unwrap();
+        assert!(matches!(
+            ready(server.recv_with_source_async(&cx)),
+            Err(TransportError::Closed)
+        ));
+        assert!(!server.is_closed());
+        assert!(matches!(server.recv(&stopped), Err(TransportError::Closed)));
+        assert!(matches!(
+            ready(server.reserve_send_async(&stopped)),
+            Err(TransportError::Cancelled)
+        ));
+        ready(server.send_async(&cx, &request(1))).unwrap();
+        assert_eq!(
+            request_id(ready(replies.recv_async(&cx)).unwrap()),
+            RequestId::Number(1)
+        );
+        let permit = ready(server.reserve_send_async(&cx)).unwrap();
+        permit.send(&request(2)).unwrap();
+        assert_eq!(
+            request_id(ready(replies.recv_async(&cx)).unwrap()),
+            RequestId::Number(2)
+        );
+        replies.close(&cx).unwrap();
+        assert!(server.is_closed());
+        assert!(matches!(
+            ready(server.reserve_send_async(&stopped)),
+            Err(TransportError::Closed)
+        ));
+        assert!(matches!(
+            ready(server.send_async(&stopped, &request(3))),
+            Err(TransportError::Closed)
+        ));
+    }
+
+    #[test]
+    fn failed_memory_permit_preserves_committed_and_future_input() {
+        let cx = Cx::for_testing();
+        for reserve_first in [false, true] {
+            let (client, mut server) = create_memory_transport_pair_with_capacity(1);
+            let (mut replies, mut requests) = client.into_split();
+            requests.send(&cx, &request(11)).unwrap();
+            let result = if reserve_first {
+                let permit = ready(server.reserve_send_async(&cx)).unwrap();
+                replies.close(&cx).unwrap();
+                permit.send(&request(99))
+            } else {
+                replies.close(&cx).unwrap();
+                ready(server.send_async(&cx, &request(99)))
+            };
+            assert!(matches!(result, Err(TransportError::Closed)));
+            assert!(!server.is_closed());
+            assert_eq!(
+                request_id(ready(server.recv_async(&cx)).unwrap()),
+                RequestId::Number(11)
+            );
+            assert!(!server.is_closed());
+            requests.send(&cx, &request(12)).unwrap();
+            requests.close(&cx).unwrap();
+            assert!(!server.is_closed());
+            let frame = ready(server.recv_with_source_async(&cx)).unwrap();
+            assert_eq!(frame.source(), serde_json::to_vec(&request(12)).unwrap());
+            assert!(server.is_closed());
+            assert!(matches!(
+                ready(server.recv_async(&cx)),
+                Err(TransportError::Closed)
+            ));
+        }
     }
 
     #[test]

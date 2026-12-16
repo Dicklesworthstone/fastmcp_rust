@@ -124,17 +124,6 @@ fn send_memory_message(
     }
 }
 
-fn recv_memory_message(
-    receiver: &mut mpsc::Receiver<MemoryQueuedMessage>,
-    closed: &mut bool,
-    poll_interval: Duration,
-    cx: &Cx,
-) -> Result<JsonRpcMessage, TransportError> {
-    recv_memory_source(receiver, closed, poll_interval, cx)
-        .and_then(ReceivedTransportFrame::admit)
-        .map(ReceivedTransportFrame::into_message)
-}
-
 fn recv_memory_source(
     receiver: &mut mpsc::Receiver<MemoryQueuedMessage>,
     closed: &mut bool,
@@ -264,6 +253,13 @@ struct MemoryQueuedMessage {
 /// They also recheck the caller's budget at the configured poll interval.
 /// The [`Self::recv_async`] and [`Self::send_async`]
 /// methods instead await channel readiness without blocking the executor.
+///
+/// # Half-close
+///
+/// A split peer can finish sending requests and still receive replies.
+/// Receiving EOF closes only ingress. Likewise, a disconnected writer
+/// leaves committed input readable. [`Transport::close`] ends both directions
+/// immediately and discards unread input.
 pub struct MemoryTransport {
     /// Channel for sending messages to the peer.
     sender: Option<mpsc::Sender<MemoryQueuedMessage>>,
@@ -271,8 +267,8 @@ pub struct MemoryTransport {
     receiver: mpsc::Receiver<MemoryQueuedMessage>,
     /// Codec for typed validation and serialized-size admission.
     codec: Codec,
-    /// Whether the transport has been closed.
-    closed: bool,
+    recv_closed: bool,
+    send_closed: bool,
     /// Poll interval for cancellation checks during recv.
     poll_interval: Duration,
 }
@@ -280,7 +276,7 @@ pub struct MemoryTransport {
 impl std::fmt::Debug for MemoryTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryTransport")
-            .field("closed", &self.closed)
+            .field("closed", &self.is_closed())
             .field("poll_interval", &self.poll_interval)
             .finish_non_exhaustive()
     }
@@ -299,7 +295,8 @@ impl MemoryTransport {
             sender: Some(sender),
             receiver,
             codec: Codec::new(),
-            closed: false,
+            recv_closed: false,
+            send_closed: false,
             poll_interval: DEFAULT_POLL_INTERVAL,
         }
     }
@@ -315,10 +312,25 @@ impl MemoryTransport {
         self
     }
 
-    /// Returns whether this transport has been closed.
+    /// Returns whether both directions have ended after observing a disconnect
+    /// or explicitly closing this endpoint.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed
+        if self.recv_closed {
+            return self.send_closed || self.sender.as_ref().is_none_or(mpsc::Sender::is_closed);
+        }
+        // Losing the last sender still leaves its committed queue readable.
+        self.send_closed && self.receiver.is_closed() && self.receiver.is_empty()
+    }
+
+    // Once either direction has observed peer loss, a fully disconnected
+    // endpoint must still report Closed ahead of cancellation in both APIs.
+    fn check_open(&self) -> Result<(), TransportError> {
+        if self.is_closed() {
+            Err(TransportError::Closed)
+        } else {
+            Ok(())
+        }
     }
 
     /// Receives one typed message together with its exact committed JSON source.
@@ -328,8 +340,13 @@ impl MemoryTransport {
     /// preserving result member order and number lexemes without reserializing
     /// the decoded message. Cancellation before dequeue leaves the frame queued.
     pub fn recv_with_source(&mut self, cx: &Cx) -> Result<ReceivedTransportFrame, TransportError> {
-        let source =
-            recv_memory_source(&mut self.receiver, &mut self.closed, self.poll_interval, cx)?;
+        self.check_open()?;
+        let source = recv_memory_source(
+            &mut self.receiver,
+            &mut self.recv_closed,
+            self.poll_interval,
+            cx,
+        )?;
         ReceivedTransportFrame::admit(source)
     }
 
@@ -341,11 +358,13 @@ impl MemoryTransport {
     /// directions are symmetric.
     #[must_use]
     pub fn into_split(self) -> (MemoryRecvHalf, MemorySendHalf) {
+        let closed = self.is_closed();
         let Self {
             sender,
             receiver,
             codec,
-            closed,
+            recv_closed,
+            send_closed,
             poll_interval,
         } = self;
 
@@ -353,13 +372,13 @@ impl MemoryTransport {
             MemoryRecvHalf {
                 receiver: Some(receiver),
                 staged: None,
-                closed,
+                closed: closed || recv_closed,
                 poll_interval,
             },
             MemorySendHalf {
                 sender,
                 codec,
-                closed,
+                closed: closed || send_closed,
             },
         )
     }
@@ -367,7 +386,14 @@ impl MemoryTransport {
 
 impl Transport for MemoryTransport {
     fn send(&mut self, cx: &Cx, message: &JsonRpcMessage) -> Result<(), TransportError> {
-        send_memory_message(&mut self.sender, &self.codec, &mut self.closed, cx, message)
+        self.check_open()?;
+        send_memory_message(
+            &mut self.sender,
+            &self.codec,
+            &mut self.send_closed,
+            cx,
+            message,
+        )
     }
 
     fn send_with_commit_status(
@@ -389,11 +415,13 @@ impl Transport for MemoryTransport {
     }
 
     fn recv(&mut self, cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
-        recv_memory_message(&mut self.receiver, &mut self.closed, self.poll_interval, cx)
+        self.recv_with_source(cx)
+            .map(ReceivedTransportFrame::into_message)
     }
 
     fn close(&mut self, _cx: &Cx) -> Result<(), TransportError> {
-        self.closed = true;
+        self.recv_closed = true;
+        self.send_closed = true;
         self.sender.take();
         self.receiver.close();
         // asupersync channel closure intentionally retains queued values for
@@ -983,6 +1011,91 @@ mod tests {
         };
         assert_eq!(admitted, response);
         assert!(!client.is_closed());
+    }
+
+    #[test]
+    fn unsplit_receive_eof_preserves_only_the_live_reply_direction() {
+        let cx = Cx::for_testing();
+        let stopped = Cx::for_testing();
+        stopped.set_cancel_requested(true);
+        let reply = JsonRpcMessage::Response(JsonRpcResponse::success(
+            RequestId::Number(7),
+            serde_json::json!({"ok": true}),
+        ));
+        for close_replies in [false, true] {
+            let (client, mut server) = create_memory_transport_pair_with_capacity(1);
+            let (mut replies, mut requests) = client.into_split();
+            requests.close(&cx).unwrap();
+            if close_replies {
+                replies.close(&cx).unwrap();
+            }
+            assert!(matches!(server.recv(&cx), Err(TransportError::Closed)));
+            assert_eq!(server.is_closed(), close_replies);
+            assert!(matches!(
+                server.recv_with_source(&stopped),
+                Err(TransportError::Closed)
+            ));
+            if close_replies {
+                assert!(matches!(
+                    server.send(&stopped, &reply),
+                    Err(TransportError::Closed)
+                ));
+            } else {
+                assert!(matches!(
+                    server.send_with_commit_status(&stopped, &reply),
+                    Err(TransportSendError::CancelledBeforeCommit)
+                ));
+                server.send(&cx, &reply).unwrap();
+                assert_eq!(json(&replies.recv(&cx).unwrap()), json(&reply));
+            }
+
+            let (reader, mut writer) = server.into_split();
+            assert!(reader.is_closed());
+            assert_eq!(writer.is_closed(), close_replies);
+            if !close_replies {
+                writer.send(&cx, &reply).unwrap();
+                writer.close(&cx).unwrap();
+                assert_eq!(json(&replies.recv(&cx).unwrap()), json(&reply));
+                assert!(matches!(replies.recv(&cx), Err(TransportError::Closed)));
+            }
+        }
+    }
+
+    #[test]
+    fn unsplit_send_disconnect_preserves_pending_input_across_split() {
+        let cx = Cx::for_testing();
+        let stopped = Cx::for_testing();
+        stopped.set_cancel_requested(true);
+        let message = JsonRpcMessage::Request(JsonRpcRequest::new("ping", None, 12_i64));
+        for split in [false, true] {
+            let (mut client, mut server) = create_memory_transport_pair_with_capacity(1);
+            client.send(&cx, &message).unwrap();
+            client.close(&cx).unwrap();
+            assert!(matches!(
+                server.send(&cx, &message),
+                Err(TransportError::Closed)
+            ));
+            assert!(!server.is_closed());
+            assert!(matches!(
+                server.recv(&stopped),
+                Err(TransportError::Cancelled)
+            ));
+            assert_eq!(server.receiver.len(), 1);
+            let frame = if split {
+                let (mut reader, writer) = server.into_split();
+                assert!(writer.is_closed());
+                assert!(!reader.is_closed());
+                let frame = reader.recv_with_source(&cx).unwrap();
+                assert!(matches!(reader.recv(&cx), Err(TransportError::Closed)));
+                frame
+            } else {
+                let frame = server.recv_with_source(&cx).unwrap();
+                assert!(server.is_closed());
+                assert!(matches!(server.recv(&stopped), Err(TransportError::Closed)));
+                frame
+            };
+            assert_eq!(frame.source(), serde_json::to_vec(&message).unwrap());
+        }
     }
 
     #[test]
