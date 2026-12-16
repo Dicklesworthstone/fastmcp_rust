@@ -20139,13 +20139,15 @@ impl Server {
         writer: std::sync::MutexGuard<'_, S>,
         cx: &Cx,
         response: JsonRpcResponse,
+        count_at_pump: bool,
         #[cfg(feature = "console")] preview: Option<(&RequestResponseRenderer, Instant)>,
     ) -> Result<(), TransportError>
     where
         S: FnMut(&Cx, &JsonRpcMessage) -> Result<(), TransportError>,
     {
         let message = JsonRpcMessage::Response(response);
-        send_pump_frame(writer, cx, &message, self.stats.as_ref())?;
+        let stats = self.stats.as_ref().filter(|_| count_at_pump);
+        send_pump_frame(writer, cx, &message, stats)?;
         #[cfg(feature = "console")]
         if let Some((renderer, started)) = preview
             && let JsonRpcMessage::Response(response) = &message
@@ -22924,7 +22926,7 @@ impl Server {
         // while the main transport is blocked on recv().
         let fatal_notification_output = Arc::new(AtomicBool::new(false));
         let notification_sender =
-            create_notification_sender(Arc::clone(&fatal_notification_output));
+            create_notification_sender(Arc::clone(&fatal_notification_output), self.stats.clone());
 
         #[cfg(unix)]
         {
@@ -23040,8 +23042,11 @@ impl Server {
         self.init_rich_logging();
 
         let notification_failure = Arc::new(AtomicBool::new(false));
-        let shared =
-            SharedTransport::with_output_failure(transport, Arc::clone(&notification_failure));
+        let shared = SharedTransport::with_output_failure(
+            transport,
+            Arc::clone(&notification_failure),
+            self.stats.clone(),
+        );
         let notification_sender = create_transport_notification_sender(
             shared.clone(),
             cx.clone(),
@@ -23133,7 +23138,10 @@ impl Server {
     /// An unsplit transport cannot write while its `recv` blocks. Output that
     /// request workers produce in that window (subscription acknowledgements,
     /// notifications, responses) is queued in order and written as soon as
-    /// `recv` returns. Use [`Server::run_split_transport_returning_with_cx`]
+    /// `recv` returns. The queue admits up to 1024 frames and 16 MiB of
+    /// serialized data including one delimiter per frame. Statistics count
+    /// these frames only after the transport accepts them.
+    /// Use [`Server::run_split_transport_returning_with_cx`]
     /// when that output must not wait for the next inbound frame.
     ///
     /// # Errors
@@ -23164,8 +23172,11 @@ impl Server {
         self.init_rich_logging();
 
         let notification_failure = Arc::new(AtomicBool::new(false));
-        let shared =
-            SharedTransport::with_output_failure(transport, Arc::clone(&notification_failure));
+        let shared = SharedTransport::with_output_failure(
+            transport,
+            Arc::clone(&notification_failure),
+            self.stats.clone(),
+        );
         let notification_sender = create_transport_notification_sender(
             shared.clone(),
             cx.clone(),
@@ -23254,6 +23265,7 @@ impl Server {
             send_half.clone(),
             pump_cx.clone(),
             Arc::clone(&notification_failure),
+            self.stats.clone(),
         );
 
         let recv_for_run = recv_half.clone();
@@ -23297,6 +23309,7 @@ impl Server {
             send_half.clone(),
             pump_cx.clone(),
             Arc::clone(&notification_failure),
+            self.stats.clone(),
         );
         let recv_for_run = recv_half.clone();
         let send_for_run = send_half.clone();
@@ -23778,7 +23791,11 @@ impl Server {
         #[cfg(feature = "console")]
         let traffic_renderer = server.configured_traffic_renderer();
         let send = Arc::new(Mutex::new(send));
-        let send_refusal = pump_response_sender(&send, cx, server.stats.as_ref());
+        // SharedTransport may acknowledge a queue reservation while recv
+        // owns the handle. Only its writer can account for those frames.
+        let count_at_pump = !io_mode.is_unsplit();
+        let output_stats = server.stats.as_ref().filter(|_| count_at_pump);
+        let send_refusal = pump_response_sender(&send, cx, output_stats);
         let mut classifier = StdioEraClassifier::new(runtime_stdio_policy(server.protocol_policy));
         #[cfg(feature = "tasks")]
         let worker_failed = hosted_task_service.as_ref().map_or_else(
@@ -24011,7 +24028,11 @@ impl Server {
                 let notification_cx = request_cx.clone();
                 let notification_cancellation = cancellation.clone();
                 let notification_failed = Arc::clone(&reservation.failed);
-                let notification_stats = request_server.stats.clone();
+                let notification_stats = request_server
+                    .stats
+                    .as_ref()
+                    .filter(|_| count_at_pump)
+                    .cloned();
                 let notification_opened = listen_opened_by_dispatch;
                 #[cfg(test)]
                 let notification_request_id = request_id_to_u64(request.id.as_ref());
@@ -24136,6 +24157,7 @@ impl Server {
                                 writer,
                                 &request_cx,
                                 response,
+                                count_at_pump,
                                 #[cfg(feature = "console")]
                                 preview,
                             )
@@ -24574,6 +24596,7 @@ impl Server {
                             send_guard,
                             &worker_cx,
                             response,
+                            true,
                             #[cfg(feature = "console")]
                             worker_renderer.as_ref().map(|renderer| (renderer, start_time)),
                         )
@@ -25372,6 +25395,7 @@ impl Server {
                                                     send_guard,
                                                     &request_cx,
                                                     response,
+                                                    true,
                                                     #[cfg(feature = "console")]
                                                     request_renderer.as_ref().map(|r| (r, started)),
                                                 )
@@ -25779,7 +25803,9 @@ impl Server {
             // Create traffic renderer if enabled
             #[cfg(feature = "console")]
             let traffic_renderer = server.configured_traffic_renderer();
-            let send_refusal = pump_response_sender(&send, cx, server.stats.as_ref());
+            // The unsplit writer accounts for all output, including refusals
+            // and background writes that never return through this loop.
+            let send_refusal = pump_response_sender(&send, cx, None);
 
             // Main request loop
             loop {
@@ -26210,16 +26236,11 @@ impl Server {
                     let send_result = guard(cx, &JsonRpcMessage::Response(response.clone()))
                         .map(|()| Some(response));
                     drop(guard);
-                    if let Ok(Some(response)) = &send_result {
-                        #[cfg(feature = "console")]
-                        if let Some(renderer) = &traffic_renderer {
-                            renderer.render_response(response, Some(duration), &server.console);
-                        }
-                        if let Some(ref stats) = server.stats
-                            && let Some(bytes) = logical_frame_bytes(response)
-                        {
-                            stats.add_bytes_sent(bytes);
-                        }
+                    #[cfg(feature = "console")]
+                    if let Ok(Some(response)) = &send_result
+                        && let Some(renderer) = &traffic_renderer
+                    {
+                        renderer.render_response(response, Some(duration), &server.console);
                     }
                     if let Err(send_error) = send_result {
                         error!(target: targets::TRANSPORT, "Failed to send response; terminating transport");
@@ -29184,13 +29205,14 @@ struct SharedTransport<T> {
     output: Arc<UnsplitOutput>,
 }
 
-/// Output queued behind one owner of an unsplit transport is bounded; past
-/// this a send fails instead of growing without limit.
+/// Bound the outbox by both frame count and the dispatch byte budget.
+/// A frame stays charged while the transport is writing it.
 const UNSPLIT_OUTPUT_QUEUE_LIMIT: usize = 1024;
 
 struct UnsplitOutput {
     state: Mutex<UnsplitOutputState>,
     released: Condvar,
+    stats: Option<ServerStats>,
     /// Latched when queued output cannot be written. Its senders were already
     /// told `Ok`, so the pump must fail the connection rather than lose it.
     failure: Arc<AtomicBool>,
@@ -29199,15 +29221,18 @@ struct UnsplitOutput {
 #[derive(Default)]
 struct UnsplitOutputState {
     owned: bool,
-    queue: VecDeque<GuardedTransportOutput>,
+    queue: VecDeque<(GuardedTransportOutput, usize)>,
+    draining: bool,
+    retained_bytes: usize,
     failed: bool,
 }
 
 impl UnsplitOutput {
-    fn new(failure: Arc<AtomicBool>) -> Self {
+    fn new(failure: Arc<AtomicBool>, stats: Option<ServerStats>) -> Self {
         Self {
             state: Mutex::new(UnsplitOutputState::default()),
             released: Condvar::new(),
+            stats,
             failure,
         }
     }
@@ -29241,30 +29266,52 @@ impl UnsplitOutput {
         message: &JsonRpcMessage,
         delivery: Option<Arc<FinalSubscriptionTerminalDelivery>>,
     ) -> Result<Option<UnsplitOwnership<'_>>, TransportError> {
-        let mut state = self.state();
-        if state.failed {
-            return Err(TransportError::Io(std::io::Error::other(
-                "an earlier queued send on this unsplit transport failed",
-            )));
-        }
-        if !state.owned {
-            state.owned = true;
-            return Ok(Some(UnsplitOwnership {
-                output: self,
-                released: false,
-            }));
-        }
-        if state.queue.len() >= UNSPLIT_OUTPUT_QUEUE_LIMIT {
-            return Err(TransportError::Io(std::io::Error::new(
+        let full = || {
+            TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "unsplit transport output queue is full while another caller owns the I/O handle",
-            )));
+            ))
+        };
+        let mut measured = None;
+        loop {
+            let mut state = self.state();
+            if state.failed {
+                return Err(TransportError::Io(std::io::Error::other(
+                    "an earlier queued send on this unsplit transport failed",
+                )));
+            }
+            if !state.owned {
+                state.owned = true;
+                return Ok(Some(UnsplitOwnership {
+                    output: self,
+                    released: false,
+                }));
+            }
+            if state.queue.len() + usize::from(state.draining) >= UNSPLIT_OUTPUT_QUEUE_LIMIT {
+                return Err(full());
+            }
+            let Some(bytes) = measured else {
+                // Do not hold up a draining owner during serialization. It
+                // may release the handle before we reacquire the lock.
+                drop(state);
+                let size = measure_json_bytes(message, MAX_DISPATCH_QUEUE_BYTES - 1)
+                    .ok_or_else(full)?;
+                measured = Some(size + 1);
+                continue;
+            };
+            if bytes > MAX_DISPATCH_QUEUE_BYTES - state.retained_bytes {
+                return Err(full());
+            }
+            state.queue.push_back((
+                GuardedTransportOutput {
+                    message: message.clone(),
+                    delivery,
+                },
+                bytes,
+            ));
+            state.retained_bytes += bytes;
+            return Ok(None);
         }
-        state.queue.push_back(GuardedTransportOutput {
-            message: message.clone(),
-            delivery,
-        });
-        Ok(None)
     }
 
     fn fail(&self, error: &TransportError) {
@@ -29287,42 +29334,38 @@ struct UnsplitOwnership<'a> {
 
 impl UnsplitOwnership<'_> {
     fn release<T: Transport>(mut self, cx: &Cx, mut transport: Option<&mut T>) {
-        loop {
-            let batch = {
-                let mut state = self.output.state();
-                if state.queue.is_empty() {
-                    // Checked and released under one lock, so a sender either
-                    // queued before this point or finds the handle free.
-                    state.owned = false;
-                    drop(state);
-                    self.released = true;
-                    self.output.released.notify_all();
-                    return;
-                }
-                std::mem::take(&mut state.queue)
-            };
-            let Some(writer) = transport.as_deref_mut() else {
-                // Closed (or already failed): nothing queued can be written.
-                continue;
-            };
-            for output in &batch {
-                // The outbox lock is released before the provider is called.
-                // A frame queued behind recv retains its original request
-                // admission rather than borrowing the receive pump's context.
-                if !output.allows_write() {
-                    continue;
-                }
-                let sent = writer.send(cx, &output.message);
+        let mut state = self.output.state();
+        while let Some((output, bytes)) = state.queue.pop_front() {
+            state.draining = true;
+            drop(state);
+            // The outbox lock must be free during policy checks and transport
+            // callbacks. Keep the popped frame in both admission budgets.
+            if output.allows_write() {
+                let sent = transport
+                    .as_deref_mut()
+                    .ok_or(TransportError::Closed)
+                    .and_then(|writer| writer.send(cx, &output.message));
                 output.complete(&sent);
                 if let Err(error) = sent {
-                    if !error.is_cancelled() {
-                        self.output.fail(&error);
-                    }
-                    transport = None;
-                    break;
+                    // Even cancellation loses an already acknowledged send.
+                    // Drop retires this owner and the unsent tail together.
+                    self.output.fail(&error);
+                    return;
+                }
+                if let Some(stats) = &self.output.stats {
+                    stats.add_bytes_sent(bytes as u64);
                 }
             }
+            drop(output);
+            state = self.output.state();
+            state.draining = false;
+            state.retained_bytes -= bytes;
         }
+        // Check empty and release atomically so no new send is stranded.
+        state.owned = false;
+        drop(state);
+        self.released = true;
+        self.output.released.notify_all();
     }
 }
 
@@ -29334,10 +29377,12 @@ impl Drop for UnsplitOwnership<'_> {
         let mut state = self.output.state();
         state.owned = false;
         let abandoned = std::mem::take(&mut state.queue);
-        if !abandoned.is_empty() {
+        if state.draining || !abandoned.is_empty() {
             state.failed = true;
             self.output.failure.store(true, Ordering::Release);
         }
+        state.draining = false;
+        state.retained_bytes = 0;
         drop(state);
         drop(abandoned);
         self.output.released.notify_all();
@@ -29424,15 +29469,19 @@ impl<T> Clone for SharedTransport<T> {
 impl<T: Transport> SharedTransport<T> {
     #[cfg(test)]
     fn new(transport: T) -> Self {
-        Self::with_output_failure(transport, Arc::new(AtomicBool::new(false)))
+        Self::with_output_failure(transport, Arc::new(AtomicBool::new(false)), None)
     }
 
     /// `output_failure` is latched when output queued during another owner's
     /// I/O cannot be written; the pump checks it after every `recv`.
-    fn with_output_failure(transport: T, output_failure: Arc<AtomicBool>) -> Self {
+    fn with_output_failure(
+        transport: T,
+        output_failure: Arc<AtomicBool>,
+        stats: Option<ServerStats>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Some(transport))),
-            output: Arc::new(UnsplitOutput::new(output_failure)),
+            output: Arc::new(UnsplitOutput::new(output_failure, stats)),
         }
     }
 
@@ -29482,6 +29531,14 @@ impl<T: Transport> SharedTransport<T> {
             output.complete(&result);
         }
         ownership.release(cx, guard.as_mut());
+        drop(guard);
+        if authorized
+            && result.is_ok()
+            && let Some(stats) = &self.output.stats
+            && let Some(bytes) = logical_frame_bytes(message)
+        {
+            stats.add_bytes_sent(bytes);
+        }
         result
     }
 
@@ -29530,15 +29587,23 @@ fn create_split_transport_notification_sender<S>(
     transport: SharedSendHalf<S>,
     cx: Cx,
     failure: Arc<AtomicBool>,
+    stats: Option<ServerStats>,
 ) -> NotificationSender
 where
     S: TransportSendHalf + 'static,
 {
     Arc::new(move |request: JsonRpcRequest| {
-        if let Err(error) = transport.send(&cx, &JsonRpcMessage::Request(request))
-            && !error.is_cancelled()
-        {
-            failure.store(true, Ordering::Release);
+        let message = JsonRpcMessage::Request(request);
+        match transport.send(&cx, &message) {
+            Ok(()) => {
+                if let Some(stats) = &stats
+                    && let Some(bytes) = logical_frame_bytes(&message)
+                {
+                    stats.add_bytes_sent(bytes);
+                }
+            }
+            Err(error) if !error.is_cancelled() => failure.store(true, Ordering::Release),
+            Err(_) => {}
         }
     })
 }
@@ -29567,7 +29632,10 @@ fn combine_split_transport_results(
 ///
 /// The sender uses NDJSON format (newline-delimited JSON) to match the
 /// standard MCP transport format.
-fn create_notification_sender(fatal_output: Arc<AtomicBool>) -> NotificationSender {
+fn create_notification_sender(
+    fatal_output: Arc<AtomicBool>,
+    stats: Option<ServerStats>,
+) -> NotificationSender {
     use std::sync::Mutex;
 
     // Use AsyncStdout so notifications share the global stdout lock used by
@@ -29597,13 +29665,16 @@ fn create_notification_sender(fatal_output: Arc<AtomicBool>) -> NotificationSend
         if let Err(e) = write_result {
             log::error!(target: targets::TRANSPORT, "Failed to send notification: {}", e);
             fatal_output.store(true, Ordering::Release);
-            #[cfg(not(unix))]
             return;
         }
         #[cfg(not(unix))]
         if let Err(e) = stdout.flush_unchecked() {
             log::error!(target: targets::TRANSPORT, "Failed to flush notification: {}", e);
             fatal_output.store(true, Ordering::Release);
+            return;
+        }
+        if let Some(stats) = &stats {
+            stats.add_bytes_sent(bytes.len() as u64);
         }
     })
 }
@@ -47031,13 +47102,15 @@ mod lib_unit_tests {
     fn live_legacy_runtime_connection_transcript(supports_sampling: bool) -> Vec<JsonRpcMessage> {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let (outbound, inbound) = sync_channel(32);
+        let server = Server::new("live-legacy-runtime-connection", "1.0.0")
+            .protocol_policy(ProtocolPolicy::Auto)
+            .expect("Auto must be available to this test build")
+            .tool(LiveLegacyRuntimeConnectionTool)
+            .build();
+        let stats = server.stats_collector().unwrap().clone();
         run_live_split_transport(
             Duration::from_nanos(LIVE_HTTP_TEST_TIMEOUT_NANOS),
-            Server::new("live-legacy-runtime-connection", "1.0.0")
-                .protocol_policy(ProtocolPolicy::Auto)
-                .expect("Auto must be available to this test build")
-                .tool(LiveLegacyRuntimeConnectionTool)
-                .build(),
+            server,
             LiveLegacyRuntimeSplitRecv {
                 phase: 0,
                 supports_sampling,
@@ -47049,9 +47122,16 @@ mod lib_unit_tests {
             },
         )
         .expect("public split transport must complete the legacy runtime script");
-        sent.lock()
+        let sent = sent
+            .lock()
             .expect("legacy runtime sent-message mutex must not be poisoned")
-            .clone()
+            .clone();
+        let bytes: u64 = sent
+            .iter()
+            .map(|message| serde_json::to_vec(message).unwrap().len() as u64 + 1)
+            .sum();
+        assert_eq!(stats.snapshot().bytes_sent, bytes);
+        sent
     }
 
     // Exact-2024 era: scripts a legacy runtime connection.
@@ -66782,6 +66862,79 @@ mod lib_unit_tests {
     }
 
     #[test]
+    fn unsplit_memory_counts_notifications_and_responses_once() {
+        use fastmcp_transport::ClientTransportRecvHalf;
+        use fastmcp_transport::memory::create_memory_transport_pair;
+
+        let control = Arc::new(LiveModernControl::default());
+        control.release_all();
+        let server = Server::new("unsplit-stats", "1.0")
+            .protocol_policy(ProtocolPolicy::ModernOnly)
+            .unwrap()
+            .without_banner()
+            .log_level(Level::Debug)
+            .tool(LiveModernControlledTool { control })
+            .build();
+        let stats = server.stats_collector().unwrap().clone();
+        let cx = Cx::for_testing();
+        let (client, endpoint) = create_memory_transport_pair();
+        let (mut replies, mut requests) = client.into_split();
+        let refused = JsonRpcMessage::Request(JsonRpcRequest::new(
+            SERVER_DISCOVER_METHOD,
+            Some(serde_json::json!({
+                "_meta": {
+                    MODERN_PROTOCOL_VERSION_METADATA_KEY: "2099-01-01",
+                    FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                }
+            })),
+            906_i64,
+        ));
+        let mut received = 0;
+        for request in [
+            modern_discovery_opening_request(),
+            refused,
+            modern_controlled_tool_progress_request(907),
+        ] {
+            received += serde_json::to_vec(&request).unwrap().len() as u64 + 1;
+            requests.send(&cx, &request).unwrap();
+        }
+        requests.close(&cx).unwrap();
+        server.run_transport_returning_with_cx(&cx, endpoint).unwrap();
+
+        let mut sent = 0;
+        let mut responses = Vec::new();
+        let mut progress = 0;
+        loop {
+            let frame = match replies.recv_with_source(&cx) {
+                Ok(frame) => frame,
+                Err(TransportError::Closed) => break,
+                Err(error) => panic!("unexpected memory transport failure: {error}"),
+            };
+            sent += frame.source().len() as u64 + 1;
+            match frame.message() {
+                JsonRpcMessage::Request(request) if request.method == "notifications/progress" => {
+                    progress += 1;
+                }
+                JsonRpcMessage::Request(_) => {}
+                JsonRpcMessage::Response(response) => {
+                    responses.push(response.id.clone().unwrap());
+                    if response.id == Some(906_i64.into()) {
+                        let error = response.error.as_ref().expect("unsupported version");
+                        assert_eq!(error.code, fastmcp_protocol::JsonInteger::from(-32022));
+                    } else {
+                        assert!(response.error.is_none(), "{response:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(responses, [905_i64, 906, 907].map(RequestId::Number));
+        assert!(progress > 0);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.bytes_sent, sent);
+        assert_eq!(snapshot.bytes_received, received);
+    }
+
+    #[test]
     fn modern_split_counts_received_and_only_successfully_sent_bytes() {
         let server = || {
             Server::new("split-stats", "1.0")
@@ -68054,6 +68207,7 @@ mod lib_unit_tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let written = Arc::new(Mutex::new(Vec::new()));
         let failure = Arc::new(AtomicBool::new(false));
+        let stats = ServerStats::new();
         let shared = SharedTransport::with_output_failure(
             BlockingRecvTransport {
                 entered: entered_tx,
@@ -68063,6 +68217,7 @@ mod lib_unit_tests {
                 written: Arc::clone(&written),
             },
             Arc::clone(&failure),
+            Some(stats.clone()),
         );
         let receiver = shared.clone();
         let pump = std::thread::spawn(move || receiver.recv(&Cx::for_testing()));
@@ -68096,6 +68251,7 @@ mod lib_unit_tests {
             "nothing can be written while recv owns the handle"
         );
         assert!(!failure.load(Ordering::Acquire));
+        assert_eq!(stats.snapshot().bytes_sent, 0);
 
         release_tx.send(()).expect("recv is still blocked");
         let received = pump.join().expect("pump thread");
@@ -68109,7 +68265,143 @@ mod lib_unit_tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let expected = if fail_send {
+            0
+        } else {
+            written
+                .iter()
+                .map(|(method, _)| {
+                    let request = JsonRpcRequest::notification(method, None);
+                    serde_json::to_vec(&request).unwrap().len() as u64 + 1
+                })
+                .sum()
+        };
+        assert_eq!(stats.snapshot().bytes_sent, expected);
+        assert_eq!(shared.output.state().retained_bytes, 0);
         (written, failure.load(Ordering::Acquire), after)
+    }
+
+    #[test]
+    fn shared_transport_queued_cancellation_cannot_discard_accepted_tail_silently() {
+        let failure = Arc::new(AtomicBool::new(false));
+        let stats = ServerStats::new();
+        let shared = SharedTransport::with_output_failure(
+            CancelledNotificationTransport,
+            Arc::clone(&failure),
+            Some(stats.clone()),
+        );
+        let cx = Cx::for_testing();
+        let message = JsonRpcMessage::Request(JsonRpcRequest::notification("notifications/a", None));
+        // The caller sees a direct refusal and can handle it.
+        assert!(matches!(shared.send(&cx, &message), Err(TransportError::Cancelled)));
+        assert!(!failure.load(Ordering::Acquire));
+
+        let owner = shared.output.claim();
+        shared.send(&cx, &message).unwrap();
+        shared.send(&cx, &modern_discovery_request(42)).unwrap();
+        assert_eq!(shared.output.state().queue.len(), 2);
+        owner.release(&cx, shared.inner.lock().unwrap().as_mut());
+        assert!(failure.load(Ordering::Acquire));
+        assert!(shared.output.state().queue.is_empty());
+        assert_eq!(shared.output.state().retained_bytes, 0);
+        assert_eq!(stats.snapshot().bytes_sent, 0);
+        assert!(matches!(shared.send(&cx, &message), Err(TransportError::Io(_))));
+    }
+
+    #[test]
+    fn shared_transport_unwind_releases_queued_bytes_and_reports_loss() {
+        let failure = Arc::new(AtomicBool::new(false));
+        let output = UnsplitOutput::new(Arc::clone(&failure), None);
+        let abandoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _owner = output.claim();
+            assert!(output.claim_or_queue(&modern_discovery_request(42), None).unwrap().is_none());
+            assert!(output.state().retained_bytes > 0);
+            panic!("abandon the I/O owner before release");
+        }));
+        assert!(abandoned.is_err());
+        let state = output.state();
+        assert!(failure.load(Ordering::Acquire));
+        assert!(state.failed && !state.owned && !state.draining);
+        assert!(state.queue.is_empty());
+        assert_eq!(state.retained_bytes, 0);
+    }
+
+    fn drain_full_outbox(message: &JsonRpcMessage, count: usize) -> u64 {
+        struct Writer<'a> {
+            output: &'a UnsplitOutput,
+            writes: usize,
+        }
+
+        impl Transport for Writer<'_> {
+            fn send(&mut self, _cx: &Cx, _message: &JsonRpcMessage) -> Result<(), TransportError> {
+                if self.writes == 0 {
+                    // The owner has popped the first entry and still holds
+                    // its payload. Its slot and bytes must remain reserved.
+                    let extra = modern_discovery_request(1);
+                    assert!(matches!(
+                        self.output.claim_or_queue(&extra, None),
+                        Err(TransportError::Io(error))
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                    ));
+                }
+                self.writes += 1;
+                Ok(())
+            }
+
+            fn recv(&mut self, _cx: &Cx) -> Result<JsonRpcMessage, TransportError> {
+                Err(TransportError::Closed)
+            }
+
+            fn close(&mut self, _cx: &Cx) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+
+        let stats = ServerStats::new();
+        let output = UnsplitOutput::new(Arc::new(AtomicBool::new(false)), Some(stats.clone()));
+        let owner = output.claim();
+        for _ in 0..count {
+            assert!(output.claim_or_queue(message, None).unwrap().is_none());
+        }
+        let expected = (serde_json::to_vec(message).unwrap().len() + 1) * count;
+        assert_eq!(output.state().retained_bytes, expected);
+        assert!(matches!(
+            output.claim_or_queue(message, None),
+            Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(output.state().retained_bytes, expected);
+        assert_eq!(output.state().queue.len(), count);
+        assert_eq!(stats.snapshot().bytes_sent, 0);
+        let mut writer = Writer {
+            output: &output,
+            writes: 0,
+        };
+        owner.release(&Cx::for_testing(), Some(&mut writer));
+        assert_eq!(writer.writes, count);
+        assert_eq!(output.state().retained_bytes, 0);
+        assert!(!output.failure.load(Ordering::Acquire));
+        stats.snapshot().bytes_sent
+    }
+
+    #[test]
+    fn shared_transport_queued_bytes_include_in_flight_output() {
+        let frame = |n| {
+            JsonRpcMessage::Request(JsonRpcRequest::notification(
+                "notifications/message",
+                Some(serde_json::json!({ "data": "x".repeat(n) })),
+            ))
+        };
+        let overhead = serde_json::to_vec(&frame(0)).unwrap().len() + 1;
+        let message = frame(MAX_DISPATCH_QUEUE_BYTES / 16 - overhead);
+        assert_eq!(drain_full_outbox(&message, 16), MAX_DISPATCH_QUEUE_BYTES as u64);
+    }
+
+    #[test]
+    fn shared_transport_frame_limit_stays_charged_during_drain() {
+        let message = modern_discovery_request(1);
+        let size = serde_json::to_vec(&message).unwrap().len() + 1;
+        let sent = drain_full_outbox(&message, UNSPLIT_OUTPUT_QUEUE_LIMIT);
+        assert_eq!(sent, (size * UNSPLIT_OUTPUT_QUEUE_LIMIT) as u64);
     }
 
     #[test]
@@ -69287,6 +69579,7 @@ mod lib_unit_tests {
             registry: Arc<FinalSubscriptionRegistry>,
             forced: Arc<AtomicBool>,
             acknowledgement_phases: Arc<Mutex<Vec<usize>>>,
+            sent_bytes: Arc<AtomicUsize>,
             phase: usize,
             ack_under_recv_lock: bool,
         }
@@ -69322,6 +69615,10 @@ mod lib_unit_tests {
 
         impl Transport for ForcedAckOrderTransport {
             fn send(&mut self, _cx: &Cx, message: &JsonRpcMessage) -> Result<(), TransportError> {
+                self.sent_bytes.fetch_add(
+                    serde_json::to_vec(message).unwrap().len() + 1,
+                    Ordering::Relaxed,
+                );
                 if let JsonRpcMessage::Request(request) = message
                     && request.method == "notifications/subscriptions/acknowledged"
                 {
@@ -69386,11 +69683,14 @@ mod lib_unit_tests {
         let registry = Arc::clone(&server.final_subscriptions);
         assert!(registry_cell.set(Arc::clone(&registry)).is_ok());
         let active = Arc::clone(&server.active_requests);
+        let stats = server.stats_collector().unwrap().clone();
+        let sent_bytes = Arc::new(AtomicUsize::new(0));
         let transport = ForcedAckOrderTransport {
             control: Arc::clone(&control),
             registry,
             forced: Arc::clone(&forced),
             acknowledgement_phases: Arc::clone(&acknowledgement_phases),
+            sent_bytes: Arc::clone(&sent_bytes),
             phase: 0,
             ack_under_recv_lock,
         };
@@ -69432,6 +69732,10 @@ mod lib_unit_tests {
         );
         assert_eq!(data["stage"], "receive", "{error:?}");
         assert_eq!(data["kind"], "invalid_response", "{error:?}");
+        assert_eq!(
+            stats.snapshot().bytes_sent,
+            sent_bytes.load(Ordering::Relaxed) as u64
+        );
         assert!(active.lock().unwrap().is_empty());
     }
 

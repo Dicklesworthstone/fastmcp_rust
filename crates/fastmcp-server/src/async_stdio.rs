@@ -6194,7 +6194,12 @@ mod tests {
                     .resource(Provider(Arc::clone(&policy)))
                     .build();
                 let sent = Arc::new(Mutex::new(Vec::new()));
-                let transport = SharedTransport::new(RecordingTransport(Arc::clone(&sent)));
+                let stats = service.stats_collector().unwrap().clone();
+                let transport = SharedTransport::with_output_failure(
+                    RecordingTransport(Arc::clone(&sent)),
+                    Arc::new(AtomicBool::new(false)),
+                    Some(stats.clone()),
+                );
                 let owner = transport.output.claim();
                 let mut filter = SubscriptionFilter {
                     resource_subscriptions: Some(vec![PARENT.to_owned()]),
@@ -6249,6 +6254,7 @@ mod tests {
                     1
                 );
                 assert_eq!(transport.output.state().queue.len(), 2);
+                assert_eq!(stats.snapshot().bytes_sent, 0);
                 assert!(sent.lock().unwrap().is_empty());
                 if revoke {
                     policy.allowed.store(false, Ordering::Release);
@@ -6259,6 +6265,14 @@ mod tests {
                     owner.release(&cx, io.as_mut());
                 }
                 assert_eq!(sent.lock().unwrap().len(), if revoke { 1 } else { 2 });
+                assert_eq!(transport.output.state().retained_bytes, 0);
+                let committed: u64 = sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|message| encoded(message).len() as u64)
+                    .sum();
+                assert_eq!(stats.snapshot().bytes_sent, committed);
                 assert!(!transport.output.failure.load(Ordering::Acquire));
                 transport
                     .send(
