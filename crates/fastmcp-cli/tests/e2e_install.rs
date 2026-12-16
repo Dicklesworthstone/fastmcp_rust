@@ -870,6 +870,12 @@ fn install_list_roundtrip_three_targets() {
         };
         assert_eq!(transport["command"], "/bin/echo");
         assert_eq!(transport["env"]["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+        let config = fastmcp_client::mcp_config::McpConfig::from_file(&path)
+            .expect("client loads the installed registry");
+        assert_eq!(config.enabled_servers(), ["probe"]);
+        let local = config.get_server("probe").unwrap();
+        assert_eq!(local.command, "/bin/echo");
+        assert_eq!(local.env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
 
         // The same working directory must yield different sets depending on
         // whether the user explicitly requested one installed client.
@@ -895,19 +901,87 @@ fn install_list_roundtrip_three_targets() {
     }
 }
 
+#[test]
+fn list_loads_installed_cline_stdio_and_refuses_conflicting_commands() {
+    use fastmcp_client::mcp_config::McpConfig;
+    use serde_json::{Value, json};
+
+    let (home, path) = private_registry("cline", cline_path);
+    let mut install = install_args("cline").to_vec();
+    install.extend(["--cwd", "Montréal office", "--", "", "private-canary"]);
+    let installed = run_cli_with_home(&home, &install);
+    assert!(installed.status.success(), "{}", stderr_str(&installed));
+    let saved = registry_snapshot(&path);
+    let config = McpConfig::from_file(&path).unwrap();
+    let local = config.get_server("probe").unwrap();
+    assert_eq!(local.command, "/bin/echo");
+    assert_eq!(local.args, ["", "private-canary"]);
+    assert_eq!(local.cwd.as_deref(), Some("Montréal office"));
+    assert_eq!(local.env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+
+    let custom = ["list", "--config", path.to_str().unwrap(), "-f", "json", "--verbose"];
+    let targeted = ["list", "--target", "cline", "-f", "json", "--verbose"];
+    for args in [custom, targeted] {
+        let output = run_cli_with_home(&home, &args);
+        assert!(output.status.success(), "{}", stderr_str(&output));
+        assert!(!stdout_str(&output).contains("private-canary"));
+        assert!(!stderr_str(&output).contains("private-canary"));
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let servers = document["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "probe");
+        assert_eq!(servers[0]["enabled"], true);
+        assert_eq!(servers[0]["transport"], "stdio");
+        assert_eq!(servers[0]["command"], "/bin/echo");
+        assert_eq!(servers[0]["cwd"], "Montréal office");
+        assert_eq!(servers[0]["args"], json!(["<redacted>", "<redacted>"]));
+        assert_eq!(servers[0]["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
+        assert_eq!(registry_snapshot(&path), saved);
+    }
+
+    let mut document: Value = serde_json::from_slice(&saved.0).unwrap();
+    document["mcpServers"]["probe"]["command"] = json!("private-other-command");
+    write_secure_config_fixture(&path, document.to_string());
+    let before = registry_snapshot(&path);
+    let error = McpConfig::from_file(&path).unwrap_err();
+    assert!(!error.to_string().contains("private-"));
+    for args in [custom, targeted] {
+        let output = run_cli_with_home(&home, &args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_str(&output).contains("private-"));
+        assert_eq!(registry_snapshot(&path), before);
+    }
+}
+
+#[cfg(feature = "e2e-fixture")]
+#[test]
+fn installed_server_runs_a_tool_from_the_persisted_command() {
+    check_installed_server_call("cursor", cursor_path);
+}
+
+#[cfg(feature = "e2e-fixture")]
+#[test]
+fn installed_cline_server_runs_a_tool_from_the_persisted_command() {
+    check_installed_server_call("cline", cline_path);
+}
+
 /// Read the installed entry through the public config loader before using
 /// its command and environment. A successful listing alone cannot show that
 /// the host can start an MCP server with the published settings.
 #[cfg(feature = "e2e-fixture")]
-#[test]
-fn installed_server_runs_a_tool_from_the_persisted_command() {
+fn check_installed_server_call(target: &str, client_path: ClientPath) {
     use fastmcp_client::mcp_config::McpConfig;
     use serde_json::{Value, json};
 
-    let (home, path) = private_registry("cursor", cursor_path);
+    let (home, path) = private_registry(target, client_path);
     create_secure_fixture_directory(&home, path.parent().unwrap());
     let binary = env!("CARGO_BIN_EXE_fastmcp_cli_echo_server");
-    let existing = json!({"command": binary, "disabled": true});
+    let existing = if target == "cline" {
+        json!({"transport": {"type": "stdio", "command": binary}, "disabled": true})
+    } else {
+        json!({"command": binary, "disabled": true})
+    };
     write_secure_config_fixture(
         &path,
         json!({"mcpServers": {"archived": existing}}).to_string(),
@@ -917,7 +991,7 @@ fn installed_server_runs_a_tool_from_the_persisted_command() {
         &[
             "install",
             "--target",
-            "cursor",
+            target,
             "--protocol-policy",
             "modern-only",
             "workspace",
@@ -931,7 +1005,7 @@ fn installed_server_runs_a_tool_from_the_persisted_command() {
 
     let list = run_cli_with_home(
         &home,
-        &["list", "--target", "cursor", "--format", "json", "--verbose"],
+        &["list", "--target", target, "--format", "json", "--verbose"],
     );
     assert!(list.status.success(), "{}", stderr_str(&list));
     let catalog: Value = serde_json::from_slice(&list.stdout).expect("list emits JSON");

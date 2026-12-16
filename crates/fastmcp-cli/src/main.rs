@@ -4547,16 +4547,19 @@ fn parse_json_server_entries(
         ListProfile::Native | ListProfile::Project => None,
     };
     collect_server_entries(path, source_name, map.iter(), |(name, config), entries| {
-        if matches!(profile, ListProfile::Native) && config.get("http").is_some() {
+        if matches!(profile, ListProfile::Native)
+            && (config.get("http").is_some() || config.get("transport").is_some())
+        {
             let server = fastmcp_client::mcp_config::ServerConfig::deserialize(config).map_err(
                 |_| invalid_server_entry(path, source_name, name, "schema validation failed"),
             )?;
+            let launch = config.get("transport").unwrap_or(config);
             append_native_transports(
                 path,
                 source_name,
                 name,
                 server,
-                config.get("env").is_some(),
+                launch.get("env").is_some(),
                 entries,
             )?;
         } else {

@@ -127,11 +127,36 @@ impl<'de> Deserialize<'de> for ServerConfig {
     }
 }
 
+// The local transport written by `fastmcp install --target cline`. Keep the
+// object closed so that a client never drops a launch control it cannot honor.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NestedStdio {
+    #[serde(rename = "type")]
+    kind: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default, deserialize_with = "environment")]
+    env: Option<HashMap<String, String>>,
+    #[serde(default, deserialize_with = "present_field")]
+    cwd: Option<String>,
+}
+
+fn nested_stdio<'de, D>(deserializer: D) -> Result<Option<NestedStdio>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    fastmcp_protocol::deserialize_wire_object(deserializer).map(Some)
+}
+
 // Use the same closed field inventory for native registries, VS Code imports
 // and direct ServerConfig decoding, then apply the selected dialect.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NativeServerConfig {
+    #[serde(default, deserialize_with = "nested_stdio")]
+    transport: Option<NestedStdio>,
     #[serde(rename = "type", default, deserialize_with = "present_field")]
     kind: Option<String>,
     #[serde(default, deserialize_with = "present_field")]
@@ -159,7 +184,27 @@ struct NativeServerConfig {
 }
 
 impl NativeServerConfig {
-    fn into_config(self, vscode: bool) -> Result<ServerConfig, &'static str> {
+    fn into_config(mut self, vscode: bool) -> Result<ServerConfig, &'static str> {
+        if let Some(transport) = self.transport {
+            // Only disabled belongs outside this transport. Check presence
+            // before flattening, including explicit nulls and empty maps.
+            if vscode
+                || transport.kind != "stdio"
+                || self.kind.is_some()
+                || self.command.is_some()
+                || self.args.is_some()
+                || self.env.is_some()
+                || self.cwd.is_some()
+                || self.url.is_some()
+                || self.http.is_some()
+            {
+                return Err("unsupported or conflicting nested stdio transport");
+            }
+            self.command = Some(transport.command);
+            self.args = Some(transport.args);
+            self.env = transport.env;
+            self.cwd = transport.cwd.map(Some);
+        }
         if vscode && self.http.is_some() {
             return Err("VS Code entries cannot contain native HTTP endpoint bundles");
         }
@@ -798,6 +843,141 @@ args = ["", "private-argument\u0000suffix"]"#;
         assert_eq!(config.mcp_servers.len(), 2);
         assert!(config.get_server("first").unwrap().disabled);
         assert_eq!(config.get_server("second").unwrap().command, "replacement");
+    }
+
+    #[test]
+    fn nested_stdio_registry_preserves_launch_and_disabled_state() {
+        let input = serde_json::json!({"mcpServers":{"local":{
+            "disabled": true,
+            "transport": {
+                "type": "stdio",
+                "command": "runner",
+                "args": ["", "Montréal office"],
+                "cwd": "workspace",
+                "env": {"FASTMCP_PROTOCOL_POLICY": "modern-only"}
+            }
+        }}})
+        .to_string();
+        let toml = r#"
+            [mcp_servers.local]
+            disabled = true
+            [mcp_servers.local.transport]
+            type = "stdio"
+            command = "runner"
+            args = ["", "Montréal office"]
+            cwd = "workspace"
+            env = { FASTMCP_PROTOCOL_POLICY = "modern-only" }
+        "#;
+        for config in [
+            McpConfig::from_json(&input).unwrap(),
+            McpConfig::from_jsonc(&format!("// installed server\n{input}")).unwrap(),
+            McpConfig::from_toml(toml).unwrap(),
+        ] {
+            assert!(config.enabled_servers().is_empty());
+            let exported = config.to_json().unwrap();
+            let document: serde_json::Value = serde_json::from_str(&exported).unwrap();
+            assert!(document["mcpServers"]["local"].get("transport").is_none());
+            assert_eq!(document["mcpServers"]["local"]["command"], "runner");
+            let reloaded = McpConfig::from_json(&exported).unwrap();
+            for source in [&config, &reloaded] {
+                let server = source.get_server("local").unwrap();
+                assert!(server.disabled);
+                assert!(server.has_stdio_transport());
+                assert!(server.http_endpoint_config().is_none());
+                assert_eq!(server.command, "runner");
+                assert_eq!(server.args, ["", "Montréal office"]);
+                assert_eq!(server.cwd.as_deref(), Some("workspace"));
+                assert_eq!(server.env.len(), 1);
+                assert_eq!(server.env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_stdio_registry_refuses_mixed_or_unsupported_launch_controls() {
+        use serde_json::{Value, json};
+
+        let transport = json!({"type":"stdio", "command":"runner"});
+        let entry = json!({"transport":transport});
+        let server = serde_json::from_value::<ServerConfig>(entry.clone()).unwrap();
+        assert_eq!(server.command, "runner");
+        assert!(!server.disabled);
+        assert!(server.args.is_empty() && server.env.is_empty() && server.cwd.is_none());
+        let vscode = json!({"servers":{"local":entry}});
+        assert!(McpConfig::from_json(&vscode.to_string()).is_err());
+        let reject = |bad: Value| {
+            assert!(serde_json::from_value::<ServerConfig>(bad.clone()).is_err());
+            let source = json!({"mcpServers":{"local":bad}}).to_string();
+            let error = McpConfig::from_json(&source).unwrap_err();
+            assert!(matches!(error, ConfigError::ParseError(_)));
+            assert!(!error.to_string().contains("private-canary"));
+        };
+        for (field, value) in [
+            ("command", json!("runner")),
+            ("type", json!("stdio")),
+            ("args", json!([])),
+            ("env", json!({})),
+            ("cwd", Value::Null),
+            ("url", json!("https://example.invalid")),
+            ("http", Value::Null),
+            ("disabled", Value::Null),
+            ("autoApprove", json!(["private-canary"])),
+        ] {
+            let mut bad = entry.clone();
+            bad[field] = value;
+            reject(bad);
+        }
+        for (field, value) in [
+            ("type", json!("sse")),
+            ("command", json!(" ")),
+            ("args", Value::Null),
+            ("args", json!(["private-canary\0"])),
+            ("cwd", Value::Null),
+            ("cwd", json!("")),
+            ("env", json!({"a=b":"private-canary"})),
+            ("env", json!({"KEY":"private-canary\0"})),
+            ("env", Value::Null),
+            ("disabled", json!(false)),
+            ("headers", json!({"X-Test":"private-canary"})),
+        ] {
+            let mut bad = entry.clone();
+            bad["transport"][field] = value;
+            reject(bad);
+        }
+        for invalid in [
+            Value::Null,
+            json!(["stdio", "runner"]),
+            json!({"type":"stdio"}),
+            json!({"command":"runner"}),
+            json!({"type":"streamableHttp","url":"https://example.invalid"}),
+        ] {
+            reject(json!({"transport":invalid}));
+        }
+    }
+
+    #[test]
+    fn nested_stdio_duplicate_fields_are_rejected_before_normalization() {
+        let single = r#"{"transport":{"type":"stdio","c\u006fmmand":"x","env":{"\u004b":"a"}}}"#;
+        let server = serde_json::from_str::<ServerConfig>(single).unwrap();
+        assert_eq!(server.command, "x");
+        assert_eq!(server.env["K"], "a");
+        for entry in [
+            r#"{"transport":{"type":"stdio","command":"x","c\u006fmmand":"y"}}"#,
+            r#"{"transport":{"type":"stdio","command":"x","env":{"K":"a","\u004b":"b"}}}"#,
+            concat!(
+                r#"{"transport":{"type":"stdio","command":"x"},"#,
+                r#""transport":{"type":"stdio","command":"y"}}"#
+            ),
+        ] {
+            // These are valid JSON objects. A lossy map conversion would
+            // hide the conflict and leave an otherwise valid server.
+            let normalized: serde_json::Value = serde_json::from_str(entry).unwrap();
+            assert!(serde_json::from_value::<ServerConfig>(normalized).is_ok());
+            assert!(serde_json::from_str::<ServerConfig>(entry).is_err());
+            let input = format!(r#"{{"mcpServers":{{"local":{entry}}}}}"#);
+            assert!(McpConfig::from_json(&input).is_err());
+            assert!(McpConfig::from_jsonc(&input).is_err());
+        }
     }
 
     #[test]

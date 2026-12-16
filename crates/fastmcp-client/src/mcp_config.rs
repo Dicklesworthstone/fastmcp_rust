@@ -141,7 +141,11 @@ pub(crate) fn validate_stdio_environment(
 /// MCP configuration file containing server definitions.
 ///
 /// Accepts native `mcpServers`, TOML `mcp_servers`, and literal VS Code `servers`
-/// registries. Entries may describe stdio commands or explicit
+/// registries. Native registries also accept the nested stdio transport from
+/// `fastmcp install --target cline`, with an optional outer `disabled` flag.
+/// It imports as a normal stdio command and exports in flat native form.
+/// Other Cline controls and nested remote transports are unsupported.
+/// Entries may describe stdio commands or explicit
 /// `{"type":"http","url":"https://example.test/mcp"}` Streamable HTTP
 /// endpoints. HTTP shorthand selects immutable `ModernOnly` policy; it never
 /// guesses legacy routes or imports credentials. Mixed registry dialects and
