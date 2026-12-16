@@ -383,10 +383,8 @@ fn ucr16_bidirectional_versioned_requests_mismatched_reply_id_and_cancel_on_loss
             bridge_to_c_tx.send(&cx, discover_reply).await.unwrap();
             let mut client = connecting.await.unwrap();
 
-            // 2. Mismatched reply ID injection: inject an uncorrelated string ID
-            //    `"id": "2"` (and `"id": 999`) before delivering the real reply
-            //    with numeric `id: 2`. Client must reject/ignore mismatched IDs
-            //    and complete with the matching reply.
+            // 2. Neither a string alias nor another numeric ID may complete
+            //    the live call, even with an exact copy of the server result.
             let live = McpRequestCancellation::new();
             let mut exec = client
                 .execute_core(
@@ -401,12 +399,28 @@ fn ucr16_bidirectional_versioned_requests_mismatched_reply_id_and_cancel_on_loss
             let call_frame = c_to_bridge_rx.recv(&cx).await.unwrap();
             let call_json: JsonValue = serde_json::from_slice(call_frame.as_bytes()).unwrap();
             let call_id = call_json["id"].as_i64().unwrap();
+            assert_eq!(exec.request_id(), &RequestId::Number(call_id));
             assert_eq!(
                 call_json["params"]["_meta"][FINAL_PROTOCOL_VERSION_META_KEY],
                 modern::PROTOCOL_VERSION
             );
             bridge_to_s_tx.send(&cx, call_frame).await.unwrap();
-            let real_reply = s_to_bridge_rx.recv(&cx).await.unwrap();
+            let real_reply = s_to_bridge_rx
+                .recv(&cx)
+                .await
+                .unwrap()
+                .into_received_frame()
+                .unwrap();
+            assert!(matches!(
+                real_reply.message(),
+                JsonRpcMessage::Response(reply) if reply.id.as_ref() == Some(exec.request_id())
+            ));
+            let raw = real_reply.raw_result().unwrap();
+            assert_ne!(call_id, 999);
+            let wrong_number = ChannelFrame::from_json_bytes(
+                format!(r#"{{"jsonrpc":"2.0","result":{raw},"id":999}}"#).into_bytes(),
+            )
+            .unwrap();
 
             let wrong_string_id = ChannelFrame::from_json_bytes(
                 format!(
@@ -419,17 +433,24 @@ fn ucr16_bidirectional_versioned_requests_mismatched_reply_id_and_cancel_on_loss
 
             let mut waiting_reply = Box::pin(async {
                 loop {
-                    if let Some(MemoryRequestEvent::Result(result)) =
-                        client.next_event(&cx, &live, &mut exec).await.unwrap()
+                    if let MemoryRequestEvent::Result(result) = client
+                        .next_event(&cx, &live, &mut exec)
+                        .await
+                        .unwrap()
+                        .expect("the echo call ended without a result")
                     {
                         return *result;
                     }
                 }
             });
-            // Client consumes and ignores the mismatched-ID frame, remaining pending.
+            // Each try_send proves the preceding mismatch left the one slot
+            // free. The original waiter must still be pending after each.
             assert_pending(waiting_reply.as_mut()).await;
-            // Deliver the real correlated reply.
-            bridge_to_c_tx.send(&cx, real_reply).await.unwrap();
+            bridge_to_c_tx.try_send(wrong_number).unwrap();
+            assert_pending(waiting_reply.as_mut()).await;
+            bridge_to_c_tx
+                .try_send(ChannelFrame::from_frame(real_reply))
+                .unwrap();
             let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) =
                 waiting_reply.await
             else {
@@ -439,10 +460,11 @@ fn ucr16_bidirectional_versioned_requests_mismatched_reply_id_and_cancel_on_loss
                 serde_json::to_value(result.payload).unwrap()["content"][0]["text"],
                 "nerve-ok"
             );
+            let end = client.next_event(&cx, &live, &mut exec).await.unwrap();
+            assert!(end.is_none());
 
             // 3. Bidirectional versioned request: server initiates sampling
             //    input-required round back to client over the same channels.
-            let mut rounds = 0usize;
             let bidir_result = {
                 let mut bidir = Box::pin(client.call_tool(
                     &cx,
@@ -450,33 +472,59 @@ fn ucr16_bidirectional_versioned_requests_mismatched_reply_id_and_cancel_on_loss
                     "interactive_sampling_tool",
                     json!({"subject": "nerve"}),
                 ));
-                // Pump both directions until the bidirectional call finishes (initial
-                // request -> input_required -> reverse sampling -> continuation -> complete).
-                loop {
-                    if let Poll::Ready(res) =
-                        poll_fn(|task| Poll::Ready(bidir.as_mut().poll(task))).await
-                    {
-                        break res.unwrap();
-                    }
-                    if let Ok(req) = c_to_bridge_rx.try_recv() {
-                        let v: JsonValue = serde_json::from_slice(req.as_bytes()).unwrap();
-                        assert_eq!(
-                            v["params"]["_meta"][FINAL_PROTOCOL_VERSION_META_KEY],
-                            modern::PROTOCOL_VERSION
+                // Drive the caller and the bridge together. A yielding sampling
+                // handler must get another poll before publishing the continuation.
+                let mut previous_id = call_id;
+                for continuation in [false, true] {
+                    let mut incoming = std::pin::pin!(c_to_bridge_rx.recv(&cx));
+                    let frame = poll_fn(|task| {
+                        assert!(
+                            bidir.as_mut().poll(task).is_pending(),
+                            "sampling call ended before publication (continuation={continuation})"
                         );
-                        bridge_to_s_tx.send(&cx, req).await.unwrap();
-                        rounds += 1;
+                        incoming.as_mut().poll(task)
+                    })
+                    .await
+                    .unwrap();
+                    let request: JsonValue = serde_json::from_slice(frame.as_bytes()).unwrap();
+                    assert_eq!(request["method"], "tools/call");
+                    let id = request["id"].as_i64().unwrap();
+                    assert_ne!(id, previous_id);
+                    previous_id = id;
+                    let params = &request["params"];
+                    assert_eq!(params["name"], "interactive_sampling_tool");
+                    assert_eq!(params["arguments"]["subject"], "nerve");
+                    assert_eq!(
+                        params["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                        "2026-07-28"
+                    );
+                    if continuation {
+                        assert_eq!(
+                            params["inputResponses"]["sample"]["model"],
+                            "nerve-client-model"
+                        );
+                    } else {
+                        assert!(params.get("inputResponses").is_none());
                     }
-                    if let Ok(resp) = s_to_bridge_rx.try_recv() {
-                        bridge_to_c_tx.send(&cx, resp).await.unwrap();
+                    bridge_to_s_tx.send(&cx, frame).await.unwrap();
+
+                    let reply = s_to_bridge_rx.recv(&cx).await.unwrap();
+                    let response: JsonValue = serde_json::from_slice(reply.as_bytes()).unwrap();
+                    assert_eq!(response["id"], id);
+                    let result = &response["result"];
+                    if continuation {
+                        assert_eq!(result["resultType"], "complete");
+                    } else {
+                        assert_eq!(result["resultType"], "input_required");
+                        assert_eq!(
+                            result["inputRequests"]["sample"]["method"],
+                            "sampling/createMessage"
+                        );
                     }
-                    asupersync::runtime::yield_now().await;
+                    bridge_to_c_tx.send(&cx, reply).await.unwrap();
                 }
+                bidir.await.unwrap()
             };
-            assert!(
-                rounds >= 2,
-                "expected at least 2 request rounds for reverse sampling"
-            );
             assert_eq!(reverse_calls.load(Ordering::Acquire), 1);
             let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = bidir_result else {
                 panic!("expected complete bidirectional tool result");
@@ -511,6 +559,8 @@ fn ucr16_bidirectional_versioned_requests_mismatched_reply_id_and_cancel_on_loss
                 assert_eq!(err.code, McpErrorCode::RequestCancelled);
             }
             assert!(!live.is_cancel_requested());
+            let end = client.next_event(&cx, &live, &mut in_flight).await.unwrap();
+            assert!(end.is_none());
 
             client.close(&cx).unwrap();
             serving.join(&cx).await.unwrap().unwrap();
