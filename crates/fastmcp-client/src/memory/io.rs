@@ -20,12 +20,13 @@ use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite};
 use fastmcp_core::runtime::{CallerContextFuture, with_caller_context};
 use fastmcp_core::{McpError, McpErrorCode, McpRequestCancellation, McpResult};
-use fastmcp_protocol::JsonRpcMessage;
+use fastmcp_protocol::{JsonRpcMessage, JsonRpcRequest};
 use fastmcp_transport::memory::asynchronous::MemorySendPermit;
 use fastmcp_transport::memory::{MemoryRecvHalf, MemorySendHalf, MemoryTransport};
 use fastmcp_transport::{
-    AsyncStdioRecvHalf, AsyncStdioSendHalf, AsyncStdioTransport, ReceivedTransportFrame,
-    TransportError, TransportRecvHalf, TransportSendHalf,
+    AsyncStdioRecvHalf, AsyncStdioSendHalf, AsyncStdioTransport, Codec,
+    MAX_CLIENT_TRANSPORT_SOURCE_BYTES, ReceivedTransportFrame, TransportError, TransportRecvHalf,
+    TransportSendHalf,
 };
 
 use crate::execution::PreparedExternalControl;
@@ -159,6 +160,20 @@ impl ClientReceiver {
 }
 
 impl ClientSender {
+    /// Reject an unsendable document before flushing controls or waiting for
+    /// capacity. The memory permit enforces both limits again at publication.
+    pub(super) fn check_request(&self, request: &JsonRpcRequest) -> McpResult<()> {
+        let mut codec = Codec::new();
+        if let Self::Memory(sender) = self {
+            let limit = sender.max_message_size().min(MAX_CLIENT_TRANSPORT_SOURCE_BYTES);
+            codec.set_max_message_size(limit);
+        }
+        codec
+            .encode_request(request)
+            .map(|_| ())
+            .map_err(|error| transport_error_to_mcp(TransportError::Codec(error)))
+    }
+
     pub(super) fn is_stdio(&self) -> bool {
         matches!(self, Self::Stdio(_))
     }

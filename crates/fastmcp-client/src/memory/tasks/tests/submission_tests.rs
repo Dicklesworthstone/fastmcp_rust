@@ -33,6 +33,44 @@ async fn submitted_result(
 }
 
 #[test]
+fn memory_task_submission_checks_sender_limit_before_preparing() {
+    run(|cx| async move {
+        let (mut client, mut peer) = crate::memory::tests::bounded_client(
+            &cx,
+            MemoryClient::builder(info()).with_tasks(),
+            discovery(json!({(TASKS): {}})),
+            1024,
+        )
+        .await;
+        let error = client
+            .prepare_task_submission("work", json!({"value": "x".repeat(1024)}))
+            .unwrap_err();
+        assert!(matches!(error, FinalTaskSubmissionError::NotDispatched(_)));
+        assert_eq!(error.cause().unwrap().message, crate::TRANSPORT_CODEC_ERROR);
+        assert_eq!(client.next_id, 2);
+        assert!(client.executor.pending_records().is_empty());
+        pending(pin!(peer.recv_async(&cx))).await;
+
+        let live = McpRequestCancellation::new();
+        let mut valid = client
+            .prepare_task_submission("work", json!({"value": "x"}))
+            .unwrap();
+        assert_eq!(valid.state(), FinalTaskSubmissionState::Prepared);
+        valid.send(&mut client, &cx, &live).await.unwrap();
+        let request = receive(&cx, &mut peer, "tools/call", Some(2)).await;
+        assert_tasks_metadata(&request);
+        peer.send_async(&cx, &response(2, task_receipt()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            submitted_result(&cx, &mut client, &mut valid).await,
+            FinalToolCallOutcome::Task(_)
+        ));
+        assert_eq!(valid.state(), FinalTaskSubmissionState::Resolved);
+    });
+}
+
+#[test]
 fn memory_task_submission_prepares_without_effects_and_preserves_every_result_family() {
     run(|cx| async move {
         for family in ["complete", "input", "task"] {

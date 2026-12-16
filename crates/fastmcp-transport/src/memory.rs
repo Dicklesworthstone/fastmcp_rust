@@ -683,6 +683,14 @@ impl std::fmt::Debug for MemorySendHalf {
 }
 
 impl MemorySendHalf {
+    /// Returns the configured document size limit in bytes, excluding the
+    /// delimiter. The fixed [source ceiling](crate::MAX_CLIENT_TRANSPORT_SOURCE_BYTES)
+    /// also applies to every send.
+    #[must_use]
+    pub fn max_message_size(&self) -> usize {
+        self.codec.max_message_size()
+    }
+
     /// Returns whether this send half has entered a terminal state.
     #[must_use]
     pub fn is_closed(&self) -> bool {

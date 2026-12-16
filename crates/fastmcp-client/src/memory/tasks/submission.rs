@@ -147,8 +147,9 @@ impl fmt::Debug for FinalTaskSubmission {
 impl MemoryClient {
     /// Prepares one owned Tasks-capable tool submission without I/O or ID
     /// allocation. Explicit Tasks opt-in and successful negotiation are required.
-    /// The complete argument/metadata frame is validated against the existing
-    /// core codec limits before the owner is returned; no preference is injected.
+    /// The complete frame, including metadata, must fit the sender's limit.
+    /// Sending checks the actual request ID again since it can grow in width
+    /// while the submission is held. No preference is injected.
     pub fn prepare_task_submission(
         &self,
         name: &str,
@@ -185,10 +186,7 @@ impl MemoryClient {
             let _ = CoreRequest::decode(ProtocolEra::Modern2026, "tools/call", Some(&decorated))
                 .map_err(|_| McpError::invalid_params("Invalid Task submission parameters"))?;
             let request = JsonRpcRequest::new("tools/call", Some(decorated), self.next_id);
-            let _ = fastmcp_transport::Codec::new()
-                .encode_request(&request)
-                .map_err(super::super::transport_error_from_codec)?;
-            Ok(())
+            self.sender.check_request(&request)
         };
         validate().map_err(|error| FinalTaskSubmissionError::NotDispatched(Box::new(error)))?;
         Ok(FinalTaskSubmission {

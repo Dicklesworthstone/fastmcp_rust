@@ -847,9 +847,7 @@ impl MemoryClient {
             .checked_add(1)
             .ok_or_else(|| McpError::internal_error("Memory request IDs exhausted"))?;
         let mut wire = JsonRpcRequest::new("subscriptions/listen", Some(parameters), self.next_id);
-        fastmcp_transport::Codec::new()
-            .encode_request(&wire)
-            .map_err(transport_error_from_codec)?;
+        self.sender.check_request(&wire)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         let deferred = self.sender.is_stdio();
         let inner = loop {
@@ -1249,6 +1247,41 @@ mod tests {
             Some(MemoryRequestEvent::Result(result))
                 if matches!(*result, CoreResult::Final(FinalCoreResult::ToolsList { .. })),
         ));
+    }
+
+    #[test]
+    fn memory_subscription_checks_outbound_limit_before_capacity() {
+        use crate::memory::tests::{assert_immediate_size_error, bounded_client};
+
+        run(|cx| async move {
+            let discovery = json!({
+                "resultType":"complete", "supportedVersions":["2026-07-28"],
+                "capabilities":{}, "ttlMs":0, "cacheScope":"private",
+            });
+            let (mut client, mut peer) =
+                bounded_client(&cx, MemoryClient::builder(info()), discovery, 1024).await;
+            let live = McpRequestCancellation::new();
+            let first = client.subscribe(&cx, &live, tools_filter()).await.unwrap();
+            let original = client.executor.pending_records();
+            let filter = |n| SubscriptionFilter {
+                resource_subscriptions: Some(vec![format!("urn:example:{}", "x".repeat(n))]),
+                ..SubscriptionFilter::default()
+            };
+            assert_immediate_size_error(client.subscribe(&cx, &live, filter(1024))).await;
+            assert_eq!(client.next_id, 3);
+            assert_eq!(client.executor.pending_records(), original);
+            assert_eq!(client.subscriptions.owners.len(), 1);
+            assert!(!client.executor.has_external_controls(&cx).unwrap());
+
+            let wire = receive(&cx, &mut peer, "subscriptions/listen").await;
+            assert_eq!(wire.id.as_ref(), Some(first.request_id()));
+            let second = client.subscribe(&cx, &live, filter(1)).await.unwrap();
+            assert_eq!(second.request_id(), &RequestId::Number(3));
+            let wire = receive(&cx, &mut peer, "subscriptions/listen").await;
+            assert_eq!(wire.id.as_ref(), Some(second.request_id()));
+            assert_eq!(wire.params.unwrap()["notifications"], json!(filter(1)));
+            client.close(&cx).unwrap();
+        });
     }
 
     #[test]

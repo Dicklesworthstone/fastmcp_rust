@@ -556,6 +556,62 @@ fn memory_extension_configuration_requires_local_authority_and_bilateral_support
 }
 
 #[test]
+fn memory_extensions_check_outbound_limits_before_capacity() {
+    use crate::memory::tests::{assert_immediate_size_error, bounded_client};
+
+    run(|cx| async move {
+        let (builder, _) = builder(descriptor(NotificationActivationProofLocation::Params));
+        let (mut client, mut peer) = bounded_client(&cx, builder, discovery(true), 1024).await;
+        let live = McpRequestCancellation::new();
+        let mut first = client
+            .execute_final_extension(&cx, &live, &id(), METHOD, json!({"value":"x"}))
+            .await
+            .unwrap();
+        let original = client.executor.pending_records();
+        let oversized = json!({"value":"x".repeat(1024)});
+        assert_immediate_size_error(client.execute_final_extension(
+            &cx,
+            &live,
+            &id(),
+            METHOD,
+            oversized.clone(),
+        ))
+        .await;
+        assert_immediate_size_error(client.notify_final_extension(
+            &cx,
+            &live,
+            &id(),
+            NOTIFICATION,
+            oversized,
+        ))
+        .await;
+        assert_eq!(client.next_id, 3);
+        assert_eq!(client.executor.pending_records(), original);
+        assert!(!client.executor.has_external_controls(&cx).unwrap());
+
+        let request = receive(&cx, &mut peer, METHOD, Some(2)).await;
+        assert_eq!(request.params.unwrap()["value"], "x");
+        peer.send_async(&cx, &response(2, json!({"resultType":RESULT,"value":1})))
+            .await
+            .unwrap();
+        assert_eq!(
+            extension_result(&cx, &mut client, &mut first)
+                .await
+                .unwrap()["value"],
+            1
+        );
+        client
+            .notify_final_extension(&cx, &live, &id(), NOTIFICATION, json!({"value":"x"}))
+            .await
+            .unwrap();
+        let notification = receive(&cx, &mut peer, NOTIFICATION, None).await;
+        assert_eq!(notification.params.unwrap()["value"], "x");
+        assert_eq!(client.next_id, 3);
+        client.close(&cx).unwrap();
+    });
+}
+
+#[test]
 fn memory_extension_refusals_and_unsent_waits_allocate_no_ids_or_controls() {
     run(|cx| async move {
         let (mut client, mut peer, _) = connected(&cx).await;

@@ -962,11 +962,7 @@ impl MemoryClient {
             .checked_add(1)
             .ok_or_else(|| McpError::internal_error("Memory request IDs exhausted"))?;
         let mut wire = JsonRpcRequest::new(method, Some(parameters), self.next_id);
-        // Admission/serialization errors must be observable even behind a full
-        // queue. The commit permit repeats the transport's exact same check.
-        fastmcp_transport::Codec::new()
-            .encode_request(&wire)
-            .map_err(transport_error_from_codec)?;
+        self.sender.check_request(&wire)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         let deferred = self.sender.is_stdio();
         let mut inner = loop {
@@ -1150,9 +1146,7 @@ impl MemoryClient {
             .checked_add(1)
             .ok_or_else(|| McpError::internal_error("Memory request IDs exhausted"))?;
         let mut wire = JsonRpcRequest::new(method, Some(parameters), self.next_id);
-        fastmcp_transport::Codec::new()
-            .encode_request(&wire)
-            .map_err(transport_error_from_codec)?;
+        self.sender.check_request(&wire)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         let deferred = self.sender.is_stdio();
         let mut inner = loop {
@@ -1230,9 +1224,7 @@ impl MemoryClient {
             self.session
                 .prepare_final_extension_notification(extension_id, method, parameters)?;
         let mut wire = JsonRpcRequest::notification(method, Some(parameters));
-        fastmcp_transport::Codec::new()
-            .encode_request(&wire)
-            .map_err(transport_error_from_codec)?;
+        self.sender.check_request(&wire)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         loop {
             self.flush_controls(cx, cancellation, deadline).await?;
@@ -2147,10 +2139,6 @@ fn checkpoint(cx: &Cx, cancellation: &McpRequestCancellation) -> McpResult<()> {
     Ok(())
 }
 
-fn transport_error_from_codec(error: fastmcp_transport::CodecError) -> McpError {
-    transport_error_to_mcp(TransportError::Codec(error))
-}
-
 fn fail_transport(
     executor: &MemoryExecutor,
     subscriptions: &mut subscriptions::MemorySubscriptionRegistry,
@@ -2394,6 +2382,33 @@ mod tests {
                 .any(|version| version == "2026-07-28")
         );
         (client, peer)
+    }
+
+    pub(super) async fn bounded_client(
+        cx: &Cx,
+        builder: MemoryClientBuilder,
+        discovery: Value,
+        limit: usize,
+    ) -> (MemoryClient, MemoryTransport) {
+        let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+        peer.send_async(cx, &response(1, discovery)).await.unwrap();
+        let client = builder
+            .connect(cx, transport.with_max_message_size(limit))
+            .await
+            .unwrap();
+        receive(cx, &mut peer, "server/discover", Some(1)).await;
+        (client, peer)
+    }
+
+    // A full queue must never turn a local refusal into a capacity wait.
+    pub(super) async fn assert_immediate_size_error<T>(send: impl Future<Output = McpResult<T>>) {
+        let mut send = pin!(send);
+        let Poll::Ready(Err(error)) = poll_fn(|task| Poll::Ready(send.as_mut().poll(task))).await
+        else {
+            panic!("oversized frame must fail on the first poll");
+        };
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert_eq!(error.message, crate::TRANSPORT_CODEC_ERROR);
     }
 
     #[test]
@@ -2960,6 +2975,57 @@ mod tests {
             assert!(client.executor.terminal_error().is_none());
             assert!(client.take_cancellation_events().is_empty());
             let _peer = server.join(&cx).await.unwrap();
+            client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_client_checks_exact_outbound_limit_before_capacity() {
+        run(|cx| async move {
+            const LIMIT: usize = 1024;
+            let (mut client, mut peer) =
+                bounded_client(&cx, MemoryClient::builder(info()), discovery(), LIMIT).await;
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", json!({}))
+                .await
+                .unwrap();
+            let original = client.executor.pending_records();
+            let params = |n| json!({"name":"echo","arguments":{"value":"x".repeat(n)}});
+            let template = JsonRpcRequest::new(
+                "tools/call",
+                Some(client.parameters_with_tasks(params(0), false).unwrap()),
+                3_i64,
+            );
+            let room = LIMIT - serde_json::to_vec(&template).unwrap().len();
+            assert_immediate_size_error(client.execute_core(
+                &cx,
+                &live,
+                "tools/call",
+                params(room + 1),
+            ))
+            .await;
+            assert_eq!(client.next_id, 3);
+            assert_eq!(client.executor.pending_records(), original);
+            assert!(!client.executor.has_external_controls(&cx).unwrap());
+
+            let mut exact = {
+                let mut sending = pin!(client.execute_core(&cx, &live, "tools/call", params(room)));
+                let turn = poll_fn(|task| Poll::Ready(sending.as_mut().poll(task))).await;
+                assert!(turn.is_pending());
+                receive(&cx, &mut peer, "tools/list", Some(2)).await;
+                sending.await.unwrap()
+            };
+            let frame = peer.recv_with_source_async(&cx).await.unwrap();
+            assert_eq!(frame.source().len(), LIMIT);
+            let wire: Value = serde_json::from_slice(frame.source()).unwrap();
+            assert_eq!(wire["id"], 3);
+            assert_eq!(wire["method"], "tools/call");
+            assert_eq!(wire["params"]["arguments"]["value"], "x".repeat(room));
+            peer.send_async(&cx, &response(2, tools())).await.unwrap();
+            result(&cx, &mut client, &mut sibling).await;
+            peer.send_async(&cx, &response(3, complete())).await.unwrap();
+            result(&cx, &mut client, &mut exact).await;
             client.close(&cx).unwrap();
         });
     }
