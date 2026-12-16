@@ -4371,22 +4371,24 @@ mod native_process_stdio_admission_tests {
     }
 }
 
-fn returning_send_result_with_connection_failure(
-    error: &TransportError,
-    connection_failure: &Option<Arc<AtomicBool>>,
-) -> McpResult<()> {
-    if connection_failure
-        .as_ref()
-        .is_some_and(|failed| failed.load(Ordering::Acquire))
-    {
+fn check_notification_output(connection_failure: Option<&AtomicBool>) -> McpResult<()> {
+    if connection_failure.is_some_and(|failed| failed.load(Ordering::Acquire)) {
         Err(server_run_error(
             "notification",
             "send_failure",
             "Server notification send failed",
         ))
     } else {
-        returning_send_result(error)
+        Ok(())
     }
+}
+
+fn returning_send_result_with_connection_failure(
+    error: &TransportError,
+    connection_failure: &Option<Arc<AtomicBool>>,
+) -> McpResult<()> {
+    check_notification_output(connection_failure.as_deref())?;
+    returning_send_result(error)
 }
 
 fn combined_run_and_close_error(run_error: McpError, close_error: McpError) -> McpError {
@@ -25668,17 +25670,6 @@ impl Server {
                 }
             }
         };
-        // Recheck all producer-owned failure latches after the dispatch worker
-        // has quiesced. This closes the final-load race where notification
-        // output fails immediately after recv classifies concurrent EOF as a
-        // clean close.
-        if worker_failed.load(Ordering::Acquire)
-            || connection_failure
-                .as_ref()
-                .is_some_and(|failed| failed.load(Ordering::Acquire))
-        {
-            exit_code = 1;
-        }
         #[cfg(feature = "tasks")]
         let task_service_succeeded =
             Self::settle_hosted_task_service_blocking(hosted_task_service).is_ok();
@@ -25697,6 +25688,15 @@ impl Server {
                     "Skipping shutdown hook because dispatch-child quiescence was not established"
                 );
             }
+        }
+        // A producer can still report failed output during the shutdown
+        // drain or hook, after the receiver has already observed clean EOF.
+        if worker_failed.load(Ordering::Acquire)
+            || connection_failure
+                .as_ref()
+                .is_some_and(|failed| failed.load(Ordering::Acquire))
+        {
+            exit_code = 1;
         }
         if let Some(ref stats) = server.stats {
             stats.connection_closed();
@@ -25816,16 +25816,7 @@ impl Server {
                 {
                     return Err(error);
                 }
-                if connection_failure
-                    .as_ref()
-                    .is_some_and(|failed| failed.load(Ordering::Acquire))
-                {
-                    return Err(server_run_error(
-                        "notification",
-                        "send_failure",
-                        "Server notification send failed",
-                    ));
-                }
+                check_notification_output(connection_failure.as_deref())?;
                 // Check for cancellation
                 if cx.checkpoint().is_err() {
                     info!(target: targets::SERVER, "Cancellation requested, stopping");
@@ -25841,16 +25832,7 @@ impl Server {
                 {
                     return Err(error);
                 }
-                if connection_failure
-                    .as_ref()
-                    .is_some_and(|failed| failed.load(Ordering::Acquire))
-                {
-                    return Err(server_run_error(
-                        "notification",
-                        "send_failure",
-                        "Server notification send failed",
-                    ));
-                }
+                check_notification_output(connection_failure.as_deref())?;
                 let message = match receive_result {
                     Ok(msg) => msg,
                     Err(TransportError::Closed) => {
@@ -26199,16 +26181,7 @@ impl Server {
                     }
                 };
 
-                if connection_failure
-                    .as_ref()
-                    .is_some_and(|failed| failed.load(Ordering::Acquire))
-                {
-                    return Err(server_run_error(
-                        "notification",
-                        "send_failure",
-                        "Server notification send failed",
-                    ));
-                }
+                check_notification_output(connection_failure.as_deref())?;
 
                 #[cfg(feature = "console")]
                 let duration = start_time.elapsed();
@@ -26274,6 +26247,10 @@ impl Server {
             )),
             (result, None) => result,
         };
+        // Graceful shutdown may itself emit notifications. Preserve a more
+        // specific operation or background response error if one exists.
+        let run_result =
+            run_result.and_then(|()| check_notification_output(connection_failure.as_deref()));
         match run_result {
             Ok(()) => cleanup.into_error().map_or(Ok(()), Err),
             Err(error) => Err(combined_operation_and_cleanup_error(error, cleanup)),
@@ -49613,6 +49590,138 @@ mod lib_unit_tests {
             error.data.as_ref().and_then(|data| data["kind"].as_str()),
             Some("send_failure")
         );
+    }
+
+    #[test]
+    fn returning_loop_rechecks_notification_writes_after_shutdown() {
+        use ShutdownNotificationCase::{Cancelled, Delivered, Disconnected, TimeoutAndDisconnect};
+
+        let run = |case| shutdown_notification_write_case(false, case);
+        run(Delivered).unwrap();
+        run(Cancelled).unwrap();
+        let failed = run(Disconnected).unwrap_err().data.unwrap();
+        assert_eq!(failed["stage"], "notification");
+        assert_eq!(failed["kind"], "send_failure");
+        let prior = run(TimeoutAndDisconnect).unwrap_err().data.unwrap();
+        assert_eq!(prior["stage"], "receive");
+        assert_eq!(prior["kind"], "timeout");
+    }
+
+    #[test]
+    fn split_pump_rechecks_notification_writes_after_shutdown() {
+        use ShutdownNotificationCase::{Cancelled, Delivered, Disconnected};
+
+        let run = |case| shutdown_notification_write_case(true, case);
+        run(Delivered).unwrap();
+        run(Cancelled).unwrap();
+        let failed = run(Disconnected).unwrap_err().data.unwrap();
+        assert_eq!(failed["stage"], "transport");
+        assert_eq!(failed["kind"], "pump_failure");
+    }
+
+    #[derive(Clone, Copy)]
+    enum ShutdownNotificationCase {
+        Delivered,
+        Cancelled,
+        Disconnected,
+        TimeoutAndDisconnect,
+    }
+
+    fn shutdown_notification_write_case(
+        split: bool,
+        case: ShutdownNotificationCase,
+    ) -> McpResult<()> {
+        use ShutdownNotificationCase::{Cancelled, Disconnected, TimeoutAndDisconnect};
+        use fastmcp_transport::memory::create_memory_transport_pair;
+
+        let cx = Cx::for_testing();
+        let sender_cx = Cx::for_testing();
+        let cancel = matches!(case, Cancelled);
+        if cancel {
+            sender_cx.cancel_with(CancelKind::User, None);
+        }
+        let failure = Arc::new(AtomicBool::new(false));
+        let stats = ServerStats::new();
+        let (endpoint, mut peer) = create_memory_transport_pair();
+        let disconnect = matches!(case, Disconnected | TimeoutAndDisconnect);
+        if disconnect {
+            peer.close(&cx).unwrap();
+        }
+        let notify = if split {
+            let (_, writer) = endpoint.into_split();
+            create_split_transport_notification_sender(
+                SharedSendHalf::new(writer),
+                sender_cx,
+                Arc::clone(&failure),
+                Some(stats.clone()),
+            )
+        } else {
+            create_transport_notification_sender(
+                SharedTransport::with_output_failure(
+                    endpoint,
+                    Arc::clone(&failure),
+                    Some(stats.clone()),
+                ),
+                sender_cx,
+                Arc::clone(&failure),
+            )
+        };
+        let notification = JsonRpcRequest::notification("notifications/message", None);
+        let expected = serde_json::to_vec(&notification).unwrap();
+        let on_shutdown = Arc::clone(&notify);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::clone(&calls);
+        let server = Server::new("shutdown-notification", "1")
+            .without_banner()
+            .on_shutdown(move || {
+                on_shutdown(notification);
+                completed.fetch_add(1, Ordering::Release);
+            })
+            .build();
+        // Deliver EOF independently of the notification channel.
+        let (input, mut client) = create_memory_transport_pair();
+        client.close(&cx).unwrap();
+        let (mut reader, writer) = input.into_split();
+        let writer = SharedSendHalf::new(writer);
+        let result = if split {
+            server.run_loop_returning_with_dispatch_cx(
+                &cx,
+                &cx,
+                |cx, _| reader.recv(cx),
+                move |cx, message| writer.send(cx, message),
+                notify,
+                Some(Arc::clone(&failure)),
+                "split-test",
+            )
+        } else {
+            server.run_loop_returning(
+                &cx,
+                |cx| {
+                    if matches!(case, TimeoutAndDisconnect) {
+                        Err(TransportError::Timeout)
+                    } else {
+                        reader.recv(cx)
+                    }
+                },
+                move |cx, message| writer.send(cx, message),
+                notify,
+                Some(Arc::clone(&failure)),
+                "custom-test",
+                None,
+            )
+        };
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(failure.load(Ordering::Acquire), disconnect);
+        let deadline = cx.now().saturating_add_nanos(5_000_000_000);
+        let observe = Cx::for_testing_with_budget(Budget::new().with_deadline(deadline));
+        if disconnect || cancel {
+            assert_eq!(stats.snapshot().bytes_sent, 0);
+        } else {
+            assert_eq!(stats.snapshot().bytes_sent, expected.len() as u64 + 1);
+            assert_eq!(peer.recv_with_source(&observe).unwrap().source(), expected);
+        }
+        assert!(matches!(peer.recv(&observe), Err(TransportError::Closed)));
+        result
     }
 
     #[test]
