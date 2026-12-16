@@ -918,6 +918,39 @@ fn bounded_terminal_text_impl(text: &str, max_chars: usize, escape_markup: bool)
     rendered
 }
 
+static STDERR_RICH_CONSOLE: OnceLock<Mutex<Console>> = OnceLock::new();
+static STDERR_PLAIN_CONSOLE: OnceLock<Mutex<Console>> = OnceLock::new();
+
+fn build_stderr_console(enabled: bool) -> Console {
+    if enabled {
+        Console::builder()
+            .file(Box::new(io::stderr()))
+            .force_terminal(true)
+            .color_system(ColorSystem::TrueColor)
+            .markup(true)
+            .emoji(true)
+            .highlight(false)
+            .build()
+    } else {
+        Console::builder()
+            .file(Box::new(io::stderr()))
+            .no_color()
+            .force_terminal(false)
+            .markup(false)
+            .emoji(false)
+            .highlight(false)
+            .build()
+    }
+}
+
+enum ConsoleInner {
+    // Lazily initialized, process-shared stderr consoles (one per enabled mode)
+    // so building a server or logger does not repeatedly compile `rich_rust`'s
+    // unused default highlighter regexes before any output is written.
+    SharedStderr(&'static OnceLock<Mutex<Console>>),
+    Custom(Box<Mutex<Console>>),
+}
+
 /// FastMCP console for rich output to stderr.
 ///
 /// This type centralizes rich-vs-plain output behavior and exposes
@@ -933,14 +966,20 @@ fn bounded_terminal_text_impl(text: &str, max_chars: usize, escape_markup: bool)
 /// console.print_styled("Server started", Style::new().bold());
 /// ```
 pub struct FastMcpConsole {
-    inner: Mutex<Console>,
+    inner: ConsoleInner,
     enabled: bool,
     theme: &'static FastMcpTheme,
 }
 
 impl FastMcpConsole {
     fn lock_inner(&self) -> MutexGuard<'_, Console> {
-        self.inner
+        let mutex = match &self.inner {
+            ConsoleInner::SharedStderr(cell) => {
+                cell.get_or_init(|| Mutex::new(build_stderr_console(self.enabled)))
+            }
+            ConsoleInner::Custom(mutex) => mutex.as_ref(),
+        };
+        mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -955,28 +994,14 @@ impl FastMcpConsole {
     /// Create with explicit enable/disable
     #[must_use]
     pub fn with_enabled(enabled: bool) -> Self {
-        let inner = if enabled {
-            Console::builder()
-                .file(Box::new(io::stderr()))
-                .force_terminal(true)
-                .color_system(ColorSystem::TrueColor)
-                .markup(true)
-                .emoji(true)
-                .highlight(false)
-                .build()
+        let cell = if enabled {
+            &STDERR_RICH_CONSOLE
         } else {
-            Console::builder()
-                .file(Box::new(io::stderr()))
-                .no_color()
-                .force_terminal(false)
-                .markup(false)
-                .emoji(false)
-                .highlight(false)
-                .build()
+            &STDERR_PLAIN_CONSOLE
         };
 
         Self {
-            inner: Mutex::new(inner),
+            inner: ConsoleInner::SharedStderr(cell),
             enabled,
             theme: crate::theme::theme(),
         }
@@ -1005,7 +1030,7 @@ impl FastMcpConsole {
         };
 
         Self {
-            inner: Mutex::new(inner),
+            inner: ConsoleInner::Custom(Box::new(Mutex::new(inner))),
             enabled,
             theme: crate::theme::theme(),
         }

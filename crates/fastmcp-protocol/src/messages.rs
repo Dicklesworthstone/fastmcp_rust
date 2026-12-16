@@ -11129,9 +11129,15 @@ mod tests {
 
     #[test]
     fn jsonrpc_ingress_bounds_every_duplicate_final_completion_context_before_serde() {
-        fn final_completion_request(first: &str, second: &str) -> String {
+        fn duplicate_context_params(first: &str, second: &str) -> String {
             format!(
-                r#"{{"jsonrpc":"2.0","method":"completion/complete","params":{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"{FINAL_PROTOCOL_VERSION}","io.modelcontextprotocol/clientCapabilities":{{}}}},"ref":{{"type":"ref/prompt","name":"deploy"}},"argument":{{"name":"environment","value":"pro"}},"context":{{"arguments":{{"key":"{first}"}}}},"context":{{"arguments":{{"key":"{second}"}}}}}},"id":1}}"#
+                r#"{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"{FINAL_PROTOCOL_VERSION}","io.modelcontextprotocol/clientCapabilities":{{}}}},"ref":{{"type":"ref/prompt","name":"deploy"}},"argument":{{"name":"environment","value":"pro"}},"context":{{"arguments":{{"key":"{first}"}}}},"context":{{"arguments":{{"key":"{second}"}}}}}}"#
+            )
+        }
+
+        fn completion_request(params: &str) -> String {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"completion/complete","params":{params},"id":1}}"#
             )
         }
 
@@ -11147,16 +11153,51 @@ mod tests {
             (oversized.as_str(), small, "oversized-first/small-second"),
             (small, oversized.as_str(), "small-first/oversized-second"),
         ] {
-            let error =
-                serde_json::from_str::<JsonRpcRequest>(&final_completion_request(first, second))
-                    .expect_err("every final context occurrence must be raw-bounded before serde");
+            let params = duplicate_context_params(first, second);
+            // The defensive pre-serde scanner itself still checks every
+            // duplicate `context` occurrence against the raw byte bound before
+            // deserializing `FinalCompletionParams`.
+            let raw_error = validate_raw_final_completion_params(COMPLETION_COMPLETE, &params)
+                .expect_err("every final context occurrence must be raw-bounded before serde");
             assert!(
-                error.to_string().contains(
+                raw_error.contains(
                     "completion context argument value exceeds the maximum raw JSON byte limit"
                 ),
-                "{case} must fail at the raw bound rather than after serde reaches a duplicate context"
+                "{case} must fail at the raw bound in validate_raw_final_completion_params, got: {raw_error}"
+            );
+
+            // Standalone `JsonRpcRequest::deserialize` now runs `admit_body`
+            // first, rejecting duplicate object members during raw admission
+            // even before `validate_raw_final_completion_params` or serde sees
+            // the parameter object.
+            let ingress_error =
+                serde_json::from_str::<JsonRpcRequest>(&completion_request(&params))
+                    .expect_err("duplicate object keys in params must be rejected before serde");
+            let duplicate_member_message =
+                crate::jsonrpc::RawJsonAdmissionError::DuplicateObjectMember.to_string();
+            assert!(
+                ingress_error
+                    .to_string()
+                    .contains(&duplicate_member_message),
+                "{case} must fail at raw body admission for duplicate object keys, got: {ingress_error}"
             );
         }
+
+        // Without duplicate object keys, standalone `JsonRpcRequest::deserialize`
+        // passes raw body admission and must still enforce the received raw
+        // value-byte bound before materializing `params`.
+        let single_oversized_params = format!(
+            r#"{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"{FINAL_PROTOCOL_VERSION}","io.modelcontextprotocol/clientCapabilities":{{}}}},"ref":{{"type":"ref/prompt","name":"deploy"}},"argument":{{"name":"environment","value":"pro"}},"context":{{"arguments":{{"key":"{oversized}"}}}}}}"#
+        );
+        let single_error =
+            serde_json::from_str::<JsonRpcRequest>(&completion_request(&single_oversized_params))
+                .expect_err("non-duplicate oversized raw context must still fail before serde");
+        assert!(
+            single_error.to_string().contains(
+                "completion context argument value exceeds the maximum raw JSON byte limit"
+            ),
+            "single oversized raw context must fail at the raw bound, got: {single_error}"
+        );
     }
 
     #[test]

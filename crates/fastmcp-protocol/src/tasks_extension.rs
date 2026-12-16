@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::de::Error as _;
 use serde::ser::SerializeMap;
@@ -605,6 +606,17 @@ impl FinalTaskError {
     }
 }
 
+#[derive(Debug)]
+struct ExactTaskCallToolResultWire {
+    /// Already-validated nested `tools/call` result JSON captured at decode.
+    raw: Box<RawValue>,
+    /// Typed baseline captured alongside `raw` so serialization detects any
+    /// public-field mutation in memory without reparsing `raw`.
+    baseline_result: FinalCallToolResult,
+    baseline_meta: Option<OpenMetadata>,
+    baseline_additional: BTreeMap<String, Value>,
+}
+
 /// The final nested `tools/call` result required by a completed Task.
 #[derive(Clone, Debug)]
 pub struct FinalTaskCallToolResult {
@@ -614,14 +626,23 @@ pub struct FinalTaskCallToolResult {
     /// Exact nested result object retained after peer admission. This is
     /// intentionally private: any public-field mutation falls back to the
     /// canonical local form instead of replaying stale peer state.
-    exact_wire: Option<String>,
+    exact_wire: Option<Arc<ExactTaskCallToolResultWire>>,
 }
 
 impl FinalTaskCallToolResult {
     fn decode_exact_wire(wire: &str) -> Result<Self, TaskWireError> {
-        let Value::Object(mut members) =
-            serde_json::from_str(wire).map_err(|_| TaskWireError::Invalid("result"))?
-        else {
+        let raw = RawValue::from_string(wire.to_owned())
+            .map_err(|_| TaskWireError::Invalid("result"))?;
+        let value =
+            serde_json::from_str(raw.get()).map_err(|_| TaskWireError::Invalid("result"))?;
+        Self::decode_exact_wire_with_value(raw, value)
+    }
+
+    fn decode_exact_wire_with_value(
+        raw: Box<RawValue>,
+        value: Value,
+    ) -> Result<Self, TaskWireError> {
+        let Value::Object(mut members) = value else {
             return Err(TaskWireError::Invalid("result"));
         };
         if members.contains_key("resultType") {
@@ -651,40 +672,34 @@ impl FinalTaskCallToolResult {
         let mut result: FinalCallToolResult = serde_json::from_value(Value::Object(result_members))
             .map_err(|_| TaskWireError::Invalid("result"))?;
         result.structured_content = structured_content;
+        let additional: BTreeMap<String, Value> = members.into_iter().collect();
+        // A local compatibility diagnostic is never part of emitted protocol
+        // wire bytes, so do not retain exact peer source when it is present.
+        let exact_wire = (!additional.contains_key(TASK_MISSING_RESULT_TYPE_DIAGNOSTIC)).then(|| {
+            Arc::new(ExactTaskCallToolResultWire {
+                raw,
+                baseline_result: result.clone(),
+                baseline_meta: meta.clone(),
+                baseline_additional: additional.clone(),
+            })
+        });
         Ok(Self {
             result,
             meta,
-            additional: members.into_iter().collect(),
-            exact_wire: Some(wire.to_owned()),
+            additional,
+            exact_wire,
         })
     }
 
-    fn canonical_value(&self) -> Result<Value, TaskWireError> {
-        let Value::Object(mut members) =
-            serde_json::to_value(&self.result).map_err(|_| TaskWireError::Invalid("result"))?
-        else {
-            return Err(TaskWireError::Invalid("result"));
-        };
-        if let Some(structured_content) = &self.result.structured_content {
-            members.insert("structuredContent".to_owned(), structured_content.clone());
-        }
+    fn validate_members(&self) -> Result<(), TaskWireError> {
         if let Some(meta) = &self.meta {
             meta.validate_as_ordinary()
                 .map_err(|_| TaskWireError::Invalid("result"))?;
             if meta.entries().contains_key(RELATED_TASK_META_KEY) {
                 return Err(TaskWireError::Invalid("result"));
             }
-            members.insert(
-                "_meta".to_owned(),
-                Value::Object(
-                    meta.entries()
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
-                ),
-            );
         }
-        for (key, value) in &self.additional {
+        for key in self.additional.keys() {
             if key == TASK_MISSING_RESULT_TYPE_DIAGNOSTIC {
                 continue;
             }
@@ -699,8 +714,68 @@ impl FinalTaskCallToolResult {
                 "resultType",
             ]
             .contains(&key.as_str())
-                || members.insert(key.clone(), value.clone()).is_some()
             {
+                return Err(TaskWireError::Invalid("result"));
+            }
+        }
+        Ok(())
+    }
+
+    fn matches_baseline(&self, exact: &ExactTaskCallToolResultWire) -> bool {
+        self.result.is_error == exact.baseline_result.is_error
+            && self.result.content == exact.baseline_result.content
+            && option_json_values_equal(
+                self.result.structured_content.as_ref(),
+                exact.baseline_result.structured_content.as_ref(),
+            )
+            && option_open_metadata_equal(self.meta.as_ref(), exact.baseline_meta.as_ref())
+            && additional_maps_equal(&self.additional, &exact.baseline_additional)
+    }
+
+    /// Compares two completed-task results by their serialized JSON value
+    /// semantics without reparsing unchanged exact wire buffers when both sides
+    /// retain identical validated source bytes.
+    pub fn wire_values_equal(&self, other: &Self) -> Result<bool, TaskWireError> {
+        self.validate_members()?;
+        other.validate_members()?;
+        if let (Some(left), Some(right)) = (&self.exact_wire, &other.exact_wire)
+            && self.matches_baseline(left)
+            && other.matches_baseline(right)
+            && (Arc::ptr_eq(left, right) || left.raw.get() == right.raw.get())
+        {
+            return Ok(true);
+        }
+        let left = serde_json::to_value(self).map_err(|_| TaskWireError::Invalid("result"))?;
+        let right = serde_json::to_value(other).map_err(|_| TaskWireError::Invalid("result"))?;
+        Ok(left == right)
+    }
+
+    fn canonical_value(&self) -> Result<Value, TaskWireError> {
+        self.validate_members()?;
+        let Value::Object(mut members) =
+            serde_json::to_value(&self.result).map_err(|_| TaskWireError::Invalid("result"))?
+        else {
+            return Err(TaskWireError::Invalid("result"));
+        };
+        if let Some(structured_content) = &self.result.structured_content {
+            members.insert("structuredContent".to_owned(), structured_content.clone());
+        }
+        if let Some(meta) = &self.meta {
+            members.insert(
+                "_meta".to_owned(),
+                Value::Object(
+                    meta.entries()
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        for (key, value) in &self.additional {
+            if key == TASK_MISSING_RESULT_TYPE_DIAGNOSTIC {
+                continue;
+            }
+            if members.insert(key.clone(), value.clone()).is_some() {
                 return Err(TaskWireError::Invalid("result"));
             }
         }
@@ -729,33 +804,70 @@ fn json_values_equal_ignoring_object_order(left: &Value, right: &Value) -> bool 
     }
 }
 
+fn option_json_values_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => json_values_equal_ignoring_object_order(left, right),
+        _ => false,
+    }
+}
+
+fn option_open_metadata_equal(left: Option<&OpenMetadata>, right: Option<&OpenMetadata>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            let left_entries = left.entries();
+            let right_entries = right.entries();
+            left_entries.len() == right_entries.len()
+                && left_entries.iter().all(|(key, left_value)| {
+                    right_entries.get(key).is_some_and(|right_value| {
+                        json_values_equal_ignoring_object_order(left_value, right_value)
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
+fn additional_maps_equal(
+    current: &BTreeMap<String, Value>,
+    baseline: &BTreeMap<String, Value>,
+) -> bool {
+    let mut compared = 0_usize;
+    for (key, value) in current {
+        if key == TASK_MISSING_RESULT_TYPE_DIAGNOSTIC {
+            continue;
+        }
+        let Some(baseline_value) = baseline.get(key) else {
+            return false;
+        };
+        if !json_values_equal_ignoring_object_order(value, baseline_value) {
+            return false;
+        }
+        compared += 1;
+    }
+    compared == baseline.len()
+}
+
 impl Serialize for FinalTaskCallToolResult {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let canonical = self.canonical_value().map_err(serde::ser::Error::custom)?;
-        if let Some(exact_wire) = &self.exact_wire {
-            // Compare the two typed snapshots. A peer may spell an omitted
-            // default explicitly (for example, isError:false); that is not a
-            // public-field mutation and must not discard its exact source.
-            if Self::decode_exact_wire(exact_wire)
-                .ok()
-                .filter(|original| {
-                    !original
-                        .additional
-                        .contains_key(TASK_MISSING_RESULT_TYPE_DIAGNOSTIC)
-                })
-                .and_then(|original| original.canonical_value().ok())
-                .as_ref()
-                .is_some_and(|exact| json_values_equal_ignoring_object_order(exact, &canonical))
-            {
-                return RawValue::from_string(exact_wire.clone())
-                    .map_err(serde::ser::Error::custom)?
-                    .serialize(serializer);
-            }
+        self.validate_members().map_err(serde::ser::Error::custom)?;
+        if let Some(exact) = &self.exact_wire
+            && self.matches_baseline(exact)
+        {
+            // Compare the typed snapshots in memory. A peer may spell an
+            // omitted default explicitly (for example, isError:false); that is
+            // not a public-field mutation and must not discard its exact
+            // source, while unchanged results emit the pre-validated raw JSON
+            // directly without reparsing or cloning large payloads.
+            return exact.raw.serialize(serializer);
         }
-        canonical.serialize(serializer)
+        self.canonical_value()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
     }
 }
 
@@ -949,6 +1061,98 @@ impl Task {
             | Self::Failed { base, .. } => base,
         }
     }
+
+    /// Compares two Tasks by their serialized JSON value semantics, optionally
+    /// ignoring `lastUpdatedAt`, without reparsing identical retained completed
+    /// result wire buffers through `serde_json::Value`.
+    pub fn wire_values_equal(
+        &self,
+        other: &Self,
+        ignore_last_updated_at: bool,
+    ) -> Result<bool, TaskWireError> {
+        if self.base().status != self.variant_status()
+            || other.base().status != other.variant_status()
+        {
+            return Err(TaskWireError::Invalid("status"));
+        }
+        let mut left_base =
+            serde_json::to_value(self.base()).map_err(|_| TaskWireError::Invalid("task"))?;
+        let mut right_base =
+            serde_json::to_value(other.base()).map_err(|_| TaskWireError::Invalid("task"))?;
+        if ignore_last_updated_at {
+            if let Some(object) = left_base.as_object_mut() {
+                object.remove("lastUpdatedAt");
+            }
+            if let Some(object) = right_base.as_object_mut() {
+                object.remove("lastUpdatedAt");
+            }
+        }
+        let payload_equal = match (self, other) {
+            (Self::Working(_), Self::Working(_)) | (Self::Cancelled(_), Self::Cancelled(_)) => true,
+            (
+                Self::InputRequired {
+                    input_requests: left,
+                    ..
+                },
+                Self::InputRequired {
+                    input_requests: right,
+                    ..
+                },
+            ) => {
+                TaskInputLedger::check_count(left)?;
+                TaskInputLedger::check_count(right)?;
+                let left = serde_json::to_value(left)
+                    .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
+                let right = serde_json::to_value(right)
+                    .map_err(|_| TaskWireError::Invalid("inputRequests"))?;
+                left == right
+            }
+            (Self::Completed { result: left, .. }, Self::Completed { result: right, .. }) => {
+                left.wire_values_equal(right)?
+            }
+            (Self::Failed { error: left, .. }, Self::Failed { error: right, .. }) => {
+                let left =
+                    serde_json::to_value(left).map_err(|_| TaskWireError::Invalid("error"))?;
+                let right =
+                    serde_json::to_value(right).map_err(|_| TaskWireError::Invalid("error"))?;
+                left == right
+            }
+            (left, right) => {
+                left.validate_variant_serializable()?;
+                right.validate_variant_serializable()?;
+                false
+            }
+        };
+        Ok(left_base == right_base && payload_equal)
+    }
+
+    fn validate_variant_serializable(&self) -> Result<(), TaskWireError> {
+        match self {
+            Self::Working(_) | Self::Cancelled(_) => Ok(()),
+            Self::InputRequired { input_requests, .. } => {
+                TaskInputLedger::check_count(input_requests)?;
+                serde_json::to_value(input_requests)
+                    .map(|_| ())
+                    .map_err(|_| TaskWireError::Invalid("inputRequests"))
+            }
+            Self::Completed { result, .. } => {
+                result.validate_members()?;
+                if result
+                    .exact_wire
+                    .as_ref()
+                    .is_some_and(|exact| result.matches_baseline(exact))
+                {
+                    return Ok(());
+                }
+                serde_json::to_value(result)
+                    .map(|_| ())
+                    .map_err(|_| TaskWireError::Invalid("result"))
+            }
+            Self::Failed { error, .. } => serde_json::to_value(error)
+                .map(|_| ())
+                .map_err(|_| TaskWireError::Invalid("error")),
+        }
+    }
 }
 
 impl Serialize for Task {
@@ -1029,9 +1233,9 @@ fn decode_task_members(wire: &str, mut members: Map<String, Value>) -> Result<Ta
                 input_requests,
             })
         }
-        (TaskStatus::Completed, Some((_, Some(_)))) => {
-            let result =
-                FinalTaskCallToolResult::decode_exact_wire(raw_completed_task_result(wire)?.get())?;
+        (TaskStatus::Completed, Some((_, Some(value)))) => {
+            let raw = raw_completed_task_result(wire)?.to_owned();
+            let result = FinalTaskCallToolResult::decode_exact_wire_with_value(raw, value)?;
             Ok(Task::Completed { base, result })
         }
         (TaskStatus::Failed, Some((_, Some(value)))) => {
@@ -2519,7 +2723,8 @@ mod tests {
         let retained: Value = serde_json::from_str(
             result
                 .exact_wire
-                .as_deref()
+                .as_ref()
+                .map(|wire| wire.raw.get())
                 .expect("peer result retains exact source"),
         )
         .expect("retained result source remains valid JSON");
@@ -3150,5 +3355,43 @@ mod tests {
         let mut wrong_method = wire;
         wrong_method["method"] = serde_json::json!("notifications/tasks/status");
         assert!(serde_json::from_value::<TaskStatusNotification>(wrong_method).is_err());
+    }
+
+    #[test]
+    fn task_wire_values_equal_matches_exact_wire_and_detects_mutations_and_invalid_state() {
+        let wire = r#"{"taskId":"task-1","status":"completed","createdAt":"2026-07-28T12:00:00.000Z","lastUpdatedAt":"2026-07-28T12:00:00.000Z","ttlMs":null,"result":{"x-first":1.20e+4,"content":[],"x-big":18446744073709551617}}"#;
+        let first: Task = serde_json::from_str(wire).expect("valid completed task");
+        let cloned = first.clone();
+        assert!(first.wire_values_equal(&cloned, false).unwrap());
+
+        let reparsed: Task = serde_json::from_str(wire).expect("reparsed completed task");
+        assert!(first.wire_values_equal(&reparsed, false).unwrap());
+
+        let mut stamped = first.clone();
+        if let Task::Completed { base, .. } = &mut stamped {
+            base.last_updated_at = TaskTimestamp::parse("2026-07-28T12:00:01.000Z").unwrap();
+        }
+        assert!(!first.wire_values_equal(&stamped, false).unwrap());
+        assert!(first.wire_values_equal(&stamped, true).unwrap());
+
+        let mut mutated = first.clone();
+        if let Task::Completed { result, .. } = &mut mutated {
+            result.result.is_error = true;
+        }
+        assert!(!first.wire_values_equal(&mutated, true).unwrap());
+
+        let mut invalid_status = first.clone();
+        if let Task::Completed { base, .. } = &mut invalid_status {
+            base.status = TaskStatus::Working;
+        }
+        assert!(first.wire_values_equal(&invalid_status, true).is_err());
+
+        let mut invalid_reserved = first.clone();
+        if let Task::Completed { result, .. } = &mut invalid_reserved {
+            result
+                .additional
+                .insert("resultType".to_owned(), serde_json::json!("complete"));
+        }
+        assert!(first.wire_values_equal(&invalid_reserved, true).is_err());
     }
 }

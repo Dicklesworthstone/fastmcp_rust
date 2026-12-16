@@ -383,13 +383,72 @@ impl<'a> AdmittedJsonRpcEnvelope<'a> {
     }
 }
 
+#[inline]
+const fn swar_has_zero_byte(word: u64) -> bool {
+    (word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080) != 0
+}
+
+#[inline]
+const fn swar_has_json_string_special(word: u64) -> bool {
+    let has_control =
+        (word.wrapping_sub(0x2020_2020_2020_2020) & !word & 0x8080_8080_8080_8080) != 0;
+    let has_quote = swar_has_zero_byte(word ^ 0x2222_2222_2222_2222);
+    let has_backslash = swar_has_zero_byte(word ^ 0x5c5c_5c5c_5c5c_5c5c);
+    has_control || has_quote || has_backslash
+}
+
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_ne_bytes(*chunk);
+        if swar_has_zero_byte(word ^ splat) {
+            let base = chunk_index * 8;
+            for (offset, &byte) in chunk.iter().enumerate() {
+                if byte == needle {
+                    return Some(base + offset);
+                }
+            }
+        }
+    }
+    let base = chunks.len() * 8;
+    for (offset, &byte) in remainder.iter().enumerate() {
+        if byte == needle {
+            return Some(base + offset);
+        }
+    }
+    None
+}
+
+fn find_json_string_special(bytes: &[u8]) -> Option<usize> {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_ne_bytes(*chunk);
+        if swar_has_json_string_special(word) {
+            let base = chunk_index * 8;
+            for (offset, &byte) in chunk.iter().enumerate() {
+                if byte < 0x20 || byte == b'"' || byte == b'\\' {
+                    return Some(base + offset);
+                }
+            }
+        }
+    }
+    let base = chunks.len() * 8;
+    for (offset, &byte) in remainder.iter().enumerate() {
+        if byte < 0x20 || byte == b'"' || byte == b'\\' {
+            return Some(base + offset);
+        }
+    }
+    None
+}
+
 /// Whether the UTF-8 byte-order mark occurs anywhere in `bytes`. This is the
 /// predicate of comparing every three-byte window, found by seeking the mark's
 /// lead byte; the windowed comparison cost more than the admission scan itself.
 fn contains_byte_order_mark(bytes: &[u8]) -> bool {
     const BYTE_ORDER_MARK: [u8; 3] = [0xef, 0xbb, 0xbf];
     let mut rest = bytes;
-    while let Some(lead) = rest.iter().position(|byte| *byte == BYTE_ORDER_MARK[0]) {
+    while let Some(lead) = find_byte(rest, BYTE_ORDER_MARK[0]) {
         if rest[lead..].starts_with(&BYTE_ORDER_MARK) {
             return true;
         }
@@ -783,8 +842,27 @@ impl<'a, 'm> RawJsonScanner<'a, 'm> {
         }
         let mut decoded = capture.then(String::new);
         loop {
-            let byte = self.peek().ok_or(RawJsonAdmissionError::InvalidSyntax)?;
-            match byte {
+            let start = self.position;
+            let rest = &self.bytes[start..];
+            // Scan an entire unescaped, non-control run in bulk. `self.input`
+            // is already valid UTF-8, and every JSON string delimiter/control
+            // byte (`"`, `\`, 0x00..=0x1f) is a single-byte ASCII scalar, so
+            // any matching run ends on a UTF-8 boundary with equal decoded length.
+            let Some(run_len) = find_json_string_special(rest) else {
+                // Preserve exact error precedence: an unterminated string whose
+                // scanned prefix already exceeds the decoded string budget must
+                // still report TooManyDecodedStringBytes rather than InvalidSyntax.
+                self.charge_string_bytes(rest.len())?;
+                return Err(RawJsonAdmissionError::InvalidSyntax);
+            };
+            if run_len > 0 {
+                self.position = start + run_len;
+                self.charge_string_bytes(run_len)?;
+                if let Some(value) = decoded.as_mut() {
+                    value.push_str(&self.input[start..self.position]);
+                }
+            }
+            match self.bytes[self.position] {
                 b'"' => {
                     self.position += 1;
                     return Ok(decoded);
@@ -797,25 +875,7 @@ impl<'a, 'm> RawJsonScanner<'a, 'm> {
                         value.push(character);
                     }
                 }
-                0x00..=0x1f => return Err(RawJsonAdmissionError::InvalidSyntax),
-                0x20..=0x7f => {
-                    self.position += 1;
-                    self.charge_string_bytes(1)?;
-                    if let Some(value) = decoded.as_mut() {
-                        value.push(char::from(byte));
-                    }
-                }
-                _ => {
-                    let character = self.input[self.position..]
-                        .chars()
-                        .next()
-                        .ok_or(RawJsonAdmissionError::InvalidSyntax)?;
-                    self.position += character.len_utf8();
-                    self.charge_string_bytes(character.len_utf8())?;
-                    if let Some(value) = decoded.as_mut() {
-                        value.push(character);
-                    }
-                }
+                _ => return Err(RawJsonAdmissionError::InvalidSyntax),
             }
         }
     }
@@ -4050,5 +4110,50 @@ mod tests {
     #[test]
     fn jsonrpc_version_constant() {
         assert_eq!(JSONRPC_VERSION, "2.0");
+    }
+
+    #[test]
+    fn swar_json_string_and_bom_scanners_match_bytewise_for_all_lanes_and_bytes() {
+        for pos in 0..16_usize {
+            for byte in 0_u8..=u8::MAX {
+                let mut buf = [b'a'; 16];
+                buf[pos] = byte;
+                let expected_special = buf
+                    .iter()
+                    .position(|&b| b < 0x20 || b == b'"' || b == b'\\');
+                assert_eq!(
+                    find_json_string_special(&buf),
+                    expected_special,
+                    "find_json_string_special mismatch at pos={pos}, byte=0x{byte:02x}"
+                );
+                let expected_bom_lead = buf.iter().position(|&b| b == 0xef);
+                assert_eq!(
+                    find_byte(&buf, 0xef),
+                    expected_bom_lead,
+                    "find_byte mismatch at pos={pos}, byte=0x{byte:02x}"
+                );
+            }
+        }
+
+        // Preserve error precedence for an unterminated string that crosses the
+        // decoded string byte limit before EOF.
+        let mut unterminated = String::from(r#"{"jsonrpc":"2.0","method":""#);
+        unterminated.push_str(&"a".repeat(32));
+        let err = scan_raw_json_document(
+            unterminated.as_bytes(),
+            16,
+            RawJsonTopLevel::JsonRpcObject,
+            ScanMode::Document,
+        )
+        .err()
+        .expect("over-limit unterminated document must fail");
+        assert_eq!(err.error, RawJsonAdmissionError::DocumentTooLarge);
+
+        let mut scanner = RawJsonScanner::new(&unterminated, 16, ScanMode::Document);
+        scanner.position = r#"{"jsonrpc":"2.0","method":"#.len();
+        assert_eq!(
+            scanner.parse_string(false),
+            Err(RawJsonAdmissionError::TooManyDecodedStringBytes)
+        );
     }
 }

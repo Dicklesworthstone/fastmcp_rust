@@ -2451,11 +2451,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bounded_split_send_times_out_and_closes_both_halves() {
-        let (writer, mut peer) = UnixStream::pair().unwrap();
-        writer
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // Use an OS pipe rather than `UnixStream::pair()`: a tuned Linux host
+        // can set `net.core.wmem_default` to 16 MiB+, letting a 4 MiB socket
+        // write complete without ever blocking, whereas a Unix pipe retains a
+        // small fixed kernel buffer (typically 16-64 KiB) matching ChildStdin.
+        let (mut peer, writer) = std::io::pipe().unwrap();
         // Snapshot after the kernel's first-write bookkeeping, as in the
         // successful-send pair; no descriptor flags are masked from equality.
         assert_eq!(rustix::io::write(&writer, b"x").unwrap(), 1);
@@ -2464,14 +2464,17 @@ mod tests {
         assert_eq!(priming_byte, *b"x");
         let flags = fcntl_getfl(&writer).unwrap();
         let (receiver, mut sender) = StdioTransport::new(std::io::empty(), writer).into_split();
+        // 512 KiB comfortably exceeds default Unix pipe capacity (16-64 KiB on
+        // Linux x86_64/macOS, 256 KiB on 16 KiB-page kernels) while encoding
+        // well inside the write deadline even on contended debug hosts.
         let message = JsonRpcMessage::Response(JsonRpcResponse::success(
             1_i64.into(),
-            serde_json::json!({"text": "x".repeat(4 * 1024 * 1024)}),
+            serde_json::json!({"text": "x".repeat(512 * 1024)}),
         ));
         let expected = format!("{}\n", serde_json::to_string(&message).unwrap());
         let cx = Cx::for_testing();
         let started = Instant::now();
-        let sent = sender.send_until(&cx, &message, started + Duration::from_millis(500));
+        let sent = sender.send_until(&cx, &message, started + Duration::from_secs(1));
         assert!(
             matches!(sent, Err(TransportError::Timeout)),
             "a send the peer never drains must time out, got {sent:?}"
@@ -2498,6 +2501,11 @@ mod tests {
             Err(TransportError::Closed)
         ));
         sender.close(&cx).unwrap();
+        // Verify `close` actually dropped the write end instead of hanging:
+        // a closed pipe drains buffered bytes and reaches EOF immediately even
+        // in nonblocking mode, whereas a leaked writer fails with WouldBlock.
+        let peer_flags = fcntl_getfl(&peer).unwrap();
+        fcntl_setfl(&peer, peer_flags | OFlags::NONBLOCK).unwrap();
         let mut emitted = Vec::new();
         peer.read_to_end(&mut emitted).unwrap();
         assert!(!emitted.is_empty());

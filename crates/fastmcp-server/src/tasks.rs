@@ -6346,17 +6346,14 @@ fn ensure_final_task_notification_matches_task(
     task: &FinalTask,
     notification: &FinalTaskStatusNotification,
 ) -> McpResult<()> {
-    let retained_task = serde_json::to_value(task).map_err(|error| {
-        McpError::internal_error(format!(
-            "Could not encode retained final task for validation: {error}"
-        ))
-    })?;
-    let notified_task = serde_json::to_value(&notification.params.task).map_err(|error| {
-        McpError::internal_error(format!(
-            "Could not encode final task notification for validation: {error}"
-        ))
-    })?;
-    if notified_task != retained_task {
+    let matches = task
+        .wire_values_equal(&notification.params.task, false)
+        .map_err(|error| {
+            McpError::internal_error(format!(
+                "Could not encode final task for validation: {error}"
+            ))
+        })?;
+    if !matches {
         return Err(McpError::invalid_params(
             "Final task notification must contain exactly the retained task",
         ));
@@ -6395,20 +6392,13 @@ fn in_memory_task_creation_generation(
         })
 }
 
-/// Compares complete durable task values without relying on handwritten
-/// equality across the protocol's open-preserving task result fields.
+/// Compares complete durable task values by their exact wire semantics.
 fn final_tasks_match_exactly(left: &FinalTask, right: &FinalTask) -> McpResult<bool> {
-    let left = serde_json::to_value(left).map_err(|error| {
+    left.wire_values_equal(right, false).map_err(|error| {
         McpError::internal_error(format!(
             "Could not encode retained final task for exact comparison: {error}"
         ))
-    })?;
-    let right = serde_json::to_value(right).map_err(|error| {
-        McpError::internal_error(format!(
-            "Could not encode retained final task for exact comparison: {error}"
-        ))
-    })?;
-    Ok(left == right)
+    })
 }
 
 /// A store may stamp only the update timestamp while committing a transition.
@@ -6419,20 +6409,9 @@ fn final_task_transition_matches_receipt(
     prepared: &FinalTask,
     committed: &FinalTask,
 ) -> McpResult<bool> {
-    let mut prepared = serde_json::to_value(prepared).map_err(|_| {
-        McpError::internal_error("Could not encode prepared final task for receipt validation")
-    })?;
-    let mut committed = serde_json::to_value(committed).map_err(|_| {
-        McpError::internal_error("Could not encode committed final task for receipt validation")
-    })?;
-    let (Some(prepared), Some(committed)) =
-        (prepared.as_object_mut(), committed.as_object_mut())
-    else {
-        return Err(McpError::internal_error("Invalid final task receipt shape"));
-    };
-    prepared.remove("lastUpdatedAt");
-    committed.remove("lastUpdatedAt");
-    Ok(prepared == committed)
+    prepared.wire_values_equal(committed, true).map_err(|_| {
+        McpError::internal_error("Could not encode final task for receipt validation")
+    })
 }
 
 fn validate_final_task_runtime_durations(task: &FinalTask) -> McpResult<()> {
