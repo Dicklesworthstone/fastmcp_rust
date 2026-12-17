@@ -36,7 +36,7 @@ use fastmcp_protocol::{
 
 use super::{
     OAuthDiscoveryError, OAuthDiscoveryPlan, admit_root, check_context, discovery_deadline,
-    fetch_metadata, origin_of, validate_https,
+    fetch_metadata, issuer, origin_of, validate_https,
 };
 use crate::http_auth::managed::{ManagedOAuthSession, OAuthSessionPolicy};
 use crate::http_auth::oauth::{OAuthClient, OAuthClientConfiguration, OAuthError};
@@ -287,6 +287,7 @@ pub struct ChallengedOAuthDiscovery {
     challenge: ResourceMetadataChallenge,
     metadata_origins: Vec<String>,
     metadata_roots: Vec<Certificate>,
+    approved_challenge_scopes: bool,
 }
 impl fmt::Debug for ChallengedOAuthDiscovery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -311,7 +312,35 @@ impl ChallengedOAuthDiscovery {
             challenge,
             metadata_origins: Vec::new(),
             metadata_roots: Vec::new(),
+            approved_challenge_scopes: false,
         })
+    }
+
+    /// Separates endpoint/trust admission from advertised `scopes_supported`
+    /// for explicitly host-approved HTTP 401 `WWW-Authenticate` scope
+    /// challenges, mirroring [`step_up::ScopeStepUp::approve`].
+    ///
+    /// Requires `challenge.scope_hint()` to be present and `plan.scopes` to
+    /// equal the exact deduplicated scope token list from that 401 challenge,
+    /// so a peer hint can never widen scopes without explicit host adoption.
+    /// PRM and issuer `scopes_supported` are still syntax-validated as
+    /// metadata, while dynamic challenged scopes need not appear in those
+    /// non-exhaustive lists.
+    pub fn with_approved_challenge_scopes(mut self) -> Result<Self, OAuthChallengeError> {
+        let Some(hint) = self.challenge.scope_hint() else {
+            return Err(OAuthChallengeError::InvalidPolicy);
+        };
+        let mut hinted = Vec::new();
+        for token in hint.split(' ') {
+            if !hinted.iter().any(|existing: &String| existing == token) {
+                hinted.push(token.to_owned());
+            }
+        }
+        if hinted.is_empty() || self.plan.scopes != hinted {
+            return Err(OAuthChallengeError::InvalidPolicy);
+        }
+        self.approved_challenge_scopes = true;
+        Ok(self)
     }
 
     /// An administrator-granted metadata origin, not a peer-derived allowlist.
@@ -380,30 +409,66 @@ impl ChallengedOAuthDiscovery {
         let location = self.location()?;
         let deadline = discovery_deadline(cx, self.plan.timeout)?;
         active(cx, cancellation, deadline, async {
-            let Some(location) = location else {
-                return Ok(self.plan.discover(cx).await?);
-            };
-            let roots = if metadata_origin(location) == origin_of(&self.plan.resource) {
-                &self.plan.resource_roots
+            if !self.approved_challenge_scopes {
+                let Some(location) = location else {
+                    return Ok(self.plan.discover(cx).await?);
+                };
+                let roots = if metadata_origin(location) == origin_of(&self.plan.resource) {
+                    &self.plan.resource_roots
+                } else {
+                    &self.metadata_roots
+                };
+                let body = fetch_metadata(
+                    cx,
+                    deadline,
+                    location,
+                    roots,
+                    SecurityDocumentKind::ProtectedResourceMetadata,
+                )
+                .await?
+                .ok_or(OAuthDiscoveryError::MetadataNotFound)?;
+                // RFC 9728 3.3: the metadata resource must identify the ORIGINAL
+                // challenged request URL, not the URL/host serving this document.
+                let issuer = self.plan.select_issuer(&body)?;
+                return Ok(self
+                    .plan
+                    .discover_selected_issuer(cx, deadline, issuer)
+                    .await?);
+            }
+            let mut endpoint_plan = self.plan.clone();
+            endpoint_plan.scopes.clear();
+            let selected = if let Some(location) = location {
+                let roots = if metadata_origin(location) == origin_of(&self.plan.resource) {
+                    &self.plan.resource_roots
+                } else {
+                    &self.metadata_roots
+                };
+                let body = fetch_metadata(
+                    cx,
+                    deadline,
+                    location,
+                    roots,
+                    SecurityDocumentKind::ProtectedResourceMetadata,
+                )
+                .await?
+                .ok_or(OAuthDiscoveryError::MetadataNotFound)?;
+                endpoint_plan.select_issuer(&body)?
             } else {
-                &self.metadata_roots
+                endpoint_plan.discover_resource_issuer(cx, deadline).await?
             };
-            let body = fetch_metadata(
-                cx,
-                deadline,
-                location,
-                roots,
-                SecurityDocumentKind::ProtectedResourceMetadata,
-            )
-            .await?
-            .ok_or(OAuthDiscoveryError::MetadataNotFound)?;
-            // RFC 9728 3.3: the metadata resource must identify the ORIGINAL
-            // challenged request URL, not the URL/host serving this document.
-            let issuer = self.plan.select_issuer(&body)?;
-            Ok(self
+            let client_id = self
                 .plan
-                .discover_selected_issuer(cx, deadline, issuer)
-                .await?)
+                .client_id
+                .as_deref()
+                .ok_or(OAuthDiscoveryError::InvalidPolicy)?;
+            Ok(issuer::discover(cx, deadline, selected, |kind, body| {
+                let (authorization, token) =
+                    endpoint_plan.admit_issuer_endpoints(selected, kind, body)?;
+                let revocation = endpoint_plan.admit_revocation_endpoint(selected, kind, body)?;
+                self.plan
+                    .configure_client(selected, authorization, token, revocation, client_id)
+            })
+            .await?)
         })
         .await
     }
@@ -931,6 +996,24 @@ mod tests {
         assert_eq!(discovered.plan.scopes, ["read"]);
         assert_eq!(discovered.plan.client_id.as_deref(), Some("registered"));
         assert!(discovered.location().unwrap().is_none());
+        assert!(!discovered.approved_challenge_scopes);
+        // Approving challenged scopes requires the host's plan to match the
+        // exact challenged scope set; a mismatching plan is rejected.
+        assert!(matches!(
+            discovered.with_approved_challenge_scopes(),
+            Err(OAuthChallengeError::InvalidPolicy)
+        ));
+        let matching = ChallengedOAuthDiscovery::new(plan(), parse("Bearer scope=read").unwrap())
+            .unwrap()
+            .with_approved_challenge_scopes()
+            .unwrap();
+        assert!(matching.approved_challenge_scopes);
+        assert!(matches!(
+            ChallengedOAuthDiscovery::new(plan(), parse("Bearer").unwrap())
+                .unwrap()
+                .with_approved_challenge_scopes(),
+            Err(OAuthChallengeError::InvalidPolicy)
+        ));
     }
     #[test]
     fn metadata_origin_grant_is_separate_from_issuer_endpoint_trust() {

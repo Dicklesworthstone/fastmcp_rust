@@ -63,12 +63,14 @@ use serde::{Deserialize, Deserializer};
 /// Without the attribute the second configuration looks for
 /// `examples/managed.rs` and fails E0583, which is what it did between
 /// commit:4789d737 (this module's introduction) and this line.
+#[path = "conformance_oauth/challenge.rs"]
+pub(super) mod challenge;
 #[path = "conformance_oauth/managed.rs"]
 pub(super) mod managed;
 
 pub(super) const ENVIRONMENT: &str = "FASTMCP_CONFORMANCE_OAUTH";
-const INVALID: &str = "invalid explicit HTTPS OAuth fixture configuration";
-const MAX_CONFIG_BYTES: usize = 96 * 1024;
+pub(super) const INVALID: &str = "invalid explicit HTTPS OAuth fixture configuration";
+pub(super) const MAX_CONFIG_BYTES: usize = 96 * 1024;
 const MAX_ROOT_PEM_BYTES: usize = 24 * 1024;
 
 /// Deliberately no Debug: configuration can contain private infrastructure.
@@ -109,12 +111,12 @@ struct DiscoveryConfiguration {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MetadataConfiguration {
-    url: String,
-    document_json: String,
+pub(super) struct MetadataConfiguration {
+    pub(super) url: String,
+    pub(super) document_json: String,
 }
 
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(super) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -123,7 +125,7 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-fn default_timeout() -> u64 {
+pub(super) fn default_timeout() -> u64 {
     60
 }
 
@@ -167,11 +169,11 @@ struct PreparedOAuth {
     timeout: Duration,
 }
 
-fn parse_url(text: &str) -> Result<CanonicalHttpUrl, String> {
+pub(super) fn parse_url(text: &str) -> Result<CanonicalHttpUrl, String> {
     CanonicalHttpUrl::parse(text).map_err(|_| INVALID.to_owned())
 }
 
-fn root(source: Option<&str>) -> Result<Option<Certificate>, String> {
+pub(super) fn root(source: Option<&str>) -> Result<Option<Certificate>, String> {
     let Some(source) = source else {
         return Ok(None);
     };
@@ -367,18 +369,22 @@ impl PreparedOAuth {
 /// One run's access capability. Clones installed on the HTTP client share its
 /// irreversible local revocation. A token is never written to stdout or a file.
 pub(super) struct GrantLease {
-    credential: BoundBearerCredential,
-    timeout: Duration,
+    pub(super) credential: BoundBearerCredential,
+    pub(super) managed_session: Option<fastmcp_client::http_auth::managed::ManagedOAuthSession>,
+    pub(super) timeout: Duration,
 }
 
 impl Drop for GrantLease {
     fn drop(&mut self) {
+        if let Some(session) = self.managed_session.take() {
+            session.close();
+        }
         self.credential.revoke();
     }
 }
 
 impl GrantLease {
-    fn remaining(&self) -> Result<Duration, String> {
+    pub(super) fn remaining(&self) -> Result<Duration, String> {
         let remaining = self
             .credential
             .expires_at()
@@ -481,6 +487,7 @@ pub(super) async fn configure(
     .map_err(|_| "explicit OAuth authorization failed".to_owned())?;
     let lease = GrantLease {
         credential: grant.bearer_credential().clone(),
+        managed_session: None,
         timeout,
     };
     lease.remaining()?;
@@ -732,6 +739,7 @@ mod tests {
         let independent = BoundBearerCredential::bind(endpoint(), "independent").unwrap();
         let lease = GrantLease {
             credential,
+            managed_session: None,
             timeout: Duration::from_secs(30),
         };
         assert_eq!(lease.remaining().unwrap(), Duration::from_secs(30));
@@ -747,6 +755,7 @@ mod tests {
                 Instant::now(),
             )
             .unwrap(),
+            managed_session: None,
             timeout: Duration::from_secs(30),
         };
         assert!(expired.remaining().is_err());

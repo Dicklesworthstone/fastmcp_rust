@@ -140,63 +140,164 @@ push a percentage *up*. Compare the *sets* of failing check ids, which is what
 `scripts/conformance-expected-failures.yaml` records and what the suite's own
 `--expected-failures` gates on.
 
-**Client mode.** The gate is the harness passing in *both* modes.
-32 scenarios / 155 checks: SUCCESS=55, FAILURE=46, SKIPPED=2, WARNING=1,
-INFO=51. Re-measured 2026-12-09 at `416f49a3` (`x86_64-unknown-linux-gnu` on
-`csd`, pinned `nightly-2026-12-02`, `asupersync =0.7.0`, adapter blob
-`fcf1296f971c60ce778bfd63dc5cdd7dcd610b22`, adapter sha256
-`46ab8992...8cc5853e2`, binary sha256 `d7682427212db95d...208891ff37f`,
-`suite exit status: 1`), reproducing both the 2026-11-20 `65d2247d` run and the
-2026-10-13 `2b6c519e` baseline (`crates` tree `6a57e7ca`, adapter binary sha256
-`2d47186b24962718e3e9a01be48f746449823ecf...`, host `hz3`, suite
-`@modelcontextprotocol/conformance@0.2.0-alpha.10`,
-`client --suite all --spec-version 2026-07-28`, build rc 0, suite rc 1) across
-all five counts:
+**Client mode (`#118`).** Client-mode qualification is **strictly independent**
+of the server-mode verdict above and does not claim aggregate MCP 2026-07-28
+conformance. Measured 2026-12-17 at `45afee98` (+ `#118`) on
+`x86_64-unknown-linux-gnu` with pinned
+`@modelcontextprotocol/conformance@0.2.0-alpha.10` (`dist/index.js` sha256
+`5e06bcdc0a80da1cafd48d0ef2a7307b44fe39cc3ff2a70a0ebe11f31b2e3e6f`), pinned
+`nightly-2026-12-02` / `rustc 1.102.0-nightly (852931e6d 2026-12-01)`,
+`asupersync =0.7.0`, and features `default,tasks` (`legacy-2024-11-05,tasks`):
 
-This row previously read "most recent run" with no revision, date, host or
-toolchain, which made it unverifiable; the re-measurement reproduces all five
-counts exactly. Split it before quoting it, because the halves measure
-different things:
+| client run | spec | scenarios | checks (unique / repeated) | SUCCESS | FAILURE | WARNING | INFO | SKIPPED | failure taxonomy | verdict |
+|---|---|---:|---|---:|---:|---:|---:|---:|---|---|
+| **inactive driver** *(default)* | `2026-07-28` | 32/32 | 155 (126 / 29) | 55 *(3 vacuous auth)* | **46** | 1 | 51 | 2 | `inactive_driver=46` | `failed_inactive_auth_driver` (`auth_lane_unrun=true`, 25 unrun auth scenarios) |
+| **bridged `cimd-preregistered`** (`--oauth-bridge`) | `2026-07-28` | 32/32 | 907 (318 / 589) | **350** | **17** | 1 | 537 | 2 | `discovery=7`, `library=10`, `transport=0`, `interaction=0` | `failed` (**15/25 `auth/*` scenarios at 0 FAILURE; 29/46 prior failures closed**) |
+| **bridged `cimd-dcr`** (`--oauth-bridge`) | `2026-07-28` | 32/32 | 487 (248 / 239) | 175 | **37** | 1 | 272 | 2 | `discovery=27`, `library=10`, `transport=0`, `interaction=0` | `failed` (closes **+2** `client-registration` checks + passes `sep-837-application-type-present` in 12 DCR scenarios) |
+| **inactive driver** *(original suite rev)* | `2025-11-25` | 18/18 | 73 (73 / 0) | 0 | 42 | 0 | 31 | 0 | `inactive_driver=35`, `unsupported_revision=7` | `unsupported_protocol_revision` |
+| **bridged `cimd-preregistered`** *(original suite rev)* | `2025-11-25` | 18/18 | 415 (187 / 228) | 141 | 22 | 0 | 252 | 0 | `discovery=7`, `library=7`, `unsupported_revision=8` | `unsupported_protocol_revision` |
 
-| | checks | SUCCESS | FAILURE |
-|---|---|---|---|
-| non-authorization | 55 | 52 | **0** |
-| authorization | 100 | 3 | 46 |
+Split the `2026-07-28` runs by partition before quoting them:
 
-- **Non-authorization: no FAILURE-level check remains.** `http-custom-headers`
-  18/18, `http-invalid-tool-headers` 11/11, `http-standard-headers` 9/9 (2
-  skipped), `sep-2322-client-request-state` 5/5, `json-schema-ref-no-deref`,
-  `request-metadata` (1 SHOULD warning) and `tools_call` clean. SEP-2243
-  parameter-header mirroring is exercised end to end: designated parameters are
-  sent as `Mcp-Param-*`, encoded where the value is header-unsafe, omitted when
-  null, and never added for an undesignated parameter — and a tool whose
-  `x-mcp-header` annotations are invalid is excluded rather than called.
-- **Authorization: the adapter, not the library.** `conformance_client`
-  supplies no interactive OAuth driver, so these measure adapter completeness.
-  It does ship a *non-interactive* authorization-code driver —
-  `examples/conformance_oauth.rs` plus its `managed` submodule, compiled into
-  the adapter as a module and wired at `conformance_client.rs:376` — but that
-  driver is inert unless `FASTMCP_CONFORMANCE_OAUTH` carries its configuration,
-  and nothing in this repository sets it, including
-  `scripts/run_official_conformance.sh`. So these checks measure the adapter
-  with authorization switched off. **No value of that variable can switch it
-  on, though.** Measured 2026-10-12 against the pinned suite: `configure`
-  requires the `resource` member to equal the MCP endpoint *and* to use
-  `https` (`conformance_oauth.rs:306`), and `issuer` and
-  `authorization_endpoint` are required static pins rather than discovered
-  values. The suite serves plain HTTP on an ephemeral loopback port and has no
-  TLS capability at all — a census of its 472,891-byte bundle finds
-  `http://localhost:${this.port}` and `http://127.0.0.1:${e}` against **zero**
-  occurrences of `createSecureServer`, `node:tls`, or any cert/key material —
-  and it stands up a fresh authorization server per scenario, across 25
-  `auth/*` client scenarios that deliberately vary the issuer
-  (`iss-wrong-issuer`, `metadata-issuer-mismatch`,
-  `authorization-server-migration`). So the driver refuses any configuration
-  naming the suite's endpoint, on two independent grounds. Closing these needs
-  **more than an adapter profile**, which is worth stating precisely because
-  the cheap-sounding estimate is wrong. The HTTPS requirement is not one check
-  in the conformance adapter: a census of `crates/fastmcp-client/src`, with
-  `cfg(test)` modules excluded, finds **32 production HTTPS enforcement points
+| partition (`2026-07-28`) | checks (inactive -> bridged `cimd-preregistered`) | SUCCESS | FAILURE | WARNING | INFO | SKIPPED |
+|---|---:|---:|---:|---:|---:|---:|
+| **non-authorization** (7 scenarios, unchanged) | 55 -> **55** | 52 -> **52** | 0 -> **0** | 1 -> **1** | 0 -> **0** | 2 -> **2** |
+| **authorization** (25 `auth/*` scenarios) | 100 *(unrun)* -> **852** | 3 *(vacuous)* -> **298** | 46 -> **17** | 0 -> **0** | 51 -> **537** | 0 -> **0** |
+
+Out-of-spec client scenarios in `0.2.0-alpha.10` not executed by
+`--spec-version 2026-07-28 --suite all`: **11** (`5` 2025-only scenarios:
+`auth/2025-03-26-oauth-endpoint-fallback`,
+`auth/2025-03-26-oauth-metadata-backcompat`,
+`elicitation-sep1034-client-defaults`, `initialize`, `sse-retry`; plus `6`
+`[extension]` scenarios: `auth/client-credentials-basic`,
+`auth/client-credentials-jwt`, `auth/dpop`, `auth/dpop-nonce`,
+`auth/enterprise-managed-authorization`, `auth/wif-jwt-bearer`). Intermediate
+2025 client revisions (`2025-03-26`: 2 scenarios, `2025-06-18`: 5 scenarios,
+`2025-11-25`: 18 scenarios) are deliberately unsupported (`conformance_client`
+runs `ProtocolPolicy::ModernOnly` for `2026-07-28`).
+Historical inactive-driver baselines (`416f49a3` on 2026-12-09, `65d2247d` on
+2026-11-20, and `2b6c519e` on 2026-10-13) all reproduced the exact `155` checks
+(`55 SUCCESS, 46 FAILURE, 1 WARNING, 51 INFO, 2 SKIPPED`) inactive-driver
+profile.
+
+- **Non-authorization: unchanged at 0 FAILURE (55 checks: 52 SUCCESS, 1 WARNING,
+  2 SKIPPED).** `http-custom-headers` 18/18, `http-invalid-tool-headers` 11/11,
+  `http-standard-headers` 9/9 (plus 2 `SKIPPED` legacy `initialize` /
+  `notifications/initialized` checks under `2026-07-28`),
+  `sep-2322-client-request-state` 5/5, `json-schema-ref-no-deref`,
+  `request-metadata` (1 SHOULD `WARNING`: `sep-2575-client-retry-supported-version`
+  because `conformance_client` sends `Mcp-Protocol-Version: 2026-07-28` directly
+  and the fixture accepts the first request without forcing a downgrade retry),
+  and `tools_call` clean. Under `--oauth-bridge`, `scripts/conformance_oauth_bridge.py`
+  execs `conformance_client` directly with no proxy or OAuth env vars on every
+  non-`auth/*` scenario so all 55 non-authorization checks run unchanged.
+  SEP-2243 parameter-header mirroring is exercised end to end: designated
+  parameters are sent as `Mcp-Param-*`, encoded where the value is header-unsafe,
+  omitted when null, and never added for an undesignated parameter — and a tool
+  whose `x-mcp-header` annotations are invalid is excluded rather than called.
+- **Authorization (`#118`): real HTTPS OAuth lifecycle exercised without
+  weakening production security defaults.**
+  - **Missing configuration is an unrun authorization lane, never a pass.**
+    Without explicit `FASTMCP_CONFORMANCE_OAUTH` or
+    `FASTMCP_CONFORMANCE_OAUTH_HARNESS` (enabled via `--oauth-bridge`), the
+    OAuth driver stays inactive, `scripts/conformance_tally.py` marks
+    `auth_lane_unrun: true` (`25` unrun auth scenarios, `3` vacuous auth
+    successes, `46` `inactive_driver` failures), and refuses `role_only_eligible`
+    even on a planted all-SUCCESS or non-auth-only run (pinned by
+    `scripts/test_conformance_tally.py`).
+  - **Explicit harness-only TLS bridge preserves all production HTTPS gates.**
+    The pinned suite serves plain `http://localhost:<port>` fixtures with zero
+    TLS support (`createSecureServer` / `node:tls` absent from its 472,891-byte
+    bundle) and spawns a fresh authorization server per scenario. Instead of
+    weakening production client validators, `scripts/run_official_conformance.sh
+    --mode client --oauth-bridge` mints an ephemeral per-run EC P-256 test CA
+    and wraps `auth/*` invocations with `scripts/conformance_oauth_bridge.py`,
+    a pure-TLS local loopback terminator mapping only `http://localhost:<port>`
+    fixture origins 1-to-1 to `https://127.0.0.1:<tls_port>` (leaving
+    `http://127.0.0.1:<cb>/oauth/callback`, non-localhost URLs, trailing
+    slashes, status codes, JSON payloads, `iss`, `client_secret`, and scopes
+    untouched, and never logging secrets). Inside `conformance_client`,
+    `crates/fastmcp/examples/conformance_oauth/challenge.rs` drives the real
+    shipped `fastmcp-client` APIs (`ResourceMetadataChallenge`,
+    `MetadataDocumentDiscovery`, `ChallengedOAuthDiscovery::with_approved_challenge_scopes`,
+    `NativeClientRegistration`, `OAuthClient`, and HTTP 403 `ScopeStepUp::approve`
+    step-up) with strictly validated loopback-only test issuer pins and explicit
+    per-role test CA roots.
+  - **Exact disposition of all 46 prior `2026-07-28` failures:**
+    - **29/46 closed directly under `cimd-preregistered` (15/25 `auth/*` scenarios
+      now at 0 FAILURE, 0 WARNING):** `auth/basic-cimd` (1), `auth/iss-supported`
+      (1), `auth/iss-supported-missing` (1), `auth/iss-wrong-issuer` (1),
+      `auth/iss-normalized` (1), `auth/metadata-issuer-mismatch` (1),
+      `auth/offline-access-not-supported` (1), `auth/offline-access-scope` (1:
+      `sep-2207-offline-access-requested` moved `FAILURE -> INFO`),
+      `auth/scope-from-www-authenticate` (1), `auth/scope-from-scopes-supported`
+      (1), `auth/scope-omitted-when-undefined` (1), `auth/scope-retry-limit` (1),
+      `auth/scope-step-up` (3: `28 SUCCESS, 0 FAILURE`, including
+      `sep-2350-scope-union-on-reauth`), `auth/token-endpoint-auth-none` (3),
+      `auth/metadata-default` (4 of 5), `auth/metadata-var1` (4 of 5), and
+      `auth/metadata-var3` (3 of 4). In addition, `auth/resource-mismatch` moved
+      from a vacuous inactive pass to a genuinely verified PRM fetch and
+      rejection (`prm-pathbased-requested` + `resource-mismatch-rejected`
+      `SUCCESS`).
+    - **+2 more closed under `cimd-dcr` (`31/46` combined):** `client-registration`
+      in `auth/metadata-default` and `auth/metadata-var1` (plus
+      `sep-837-application-type-present` passes across 12 DCR scenarios) before
+      `NativeClientRegistration::admit_response` deliberately rejects the suite's
+      mock `/register` 201 body injecting `client_secret: "test-client-secret"`
+      and omitting echoed `application_type` / `token_endpoint_auth_method` /
+      `grant_types` / `response_types`.
+    - **17 remaining failures in `cimd-preregistered` (`0 transport`,
+      `0 interaction`, `7 discovery`, `10 library`):**
+      - **`library` (10 across 6 scenarios):** `auth/token-endpoint-auth-basic`
+        (3), `auth/token-endpoint-auth-post` (3), and `auth/pre-registration` (1)
+        require confidential `client_secret_basic` / `client_secret_post` on
+        interactive authorization-code flows, whereas `fastmcp-client`'s
+        interactive OAuth driver intentionally supports native public clients
+        (`token_endpoint_auth_method=none`) only (confidential secrets are scoped
+        to M2M `client_credentials`); `auth/iss-not-advertised` (1) and
+        `auth/iss-unexpected` (1) reflect deliberate fail-closed RFC 9207 mix-up
+        protection (`authorization_response_iss_parameter_supported: true` and
+        exact `iss` on every callback); `auth/authorization-server-migration` (1:
+        `sep-2352-reregister-on-as-change`, after passing `16 SUCCESS` on AS1
+        including non-vacuous `sep-2352-no-reuse-on-as-change` and
+        `sep-2352-no-cross-as-credential-reuse`) reflects deliberate refusal of
+        silent mid-session issuer switching across authorization servers.
+      - **`discovery` (7 across 4 scenarios):** `auth/metadata-var2` (4:
+        `authorization-server-metadata`, `client-registration`,
+        `authorization-request`, `token-request`) returns an origin-only PRM
+        `resource` omitting `/mcp`, deliberately rejected by `fastmcp-client`'s
+        strict RFC 9728 exact resource identity check; `auth/metadata-default`
+        (1), `auth/metadata-var1` (1), and `auth/metadata-var3` (1) are the
+        `client-registration` checks skipped under `cimd-preregistered` (see
+        `cimd-dcr` above; `metadata-var3` also uses a non-well-known
+        `resource_metadata` path not yet wired into `NativeClientRegistration`).
+  - **Controlled HTTPS end-to-end verification without secret leakage:**
+    `cargo test --locked -p fastmcp-rust --test client_oauth_qualification`
+    (24/24 tests pass) spawns the real `conformance_client` binary against a
+    controlled HTTPS TLS test issuer and protected MCP resource server, proving
+    authorized tool calls reach the intended resource under both
+    `cimd-preregistered` and RFC 7591 `cimd-dcr`, verifying denial, cancellation,
+    access-token expiry, invalid issuer, mismatched resource, and HTTP 403
+    `insufficient_scope` step-up, and asserting zero secret canaries appear in
+    stdout/stderr.
+
+**Client-mode replay commands (`x86_64-unknown-linux-gnu`, `nightly-2026-12-02`,
+features `default,tasks`):**
+
+```bash
+scripts/run_official_conformance.sh --mode client --suite all
+scripts/run_official_conformance.sh --mode client --suite all --oauth-bridge --oauth-profile cimd-preregistered
+scripts/run_official_conformance.sh --mode client --suite all --oauth-bridge --oauth-profile cimd-dcr
+scripts/run_official_conformance.sh --mode client --spec-version 2025-11-25 --suite all --oauth-bridge --oauth-profile cimd-preregistered
+python3 scripts/test_conformance_tally.py
+cargo test --locked -p fastmcp-rust --test client_oauth_qualification
+cargo test --locked -p fastmcp-rust --test conformance_oauth_discovery
+```
+
+  **Why production HTTPS enforcement stays untouched (`32` gates across `24`
+  files).** The HTTPS requirement is not one check in the conformance adapter: a
+  census of `crates/fastmcp-client/src`, with `cfg(test)` modules excluded,
+  finds **32 production HTTPS enforcement points
   across 24 files**: 30 independent `scheme() != "https"`,
   `starts_with("https://")`, or `scheme().is("https")` refusals in `http_auth.rs`, `device/wire.rs`,
   `challenge.rs`,
@@ -217,24 +318,20 @@ different things:
   expanded the measured census to the current **32 across 24**, pinned
   mechanically by `readme_https_gate_census_matches_the_tree`.)*
   Reaching the suite's ephemeral plain-HTTP loopback authorization
-  server therefore means threading a loopback exemption through all of them,
-  which is a change to the transport security posture of the whole client
-  authorization subsystem, plus accepting a *discovered* issuer where
-  `OAuthDiscoveryPlan` currently takes a caller-supplied `TrustedOAuthIssuer`
-  allowlist. And the exemption is **not** spec-backed in the
-  direction that matters: RFC 8252 §7.3 permits loopback `http` for the
+  server *directly* without a TLS terminator would mean threading a loopback
+  exemption through all of them — a change to the transport security posture of
+  the whole client authorization subsystem. That exemption is **not** spec-backed
+  in the direction that matters: RFC 8252 §7.3 permits loopback `http` for the
   *client's own redirect URI*, which is not what blocks us, while OAuth 2.1
   requires `https` for the authorization server's own endpoints — exactly the
   URLs these 32 enforcement points refuse. The pinned suite serves its
   authorization server
   over plain `http` as a harness convenience, not because the spec allows it.
-  So permitting it would be a real relaxation beyond the spec, not a reviewed
-  alignment with it, and it is a library decision rather than adapter plumbing.
-  It is not taken here.
+  Terminating TLS at the conformance bridge (`scripts/conformance_oauth_bridge.py`)
+  instead of weakening library validators keeps all 32 production checks intact
+  and exercises the real shipped HTTPS OAuth code paths.
 
-  **But a reviewed loopback-HTTP exemption already exists in this library, and
-  the conformance adapter already uses it.** This row previously claimed "no
-  loopback exemption anywhere", which is false.
+  **Comparison with the parameter-header loopback precedent.**
   `ReviewedToolHeaders::new_for_loopback_http`
   (`http_executor/parameter_headers.rs`) is public and documented: it admits
   canonical IPv4/IPv6 loopback *literals* over plain `http` and deliberately
@@ -242,37 +339,25 @@ different things:
   is therefore not proof of a loopback peer". Its doc states the threat model
   it accepts — "loopback provides neither peer authentication nor secrecy from
   other local processes" — and requires per-binding caller review.
-  `examples/conformance_client.rs` branches on the endpoint scheme to call it,
-  and resolves the harness's `http://localhost:<port>` to the loopback literal
-  **in the adapter**, on the stated ground that "resolving the name is the
-  HOST's decision to make, not the library's … the library's literal-only
-  boundary stays intact". So the precedent, the threat model, and the
-  host-versus-library trust split are all settled here already — for parameter
-  headers. What is *not* settled, and is the actual decision, is whether the
-  same split is acceptable for the authorization server's own endpoints, where
-  these 32 points protect credential transport rather than header mirroring.
-  That is a strictly stronger property, so the existing precedent narrows the
-  question rather than answering it.
+  `examples/conformance_client.rs` branches on the endpoint scheme to call it on
+  non-authorization scenarios, resolving the harness's `http://localhost:<port>`
+  to `http://127.0.0.1:<port>` **in the adapter** so the library's literal-only
+  boundary stays intact. Authorization endpoints carry a strictly stronger
+  security requirement — these 32 points protect credential transport rather
+  than header mirroring — which is why no plain-HTTP loopback exemption or
+  conformance-only `cfg` was added to the library.
 
-  **A trap for whoever does take it.** Gating the exemption behind a
-  conformance-only feature or `cfg` would be the cheap version and is
-  self-defeating as proof: the 46 passing checks would then measure a profile
-  no user can build, so they would be evidence about a conformance-only code
-  path rather than about shipped behaviour. Either the shipped validators take a
-  beyond-spec loopback exemption as an explicit, reviewed decision, or these 46
-  stay closed and are reported as a deliberate boundary — which, given that
-  OAuth 2.1 requires `https` for authorization-server endpoints, is a defensible
-  place to land rather than a gap to apologise for.
-  **They are also not one problem.** The
+  **Scope and DPoP boundary.** The
   pinned suite drives PKCE (`code_challenge`), `authorization_code`, dynamic
   `register`, and 401 `WWW-Authenticate` + `resource_metadata` discovery, all of
-  which this client implements. **None of the 46 is DPoP**, which this row used to imply. The suite does carry
+  which this client implements and now exercises under `--oauth-bridge`. **None
+  of the 46 prior failures was DPoP.** The suite does carry
   DPoP client scenarios — `auth/dpop` and `auth/dpop-nonce` — but both are
   tagged `[extension]` rather than a dated spec version, so `--spec-version
   2026-07-28` filters them out: `list --client` reports 43 scenarios
   unfiltered and 32 at that version, and `dpop`/`sep-1932` appear **zero**
   times anywhere in the run. So DPoP is not measured at this pin, and the
-  46 are entirely authorization-flow checks (protected-resource and
+  46 prior checks were entirely authorization-flow checks (protected-resource and
   authorization-server metadata, client registration, authorization and token
   requests, `iss` handling, scope derivation and step-up, the three
   token-endpoint auth methods, CIMD, pre-registration, offline access and AS
@@ -337,12 +422,12 @@ different things:
   *rejects* a sender-constrained token (`token_type: "DPoP"`, or a `cnf`
   holding `jkt`) under the test
   `machine_token_cannot_downgrade_sender_constraints_or_exchange_grants`. So
-  the five DPoP checks stay unreachable, but the estimate changed: it is now
-  "drive an existing primitive from the adapter", not "implement DPoP" — and it
-  is still behind the loopback-HTTP blocker above, since the adapter cannot
-  address the suite's authorization server at all. The split across causes **is**
-  now measured, and it is not a split: all 46 are the adapter-profile blocker
-  and none is a missing library capability.
+  the `[extension]` DPoP scenarios remain unmeasured at `--spec-version
+  2026-07-28` (and caller-driven by design), while the measured `2026-07-28`
+  authorization split above now separates closed flows (`29/46` in
+  `cimd-preregistered`, `+2` `client-registration` checks in `cimd-dcr`) from
+  the `17` remaining explicit `discovery` (`7`) and `library` (`10`) boundaries
+  with `0` transport or interaction failures.
   The nine
   in-tree `oauth_*` test targets are gated on `native-tls-roots`; each one now
   carries a matching `required-features` stanza, so a default run *excludes*

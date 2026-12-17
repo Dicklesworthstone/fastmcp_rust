@@ -32,6 +32,8 @@
 #   scripts/run_official_conformance.sh [--mode server|client] [--bin PATH]
 #                                       [--port N] [--suite NAME]
 #                                       [--spec-version VERSION]
+#                                       [--oauth-bridge]
+#                                       [--oauth-profile cimd-preregistered|cimd-dcr]
 #                                       [--baseline PATH] [--scenario NAME]
 #                                       [--out PARENT] [--suite-js PATH]
 #
@@ -85,22 +87,26 @@ SUITE_JS=''
 BASELINE=''
 SCENARIO=''
 OUT=''
+OAUTH_BRIDGE=0
+OAUTH_PROFILE=''
 
 die() { printf '%s\n' "$*" >&2; exit 2; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --mode)         MODE="${2:?--mode needs server or client}"; shift 2 ;;
-        --bin)          BIN="${2:?--bin needs a path}"; shift 2 ;;
-        --port)         PORT="${2:?--port needs a number}"; shift 2 ;;
-        --suite)        SUITE="${2:?--suite needs a name}"; shift 2 ;;
-        --spec-version) SPEC_VERSION="${2:?--spec-version needs a revision}"; shift 2 ;;
-        --suite-js)     SUITE_JS="${2:?--suite-js needs a path}"; shift 2 ;;
-        --baseline)     BASELINE="${2:?--baseline needs a path}"; shift 2 ;;
-        --scenario)     SCENARIO="${2:?--scenario needs a name}"; shift 2 ;;
-        --out)          OUT="${2:?--out needs a directory}"; shift 2 ;;
-        -h|--help)      sed -n '2,/^set -u -o pipefail$/{ /^#/p; }' "$0"; exit 0 ;;
-        *)              die "unknown argument: $1" ;;
+        --mode)          MODE="${2:?--mode needs server or client}"; shift 2 ;;
+        --bin)           BIN="${2:?--bin needs a path}"; shift 2 ;;
+        --port)          PORT="${2:?--port needs a number}"; shift 2 ;;
+        --suite)         SUITE="${2:?--suite needs a name}"; shift 2 ;;
+        --spec-version)  SPEC_VERSION="${2:?--spec-version needs a revision}"; shift 2 ;;
+        --suite-js)      SUITE_JS="${2:?--suite-js needs a path}"; shift 2 ;;
+        --oauth-bridge)  OAUTH_BRIDGE=1; shift 1 ;;
+        --oauth-profile) OAUTH_PROFILE="${2:?--oauth-profile needs cimd-preregistered or cimd-dcr}"; shift 2 ;;
+        --baseline)      BASELINE="${2:?--baseline needs a path}"; shift 2 ;;
+        --scenario)      SCENARIO="${2:?--scenario needs a name}"; shift 2 ;;
+        --out)           OUT="${2:?--out needs a directory}"; shift 2 ;;
+        -h|--help)       sed -n '2,/^set -u -o pipefail$/{ /^#/p; }' "$0"; exit 0 ;;
+        *)               die "unknown argument: $1" ;;
     esac
 done
 
@@ -109,12 +115,28 @@ case "$MODE" in
     *) die "--mode must be server or client, got: $MODE" ;;
 esac
 
+if [ "$OAUTH_BRIDGE" -eq 1 ]; then
+    [ "$MODE" = client ] || die '--oauth-bridge is only valid with --mode client'
+    OAUTH_PROFILE="${OAUTH_PROFILE:-cimd-preregistered}"
+    case "$OAUTH_PROFILE" in
+        cimd-preregistered|cimd-dcr) ;;
+        *) die "--oauth-profile must be cimd-preregistered or cimd-dcr, got: $OAUTH_PROFILE" ;;
+    esac
+elif [ -n "$OAUTH_PROFILE" ]; then
+    die '--oauth-profile requires --oauth-bridge'
+fi
+
 case "$SPEC_VERSION" in
     2026-07-28) ;;
     2024-11-05)
         die "spec version 2024-11-05 is supported by fastmcp-rust (legacy-2024-11-05 feature) but unsupported by $SUITE_PIN; verify with: cargo test --locked -p fastmcp-rust --test server_protocol_qualification"
         ;;
-    2025-03-26|2025-06-18|2025-11-25)
+    2025-11-25)
+        if [ "$MODE" = server ]; then
+            die "spec version $SPEC_VERSION is unsupported by fastmcp-rust (supported server revisions: 2026-07-28, 2024-11-05)"
+        fi
+        ;;
+    2025-03-26|2025-06-18)
         die "spec version $SPEC_VERSION is unsupported by fastmcp-rust (supported server revisions: 2026-07-28, 2024-11-05)"
         ;;
     *)
@@ -195,6 +217,22 @@ BIN="$(python3 -c 'import os,sys;print(os.path.abspath(sys.argv[1]))' "$BIN")" |
 if [ "$MODE" = client ] && [[ ! "$BIN" =~ ^[a-zA-Z0-9_./+-]+$ ]]; then
     die 'the pinned client harness needs a shell-safe adapter path'
 fi
+
+BRIDGE=''
+if [ "$OAUTH_BRIDGE" -eq 1 ]; then
+    BRIDGE="$(python3 -c 'import os,sys;print(os.path.abspath(sys.argv[1]))' "$(dirname "$0")/conformance_oauth_bridge.py")" \
+        || die 'invalid OAuth TLS bridge path'
+    [ -f "$BRIDGE" ] && [ -x "$BRIDGE" ] || die "OAuth TLS bridge is not executable: $BRIDGE"
+    [[ "$BRIDGE" =~ ^[a-zA-Z0-9_./+-]+$ ]] || die 'the pinned client harness needs a shell-safe bridge path'
+    python3 "$BRIDGE" --init-tls "$OUT/tls" || die 'cannot initialize ephemeral loopback TLS CA'
+    export FASTMCP_BRIDGE_BIN="$BIN"
+    export FASTMCP_BRIDGE_TLS_DIR="$OUT/tls"
+    export FASTMCP_BRIDGE_PROFILE="$OAUTH_PROFILE"
+    export FASTMCP_OAUTH_BRIDGE=1
+    export FASTMCP_OAUTH_PROFILE="$OAUTH_PROFILE"
+else
+    unset FASTMCP_BRIDGE_BIN FASTMCP_BRIDGE_TLS_DIR FASTMCP_BRIDGE_PROFILE FASTMCP_OAUTH_BRIDGE FASTMCP_OAUTH_PROFILE
+fi
 selection_sha256="$(attempt_tally prepare)" || die 'cannot freeze suite selection'
 
 # CLIENT MODE. The suite owns every server here: it starts one scenario server
@@ -203,9 +241,15 @@ selection_sha256="$(attempt_tally prepare)" || die 'cannot freeze suite selectio
 # which also means --port is meaningless and a stale binary cannot hide behind
 # a running server, as it can in server mode.
 if [ "$MODE" = client ]; then
-    printf '== adapter: %s\n== mode: client\n== suite: %s @ %s\n' \
-        "$BIN" "$SUITE" "$SPEC_VERSION"
-    set -- client --command "$BIN"
+    if [ "$OAUTH_BRIDGE" -eq 1 ]; then
+        printf '== adapter: %s\n== mode: client (oauth-bridge profile=%s)\n== suite: %s @ %s\n' \
+            "$BIN" "$OAUTH_PROFILE" "$SUITE" "$SPEC_VERSION"
+        set -- client --command "$BRIDGE"
+    else
+        printf '== adapter: %s\n== mode: client (oauth-driver=inactive)\n== suite: %s @ %s\n' \
+            "$BIN" "$SUITE" "$SPEC_VERSION"
+        set -- client --command "$BIN"
+    fi
 else
     printf '== adapter: %s\n== endpoint: http://127.0.0.1:%s/mcp\n== suite: %s @ %s\n' \
         "$BIN" "$PORT" "$SUITE" "$SPEC_VERSION"

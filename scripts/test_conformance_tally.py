@@ -121,14 +121,24 @@ def load_report(path):
         raise AssertionError(f"missing or unreadable report {path}") from error
 
 
-def wrapper(parent, role, defect="", full=False, live=None, suite_js=None):
+def wrapper(parent, role, defect="", full=False, live=None, suite_js=None,
+            oauth_bridge=False, oauth_profile="", spec_version=""):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     env.pop("FASTMCP_CONFORMANCE_OAUTH", None)
+    env.pop("FASTMCP_CONFORMANCE_OAUTH_HARNESS", None)
+    env.pop("FASTMCP_OAUTH_BRIDGE", None)
+    env.pop("FASTMCP_OAUTH_PROFILE", None)
     if not live:
         env.update(PATH=str(parent / "bin") + os.pathsep + env["PATH"], PLANTED_DEFECT=defect)
     adapter = live or parent / "bin" / "adapter"
     command = ["bash", str(RUNNER), "--bin", str(adapter), "--mode", role,
                "--out", str(parent), "--suite", "all"]
+    if spec_version:
+        command += ["--spec-version", spec_version]
+    if oauth_bridge:
+        command += ["--oauth-bridge"]
+        if oauth_profile:
+            command += ["--oauth-profile", oauth_profile]
     if suite_js:
         command += ["--suite-js", str(suite_js)]
     if not full:
@@ -176,9 +186,14 @@ def tally_fresh_both_roles(parent):
                 assert report["counts"]["INFO"] == 25
                 assert report["counts"]["WARNING"] == report["counts"]["SKIPPED"] == 1
                 assert report["severity_counts"]["SKIPPED"] == 1
-                # A suite with SKIPPED checks must NEVER appear as supported/eligible.
+                # An inactive OAuth driver must NEVER appear as supported/eligible
+                # and must report auth/* as an unrun authorization lane with vacuous passes flagged.
+                assert report["unrun"]["auth_driver_active"] is False
+                assert report["unrun"]["auth_lane_unrun"] is True
+                assert report["unrun"]["auth_unrun_scenario_count"] == 25
+                assert report["unrun"]["vacuous_auth_success_count"] == 75
                 assert report["verdict"]["eligible_for_role_only"] is False
-                assert report["verdict"]["status"] == "incomplete_skipped_checks"
+                assert report["verdict"]["status"] == "inactive_auth_driver"
             elif role == "server":
                 assert [o["occurrence"] for o in rows if o["id"] == DOUBLE] == [1, 2]
                 # A partial single-scenario run must report unrun scenarios and NEVER look supported.
@@ -256,6 +271,131 @@ def tally_non_success_explanations_and_spec_refusals(parent):
         )
         assert proc.returncode == 2, (spec_version, proc.returncode, proc.stderr)
         assert expected_snippet in proc.stderr, (spec_version, proc.stderr)
+
+
+def tally_client_oauth_lanes_and_negative_controls(parent):
+    # 1. Planted negative: inactive OAuth driver with ALL 155 checks marked SUCCESS
+    #    must STILL be refused eligibility and flag all 100 auth checks as unrun/vacuous.
+    inactive_all_green = parent / "client-inactive-all-green"
+    expected_inactive = subject.inventory("client", "all", "", spec=subject.SPEC, oauth_profile="inactive")
+    for scenario, ids in expected_inactive.items():
+        emit(inactive_all_green, "client", scenario, [record(cid, "SUCCESS") for cid in ids])
+    rep = subject.tally(
+        inactive_all_green, "client", expected_inactive, 0,
+        spec=subject.SPEC, oauth_driver_active=False, oauth_profile="inactive",
+    )
+    assert rep["severity_counts"]["FAILURE"] == 0
+    assert rep["severity_counts"]["SKIPPED"] == 0
+    assert rep["unrun"]["auth_lane_unrun"] is True
+    assert rep["unrun"]["auth_unrun_scenario_count"] == 25
+    assert rep["unrun"]["auth_unrun_check_count"] == 100
+    assert rep["unrun"]["vacuous_auth_success_count"] == 100
+    assert rep["verdict"]["eligible_for_role_only"] is False
+    assert rep["verdict"]["status"] == "inactive_auth_driver"
+
+    # 2. Planted negative: empty authorization run (only the 7 non-auth scenarios,
+    #    even with oauth_driver_active=True and 0 failures/skips) cannot yield eligibility.
+    non_auth_only = parent / "client-empty-auth-run"
+    expected_non_auth = subject.client_non_auth_checks_2026()
+    for scenario, ids in expected_non_auth.items():
+        emit(non_auth_only, "client", scenario, [record(cid, "SUCCESS") for cid in ids])
+    rep_empty_auth = subject.tally(
+        non_auth_only, "client", expected_non_auth, 0,
+        spec=subject.SPEC, oauth_driver_active=True, oauth_profile="cimd-preregistered",
+    )
+    assert rep_empty_auth["unrun"]["auth_lane_unrun"] is True
+    assert rep_empty_auth["unrun"]["auth_unrun_scenario_count"] == 25
+    assert rep_empty_auth["verdict"]["eligible_for_role_only"] is False
+    assert rep_empty_auth["verdict"]["status"] == "incomplete_unrun_scenarios"
+
+    # 3. Active bridged cimd-preregistered run separates discovery vs library failures
+    #    cleanly (0 transport, 0 interaction, 0 inactive_driver) and keeps non-auth unchanged.
+    prereg_root = parent / "client-bridged-prereg"
+    expected_prereg = subject.inventory(
+        "client", "all", "", spec=subject.SPEC, oauth_profile="cimd-preregistered"
+    )
+    expected_failures = {
+        ("auth/authorization-server-migration", "sep-2352-reregister-on-as-change"),
+        ("auth/iss-not-advertised", "sep-2468-client-proceed-no-iss"),
+        ("auth/iss-unexpected", "sep-2468-client-compare-iss-unadvertised"),
+        ("auth/metadata-default", "client-registration"),
+        ("auth/metadata-var1", "client-registration"),
+        ("auth/metadata-var2", "authorization-server-metadata"),
+        ("auth/metadata-var2", "client-registration"),
+        ("auth/metadata-var2", "authorization-request"),
+        ("auth/metadata-var2", "token-request"),
+        ("auth/metadata-var3", "client-registration"),
+        ("auth/pre-registration", "pre-registration-auth"),
+        ("auth/token-endpoint-auth-basic", "token-endpoint-auth-method"),
+        ("auth/token-endpoint-auth-basic", "resource-parameter-in-authorization"),
+        ("auth/token-endpoint-auth-basic", "resource-parameter-in-token"),
+        ("auth/token-endpoint-auth-post", "token-endpoint-auth-method"),
+        ("auth/token-endpoint-auth-post", "resource-parameter-in-authorization"),
+        ("auth/token-endpoint-auth-post", "resource-parameter-in-token"),
+    }
+    for scenario, ids in expected_prereg.items():
+        records = []
+        for idx, cid in enumerate(ids):
+            status = "SUCCESS"
+            if (scenario, cid) in expected_failures:
+                status = "FAILURE"
+            elif scenario == "http-standard-headers" and idx >= 9:
+                status = "SKIPPED"
+            elif scenario == "request-metadata" and cid == "sep-2575-client-retry-supported-version":
+                status = "WARNING"
+            records.append(record(cid, status))
+        emit(prereg_root, "client", scenario, records)
+    rep_prereg = subject.tally(
+        prereg_root, "client", expected_prereg, 0,
+        spec=subject.SPEC, oauth_driver_active=True, oauth_profile="cimd-preregistered",
+    )
+    assert len(rep_prereg["observations"]) == 907
+    assert sum(rep_prereg["partitions"]["non-auth"].values()) == 55
+    assert rep_prereg["partitions"]["non-auth"].get("FAILURE", 0) == 0
+    assert rep_prereg["partitions"]["auth"]["FAILURE"] == 17
+    assert rep_prereg["failure_taxonomy"] == {
+        "discovery": 7,
+        "interaction": 0,
+        "transport": 0,
+        "library": 10,
+        "inactive_driver": 0,
+        "unsupported_revision": 0,
+    }
+    assert rep_prereg["unrun"]["auth_lane_unrun"] is False
+    assert rep_prereg["unrun"]["vacuous_auth_success_count"] == 0
+    assert rep_prereg["verdict"]["eligible_for_role_only"] is False
+    assert rep_prereg["verdict"]["status"] == "failed"
+
+    # 4. Original client spec revision 2025-11-25 always marks protocol unsupported.
+    root_2025 = parent / "client-2025-11-25"
+    expected_2025 = subject.inventory(
+        "client", "all", "", spec=subject.ORIGINAL_CLIENT_SPEC, oauth_profile="cimd-preregistered"
+    )
+    for scenario, ids in expected_2025.items():
+        recs = [record(cid, "FAILURE" if not scenario.startswith("auth/") else "SUCCESS") for cid in ids]
+        emit(root_2025, "client", scenario, recs)
+    rep_2025 = subject.tally(
+        root_2025, "client", expected_2025, 0,
+        spec=subject.ORIGINAL_CLIENT_SPEC, oauth_driver_active=True, oauth_profile="cimd-preregistered",
+    )
+    assert rep_2025["verdict"]["protocol_revision_supported"] is False
+    assert rep_2025["verdict"]["eligible_for_role_only"] is False
+    assert rep_2025["verdict"]["status"] == "unsupported_protocol_revision"
+    assert rep_2025["failure_taxonomy"]["unsupported_revision"] > 0
+
+    # 5. CLI flag validation for --oauth-bridge / --oauth-profile.
+    adapter = parent / "bin" / "adapter"
+    for cli_args, snippet in [
+        (["--mode", "server", "--oauth-bridge"], "--oauth-bridge is only valid with --mode client"),
+        (["--mode", "client", "--oauth-profile", "cimd-dcr"], "--oauth-profile requires --oauth-bridge"),
+        (["--mode", "client", "--oauth-bridge", "--oauth-profile", "bogus"], "must be cimd-preregistered or cimd-dcr"),
+    ]:
+        proc = subprocess.run(
+            ["bash", str(RUNNER), "--bin", str(adapter), "--out", str(parent), *cli_args],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        assert proc.returncode == 2, (cli_args, proc.returncode, proc.stderr)
+        assert snippet in proc.stderr, (cli_args, proc.stderr)
 
 
 def tally_stale_or_corrupt_refused(parent):
@@ -349,6 +489,24 @@ def verify_selection(suite_js):
                                  "--server"], text=True, capture_output=True, timeout=20, check=True)
         names = re.findall(r"^  - (\S+)", listed.stdout, flags=re.MULTILINE)
         assert len(names) == info["suite_server_scenarios"], (version, len(names), info)
+    unfiltered_client = subprocess.run(["node", str(suite_js), "list", "--client"],
+                                       text=True, capture_output=True, timeout=20, check=True)
+    all_client_names = re.findall(r"^  - (\S+)", unfiltered_client.stdout, flags=re.MULTILINE)
+    accounted_client = (
+        set(subject.client_checks(spec=subject.SPEC, oauth_profile="inactive"))
+        | set(subject.UNRUN_2025_ONLY_CLIENT_SCENARIOS)
+        | set(subject.UNRUN_EXTENSION_CLIENT_SCENARIOS)
+    )
+    assert sorted(all_client_names) == sorted(accounted_client), (
+        set(all_client_names) ^ accounted_client
+    )
+    print(f"all {len(all_client_names)} client scenarios in pinned suite accounted for "
+          f"(32 2026-07-28 + 5 2025-only + 6 extension)")
+    for version, info in subject.UNSUPPORTED_CLIENT_REVISIONS.items():
+        listed = subprocess.run(["node", str(suite_js), "list", "--spec-version", version,
+                                 "--client"], text=True, capture_output=True, timeout=20, check=True)
+        names = re.findall(r"^  - (\S+)", listed.stdout, flags=re.MULTILINE)
+        assert len(names) == info["suite_client_scenarios"], (version, len(names), info)
     legacy_probe = subprocess.run(["node", str(suite_js), "list", "--spec-version", "2024-11-05",
                                    "--server"], text=True, capture_output=True, timeout=20, check=False)
     assert legacy_probe.returncode != 0, "expected pinned suite to reject 2024-11-05"
@@ -373,7 +531,9 @@ def main():
                 listener.settimeout(12)
             while True:
                 listener.accept()[0].close()
-    controls = {f.__name__: f for f in (tally_fresh_both_roles, tally_non_success_explanations_and_spec_refusals,
+    controls = {f.__name__: f for f in (tally_fresh_both_roles,
+                                        tally_non_success_explanations_and_spec_refusals,
+                                        tally_client_oauth_lanes_and_negative_controls,
                                         tally_stale_or_corrupt_refused,
                                         tally_wrapper_propagates_failure)}
     parent = Path(tempfile.mkdtemp(prefix="fastmcp-tally-control-"))

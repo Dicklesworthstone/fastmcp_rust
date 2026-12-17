@@ -177,3 +177,62 @@ server: []
 #     (http_admission/accept.rs); SSE streaming is optional, and sending
 #     `Accept: text/event-stream` returns a functional SSE stream (pinned by
 #     `server_protocol_qualification`).
+#
+# ---------------------------------------------------------------------------
+# Client-mode OAuth conformance audit (2026-12-17, #118) — STRICTLY SEPARATE
+# from server mode above. Measured at 45afee98 + #118 on
+# x86_64-unknown-linux-gnu with `@modelcontextprotocol/conformance@0.2.0-alpha.10`
+# (dist/index.js sha256 5e06bcdc0a80da1cafd48d0ef2a7307b44fe39cc3ff2a70a0ebe11f31b2e3e6f),
+# features `default,tasks`, pinned `nightly-2026-12-02` /
+# `rustc 1.102.0-nightly (852931e6d 2026-12-01)`. All 32 production HTTPS
+# enforcement points across 24 files in crates/fastmcp-client/src remain intact;
+# `--oauth-bridge` uses scripts/conformance_oauth_bridge.py (harness-only local
+# TLS terminator with an ephemeral per-run EC P-256 test CA) on `auth/*` only.
+#
+#   1) 2026-07-28 inactive (default, no --oauth-bridge):
+#      32/32 scenarios, 155 checks (126 unique / 29 repeated):
+#      SUCCESS=55 (3 vacuous auth), FAILURE=46, WARNING=1, INFO=51, SKIPPED=2
+#      non-auth=55 (52 SUCCESS, 0 FAILURE, 1 WARNING, 2 SKIPPED)
+#      auth=100 (auth_lane_unrun=true, 25 unrun auth scenarios, inactive_driver=46)
+#      verdict=failed_inactive_auth_driver (role_only_eligible=false)
+#
+#   2) 2026-07-28 bridged cimd-preregistered (`--oauth-bridge --oauth-profile cimd-preregistered`):
+#      32/32 scenarios, 907 checks (318 unique / 589 repeated):
+#      SUCCESS=350, FAILURE=17, WARNING=1, INFO=537, SKIPPED=2
+#      non-auth=55 (52 SUCCESS, 0 FAILURE, 1 WARNING, 2 SKIPPED — unchanged)
+#      auth=852 (298 SUCCESS, 17 FAILURE, 0 WARNING, 537 INFO, 0 SKIPPED)
+#      failure_taxonomy: discovery=7, interaction=0, transport=0, library=10,
+#                        inactive_driver=0, unsupported_revision=0
+#      15/25 auth/* scenarios at 0 FAILURE; 29/46 prior failures closed directly.
+#      Remaining 17 FAILUREs:
+#        - library (10): token-endpoint-auth-basic (3), token-endpoint-auth-post (3),
+#          pre-registration (1) [interactive client is public/none only; secrets
+#          scoped to M2M client_credentials]; iss-not-advertised (1),
+#          iss-unexpected (1) [deliberate fail-closed RFC 9207 mix-up protection];
+#          authorization-server-migration (1: sep-2352-reregister-on-as-change;
+#          AS1 passes 16 SUCCESS including non-vacuous no-reuse checks) [deliberate
+#          refusal of silent mid-session issuer switching].
+#        - discovery (7): metadata-var2 (4) [origin-only PRM resource omits /mcp,
+#          deliberately rejected by strict RFC 9728 exact resource identity];
+#          metadata-default (1), metadata-var1 (1), metadata-var3 (1)
+#          [client-registration skipped under cimd-preregistered].
+#      verdict=failed (role_only_eligible=false)
+#
+#   3) 2026-07-28 bridged cimd-dcr (`--oauth-bridge --oauth-profile cimd-dcr`):
+#      32/32 scenarios, 487 checks (248 unique / 239 repeated):
+#      SUCCESS=175, FAILURE=37, WARNING=1, INFO=272, SKIPPED=2
+#      failure_taxonomy: discovery=27, interaction=0, transport=0, library=10
+#      Closes +2 prior client-registration failures (metadata-default, metadata-var1)
+#      and passes sep-837-application-type-present in 12 DCR scenarios before
+#      NativeClientRegistration::admit_response deliberately rejects suite mock
+#      201 bodies injecting client_secret and omitting echoed public fields.
+#
+#   4) 2025-11-25 original suite revision (unsupported):
+#      - inactive: 18/18 scenarios, 73 checks (0 SUCCESS, 42 FAILURE, 31 INFO;
+#        inactive_driver=35, unsupported_revision=7)
+#      - bridged cimd-preregistered: 18/18 scenarios, 415 checks (141 SUCCESS,
+#        22 FAILURE, 252 INFO; discovery=7, library=7, unsupported_revision=8)
+#      verdict=unsupported_protocol_revision (role_only_eligible=false)
+#
+#   5) Controlled HTTPS end-to-end qualification (24/24 PASS, 0 secret leaks):
+#      cargo test --locked -p fastmcp-rust --test client_oauth_qualification

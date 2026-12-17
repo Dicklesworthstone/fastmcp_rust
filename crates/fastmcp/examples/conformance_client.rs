@@ -106,6 +106,7 @@ use fastmcp_protocol::{
 use serde_json::{Value, json};
 
 mod conformance_oauth;
+use conformance_oauth::challenge::{self, HarnessAuthorization, HarnessStepUp};
 use conformance_oauth::managed::{self, ClientError, FixtureClient};
 
 /// A schema-shaped placeholder for one property.
@@ -327,6 +328,17 @@ async fn run(cx: &Cx, url: &str) -> Result<(), String> {
         Err(std::env::VarError::NotPresent) => None,
         Err(_) => return Err("OAuth fixture configuration is not UTF-8".to_owned()),
     };
+    let harness_oauth = match std::env::var(challenge::ENVIRONMENT) {
+        Ok(raw) => Some(raw),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err("OAuth harness configuration is not UTF-8".to_owned()),
+    };
+    if oauth.is_some() && harness_oauth.is_some() {
+        return Err(
+            "FASTMCP_CONFORMANCE_OAUTH and FASTMCP_CONFORMANCE_OAUTH_HARNESS are mutually exclusive"
+                .to_owned(),
+        );
+    }
     let refresh_flag = match std::env::var(managed::ENVIRONMENT) {
         Ok(flag) => Some(flag),
         Err(std::env::VarError::NotPresent) => None,
@@ -344,7 +356,7 @@ async fn run(cx: &Cx, url: &str) -> Result<(), String> {
         Some(endpoint.clone()),
         None,
         None,
-        if oauth.is_some() {
+        if oauth.is_some() || harness_oauth.is_some() {
             "conformance-oauth"
         } else {
             "conformance-anonymous"
@@ -362,6 +374,9 @@ async fn run(cx: &Cx, url: &str) -> Result<(), String> {
         .client_info("fastmcp-rust-conformance-client", env!("CARGO_PKG_VERSION"))
         .capabilities(capabilities)
         .reverse_request_handlers(handlers());
+    if let Some(raw_harness) = harness_oauth {
+        return Box::pin(run_harness_oauth(cx, &endpoint, builder, &raw_harness)).await;
+    }
     if managed_refresh {
         let raw = oauth
             .as_deref()
@@ -369,7 +384,7 @@ async fn run(cx: &Cx, url: &str) -> Result<(), String> {
         let grant = managed::configure(cx, &endpoint, builder, raw).await?;
         let mut client = grant.client()?;
         return grant
-            .run(cx, exercise(cx, &endpoint, &mut client, true))
+            .run(cx, exercise(cx, &endpoint, &mut client, true, None))
             .await;
     }
     let (builder, authorization) =
@@ -380,11 +395,77 @@ async fn run(cx: &Cx, url: &str) -> Result<(), String> {
         let mut client = FixtureClient::ordinary(cx, builder)
             .await
             .map_err(|error| failure("connect", &error, protected))?;
-        exercise(cx, &endpoint, &mut client, protected).await
+        exercise(cx, &endpoint, &mut client, protected, None).await
     };
     match authorization {
         Some(grant) => grant.run(cx, flow).await,
         None => flow.await,
+    }
+}
+
+struct ActiveStepUp {
+    base_builder: ClientBuilder,
+    lease: conformance_oauth::GrantLease,
+    controller: HarnessStepUp,
+}
+
+async fn run_harness_oauth(
+    cx: &Cx,
+    endpoint: &CanonicalHttpUrl,
+    builder: ClientBuilder,
+    raw_harness: &str,
+) -> Result<(), String> {
+    let HarnessAuthorization {
+        builder: authed_builder,
+        mut lease,
+        mut step_up,
+    } = challenge::configure(cx, endpoint, builder.clone(), raw_harness).await?;
+    let base_builder = authed_builder.clone();
+    let mut client = match FixtureClient::ordinary(cx, authed_builder).await {
+        Ok(client) => client,
+        Err(error) if error.is_http_status(403) => {
+            if let Some(controller) = step_up.as_mut() {
+                let body = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": fastmcp_protocol::FinalRequestMeta::new(
+                            ClientCapabilities::default()
+                        ),
+                    },
+                }))
+                .map_err(|_| "connect step-up probe encoding failed".to_owned())?;
+                let upgraded = controller
+                    .upgrade_after_403(cx, &lease, "server/discover", None, body)
+                    .await?;
+                let next_builder = base_builder
+                    .clone()
+                    .http_bearer_credential(upgraded.credential.clone());
+                lease = upgraded;
+                FixtureClient::ordinary(cx, next_builder)
+                    .await
+                    .map_err(|err| failure("connect", &err, true))?
+            } else {
+                return Err(failure("connect", &error, true));
+            }
+        }
+        Err(error) => return Err(failure("connect", &error, true)),
+    };
+    if let Some(controller) = step_up {
+        let mut active = ActiveStepUp {
+            base_builder,
+            lease,
+            controller,
+        };
+        let result = exercise(cx, endpoint, &mut client, true, Some(&mut active)).await;
+        let expiry_check = active.lease.remaining().map(|_| ());
+        drop(active);
+        result.and(expiry_check)
+    } else {
+        lease
+            .run(cx, exercise(cx, endpoint, &mut client, true, None))
+            .await
     }
 }
 
@@ -399,8 +480,9 @@ fn exercise<'a>(
     endpoint: &'a CanonicalHttpUrl,
     client: &'a mut FixtureClient,
     protected: bool,
+    step_up: Option<&'a mut ActiveStepUp>,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
-    Box::pin(exercise_inner(cx, endpoint, client, protected))
+    Box::pin(exercise_inner(cx, endpoint, client, protected, step_up))
 }
 
 async fn exercise_inner(
@@ -408,11 +490,45 @@ async fn exercise_inner(
     endpoint: &CanonicalHttpUrl,
     client: &mut FixtureClient,
     protected: bool,
+    mut step_up: Option<&mut ActiveStepUp>,
 ) -> Result<(), String> {
-    let listed = client
-        .list_tools(cx, None)
-        .await
-        .map_err(|error| failure("tools/list", &error, protected))?;
+    let listed = match client.list_tools(cx, None).await {
+        Ok(listed) => listed,
+        Err(error) if protected && error.is_http_status(403) => {
+            if let Some(active) = step_up.as_deref_mut() {
+                let body = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 92,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": fastmcp_protocol::FinalRequestMeta::new(
+                            ClientCapabilities::default()
+                        ),
+                    },
+                }))
+                .map_err(|_| "tools/list step-up probe encoding failed".to_owned())?;
+                let upgraded = active
+                    .controller
+                    .upgrade_after_403(cx, &active.lease, "tools/list", None, body)
+                    .await?;
+                let next_builder = active
+                    .base_builder
+                    .clone()
+                    .http_bearer_credential(upgraded.credential.clone());
+                active.lease = upgraded;
+                *client = FixtureClient::ordinary(cx, next_builder)
+                    .await
+                    .map_err(|err| failure("connect", &err, true))?;
+                client
+                    .list_tools(cx, None)
+                    .await
+                    .map_err(|err| failure("tools/list", &err, true))?
+            } else {
+                return Err(failure("tools/list", &error, true));
+            }
+        }
+        Err(error) => return Err(failure("tools/list", &error, protected)),
+    };
     let CoreResult::Final(FinalCoreResult::ToolsList { result: listed, .. }) = listed else {
         return Err("tools/list did not return a final tools catalog".to_owned());
     };
@@ -445,17 +561,64 @@ async fn exercise_inner(
     } in calls
     {
         let outcome = match headers {
-            Some(reviewed) => {
+            Some(ref reviewed) => {
                 client
                     .call_tool_with_reviewed_headers(
                         cx,
-                        arguments,
-                        &reviewed,
+                        arguments.clone(),
+                        reviewed,
                         &approve_fixture_header,
                     )
                     .await
             }
-            None => client.call_tool(cx, &name, arguments).await,
+            None => client.call_tool(cx, &name, arguments.clone()).await,
+        };
+        let outcome = match outcome {
+            Err(error) if protected && error.is_http_status(403) => {
+                if let Some(active) = step_up.as_deref_mut() {
+                    let body = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 93,
+                        "method": "tools/call",
+                        "params": {
+                            "name": name,
+                            "arguments": arguments,
+                            "_meta": fastmcp_protocol::FinalRequestMeta::new(
+                                ClientCapabilities::default()
+                            ),
+                        },
+                    }))
+                    .map_err(|_| "tools/call step-up probe encoding failed".to_owned())?;
+                    let upgraded = active
+                        .controller
+                        .upgrade_after_403(cx, &active.lease, "tools/call", Some(&name), body)
+                        .await?;
+                    let next_builder = active
+                        .base_builder
+                        .clone()
+                        .http_bearer_credential(upgraded.credential.clone());
+                    active.lease = upgraded;
+                    *client = FixtureClient::ordinary(cx, next_builder)
+                        .await
+                        .map_err(|err| failure("connect", &err, true))?;
+                    match headers {
+                        Some(ref reviewed) => {
+                            client
+                                .call_tool_with_reviewed_headers(
+                                    cx,
+                                    arguments,
+                                    reviewed,
+                                    &approve_fixture_header,
+                                )
+                                .await
+                        }
+                        None => client.call_tool(cx, &name, arguments).await,
+                    }
+                } else {
+                    Err(error)
+                }
+            }
+            other => other,
         };
         match outcome {
             Ok(_) if protected => println!("tools/call: ok"),

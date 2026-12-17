@@ -24,7 +24,11 @@ use asupersync::time::Sleep;
 use fastmcp_client::http_auth::managed::client::{ManagedHttpClient, ManagedHttpClientError};
 use fastmcp_client::http_auth::managed::{ManagedOAuthSession, OAuthSessionPolicy};
 use fastmcp_client::http_executor::parameter_headers::ReviewedToolHeaders;
-use fastmcp_client::{ClientBuilder, HttpClient, HttpClientError, ProtocolPolicy};
+use fastmcp_client::http_executor::{ModernHttpFinalCoreListenError, ModernHttpResponseKind};
+use fastmcp_client::{
+    ClientBuilder, ClientHttpConnectionError, ClientHttpNegotiationError, HttpClient,
+    HttpClientError, ModernHttpClientError, ProtocolPolicy,
+};
 use fastmcp_core::{CanonicalHttpUrl, Cx, McpErrorCode};
 use fastmcp_protocol::CoreResult;
 use fastmcp_protocol::http_headers::ParameterHeaderBinding;
@@ -207,6 +211,38 @@ impl ClientError {
             Self::Managed(ManagedHttpClientError::Request { code }) => {
                 *code == Some(McpErrorCode::MethodNotFound)
             }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_http_status(&self, expected: u16) -> bool {
+        match self {
+            Self::Ordinary(HttpClientError::Connection(
+                ClientHttpConnectionError::Modern(
+                    ModernHttpClientError::UnexpectedHttpResponse { status, .. }
+                    | ModernHttpClientError::Negotiation(
+                        ClientHttpNegotiationError::ModernProbeRejectedWithoutLegacyFallback {
+                            status,
+                            ..
+                        },
+                    ),
+                )
+                | ClientHttpConnectionError::FinalCoreListen(
+                    ModernHttpFinalCoreListenError::UnexpectedHttpStatus { status }
+                    | ModernHttpFinalCoreListenError::Request(
+                        ModernHttpClientError::UnexpectedHttpResponse { status, .. },
+                    ),
+                ),
+            )) => *status == expected,
+            // Modern HTTP JSON RPC calls collapse non-400/404 HTTP failure
+            // responses (including HTTP 403 insufficient_scope) into
+            // ExpectedJsonResponse { actual: HttpFailure }. The bounded 403
+            // step-up probe verifies exact HTTP 403 + InsufficientScopeChallenge.
+            Self::Ordinary(HttpClientError::Connection(
+                ClientHttpConnectionError::ExpectedJsonResponse {
+                    actual: ModernHttpResponseKind::HttpFailure,
+                },
+            )) if expected == 403 => true,
             _ => false,
         }
     }
