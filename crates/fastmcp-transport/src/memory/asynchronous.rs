@@ -194,6 +194,26 @@ impl MemorySendPermit<'_> {
         self.commit(queued).map_err(|(error, _)| error)
     }
 
+    /// Sends a request and reports how many frames were already waiting on
+    /// the supplied receive half immediately before the channel commit.
+    ///
+    /// Use the opposite half of this endpoint to distinguish earlier traffic
+    /// from notifications observed during a request. The count includes a
+    /// peeked head and excludes empty reservations. No frame is consumed.
+    /// The two queues are independent, so a concurrent arrival between the
+    /// snapshot and the send may be absent from the count.
+    pub fn send_with_ingress_snapshot(
+        self,
+        message: &JsonRpcMessage,
+        ingress: &MemoryRecvHalf,
+    ) -> Result<usize, TransportError> {
+        let queued = encode_message(self.codec, message)?;
+        let queued_frames = ingress.receiver.as_ref().map_or(0, mpsc::Receiver::len);
+        let waiting = queued_frames + usize::from(ingress.staged.is_some());
+        self.commit(queued).map_err(|(error, _)| error)?;
+        Ok(waiting)
+    }
+
     /// Forwards one admitted JSON-RPC document without reserializing it.
     ///
     /// A channel adapter can use [`ReceivedTransportFrame::admit`] on a complete
@@ -1359,6 +1379,57 @@ mod tests {
             request_id(server.recv(&live).unwrap()),
             RequestId::Number(6)
         );
+    }
+
+    #[test]
+    fn reserved_send_snapshots_staged_and_queued_ingress_without_consuming_it() {
+        let (client, mut server) = create_memory_transport_pair_with_capacity(1);
+        let (mut recv, mut send) = client.into_split();
+        let cx = Cx::for_testing();
+        ready(server.send_async(&cx, &request(1))).unwrap();
+        ready(recv.peek_source_async(&cx)).unwrap();
+        ready(server.send_async(&cx, &request(2))).unwrap();
+        let mut invalid = JsonRpcResponse::success(RequestId::Number(3), serde_json::Value::Null);
+        invalid.result = None;
+        let permit = ready(send.reserve_send_async(&cx)).unwrap();
+        assert!(matches!(
+            permit.send_with_ingress_snapshot(&JsonRpcMessage::Response(invalid), &recv),
+            Err(TransportError::Codec(_))
+        ));
+        assert!(server.receiver.is_empty());
+        assert!(!send.is_closed());
+        let permit = ready(send.reserve_send_async(&cx)).unwrap();
+        let waiting = permit.send_with_ingress_snapshot(&request(3), &recv);
+        assert_eq!(waiting.unwrap(), 2);
+        assert_eq!(request_id(server.recv(&cx).unwrap()), RequestId::Number(3));
+        for id in [1, 2] {
+            let message = ready(recv.recv_async(&cx)).unwrap();
+            assert_eq!(request_id(message), RequestId::Number(id));
+        }
+
+        // An inbound reservation holds capacity but has no frame yet.
+        let (mut peer_recv, mut peer_send) = server.into_split();
+        let incoming = ready(peer_send.reserve_send_async(&cx)).unwrap();
+        let permit = ready(send.reserve_send_async(&cx)).unwrap();
+        let waiting = permit.send_with_ingress_snapshot(&request(4), &recv);
+        assert_eq!(waiting.unwrap(), 0);
+        incoming.send(&request(5)).unwrap();
+        let sent = ready(peer_recv.recv_async(&cx)).unwrap();
+        assert_eq!(request_id(sent), RequestId::Number(4));
+        let reply = ready(recv.recv_async(&cx)).unwrap();
+        assert_eq!(request_id(reply), RequestId::Number(5));
+
+        // A refused publication cannot claim a snapshot or discard input.
+        ready(peer_send.send_async(&cx, &request(6))).unwrap();
+        let permit = ready(send.reserve_send_async(&cx)).unwrap();
+        peer_recv.close(&cx).unwrap();
+        assert!(matches!(
+            permit.send_with_ingress_snapshot(&request(7), &recv),
+            Err(TransportError::Closed)
+        ));
+        assert!(send.is_closed());
+        let retained = ready(recv.recv_async(&cx)).unwrap();
+        assert_eq!(request_id(retained), RequestId::Number(6));
     }
 
     #[test]

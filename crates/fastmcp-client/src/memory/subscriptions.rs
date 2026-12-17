@@ -860,7 +860,7 @@ impl MemoryClient {
             self.flush_controls(cx, cancellation, deadline).await?;
             let mut io = self.io_turn(cx);
             let executor = io.executor;
-            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
+            let (permit, _) = reserve_capacity(&mut io, cancellation, deadline).await?;
             let committed = if deferred {
                 executor.prepare_external(
                     cx,

@@ -122,6 +122,17 @@ pub(super) enum ClientSendPermit<'a> {
 }
 
 impl ClientSendPermit<'_> {
+    pub(super) fn send_memory_request(
+        self,
+        receiver: &ClientReceiver,
+        message: &JsonRpcMessage,
+    ) -> Result<usize, TransportError> {
+        let (Self::Memory(permit), ClientReceiver::Memory(ingress)) = (self, receiver) else {
+            return Err(TransportError::Closed);
+        };
+        permit.send_with_ingress_snapshot(message, ingress)
+    }
+
     pub(super) fn send(self, message: &JsonRpcMessage) -> Result<(), TransportError> {
         match self {
             Self::Memory(permit) => permit.send(message),

@@ -1656,6 +1656,9 @@ struct ExecutorState<T> {
     // One unfinished native document may span several writes. Its first
     // ineligible generation restricts only ingress, never owner liveness.
     next_frame_before: Option<u64>,
+    // Frames already queued at a Memory request's publication. Only the
+    // observer of identifier-free traffic needs this FIFO boundary.
+    queued_before_request: usize,
     pending: HashMap<CorrelationKey, PendingExecution>,
     // A blocking stdio call receives its own progress through Client. It
     // shares token admission with executor clones, but no executor waiter.
@@ -1791,11 +1794,16 @@ impl<T> ExecutorState<T> {
         }
     }
 
+    fn finish_external_frame(&mut self) {
+        self.next_frame_before = None;
+        self.queued_before_request = self.queued_before_request.saturating_sub(1);
+    }
+
     // A native proxy serializes requests but can keep independent listeners
     // open. Freeze eligibility at ingress, before a later send or completion
     // can change which request appears to be active.
     fn notification_window(&self) -> Option<u64> {
-        if !self.has_external_writer() {
+        if !self.has_external_writer() || self.queued_before_request != 0 {
             return None;
         }
         let mut requests = self
@@ -2163,6 +2171,7 @@ where
                 receive_frame,
                 ingress_owner: IngressOwner::Unclaimed,
                 next_frame_before: None,
+                queued_before_request: 0,
                 pending: HashMap::new(),
                 sequential_progress: Weak::new(),
                 completed: HashMap::new(),
@@ -2401,9 +2410,17 @@ where
         }
     }
 
+    /// The sole Memory reader cannot advance between the permit commit and
+    /// this update. A fresh snapshot already includes any unconsumed prefix.
+    pub(super) fn exclude_queued_notifications(&self, frames: usize) {
+        if frames != 0 {
+            self.state.borrow_mut().queued_before_request = frames;
+        }
+    }
+
     /// A listener consumed the document outside `drive_frame_observed`.
     pub(crate) fn finish_subscription_frame(&self) {
-        self.state.borrow_mut().next_frame_before = None;
+        self.state.borrow_mut().finish_external_frame();
     }
 
     /// Arms the reserved request's clocks at the actual frame commitment.
@@ -3570,7 +3587,7 @@ where
         }
         let inbound = InboundMessage::Frame(frame);
         let routed = self.route_inbound_message_locked(cx, &mut state, inbound, received_at);
-        state.next_frame_before = None;
+        state.finish_external_frame();
         routed?;
         if retry_rejections && !peer_request {
             self.service_deferred_rejections_locked(cx, &mut state, true)?;

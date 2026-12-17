@@ -300,18 +300,29 @@ fn native_memory_tasks_gateway_lifecycle_preserves_owner_and_exact_completed_res
                 .await
                 .is_err()
         );
-        wire(&cx,&mut peer,r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":{"from":"get"}}}"#).await;
+        let call = receive(&cx, &mut peer, "tools/call", Some(2)).await;
+        let log = |from: &str| {
+            JsonRpcMessage::Request(JsonRpcRequest::notification(
+                "notifications/message",
+                Some(json!({"level":"info","data":{"from":from}})),
+            ))
+        };
+        peer.send_async(&cx, &log("earlier")).await.unwrap();
+        let mut get = Box::pin(relay.dispatch_get(&ctx, params.clone()));
+        let get_request = {
+            let mut reading = Box::pin(receive(&cx, &mut peer, "tasks/get", Some(3)));
+            std::future::poll_fn(|task| {
+                assert!(get.as_mut().poll(task).is_pending());
+                reading.as_mut().poll(task)
+            })
+            .await
+        };
+        assert!(notifications.logs.lock().unwrap().is_empty());
+        peer.send_async(&cx, &log("get")).await.unwrap();
+        pending(get.as_mut()).await;
+        assert_eq!(*notifications.logs.lock().unwrap(), [json!({"from":"get"})]);
         wire(&cx, &mut peer, &task_response(3, "complete", &input)).await;
-        assert_eq!(
-            relay
-                .dispatch_get(&ctx, params.clone())
-                .await
-                .unwrap()
-                .task
-                .base()
-                .task_id,
-            handle
-        );
+        assert_eq!(get.await.unwrap().task.base().task_id, handle);
         let update = json!({"taskId":handle,"inputResponses":{"roots":{"roots":[]}},"_meta":FinalRequestMeta::new(ClientCapabilities::default())});
         assert!(
             relay
@@ -382,6 +393,8 @@ fn native_memory_tasks_gateway_lifecycle_preserves_owner_and_exact_completed_res
         .await
         .unwrap();
         proxy.catalog_typed_with_cx(&cx).await.unwrap();
+        // Reuse the two requests consumed to establish the log boundary.
+        let mut published = [call, get_request].into_iter();
         for (method, id) in [
             ("tools/call", 2),
             ("tasks/get", 3),
@@ -391,10 +404,11 @@ fn native_memory_tasks_gateway_lifecycle_preserves_owner_and_exact_completed_res
             ("tasks/get", 7),
             ("tools/list", 8),
         ] {
-            let sent = receive(&cx, &mut peer, method, Some(id))
-                .await
-                .params
-                .unwrap();
+            let request = match published.next() {
+                Some(request) => request,
+                None => receive(&cx, &mut peer, method, Some(id)).await,
+            };
+            let sent = request.params.unwrap();
             if (2..=7).contains(&id) {
                 assert_eq!(
                     sent["_meta"][fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"],

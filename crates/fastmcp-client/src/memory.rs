@@ -1040,7 +1040,8 @@ impl MemoryClient {
             self.flush_controls(cx, cancellation, deadline).await?;
             let mut io = self.io_turn(cx);
             let executor = io.executor;
-            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
+            let (permit, receiver) = reserve_capacity(&mut io, cancellation, deadline).await?;
+            let mut queued = 0;
             let committed = if deferred {
                 executor.prepare_external(
                     cx,
@@ -1056,7 +1057,7 @@ impl MemoryClient {
                     wire,
                     timeout_policy,
                     |message| {
-                        permit.send(message)?;
+                        queued = permit.send_memory_request(receiver, message)?;
                         if let Some(publication) = publication {
                             publication.mark_published();
                         }
@@ -1068,7 +1069,10 @@ impl MemoryClient {
                 // A sibling retired during the capacity wait. The unused
                 // permit aborts before we flush its control and try again.
                 ControlFlow::Continue(unsent) => wire = unsent,
-                ControlFlow::Break(inner) => break inner,
+                ControlFlow::Break(inner) => {
+                    executor.exclude_queued_notifications(queued);
+                    break inner;
+                }
             }
         };
         // Install ownership before the first poll that can route a reply.
@@ -1230,7 +1234,8 @@ impl MemoryClient {
             self.flush_controls(cx, cancellation, deadline).await?;
             let mut io = self.io_turn(cx);
             let executor = io.executor;
-            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
+            let (permit, receiver) = reserve_capacity(&mut io, cancellation, deadline).await?;
+            let mut queued = 0;
             before_send()?;
             let committed = if deferred {
                 executor.prepare_external(
@@ -1247,12 +1252,18 @@ impl MemoryClient {
                     wire,
                     timeout_policy,
                     admission.clone(),
-                    |message| permit.send(message),
+                    |message| {
+                        queued = permit.send_memory_request(receiver, message)?;
+                        Ok(())
+                    },
                 )?
             };
             match committed {
                 ControlFlow::Continue(unsent) => wire = unsent,
-                ControlFlow::Break(inner) => break inner,
+                ControlFlow::Break(inner) => {
+                    executor.exclude_queued_notifications(queued);
+                    break inner;
+                }
             }
         };
         self.flush_staged_checked(cx, cancellation, deadline, &mut before_send, None)
@@ -1299,7 +1310,7 @@ impl MemoryClient {
             self.flush_controls(cx, cancellation, deadline).await?;
             let mut io = self.io_turn(cx);
             let executor = io.executor;
-            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
+            let (permit, _) = reserve_capacity(&mut io, cancellation, deadline).await?;
             let published = executor.send_external_notification(cx, cancellation, wire, |message| {
                 permit.send(message)
             })?;
@@ -1331,10 +1342,11 @@ impl MemoryClient {
     /// The observer consumes identifier-free logs and unmatched notifications
     /// admitted while this was the sole published, pending request. Independent
     /// subscriptions can remain open. Earlier, later and ambiguous notifications
-    /// stay in [`Self::take_server_notifications`], including native lines that
-    /// started before publication. This window cannot establish the origin of
-    /// a log or extend a deadline. Hosts must hold exclusive connection custody
-    /// before associating logs with a request. Concurrent executions should use
+    /// stay in [`Self::take_server_notifications`]. This includes frames queued
+    /// at the pre-send Memory snapshot and native lines whose prefix was read
+    /// before publication. This window cannot prove the origin of a log or
+    /// extend a deadline. Hosts must hold exclusive connection custody before
+    /// associating logs with a request. Concurrent executions should use
     /// [`Self::next_event`] instead.
     /// Matching progress still arrives as [`MemoryRequestEvent::Notification`].
     pub async fn next_event_with_server_notifications(
@@ -2043,7 +2055,7 @@ impl MemoryClient {
                     .await?;
                 continue;
             }
-            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
+            let (permit, _) = reserve_capacity(&mut io, cancellation, deadline).await?;
             if let Err(error) = executor.commit_external_control(|message| permit.send(message)) {
                 // A successfully reserved slot's control is fixed/validated.
                 // The only remaining memory commit failure is disconnection.
@@ -2241,7 +2253,7 @@ async fn reserve_capacity<'a>(
     io: &'a mut ClientIo<'_>,
     cancellation: &McpRequestCancellation,
     deadline: Instant,
-) -> McpResult<ClientSendPermit<'a>> {
+) -> McpResult<(ClientSendPermit<'a>, &'a mut ClientReceiver)> {
     let cx = io.cx;
     let executor = io.executor;
     let receiver = &mut *io.receiver;
@@ -2258,15 +2270,18 @@ async fn reserve_capacity<'a>(
         // reverse request that needs a control slot. Route it before granting
         // a fresh application permit. Never wait for another byte here.
         let buffered = receiver.has_buffered_stdio_frame();
-        let mut receiving = pin!(receiver.recv_with_source_async(cx));
-        let mut progress = pin!(poll_fn(|task| {
-            if !buffered && let Poll::Ready(result) = sending.as_mut().poll(task) {
-                return Poll::Ready(Ok(result));
-            }
-            receiving.as_mut().poll(task).map(Err)
-        }));
-        match wait_turn(cx, cancellation, Some(deadline), progress.as_mut()).await? {
-            Some(Ok(Ok(permit))) => return Ok(permit),
+        let turn = {
+            let mut receiving = pin!(receiver.recv_with_source_async(cx));
+            let mut progress = pin!(poll_fn(|task| {
+                if !buffered && let Poll::Ready(result) = sending.as_mut().poll(task) {
+                    return Poll::Ready(Ok(result));
+                }
+                receiving.as_mut().poll(task).map(Err)
+            }));
+            wait_turn(cx, cancellation, Some(deadline), progress.as_mut()).await?
+        };
+        match turn {
+            Some(Ok(Ok(permit))) => return Ok((permit, receiver)),
             Some(Ok(Err(TransportError::Cancelled)) | Err(Err(TransportError::Cancelled))) => {
                 return Err(McpError::request_cancelled());
             }
@@ -2924,6 +2939,59 @@ mod tests {
             );
             let _peer = server.join(&cx).await.unwrap();
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_observer_keeps_prequeued_logs_out_of_an_immediately_published_call() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let token = McpRequestCancellation::new();
+            let log = |data: &str| {
+                JsonRpcMessage::Request(JsonRpcRequest::notification(
+                    "notifications/message",
+                    Some(json!({"level":"info","data":data})),
+                ))
+            };
+            peer.send_async(&cx, &log("earlier")).await.unwrap();
+            let mut owner = client
+                .execute_core(&cx, &token, "tools/list", json!({}))
+                .await
+                .unwrap();
+            receive(&cx, &mut peer, "tools/list", Some(2)).await;
+            assert!(client.take_server_notifications().is_empty());
+
+            let mut observed = Vec::new();
+            let mut record = |notice: JsonRpcRequest| observed.push(notice.params.unwrap());
+            let mut waiting = Box::pin(client.next_event_with_server_notifications(
+                &cx,
+                &token,
+                &mut owner,
+                &mut record,
+            ));
+            // The one-slot input queue can accept the live log only once
+            // the observer's first receive turn has admitted the earlier one.
+            assert!(
+                poll_fn(|task| Poll::Ready(waiting.as_mut().poll(task)))
+                    .await
+                    .is_pending()
+            );
+            peer.send_async(&cx, &log("current")).await.unwrap();
+            assert!(
+                poll_fn(|task| Poll::Ready(waiting.as_mut().poll(task)))
+                    .await
+                    .is_pending()
+            );
+            peer.send_async(&cx, &response(2, tools())).await.unwrap();
+            assert!(matches!(
+                waiting.await.unwrap(),
+                Some(MemoryRequestEvent::Result(_))
+            ));
+            assert_eq!(observed, [json!({"level":"info","data":"current"})]);
+            let retained = client.take_server_notifications();
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].params.as_ref().unwrap()["data"], "earlier");
+            assert!(client.take_server_notifications().is_empty());
         });
     }
 

@@ -1641,6 +1641,65 @@ mod tests {
     }
 
     #[test]
+    fn native_memory_proxy_excludes_queued_logs_across_a_listener_event() {
+        run(|cx| async move {
+            let (client, mut peer) =
+                connected(&cx, json!({"tools":{},"resources":{},"logging":{}})).await;
+            let proxy = ProxyClient::from_memory(client, 0).unwrap();
+            let listener_ctx = McpContext::new(cx.clone(), 88);
+            let mut listener = proxy
+                .open_catalog_listener_async(&listener_ctx, catalog_filter())
+                .await
+                .unwrap();
+            receive(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+            let log = |level: &str, data: &str| {
+                JsonRpcMessage::Request(JsonRpcRequest::notification(
+                    "notifications/message",
+                    Some(json!({"level":level,"data":data})),
+                ))
+            };
+            // The listener takes the middle frame outside ordinary routing.
+            // Counting only logs would also withhold the first live message.
+            for frame in [
+                log("info", "earlier"),
+                catalog_acknowledgement(2),
+                log("invalid", "stale"),
+            ] {
+                peer.send_async(&cx, &frame).await.unwrap();
+            }
+            let sink = Arc::new(Notifications::default());
+            let ctx = McpContext::new(cx.clone(), 89)
+                .with_final_request_surface(true)
+                .with_min_log_level(Some(McpLogLevel::Info))
+                .with_log_sender(sink.clone());
+            let mut call = Box::pin(proxy.try_custom_async_request(
+                &ctx,
+                "tools/call",
+                json!({"name":"echo","arguments":{}}),
+            ));
+            pending(call.as_mut()).await;
+            receive(&cx, &mut peer, "tools/call", Some(3)).await;
+            assert!(sink.logs.lock().unwrap().is_empty());
+            let live = McpRequestCancellation::new();
+            assert!(matches!(
+                listener.next_async(&cx, &live).await.unwrap(),
+                ProxyCatalogListenerEvent::Acknowledged(_)
+            ));
+            peer.send_async(&cx, &log("info", "current")).await.unwrap();
+            pending(call.as_mut()).await;
+            assert_eq!(*sink.logs.lock().unwrap(), [json!("current")]);
+            peer.send_async(
+                &cx,
+                &response(3, json!({"resultType":"complete","content":[]})),
+            )
+            .await
+            .unwrap();
+            assert!(call.await.unwrap().is_some());
+            finish_proxy_catalog_listener(listener.as_mut()).await;
+        });
+    }
+
+    #[test]
     fn native_memory_catalog_events_progress_while_core_response_is_pending() {
         run(|cx| async move {
             let (client, mut peer) =
