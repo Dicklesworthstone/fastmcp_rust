@@ -168,7 +168,7 @@ impl MemoryClient {
     ) -> Result<FinalTaskSubmission, FinalTaskSubmissionError> {
         let parameters = serde_json::json!({"name": name, "arguments": arguments});
         let validate = || -> McpResult<()> {
-            self.ensure_open()?;
+            self.check_open()?;
             self.require_tasks()?;
             RequestTimeoutPolicy::new(
                 timeout_policy.idle_timeout(),

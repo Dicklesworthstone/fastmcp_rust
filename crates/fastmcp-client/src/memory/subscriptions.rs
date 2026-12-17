@@ -833,9 +833,7 @@ impl MemoryClient {
                 ));
             }
         }
-        let maintenance = self.executor.poll_timeouts_at(cx, Instant::now());
-        self.subscriptions.discard_failed_events();
-        maintenance?;
+        self.poll_timeouts(cx)?;
         self.subscriptions.ensure_capacity()?;
         let parameters = serde_json::json!({ "notifications": requested });
         let parameters = match metadata {
@@ -860,18 +858,11 @@ impl MemoryClient {
         let deferred = self.sender.is_stdio();
         let inner = loop {
             self.flush_controls(cx, cancellation, deadline).await?;
-            let permit = reserve_capacity(
-                &mut self.sender,
-                &mut self.receiver,
-                &self.executor,
-                &mut self.subscriptions,
-                cx,
-                cancellation,
-                deadline,
-            )
-            .await?;
+            let mut io = self.io_turn(cx);
+            let executor = io.executor;
+            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
             let committed = if deferred {
-                self.executor.prepare_external(
+                executor.prepare_external(
                     cx,
                     cancellation,
                     wire,
@@ -879,7 +870,7 @@ impl MemoryClient {
                     |message| permit.send(message),
                 )?
             } else {
-                self.executor.execute_external_subscription(
+                executor.execute_external_subscription(
                     cx,
                     cancellation,
                     wire,
@@ -974,11 +965,11 @@ impl MemoryClient {
         self.ensure_subscription_owner(execution)?;
         let mut drove_once = false;
         loop {
-            let maintenance = self.executor.poll_timeouts_at(cx, Instant::now());
-            self.subscriptions.discard_failed_events();
+            let maintenance = self.poll_timeouts(cx);
             let event = {
+                let io = self.io_turn(cx);
                 let mut state = lock(&execution.state);
-                state.take_event_checked(&self.executor, cx, cancellation)?
+                state.take_event_checked(io.executor, cx, cancellation)?
             };
             match event {
                 SubscriptionPoll::Event(event) => return Ok(Some(event)),
@@ -996,8 +987,9 @@ impl MemoryClient {
                     continue;
                 }
                 if error.code == McpErrorCode::RequestCancelled {
+                    let io = self.io_turn(cx);
                     let mut state = lock(&execution.state);
-                    let cancelled = self.executor.cancel(cx, &mut state.inner);
+                    let cancelled = io.executor.cancel(cx, &mut state.inner);
                     if state.inner.terminal_error().is_none() {
                         cancelled?;
                     }
@@ -1016,9 +1008,10 @@ impl MemoryClient {
         execution: &mut MemorySubscriptionExecution,
     ) -> McpResult<()> {
         self.ensure_subscription_owner(execution)?;
+        let io = self.io_turn(cx);
         let mut state = lock(&execution.state);
         if !state.finished {
-            let cancelled = self.executor.cancel(cx, &mut state.inner);
+            let cancelled = io.executor.cancel(cx, &mut state.inner);
             state.discard_failed_events();
             cancelled?;
         }

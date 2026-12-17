@@ -141,7 +141,7 @@ impl MemoryClient {
     }
 
     pub(crate) fn task_input_context(&self) -> McpResult<(ReverseRequestHandlers, Value)> {
-        self.ensure_open()?;
+        self.check_open()?;
         self.require_tasks()?;
         let capabilities = serde_json::to_value(self.session.client_capabilities())
             .map_err(|_| McpError::invalid_params("Invalid Memory client capabilities"))?;

@@ -406,6 +406,27 @@ pub struct MemoryClient {
     closed: bool,
 }
 
+/// A single turn borrowing the real endpoints. The executor owns outcomes,
+/// but cannot release the client's I/O when it fails the connection.
+struct ClientIo<'a> {
+    sender: &'a mut ClientSender,
+    receiver: &'a mut ClientReceiver,
+    executor: &'a MemoryExecutor,
+    subscriptions: &'a mut subscriptions::MemorySubscriptionRegistry,
+    cx: &'a Cx,
+}
+
+impl Drop for ClientIo<'_> {
+    fn drop(&mut self) {
+        // A dropped application send unwinds its transport and write guards
+        // first. Only terminal failure warrants discarding the other half.
+        // Stdio close just releases handles, even under a stopped caller.
+        if self.sender.is_stdio() && self.executor.terminal_error().is_some() {
+            self.sender.release_stdio(self.receiver);
+        }
+    }
+}
+
 impl std::fmt::Debug for MemoryClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryClient")
@@ -424,6 +445,25 @@ impl fastmcp_core::OperatorSnapshotSource<fastmcp_core::OperatorExecutorCapacity
 }
 
 impl MemoryClient {
+    fn io_turn<'a>(&'a mut self, cx: &'a Cx) -> ClientIo<'a> {
+        ClientIo {
+            sender: &mut self.sender,
+            receiver: &mut self.receiver,
+            executor: &self.executor,
+            subscriptions: &mut self.subscriptions,
+            cx,
+        }
+    }
+
+    // Retiring an owner can itself exhaust the deferred control queue.
+    // Check for terminal cleanup even when no transport poll is needed.
+    fn poll_timeouts(&mut self, cx: &Cx) -> McpResult<()> {
+        let io = self.io_turn(cx);
+        let result = io.executor.poll_timeouts_at(cx, Instant::now());
+        io.subscriptions.discard_failed_events();
+        result
+    }
+
     /// Sets the default severity floor advertised on subsequent modern requests.
     /// An explicit request-level floor takes precedence. This is local policy
     /// and does not send a `logging/setLevel` RPC.
@@ -998,18 +1038,11 @@ impl MemoryClient {
         };
         let inner = loop {
             self.flush_controls(cx, cancellation, deadline).await?;
-            let permit = reserve_capacity(
-                &mut self.sender,
-                &mut self.receiver,
-                &self.executor,
-                &mut self.subscriptions,
-                cx,
-                cancellation,
-                deadline,
-            )
-            .await?;
+            let mut io = self.io_turn(cx);
+            let executor = io.executor;
+            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
             let committed = if deferred {
-                self.executor.prepare_external(
+                executor.prepare_external(
                     cx,
                     cancellation,
                     wire,
@@ -1017,7 +1050,7 @@ impl MemoryClient {
                     |message| permit.send(message),
                 )?
             } else {
-                self.executor.execute_external(
+                executor.execute_external(
                     cx,
                     cancellation,
                     wire,
@@ -1195,19 +1228,12 @@ impl MemoryClient {
         let deferred = self.sender.is_stdio();
         let mut inner = loop {
             self.flush_controls(cx, cancellation, deadline).await?;
-            let permit = reserve_capacity(
-                &mut self.sender,
-                &mut self.receiver,
-                &self.executor,
-                &mut self.subscriptions,
-                cx,
-                cancellation,
-                deadline,
-            )
-            .await?;
+            let mut io = self.io_turn(cx);
+            let executor = io.executor;
+            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
             before_send()?;
             let committed = if deferred {
-                self.executor.prepare_external(
+                executor.prepare_external(
                     cx,
                     cancellation,
                     wire,
@@ -1215,7 +1241,7 @@ impl MemoryClient {
                     |message| permit.send(message),
                 )?
             } else {
-                self.executor.execute_external_extension(
+                executor.execute_external_extension(
                     cx,
                     cancellation,
                     wire,
@@ -1271,21 +1297,12 @@ impl MemoryClient {
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         loop {
             self.flush_controls(cx, cancellation, deadline).await?;
-            let permit = reserve_capacity(
-                &mut self.sender,
-                &mut self.receiver,
-                &self.executor,
-                &mut self.subscriptions,
-                cx,
-                cancellation,
-                deadline,
-            )
-            .await?;
-            let published =
-                self.executor
-                    .send_external_notification(cx, cancellation, wire, |message| {
-                        permit.send(message)
-                    })?;
+            let mut io = self.io_turn(cx);
+            let executor = io.executor;
+            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
+            let published = executor.send_external_notification(cx, cancellation, wire, |message| {
+                permit.send(message)
+            })?;
             match published {
                 ControlFlow::Continue(unsent) => wire = unsent,
                 ControlFlow::Break(()) => break,
@@ -1369,12 +1386,11 @@ impl MemoryClient {
             return Ok(None);
         }
         loop {
-            let maintenance = self.executor.poll_timeouts_at(cx, Instant::now());
-            self.subscriptions.discard_failed_events();
+            let maintenance = self.poll_timeouts(cx);
             // Reconcile this waiter's lifetime before yielding buffered events.
             // Cancellation cannot replace an already elected terminal outcome.
             if checkpoint(cx, cancellation).is_err() {
-                let cancelled = self.executor.cancel(cx, &mut execution.inner);
+                let cancelled = self.io_turn(cx).executor.cancel(cx, &mut execution.inner);
                 if execution.inner.terminal_error().is_none() {
                     cancelled?;
                 }
@@ -1409,7 +1425,7 @@ impl MemoryClient {
                     continue;
                 }
                 if error.code == McpErrorCode::RequestCancelled {
-                    let cancelled = self.executor.cancel(cx, &mut execution.inner);
+                    let cancelled = self.io_turn(cx).executor.cancel(cx, &mut execution.inner);
                     if execution.inner.terminal_error().is_none() {
                         cancelled?;
                     }
@@ -1450,12 +1466,11 @@ impl MemoryClient {
             return Ok(None);
         }
         loop {
-            let maintenance = self.executor.poll_timeouts_at(cx, Instant::now());
-            self.subscriptions.discard_failed_events();
+            let maintenance = self.poll_timeouts(cx);
             // Reconcile this waiter's lifetime before yielding buffered events.
             // Cancellation cannot replace an already elected terminal outcome.
             if checkpoint(cx, cancellation).is_err() {
-                let cancelled = self.executor.cancel(cx, &mut execution.inner);
+                let cancelled = self.io_turn(cx).executor.cancel(cx, &mut execution.inner);
                 if execution.inner.terminal_error().is_none() {
                     cancelled?;
                 }
@@ -1494,7 +1509,7 @@ impl MemoryClient {
                     continue;
                 }
                 if error.code == McpErrorCode::RequestCancelled {
-                    let cancelled = self.executor.cancel(cx, &mut execution.inner);
+                    let cancelled = self.io_turn(cx).executor.cancel(cx, &mut execution.inner);
                     if execution.inner.terminal_error().is_none() {
                         cancelled?;
                     }
@@ -1645,7 +1660,7 @@ impl MemoryClient {
     pub fn cancel(&mut self, cx: &Cx, execution: &mut MemoryRequestExecution) -> McpResult<()> {
         self.ensure_owner(execution)?;
         if !execution.finished {
-            self.executor.cancel(cx, &mut execution.inner)?;
+            self.io_turn(cx).executor.cancel(cx, &mut execution.inner)?;
         }
         Ok(())
     }
@@ -1658,7 +1673,7 @@ impl MemoryClient {
     ) -> McpResult<()> {
         self.ensure_extension_owner(execution)?;
         if !execution.finished {
-            self.executor.cancel(cx, &mut execution.inner)?;
+            self.io_turn(cx).executor.cancel(cx, &mut execution.inner)?;
         }
         Ok(())
     }
@@ -1764,7 +1779,14 @@ impl MemoryClient {
         result.and(receive).and(send)
     }
 
-    fn ensure_open(&self) -> McpResult<()> {
+    fn ensure_open(&mut self) -> McpResult<()> {
+        // A detached request can overflow the control queue in Drop. Its
+        // handle owns no I/O, so release it on the next client admission.
+        self.check_open()
+            .inspect_err(|_| self.sender.release_stdio(&mut self.receiver))
+    }
+
+    fn check_open(&self) -> McpResult<()> {
         if self.closed {
             return Err(McpError::internal_error("Memory client is closed"));
         }
@@ -1901,33 +1923,28 @@ impl MemoryClient {
     ) -> McpResult<bool> {
         for _ in 0..MAX_CACHE_INGRESS_FRAMES {
             checkpoint(cx, cancellation)?;
-            let maintenance = self.executor.poll_timeouts_at(cx, Instant::now());
-            self.subscriptions.discard_failed_events();
-            maintenance?;
+            self.poll_timeouts(cx)?;
             self.ensure_open()?;
-            if self.executor.has_external_controls(cx)? {
+            let io = self.io_turn(cx);
+            if io.executor.has_external_controls(cx)? {
                 // The ordinary send path flushes controls under its existing
                 // cancellation/deadline contract before publishing new work.
                 return Ok(false);
             }
             let received = {
-                let mut receiving = pin!(self.receiver.recv_with_source_async(cx));
+                let mut receiving = pin!(io.receiver.recv_with_source_async(cx));
                 poll_fn(|task| Poll::Ready(receiving.as_mut().poll(task))).await
             };
             match received {
-                Poll::Pending => return Ok(self.receiver.idle_after_pending()),
+                Poll::Pending => return Ok(io.receiver.idle_after_pending()),
                 Poll::Ready(Ok(frame)) => {
-                    admit_frame(&self.executor, &mut self.subscriptions, cx, frame)?;
+                    admit_frame(io.executor, io.subscriptions, cx, frame)?;
                 }
                 Poll::Ready(Err(TransportError::Cancelled)) => {
                     return Err(McpError::request_cancelled());
                 }
                 Poll::Ready(Err(error)) => {
-                    return Err(fail_transport(
-                        &self.executor,
-                        &mut self.subscriptions,
-                        error,
-                    ));
+                    return Err(fail_transport(io.executor, io.subscriptions, error));
                 }
             }
         }
@@ -2007,13 +2024,15 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         deadline: Instant,
     ) -> McpResult<()> {
-        while self.executor.has_external_controls(cx)? {
-            if self.sender.is_stdio() {
-                self.sender
+        let mut io = self.io_turn(cx);
+        let executor = io.executor;
+        while executor.has_external_controls(cx)? {
+            if io.sender.is_stdio() {
+                io.sender
                     .flush_control(
-                        &mut self.receiver,
-                        &self.executor,
-                        &mut self.subscriptions,
+                        io.receiver,
+                        executor,
+                        io.subscriptions,
                         cx,
                         cancellation,
                         deadline,
@@ -2021,25 +2040,11 @@ impl MemoryClient {
                     .await?;
                 continue;
             }
-            let permit = reserve_capacity(
-                &mut self.sender,
-                &mut self.receiver,
-                &self.executor,
-                &mut self.subscriptions,
-                cx,
-                cancellation,
-                deadline,
-            )
-            .await?;
-            if let Err(error) = self
-                .executor
-                .commit_external_control(|message| permit.send(message))
-            {
+            let permit = reserve_capacity(&mut io, cancellation, deadline).await?;
+            if let Err(error) = executor.commit_external_control(|message| permit.send(message)) {
                 // A successfully reserved slot's control is fixed/validated.
                 // The only remaining memory commit failure is disconnection.
-                self.executor.fail_connection(error.clone());
-                self.subscriptions.discard_failed_events();
-                return Err(error);
+                return Err(fail_connection(executor, io.subscriptions, error));
             }
         }
         Ok(())
@@ -2066,11 +2071,12 @@ impl MemoryClient {
     where
         F: FnMut() -> McpResult<()>,
     {
-        self.sender
+        let io = self.io_turn(cx);
+        io.sender
             .flush_staged(
-                &mut self.receiver,
-                &self.executor,
-                &mut self.subscriptions,
+                io.receiver,
+                io.executor,
+                io.subscriptions,
                 cx,
                 cancellation,
                 deadline,
@@ -2085,14 +2091,16 @@ impl MemoryClient {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
     ) -> McpResult<()> {
-        if self.executor.has_external_controls(cx)? {
-            if self.sender.is_stdio() {
-                return self
+        let io = self.io_turn(cx);
+        let executor = io.executor;
+        if executor.has_external_controls(cx)? {
+            if io.sender.is_stdio() {
+                return io
                     .sender
                     .drive_control_turn(
-                        &mut self.receiver,
-                        &self.executor,
-                        &mut self.subscriptions,
+                        io.receiver,
+                        executor,
+                        io.subscriptions,
                         cx,
                         cancellation,
                         Instant::now() + SEND_ADMISSION_TIMEOUT,
@@ -2100,8 +2108,8 @@ impl MemoryClient {
                     .await
                     .map(|_| ());
             }
-            let mut sending = pin!(self.sender.reserve_send_async(cx));
-            let mut receiving = pin!(self.receiver.recv_with_source_async(cx));
+            let mut sending = pin!(io.sender.reserve_send_async(cx));
+            let mut receiving = pin!(io.receiver.recv_with_source_async(cx));
             let mut progress = pin!(poll_fn(|task| {
                 if let Poll::Ready(result) = sending.as_mut().poll(task) {
                     return Poll::Ready(Ok(result));
@@ -2110,37 +2118,30 @@ impl MemoryClient {
             }));
             match wait_turn(cx, cancellation, None, progress.as_mut()).await? {
                 Some(Ok(Ok(permit))) => {
-                    if let Err(error) = self
-                        .executor
-                        .commit_external_control(|message| permit.send(message))
+                    if let Err(error) =
+                        executor.commit_external_control(|message| permit.send(message))
                     {
-                        self.executor.fail_connection(error.clone());
-                        self.subscriptions.discard_failed_events();
-                        return Err(error);
+                        return Err(fail_connection(executor, io.subscriptions, error));
                     }
                 }
                 Some(Ok(Err(TransportError::Cancelled)) | Err(Err(TransportError::Cancelled))) => {
                     return Err(McpError::request_cancelled());
                 }
                 Some(Ok(Err(error)) | Err(Err(error))) => {
-                    return Err(fail_transport(
-                        &self.executor,
-                        &mut self.subscriptions,
-                        error,
-                    ));
+                    return Err(fail_transport(executor, io.subscriptions, error));
                 }
                 Some(Err(Ok(frame))) => {
-                    admit_frame(&self.executor, &mut self.subscriptions, cx, frame)?;
+                    admit_frame(executor, io.subscriptions, cx, frame)?;
                 }
                 None => {}
             }
         } else {
-            let mut receiving = pin!(self.receiver.recv_with_source_async(cx));
+            let mut receiving = pin!(io.receiver.recv_with_source_async(cx));
             let mut progress = pin!(poll_fn(|task| {
                 if let Poll::Ready(frame) = receiving.as_mut().poll(task) {
                     return Poll::Ready(Ok(Some(frame)));
                 }
-                match self.executor.has_external_controls(cx) {
+                match executor.has_external_controls(cx) {
                     Ok(true) => Poll::Ready(Ok(None)),
                     Ok(false) => Poll::Pending,
                     Err(error) => Poll::Ready(Err(error)),
@@ -2148,17 +2149,13 @@ impl MemoryClient {
             }));
             match wait_turn(cx, cancellation, None, progress.as_mut()).await? {
                 Some(Ok(Some(Ok(frame)))) => {
-                    admit_frame(&self.executor, &mut self.subscriptions, cx, frame)?;
+                    admit_frame(executor, io.subscriptions, cx, frame)?;
                 }
                 Some(Ok(Some(Err(TransportError::Cancelled)))) => {
                     return Err(McpError::request_cancelled());
                 }
                 Some(Ok(Some(Err(error)))) => {
-                    return Err(fail_transport(
-                        &self.executor,
-                        &mut self.subscriptions,
-                        error,
-                    ));
+                    return Err(fail_transport(executor, io.subscriptions, error));
                 }
                 Some(Err(error)) => return Err(error),
                 Some(Ok(None)) | None => {}
@@ -2197,7 +2194,14 @@ fn fail_transport(
     subscriptions: &mut subscriptions::MemorySubscriptionRegistry,
     error: TransportError,
 ) -> McpError {
-    let error = transport_error_to_mcp(error);
+    fail_connection(executor, subscriptions, transport_error_to_mcp(error))
+}
+
+fn fail_connection(
+    executor: &MemoryExecutor,
+    subscriptions: &mut subscriptions::MemorySubscriptionRegistry,
+    error: McpError,
+) -> McpError {
     executor.fail_connection(error.clone());
     subscriptions.discard_failed_events();
     error
@@ -2223,9 +2227,7 @@ fn admit_frame(
     }
     subscriptions.observe_unowned_catalog_frame(&frame);
     if let Err(error) = executor.drive_frame_observed(cx, frame, Some(received_at)) {
-        executor.fail_connection(error.clone());
-        subscriptions.discard_failed_events();
-        return Err(error);
+        return Err(fail_connection(executor, subscriptions, error));
     }
     Ok(())
 }
@@ -2233,15 +2235,15 @@ fn admit_frame(
 /// Capacity waits keep ingress live, including when both capacity-one queues
 /// are full and the peer must finish sending before it can consume our write.
 async fn reserve_capacity<'a>(
-    sender: &'a mut ClientSender,
-    receiver: &mut ClientReceiver,
-    executor: &MemoryExecutor,
-    subscriptions: &mut subscriptions::MemorySubscriptionRegistry,
-    cx: &'a Cx,
+    io: &'a mut ClientIo<'_>,
     cancellation: &McpRequestCancellation,
     deadline: Instant,
 ) -> McpResult<ClientSendPermit<'a>> {
-    let mut sending = pin!(sender.reserve_send_async(cx));
+    let cx = io.cx;
+    let executor = io.executor;
+    let receiver = &mut *io.receiver;
+    let subscriptions = &mut *io.subscriptions;
+    let mut sending = pin!(io.sender.reserve_send_async(cx));
     loop {
         let maintenance = executor.poll_timeouts_at(cx, Instant::now());
         subscriptions.discard_failed_events();

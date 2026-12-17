@@ -86,6 +86,7 @@ fn async_stdio_task_submission_drop_and_cancel_observe_zero_partial_and_flushed_
                     _ => assert!(after > before + 7),
                 }
                 assert_eq!(peer.0.lock().unwrap().write_dropped, stage != "zero");
+                peer.assert_handles_dropped(stage != "zero");
                 assert!(submission.send(&mut client, &cx, &live).await.is_err());
                 assert_eq!(
                     peer.0.lock().unwrap().output.len(),
@@ -175,6 +176,7 @@ fn async_stdio_task_submission_ingress_failure_tracks_only_its_own_bytes() {
             assert_eq!(error.cause().unwrap().message, crate::TRANSPORT_CODEC_ERROR);
             assert_failed_submission(&submission, &error, expected);
             assert!(client.is_closed());
+            peer.assert_handles_dropped(true);
             assert!(client.executor.pending_records().is_empty());
             assert!(client.next_event(&cx, &live, &mut sibling).await.is_err());
             assert!(submission.send(&mut client, &cx, &live).await.is_err());
@@ -230,6 +232,7 @@ fn async_stdio_task_submission_distinguishes_zero_writes_from_invalid_counts() {
             let wire = peer.0.lock().unwrap();
             assert!(wire.next_write_failure.is_none());
             assert_eq!(wire.next_write_limit.is_none(), interrupted);
+            assert!(wire.read_dropped && wire.write_dropped);
             assert_eq!(wire.output, before);
         }
     });
@@ -564,6 +567,7 @@ fn async_stdio_task_submission_retains_elected_reply_when_flush_is_interrupted()
                 }
                 drop(sending);
                 assert!(client.is_closed());
+                peer.assert_handles_dropped(true);
                 assert!(executor.pending_records().is_empty());
                 assert!(client.next_event(&cx, &live, &mut sibling).await.is_err());
                 let retry = submission.send(&mut client, &cx, &live).await.unwrap_err();

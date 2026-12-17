@@ -34,6 +34,12 @@ struct Reader(Peer);
 struct Writer(Peer);
 
 impl Peer {
+    fn assert_handles_dropped(&self, dropped: bool) {
+        let wire = self.0.lock().unwrap();
+        assert_eq!(wire.read_dropped, dropped, "native reader");
+        assert_eq!(wire.write_dropped, dropped, "native writer");
+    }
+
     fn input(&self, source: &str) {
         let wake = {
             let mut wire = self.0.lock().unwrap();
@@ -451,9 +457,57 @@ fn async_stdio_client_buffered_error_prevents_the_next_write() {
                 assert_eq!(error.message, crate::TRANSPORT_CODEC_ERROR);
             }
             assert!(client.is_closed());
+            peer.assert_handles_dropped(true);
             assert_eq!(peer.0.lock().unwrap().output.len(), before);
             assert!(client.executor.pending_records().is_empty());
             assert!(client.take_cancellation_events().is_empty());
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_terminal_ingress_releases_both_handles() {
+    run(|cx| async move {
+        for include_id in [true, false] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut request = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let before = peer.0.lock().unwrap().output.clone();
+            let mut reply = serde_json::json!({
+                "jsonrpc":"2.0", "error":{"code":-32600,"message":"invalid"}
+            });
+            if include_id {
+                reply["id"] = serde_json::json!(2);
+            }
+            peer.input(&format!("{reply}\n"));
+            let error = client
+                .next_event(&cx, &live, &mut request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            peer.assert_handles_dropped(!include_id);
+            assert_eq!(client.is_closed(), !include_id);
+            assert_eq!(peer.0.lock().unwrap().output, before);
+            assert!(
+                client
+                    .next_event(&cx, &live, &mut request)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            if include_id {
+                assert_eq!(error.message, "invalid");
+                peer.result(3, tools());
+                client.list_tools(&cx, &live, None).await.unwrap();
+                assert_eq!(peer.messages().len(), 3);
+            } else {
+                assert_eq!(error.message, "Peer response omitted a request ID");
+                assert!(client.list_tools(&cx, &live, None).await.is_err());
+                assert_eq!(peer.0.lock().unwrap().output, before);
+            }
         }
     });
 }
@@ -678,6 +732,7 @@ fn async_stdio_client_unsent_cancel_and_drop_preserve_sibling_and_next_request()
             }
             assert_eq!(peer.0.lock().unwrap().output.len(), before);
             assert!(!peer.0.lock().unwrap().write_dropped);
+            peer.assert_handles_dropped(false);
             assert_eq!(client.executor.pending_records().len(), 1);
             assert_eq!(
                 client.executor.pending_records()[0].request_id,
@@ -714,6 +769,7 @@ fn async_stdio_client_partial_write_drop_fails_siblings_without_appending_anothe
         assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
         drop(sending);
         assert!(peer.0.lock().unwrap().write_dropped);
+        peer.assert_handles_dropped(true);
         assert!(client.next_event(&cx, &live, &mut sibling).await.is_err());
         peer.resume();
         assert!(
@@ -725,6 +781,30 @@ fn async_stdio_client_partial_write_drop_fails_siblings_without_appending_anothe
         assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
         client.close(&cx).unwrap();
         assert!(peer.0.lock().unwrap().read_dropped);
+    });
+}
+
+#[test]
+fn async_stdio_client_terminal_cache_probe_releases_both_handles() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut page = tools();
+        page["ttlMs"] = serde_json::json!(60_000);
+        peer.result(2, page);
+        client.list_tools(&cx, &live, None).await.unwrap();
+        client.list_tools(&cx, &live, None).await.unwrap();
+        assert_eq!(client.final_result_cache_stats().hits, 1);
+        peer.assert_handles_dropped(false);
+        let before = peer.0.lock().unwrap().output.clone();
+
+        peer.input("{malformed}\n");
+        let error = client.list_tools(&cx, &live, None).await.unwrap_err();
+        assert_eq!(error.message, crate::TRANSPORT_CODEC_ERROR);
+        assert!(client.is_closed());
+        peer.assert_handles_dropped(true);
+        assert_eq!(client.final_result_cache_stats().hits, 1);
+        assert_eq!(peer.0.lock().unwrap().output, before);
     });
 }
 
@@ -1598,6 +1678,65 @@ fn async_stdio_client_short_driver_can_leave_a_live_control_pending() {
                 if reply.id == Some(RequestId::Number(99)) && reply.error.is_some()
         ));
         assert!(!client.executor.has_external_controls(&cx).unwrap());
+    });
+}
+
+#[test]
+fn async_stdio_client_control_overflow_releases_suspended_writer() {
+    run(|cx| async move {
+        for mode in ["explicit", "token", "drop"] {
+            let (mut client, peer) = connect(&cx).await;
+            let original = McpRequestCancellation::new();
+            let live = McpRequestCancellation::new();
+            let mut request = client
+                .execute_core(&cx, &original, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let source = br#"{"jsonrpc":"2.0","id":99,"method":"roots/list","params":{}}"#;
+            for _ in 0..crate::execution::DEFAULT_MAX_IN_FLIGHT_EXECUTIONS {
+                client
+                    .executor
+                    .drive_frame(&cx, ReceivedTransportFrame::admit(source.to_vec()).unwrap())
+                    .unwrap();
+            }
+            let before = peer.0.lock().unwrap().output.len();
+            peer.0.lock().unwrap().write_budget = Some(7);
+            let mut waiting = Box::pin(client.next_event(&cx, &live, &mut request));
+            assert!(poll_once(waiting.as_mut()).await.is_pending());
+            drop(waiting);
+            let prefix = peer.0.lock().unwrap().output.clone();
+            assert_eq!(prefix.len(), before + 7);
+            peer.assert_handles_dropped(false);
+            assert!(!client.is_closed());
+
+            // Retiring the active request overflows the shared control
+            // queue before the suspended writer gets another poll.
+            if mode == "drop" {
+                drop(request);
+                assert!(client.is_closed());
+                let error = client.list_tools(&cx, &live, None).await.unwrap_err();
+                assert_eq!(error.message, "Client cancellation control queue is full");
+                peer.assert_handles_dropped(true);
+                assert_eq!(peer.0.lock().unwrap().output, prefix);
+                continue;
+            }
+            if mode == "explicit" {
+                let error = client.cancel(&cx, &mut request).unwrap_err();
+                assert_eq!(error.message, "Client cancellation control queue is full");
+                peer.assert_handles_dropped(true);
+            } else {
+                original.cancel();
+            }
+            let error = client
+                .next_event(&cx, &live, &mut request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            assert!(client.is_closed());
+            peer.assert_handles_dropped(true);
+            assert!(!live.is_cancel_requested());
+            assert_eq!(peer.0.lock().unwrap().output, prefix);
+        }
     });
 }
 

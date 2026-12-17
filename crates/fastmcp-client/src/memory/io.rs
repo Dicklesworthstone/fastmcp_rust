@@ -93,6 +93,14 @@ pub(super) struct StdioClientSender {
     control: Option<PendingControlWrite>,
 }
 
+impl StdioClientSender {
+    fn release(&mut self) {
+        self.staged.take();
+        self.control.take();
+        self.writer.take();
+    }
+}
+
 pub(super) enum ClientSender {
     Memory(MemorySendHalf),
     Stdio(Box<StdioClientSender>),
@@ -231,6 +239,15 @@ impl ClientSender {
         matches!(self, Self::Stdio(_))
     }
 
+    /// Release terminal native I/O without driving a flush or shutdown.
+    /// Memory channels have separate half-close and draining semantics.
+    pub(super) fn release_stdio(&mut self, receiver: &mut ClientReceiver) {
+        if let (Self::Stdio(sender), ClientReceiver::Stdio(reader)) = (self, receiver) {
+            reader.take();
+            sender.release();
+        }
+    }
+
     pub(super) async fn reserve_send_async<'a>(
         &'a mut self,
         cx: &'a Cx,
@@ -256,9 +273,7 @@ impl ClientSender {
         match self {
             Self::Memory(sender) => sender.close(cx),
             Self::Stdio(stdio) => {
-                stdio.staged.take();
-                stdio.control.take();
-                stdio.writer.take();
+                stdio.release();
                 Ok(())
             }
         }
@@ -429,8 +444,8 @@ impl ClientSender {
                 pending.writing = None;
                 match result {
                     Ok(()) => {
-                        // The peer has the full document. A lost queue entry
-                        // must be terminal, since retrying would duplicate it.
+                        // The full document was flushed. A lost queue entry
+                        // must be terminal, since retrying could duplicate it.
                         let confirmed = control
                             .take()
                             .ok_or_else(|| {
@@ -476,11 +491,8 @@ impl ClientSender {
             None => return Ok(false),
         };
         if let Some(terminal) = executor.terminal_error() {
-            // Either ingress or the write guard can retire the connection.
-            // Release the writer even if a suspended control still owns it.
-            control.take();
-            writer.take();
-            let _ = receiver.close(cx);
+            // The enclosing client turn releases both handles, including
+            // a suspended writer, once this future relinquishes its borrows.
             subscriptions.discard_failed_events();
             // A later live sender sees connection loss, never the stopped
             // writer's cancellation. Preserve specific I/O and codec errors.
