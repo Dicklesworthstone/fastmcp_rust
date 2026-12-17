@@ -1616,9 +1616,14 @@ fn validate_legacy_2024_initialize(
         .ok_or(Legacy2024WireError(
             "MCP 2024-11-05 initialize requires object params",
         ))?;
-    if !params.get("protocolVersion").is_some_and(Value::is_string) {
+    let Some(protocol_version) = params.get("protocolVersion").and_then(Value::as_str) else {
         return Err(Legacy2024WireError(
             "initialize protocolVersion must be a string",
+        ));
+    };
+    if !crate::protocol_version::is_valid_protocol_version_token(protocol_version) {
+        return Err(Legacy2024WireError(
+            "initialize protocolVersion must be a non-empty printable ASCII token",
         ));
     }
     let client_info =
@@ -1839,6 +1844,21 @@ mod tests {
                 .reason(),
             "initialize protocolVersion must be a string"
         );
+    }
+
+    #[test]
+    fn leg_01_initialize_rejects_malformed_protocol_version_strings() {
+        for malformed in ["", "   ", " 2024-11-05", "2024-11-05\r\n", "bad version"] {
+            let mut wire = initialize_wire();
+            wire["params"]["protocolVersion"] = json!(malformed);
+            assert_eq!(
+                decode_legacy_2024_11_05_envelope(wire)
+                    .unwrap_err()
+                    .reason(),
+                "initialize protocolVersion must be a non-empty printable ASCII token",
+                "malformed proposal {malformed:?} must be rejected"
+            );
+        }
     }
 
     #[test]

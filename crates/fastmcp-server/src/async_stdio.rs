@@ -2473,7 +2473,9 @@ impl NativeProtocol {
                     .as_ref()
                     .and_then(|params| params.get("protocolVersion"))
                     .and_then(serde_json::Value::as_str)
-                    .is_none_or(str::is_empty)
+                    .is_none_or(|version| {
+                        !fastmcp_protocol::is_valid_protocol_version_token(version)
+                    })
                 {
                     Self::refuse_opening(lifetime, request, false);
                     return Ok(ConnectionAdmission::Close);

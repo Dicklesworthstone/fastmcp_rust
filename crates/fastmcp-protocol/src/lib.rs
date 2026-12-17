@@ -134,7 +134,8 @@ pub use protocol_version::{
     MissingRequiredClientCapabilityError, ProtocolVersionError, RequestAdmissionError,
     RequestVersionMetadata, RequiredCapabilitiesError, SUPPORTED_FINAL_PROTOCOL_VERSIONS,
     UNSUPPORTED_PROTOCOL_VERSION_ERROR_CODE, UnsupportedProtocolVersionError,
-    admit_final_http_request, admit_final_request, validate_final_protocol_version,
+    admit_final_http_request, admit_final_request, is_valid_protocol_version_token,
+    validate_final_protocol_version,
 };
 pub use result::*;
 pub use schema::{

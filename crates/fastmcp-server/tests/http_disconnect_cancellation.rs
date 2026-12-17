@@ -391,3 +391,123 @@ fn raw_tcp_normal_completion_does_not_cancel_the_request_domain() {
         server.assert_listener_live();
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn raw_tcp_reset_cancels_sync_handler_on_plain_bind_http() {
+    for accept in ACCEPTS {
+        let control = Arc::new(Mutex::new(ListenerControl::default()));
+        let lost = Arc::new(Probe::default());
+        let survivor = Arc::new(Probe::default());
+        let worker_control = Arc::clone(&control);
+        let worker_lost = Arc::clone(&lost);
+        let worker_survivor = Arc::clone(&survivor);
+        let (started, startup) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+                .blocking_threads(2, 4)
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let cx = Cx::current().unwrap();
+                    let mut serving = cx
+                        .spawn(move |server_cx| async move {
+                            {
+                                let mut guard = worker_control.lock().unwrap();
+                                guard.cx = Some(server_cx.clone());
+                                if guard.stopping {
+                                    return None;
+                                }
+                            }
+                            let server = Server::new("plain-bind-http-disconnect", "1")
+                                .request_timeout(SERVER_TIMEOUT_SECS)
+                                .tool(BlockingTool {
+                                    name: LOST,
+                                    probe: worker_lost,
+                                })
+                                .tool(BlockingTool {
+                                    name: SURVIVOR,
+                                    probe: worker_survivor,
+                                })
+                                .build();
+                            let bound = Box::pin(server.bind_http(&server_cx, "127.0.0.1:0"))
+                                .await
+                                .unwrap();
+                            if started.send(bound.local_addr().unwrap()).is_err() {
+                                return None;
+                            }
+                            Some(Box::pin(bound.serve(&server_cx)).await)
+                        })
+                        .unwrap();
+                    if let Some(shutdown) = serving.join(&cx).await.unwrap()
+                        && let HttpServerShutdown::Nonquiescent(shutdown) = shutdown.unwrap()
+                    {
+                        shutdown.settle(&cx).await.unwrap();
+                    }
+                });
+        });
+        let server = RunningServer {
+            address: Some(
+                startup
+                    .recv_timeout(BOUND)
+                    .expect("bounded plain bind_http startup"),
+            ),
+            control,
+            thread: Some(worker),
+            lost,
+            survivor,
+        };
+
+        let send_plain = |name: &str| -> TcpStream {
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": name, "arguments": {},
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": FINAL_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                },
+            }))
+            .unwrap();
+            let address = server.address.unwrap();
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nAccept: {accept}\r\nMCP-Protocol-Version: {FINAL_PROTOCOL_VERSION}\r\nMcp-Method: tools/call\r\nMcp-Name: {name}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+            );
+            let mut peer = TcpStream::connect_timeout(&address, BOUND).unwrap();
+            peer.set_read_timeout(Some(BOUND)).unwrap();
+            peer.set_write_timeout(Some(BOUND)).unwrap();
+            peer.write_all(head.as_bytes()).unwrap();
+            peer.write_all(&body).unwrap();
+            peer.flush().unwrap();
+            peer
+        };
+
+        let peer = send_plain(LOST);
+        let context = entered(&server.lost);
+        let sibling_peer = send_plain(SURVIVOR);
+        let sibling = entered(&server.survivor);
+        assert!(!context.is_cancelled());
+        assert!(!sibling.is_cancelled());
+
+        let disconnected = Instant::now();
+        rustix::net::sockopt::set_socket_linger(&peer, Some(Duration::ZERO)).unwrap();
+        drop(peer);
+        wait_for("plain bind_http handler observing disconnect", || {
+            server.lost.observed_cancel.load(Ordering::Acquire)
+        });
+        assert!(disconnected.elapsed() < Duration::from_secs(SERVER_TIMEOUT_SECS));
+        assert!(context.is_cancelled());
+        wait_for("plain bind_http handler exit", || {
+            server.lost.exited.load(Ordering::Acquire)
+        });
+        assert!(!sibling.is_cancelled());
+
+        server.survivor.release.store(true, Ordering::Release);
+        assert_success(sibling_peer, SURVIVOR);
+        assert_success(send_plain(SURVIVOR), SURVIVOR);
+        server.assert_listener_live();
+    }
+}

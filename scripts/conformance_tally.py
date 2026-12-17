@@ -16,8 +16,114 @@ import time
 PIN = "@modelcontextprotocol/conformance@0.2.0-alpha.10"
 SPEC = "2026-07-28"
 SUITE_SHA256 = "5e06bcdc0a80da1cafd48d0ef2a7307b44fe39cc3ff2a70a0ebe11f31b2e3e6f"
-STATUSES = {"SUCCESS", "FAILURE", "WARNING", "INFO", "SKIPPED"}
+ORDERED_STATUSES = ("SUCCESS", "FAILURE", "WARNING", "INFO", "SKIPPED")
+STATUSES = set(ORDERED_STATUSES)
 STAMP = r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z"
+
+# Pinned server protocol revision inventory for fastmcp-rust.
+# Intermediate 2025 revisions are deliberately unsupported and must never be
+# aliased or silently treated as supported. Exact 2024-11-05 is supported when
+# the default `legacy-2024-11-05` feature is enabled, but the pinned official
+# conformance suite rejects `--spec-version 2024-11-05` outright.
+SUPPORTED_SERVER_REVISIONS = ("2026-07-28", "2024-11-05")
+SUITE_ACCEPTED_SPEC_VERSIONS = ("2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28")
+UNSUPPORTED_SERVER_REVISIONS = {
+    "2025-03-26": {
+        "suite_server_scenarios": 0,
+        "status": "unsupported",
+        "rationale": "Intermediate 2025 revision is not implemented by fastmcp-rust; modern HTTP/stdio reject with -32022 and legacy initialize negotiates back to 2024-11-05.",
+    },
+    "2025-06-18": {
+        "suite_server_scenarios": 26,
+        "status": "unsupported",
+        "rationale": "Intermediate 2025 revision is not implemented by fastmcp-rust; modern HTTP/stdio reject with -32022 and legacy initialize negotiates back to 2024-11-05.",
+    },
+    "2025-11-25": {
+        "suite_server_scenarios": 32,
+        "status": "unsupported",
+        "rationale": "Intermediate 2025 revision is not implemented by fastmcp-rust; modern HTTP/stdio reject with -32022 and legacy initialize negotiates back to 2024-11-05.",
+    },
+}
+
+# Server scenarios present in pinned alpha.10 outside `--spec-version 2026-07-28`.
+UNRUN_2025_ONLY_SERVER_SCENARIOS = (
+    "elicitation-sep1034-defaults",
+    "elicitation-sep1330-enums",
+    "logging-set-level",
+    "ping",
+    "resources-subscribe",
+    "resources-unsubscribe",
+    "server-initialize",
+    "server-sse-polling",
+    "tools-call-elicitation",
+    "tools-call-sampling",
+    "tools-call-with-logging",
+)
+UNRUN_EXTENSION_SERVER_SCENARIOS = (
+    "tasks-capability-negotiation",
+    "tasks-dispatch-and-envelope",
+    "tasks-lifecycle",
+    "tasks-mrtr-composition",
+    "tasks-mrtr-input",
+    "tasks-request-headers",
+    "tasks-request-state-removal",
+    "tasks-required-task-error",
+    "tasks-status-notifications",
+    "tasks-wire-fields",
+)
+
+# Exact documented non-success checks for server `--spec-version 2026-07-28 --suite all`.
+DOCUMENTED_SERVER_NON_SUCCESSES = {
+    ("server-sse-multiple-streams", "server-sse-streams-functional"): {
+        "expected_status": "INFO",
+        "classification": "expected_informational",
+        "rationale": (
+            "The suite sends 3 concurrent tools/list POSTs with equal-quality "
+            "`Accept: text/event-stream, application/json`. Under MCP 2026-07-28 "
+            "and RFC 9110, fastmcp-server selects application/json on equal-quality "
+            "ties for unary requests (http_admission/accept.rs); SSE streaming is "
+            "optional and the suite explicitly reports INFO."
+        ),
+    },
+    ("input-required-result-ignore-extra-params", "sep-2322-ignore-unexpected-params"): {
+        "expected_status": "WARNING",
+        "classification": "deliberate_fail_closed_state_requirement",
+        "rationale": (
+            "In alpha.10 this scenario skips Round 1 and sends unsolicited "
+            "inputResponses without requestState. fastmcp-server fails closed with "
+            "-32602 (`final MRTR inputResponses require requestState`, router.rs) so "
+            "every MRTR retry validates against framework-issued ExpectedInputLedger "
+            "state; when requestState IS present, extra unrecognized keys are ignored "
+            "and the call completes."
+        ),
+    },
+    ("input-required-result-missing-input-response", "sep-2322-missing-response-rerequests"): {
+        "expected_status": "WARNING",
+        "classification": "deliberate_fail_closed_state_requirement",
+        "rationale": (
+            "In alpha.10 this scenario skips Round 1 and sends unsolicited "
+            "inputResponses (`wrong_key`) without requestState. fastmcp-server fails "
+            "closed with -32602 (`final MRTR inputResponses require requestState`, "
+            "router.rs); even on a state-bearing retry, a zero-progress map naming "
+            "none of the outstanding inputs is refused (`Invalid MRTR input request "
+            "or response map`, bidirectional.rs) to avoid burning a valid continuation, "
+            "while partial progress re-requests remaining missing inputs."
+        ),
+    },
+}
+
+SERVER_ADAPTER_SPECIFIC_BEHAVIORS = (
+    "Registers 31 synthetic conformance fixture tools, 3 resources/templates, 6 prompts, "
+    "and 1 prompt completion handler tailored to @modelcontextprotocol/conformance@0.2.0-alpha.10.",
+    "Installs ConformanceTaskSupervisor on the default in-memory FinalTaskRuntime via "
+    "ServerBuilder::task_supervisor; a plain ServerBuilder without a supervisor refuses task creation.",
+    "Binds plaintext loopback HTTP via Server::bind_http (no AuthProvider, HttpSecurityPolicy, "
+    "or TLS) on a current-thread asupersync runtime with 16 blocking threads.",
+    "Uses ServerBuilder::new default ProtocolPolicy::Auto (honoring FASTMCP_PROTOCOL_POLICY), "
+    "exposing both 2026-07-28 POST /mcp and exact 2024-11-05 GET /sse + POST /messages.",
+    "Shares in-memory SessionState, MRTR exchange registry, and task runtime across scenarios "
+    "within one adapter process.",
+)
 
 
 def prefixed(prefix, suffixes):
@@ -306,12 +412,31 @@ def scenario_files(results, role, expected, started, finished):
     return files
 
 
+def protocol_inventory(role):
+    base = {
+        "official_suite_pin": PIN,
+        "official_suite_sha256": SUITE_SHA256,
+        "suite_accepted_spec_versions": list(SUITE_ACCEPTED_SPEC_VERSIONS),
+        "supported_server_revisions": list(SUPPORTED_SERVER_REVISIONS),
+        "unsupported_server_revisions": UNSUPPORTED_SERVER_REVISIONS,
+        "unsupported_server_revision_count": len(UNSUPPORTED_SERVER_REVISIONS),
+        "official_suite_supports_2024_11_05": False,
+        "legacy_2024_11_05_independent_verification": (
+            "cargo test --locked -p fastmcp-rust --test server_protocol_qualification"
+        ),
+    }
+    if role == "server":
+        base["adapter_specific_behaviors"] = list(SERVER_ADAPTER_SPECIFIC_BEHAVIORS)
+    return base
+
+
 def tally(results, role, expected, started):
     if not expected:
         raise ValueError(f"{role} empty selection")
     counts = collections.Counter()
     groups = collections.defaultdict(collections.Counter)
     observations = []
+    non_successes = []
     digests = {}
     finished = time.time_ns() // 1_000_000
     for scenario, path in scenario_files(results, role, expected, started, finished).items():
@@ -328,10 +453,83 @@ def tally(results, role, expected, started):
             occurrences[check] += 1
             counts[status] += 1
             groups[group][status] += 1
-            observations.append({"scenario": scenario, "group": group, "id": check,
-                                 "occurrence": occurrences[check], "status": status})
-    return {"checks_sha256": digests, "counts": counts, "finished_ms": finished,
-            "partitions": dict(groups), "observations": observations}
+            entry = {"scenario": scenario, "group": group, "id": check,
+                     "occurrence": occurrences[check], "status": status}
+            observations.append(entry)
+            if status != "SUCCESS":
+                doc = DOCUMENTED_SERVER_NON_SUCCESSES.get((scenario, check)) if role == "server" else None
+                documented = bool(doc and doc["expected_status"] == status)
+                non_success = dict(entry, documented=documented)
+                if documented:
+                    non_success["classification"] = doc["classification"]
+                    non_success["rationale"] = doc["rationale"]
+                non_successes.append(non_success)
+    severity_counts = {status: counts.get(status, 0) for status in ORDERED_STATUSES}
+    full_role_scenarios = sorted(inventory(role, "all", "").keys())
+    unrun_role_scenarios = sorted(set(full_role_scenarios) - set(expected.keys()))
+    unique_pairs = len({(item["scenario"], item["id"]) for item in observations})
+    repeated_occurrences = len(observations) - unique_pairs
+    unexplained_non_successes = [
+        item for item in non_successes
+        if item["status"] in {"FAILURE", "SKIPPED"} or (role == "server" and not item["documented"])
+    ]
+    complete_role_selection = len(unrun_role_scenarios) == 0
+    role_only_eligible = (
+        complete_role_selection
+        and severity_counts["FAILURE"] == 0
+        and severity_counts["SKIPPED"] == 0
+    )
+    if severity_counts["FAILURE"] > 0:
+        verdict_status = "failed"
+    elif not complete_role_selection:
+        verdict_status = "incomplete_unrun_scenarios"
+    elif severity_counts["SKIPPED"] > 0:
+        verdict_status = "incomplete_skipped_checks"
+    elif severity_counts["WARNING"] == 0 and severity_counts["INFO"] == 0:
+        verdict_status = "qualified_clean"
+    elif unexplained_non_successes:
+        verdict_status = "qualified_with_unexplained_non_successes"
+    else:
+        verdict_status = "qualified_with_documented_non_successes"
+    unrun_summary = {
+        "selected_role_total": len(full_role_scenarios),
+        "executed_count": len(expected),
+        "unrun_role_scenarios": unrun_role_scenarios,
+        "unrun_role_count": len(unrun_role_scenarios),
+    }
+    if role == "server":
+        unrun_summary["unrun_2025_only_suite_scenarios"] = list(UNRUN_2025_ONLY_SERVER_SCENARIOS)
+        unrun_summary["unrun_extension_suite_scenarios"] = list(UNRUN_EXTENSION_SERVER_SCENARIOS)
+        unrun_summary["unrun_out_of_spec_count"] = (
+            len(UNRUN_2025_ONLY_SERVER_SCENARIOS) + len(UNRUN_EXTENSION_SERVER_SCENARIOS)
+        )
+    verdict = {
+        "role": role,
+        "spec": SPEC,
+        "status": verdict_status,
+        "complete_role_selection": complete_role_selection,
+        "eligible_for_role_only": role_only_eligible,
+        "independent_of_other_role": True,
+        "unexplained_non_success_count": len(unexplained_non_successes),
+        "note": (
+            f"{role}-mode verdict is strictly independent of the other mode "
+            "and does not establish aggregate MCP conformance."
+        ),
+    }
+    return {
+        "checks_sha256": digests,
+        "counts": dict(counts),
+        "severity_counts": severity_counts,
+        "unique_check_pairs": unique_pairs,
+        "repeated_check_occurrences": repeated_occurrences,
+        "finished_ms": finished,
+        "partitions": {group: dict(group_counts) for group, group_counts in groups.items()},
+        "observations": observations,
+        "non_successes": non_successes,
+        "unrun": unrun_summary,
+        "protocol_inventory": protocol_inventory(role),
+        "verdict": verdict,
+    }
 
 
 def write_new(path, data):
@@ -366,15 +564,24 @@ def main():
         raise ValueError("configured OAuth has no pinned occurrence inventory")
     result = tally(root / "results", role, expected, started)
     write_new(root / "tally.json", dict(plan, started_ms=started, **result))
-    print(f"{role} scenarios={len(expected)} checks={len(result['observations'])} "
-          + " ".join(f"{k}={v}" for k, v in sorted(result["counts"].items())))
+    severity_counts = result["severity_counts"]
+    print(f"{role} scenarios={len(expected)}/{result['unrun']['selected_role_total']} "
+          f"checks={len(result['observations'])} "
+          f"unique_pairs={result['unique_check_pairs']} "
+          f"repeated={result['repeated_check_occurrences']} "
+          + " ".join(f"{k}={severity_counts[k]}" for k in ORDERED_STATUSES))
     for group, counts in sorted(result["partitions"].items()):
         print(f"{group} checks={sum(counts.values())} " +
               " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-    for item in result["observations"]:
-        if item["status"] in {"WARNING", "FAILURE"}:
-            print("{status} {scenario}:{id} occurrence={occurrence}".format(**item))
-    if result["counts"]["FAILURE"]:
+    for item in result["non_successes"]:
+        suffix = f" classification={item['classification']}" if item.get("documented") else ""
+        print("{status} {scenario}:{id} occurrence={occurrence}{suffix}".format(
+            suffix=suffix, **item))
+    print(f"{role} verdict={result['verdict']['status']} "
+          f"role_only_eligible={str(result['verdict']['eligible_for_role_only']).lower()} "
+          f"unrun_scenarios={result['unrun']['unrun_role_count']} "
+          f"unsupported_revisions={result['protocol_inventory']['unsupported_server_revision_count']}")
+    if severity_counts["FAILURE"]:
         print(f"Review failures for the {role} role before changing any baseline.")
         if not plan["baseline_sha256"]:
             # A valid measurement containing failed checks is distinct from

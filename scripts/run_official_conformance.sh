@@ -31,6 +31,7 @@
 #
 #   scripts/run_official_conformance.sh [--mode server|client] [--bin PATH]
 #                                       [--port N] [--suite NAME]
+#                                       [--spec-version VERSION]
 #                                       [--baseline PATH] [--scenario NAME]
 #                                       [--out PARENT] [--suite-js PATH]
 #
@@ -89,22 +90,36 @@ die() { printf '%s\n' "$*" >&2; exit 2; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --mode)     MODE="${2:?--mode needs server or client}"; shift 2 ;;
-        --bin)      BIN="${2:?--bin needs a path}"; shift 2 ;;
-        --port)     PORT="${2:?--port needs a number}"; shift 2 ;;
-        --suite)    SUITE="${2:?--suite needs a name}"; shift 2 ;;
-        --suite-js) SUITE_JS="${2:?--suite-js needs a path}"; shift 2 ;;
-        --baseline) BASELINE="${2:?--baseline needs a path}"; shift 2 ;;
-        --scenario) SCENARIO="${2:?--scenario needs a name}"; shift 2 ;;
-        --out)      OUT="${2:?--out needs a directory}"; shift 2 ;;
-        -h|--help)  sed -n '2,/^set -u -o pipefail$/{ /^#/p; }' "$0"; exit 0 ;;
-        *)          die "unknown argument: $1" ;;
+        --mode)         MODE="${2:?--mode needs server or client}"; shift 2 ;;
+        --bin)          BIN="${2:?--bin needs a path}"; shift 2 ;;
+        --port)         PORT="${2:?--port needs a number}"; shift 2 ;;
+        --suite)        SUITE="${2:?--suite needs a name}"; shift 2 ;;
+        --spec-version) SPEC_VERSION="${2:?--spec-version needs a revision}"; shift 2 ;;
+        --suite-js)     SUITE_JS="${2:?--suite-js needs a path}"; shift 2 ;;
+        --baseline)     BASELINE="${2:?--baseline needs a path}"; shift 2 ;;
+        --scenario)     SCENARIO="${2:?--scenario needs a name}"; shift 2 ;;
+        --out)          OUT="${2:?--out needs a directory}"; shift 2 ;;
+        -h|--help)      sed -n '2,/^set -u -o pipefail$/{ /^#/p; }' "$0"; exit 0 ;;
+        *)              die "unknown argument: $1" ;;
     esac
 done
 
 case "$MODE" in
     server|client) ;;
     *) die "--mode must be server or client, got: $MODE" ;;
+esac
+
+case "$SPEC_VERSION" in
+    2026-07-28) ;;
+    2024-11-05)
+        die "spec version 2024-11-05 is supported by fastmcp-rust (legacy-2024-11-05 feature) but unsupported by $SUITE_PIN; verify with: cargo test --locked -p fastmcp-rust --test server_protocol_qualification"
+        ;;
+    2025-03-26|2025-06-18|2025-11-25)
+        die "spec version $SPEC_VERSION is unsupported by fastmcp-rust (supported server revisions: 2026-07-28, 2024-11-05)"
+        ;;
+    *)
+        die "unsupported or malformed --spec-version: $SPEC_VERSION (pinned official suite target: 2026-07-28; supported server revisions: 2026-07-28, 2024-11-05)"
+        ;;
 esac
 
 if [ -n "$SUITE_JS" ]; then
@@ -254,7 +269,7 @@ printf '{"suite":%s,"log":%s,"tally":%s,"adapter_exited":%s,"unexpected_failure"
     > "$OUT/status.json" || die 'cannot record attempt status'
 printf 'suite exit status: %s\nlog exit status: %s\ntally exit status: %s\n' \
     "${statuses[0]}" "${statuses[1]}" "$tally_status"
-printf 'Results apply only to this %s adapter and selection.\n' "$MODE"
+printf 'Results apply only to this %s adapter and selection; %s eligibility is independent of the other mode.\n' "$MODE" "$MODE"
 [ "${statuses[0]}" -eq 0 ] || exit "${statuses[0]}"
 [ "${statuses[1]}" -eq 0 ] || exit "${statuses[1]}"
 [ "$adapter_status" -eq 0 ] || die 'adapter exited before shutdown'

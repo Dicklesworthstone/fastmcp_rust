@@ -2735,13 +2735,22 @@ fn modern_only_initialize_error() -> JsonRpcError {
 fn modern_request_version_refusal(request: &JsonRpcRequest) -> Option<JsonRpcResponse> {
     let id = request.id.clone()?;
     let error = match modern_protocol_version(request) {
-        Some(requested) => JsonRpcError {
-            code: fastmcp_protocol::UNSUPPORTED_PROTOCOL_VERSION_ERROR_CODE.into(),
-            message: "Unsupported MCP protocol version".to_owned(),
-            data: Some(serde_json::json!({
-                "supported": fastmcp_protocol::SUPPORTED_FINAL_PROTOCOL_VERSIONS,
-                "requested": requested,
-            })),
+        Some(requested) if fastmcp_protocol::is_valid_protocol_version_token(requested) => {
+            JsonRpcError {
+                code: fastmcp_protocol::UNSUPPORTED_PROTOCOL_VERSION_ERROR_CODE.into(),
+                message: "Unsupported MCP protocol version".to_owned(),
+                data: Some(serde_json::json!({
+                    "supported": fastmcp_protocol::SUPPORTED_FINAL_PROTOCOL_VERSIONS,
+                    "requested": requested,
+                })),
+            }
+        }
+        Some(_) => JsonRpcError {
+            code: McpErrorCode::InvalidParams.into(),
+            message: format!(
+                "Invalid params: {MODERN_PROTOCOL_VERSION_METADATA_KEY} must be a non-empty printable ASCII token"
+            ),
+            data: None,
         },
         None if request.method == "initialize" => modern_only_initialize_error(),
         None if is_removed_legacy_method(&request.method) => JsonRpcError {
@@ -2941,6 +2950,40 @@ mod modern_request_version_refusal_tests {
             assert_eq!(
                 refusal_error(&request).code,
                 fastmcp_protocol::JsonInteger::from(-32602)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_protocol_version_strings_are_invalid_params_not_unsupported() {
+        for malformed in ["", "   ", " 2026-07-28", "2026-07-28\n", "bad version"] {
+            let error = refusal_error(&request("tools/list", Some(meta(malformed))));
+            assert_eq!(
+                error.code,
+                fastmcp_protocol::JsonInteger::from(-32602),
+                "malformed version {malformed:?} must not be classified as -32022"
+            );
+            assert_eq!(error.data, None);
+        }
+        for unsupported in [
+            "2024-11-05",
+            "2025-03-26",
+            "2025-06-18",
+            "2025-11-25",
+            "2099-01-01",
+        ] {
+            let error = refusal_error(&request("tools/list", Some(meta(unsupported))));
+            assert_eq!(
+                error.code,
+                fastmcp_protocol::JsonInteger::from(-32022),
+                "unsupported revision {unsupported:?} must keep -32022"
+            );
+            assert_eq!(
+                error.data,
+                Some(serde_json::json!({
+                    "supported": [MODERN_PROTOCOL_VERSION],
+                    "requested": unsupported,
+                }))
             );
         }
     }

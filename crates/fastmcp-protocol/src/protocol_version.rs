@@ -15,6 +15,16 @@ pub const FINAL_PROTOCOL_VERSION: &str = "2026-07-28";
 /// The exact protocol versions admitted by this final-only surface.
 pub const SUPPORTED_FINAL_PROTOCOL_VERSIONS: &[&str] = &[FINAL_PROTOCOL_VERSION];
 
+/// Returns whether `value` is a syntactically well-formed MCP protocol-version
+/// token (non-empty printable ASCII with no whitespace or control characters).
+///
+/// This validates wire syntax only; it does not restrict negotiation proposals
+/// to the revisions supported by a server.
+#[must_use]
+pub fn is_valid_protocol_version_token(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 /// The HTTP header that mirrors the body's protocol-version metadata.
 pub const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
 
@@ -788,5 +798,39 @@ mod tests {
             typed_missing.canonical_error_data(),
             json!({"requiredCapabilities": {"roots": {"listChanged": true}}})
         );
+    }
+
+    #[test]
+    fn protocol_version_token_validation_separates_syntax_from_support() {
+        for valid in [
+            "2024-11-05",
+            "2025-03-26",
+            "2025-06-18",
+            "2025-11-25",
+            FINAL_PROTOCOL_VERSION,
+            "2099-01-01",
+        ] {
+            assert!(
+                is_valid_protocol_version_token(valid),
+                "expected valid version token: {valid:?}"
+            );
+        }
+        for malformed in [
+            "",
+            " ",
+            "   ",
+            " 2024-11-05",
+            "2024-11-05 ",
+            "2024-11-05\r\n",
+            "2026-07-28\n",
+            "2026-07-28\t",
+            "bad version",
+            "2026-07-28\0",
+        ] {
+            assert!(
+                !is_valid_protocol_version_token(malformed),
+                "expected malformed version token rejection: {malformed:?}"
+            );
+        }
     }
 }

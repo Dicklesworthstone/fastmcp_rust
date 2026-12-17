@@ -38,16 +38,55 @@ pin and the result tally. Measurements use
 `--spec-version 2026-07-28 --suite all`, server mode against the in-tree
 `conformance_server` adapter:
 
-| revision | date | scenarios | checks | SUCCESS | FAILURE | WARNING | INFO |
-|---|---|---|---|---|---|---|---|
-| `416f49a3` | 2026-12-09 | 40 | 115 | **112** | **0** | 2 | 1 |
-| `65d2247d` *(historical)* | 2026-11-20 | 40 | 115 | **112** | **0** | 2 | 1 |
-| `1c2dc896` | 2026-10-12 | 40 | 115 | **112** | **0** | 2 | 1 |
-| `e2a0ac5c` | 2026-10-12 | 40 | 115 | 110 | **0** | 4 | 1 |
-| `99a3b4e8` | 2026-10-05 | 40 | 115 | 110 | **0** | 4 | 1 |
-| working tree (unanchored) | 2026-10-04 | 40 | 115 | 110 | **0** | 4 | 1 |
-| `6b54e023` | 2026-10-03 | 40 | 114 | 108 | 1 | 4 | 1 |
-| `bba5a09f` | 2026-10-01 | 40 | 92 | 54 | 38 | 0 | 0 |
+| revision | date | scenarios | checks | SUCCESS | FAILURE | WARNING | INFO | SKIPPED |
+|---|---|---|---|---|---|---|---|---|
+| `fe7f479b` (+ `#119`) | 2026-12-17 | 40/40 | 115 | **112** | **0** | 2 | 1 | **0** |
+| `416f49a3` | 2026-12-09 | 40 | 115 | **112** | **0** | 2 | 1 | 0 |
+| `65d2247d` *(historical)* | 2026-11-20 | 40 | 115 | **112** | **0** | 2 | 1 | 0 |
+| `1c2dc896` | 2026-10-12 | 40 | 115 | **112** | **0** | 2 | 1 | 0 |
+| `e2a0ac5c` | 2026-10-12 | 40 | 115 | 110 | **0** | 4 | 1 | 0 |
+| `99a3b4e8` | 2026-10-05 | 40 | 115 | 110 | **0** | 4 | 1 | 0 |
+| working tree (unanchored) | 2026-10-04 | 40 | 115 | 110 | **0** | 4 | 1 | 0 |
+| `6b54e023` | 2026-10-03 | 40 | 114 | 108 | 1 | 4 | 1 | 0 |
+| `bba5a09f` | 2026-10-01 | 40 | 92 | 54 | 38 | 0 | 0 | 0 |
+
+#### Server protocol revision inventory and non-success audit (`#119`)
+
+Server-mode qualification is **strictly independent** of the separate
+client-mode verdict below and does not claim aggregate MCP 2026-07-28
+conformance. The official suite pin is
+`@modelcontextprotocol/conformance@0.2.0-alpha.10` (`dist/index.js` sha256
+`5e06bcdc0a80da1cafd48d0ef2a7307b44fe39cc3ff2a70a0ebe11f31b2e3e6f`), verified on
+`x86_64-unknown-linux-gnu` with pinned `nightly-2026-12-02` /
+`rustc 1.102.0-nightly (852931e6d 2026-12-01)`, `asupersync =0.7.0`, and default
+features (`legacy-2024-11-05,tasks`):
+
+| server revision | support status | official suite (`0.2.0-alpha.10`) | wire qualification |
+|---|---|---|---|
+| `2026-07-28` | **Supported** (modern HTTP `POST /mcp`, modern stdio) | **40/40 scenarios, 115 checks** (`99` unique pairs, `16` repeated): `112 SUCCESS`, `0 FAILURE`, `2 WARNING`, `1 INFO`, `0 SKIPPED`; `0` unrun baseline scenarios | Official suite (`scripts/run_official_conformance.sh --mode server --suite all`) + independent wire tests (`server_protocol_qualification`, `http_disconnect_cancellation`) |
+| `2024-11-05` | **Supported** (legacy HTTP/SSE `GET /sse` + `POST /messages`, legacy stdio; default `legacy-2024-11-05` feature) | **Not supported by suite** (`--spec-version 2024-11-05` rejected by `0.2.0-alpha.10`; `0` official suite scenarios) | Independent raw wire client over HTTP/SSE and stdio against both production `Server` and `conformance_server` (`cargo test --locked -p fastmcp-rust --test server_protocol_qualification`) |
+| `2025-03-26` | **Unsupported** | `0` server scenarios (`unrun` / unsupported) | Modern surface rejects with `-32022` (`{"supported":["2026-07-28"],"requested":"2025-03-26"}`); legacy `initialize` negotiates to `2024-11-05` |
+| `2025-06-18` | **Unsupported** | `26` server scenarios (`11` 2025-only unrun) | Modern surface rejects with `-32022`; legacy `initialize` negotiates to `2024-11-05` |
+| `2025-11-25` | **Unsupported** | `32` server scenarios (`11` 2025-only unrun) | Modern surface rejects with `-32022`; legacy `initialize` negotiates to `2024-11-05` |
+
+Out-of-spec scenarios in `0.2.0-alpha.10` not executed by `--spec-version 2026-07-28 --suite all`: **21** (`11` 2025-only scenarios + `10` `[extension]` `tasks-*` scenarios). `scripts/conformance_tally.py` records every unrun scenario, all 5 severity counts, repeated check occurrences, and refuses to mark any partial or skipped run as role-eligible.
+
+**Every non-success in the 115-check `2026-07-28` server result (0 failures, 2 warnings, 1 info):**
+
+1. `server-sse-multiple-streams:server-sse-streams-functional` (`INFO`, occurrence 1) — **Expected informational output.** The scenario sends 3 concurrent `tools/list` POSTs with equal-quality `Accept: text/event-stream, application/json`. All 3 succeed (`server-accepts-multiple-post-streams` = `SUCCESS`), and `fastmcp-server` selects `application/json` on equal RFC 9110 quality ties for unary requests (`crates/fastmcp-server/src/http_admission/accept.rs`). SSE streaming is optional for unary POSTs; sending `Accept: text/event-stream` returns a functional SSE stream.
+2. `input-required-result-ignore-extra-params:sep-2322-ignore-unexpected-params` (`WARNING`, occurrence 1) — **Deliberate fail-closed `requestState` requirement.** In `0.2.0-alpha.10`, this scenario skips Round 1 and sends unsolicited `inputResponses` (`user_name` plus extra keys) without `requestState`. `fastmcp-server` refuses with `-32602` (`"final MRTR inputResponses require requestState"`, `crates/fastmcp-server/src/router.rs`) so retries always validate against framework-issued `ExpectedInputLedger` state. When `requestState` is supplied after Round 1, both production `Server` and `conformance_server` ignore extra unrecognized keys and return `resultType: "complete"`.
+3. `input-required-result-missing-input-response:sep-2322-missing-response-rerequests` (`WARNING`, occurrence 1) — **Deliberate fail-closed `requestState` and zero-progress guard.** In `0.2.0-alpha.10`, this scenario likewise skips Round 1 and sends unsolicited `inputResponses: {"wrong_key": ...}` without `requestState`, hitting the same `-32602` refusal. Even with a valid `requestState`, a zero-progress retry naming none of the outstanding inputs is refused (`"Invalid MRTR input request or response map"`, `crates/fastmcp-server/src/bidirectional.rs`) without consuming the valid continuation, while partial retries resolving at least one outstanding input re-request remaining missing inputs.
+
+**Adapter-specific behavior (`crates/fastmcp/examples/conformance_server.rs` vs production `Server`):** `conformance_server` builds directly on production `ServerBuilder` + `Server::bind_http` with zero conformance-only library features. Adapter-specific differences are strictly: (a) 31 synthetic conformance fixture tools, 3 resources/templates, 6 prompts, and 1 completion handler; (b) `ConformanceTaskSupervisor` installed via `.task_supervisor(...)` on the default in-memory `FinalTaskRuntime` (plain `ServerBuilder::new` without a supervisor refuses task creation); (c) plaintext loopback `bind_http` with no `AuthProvider`, `HttpSecurityPolicy`, or TLS; (d) default `ProtocolPolicy::Auto` exposing both `POST /mcp` (`2026-07-28`) and `GET /sse` + `POST /messages` (`2024-11-05`); and (e) shared in-memory `SessionState` and MRTR/task state across scenarios in one process.
+
+**Replay commands (`x86_64-unknown-linux-gnu`, `nightly-2026-12-02`, features `default,tasks`):**
+
+```bash
+scripts/run_official_conformance.sh --mode server --suite all
+python3 scripts/test_conformance_tally.py
+cargo test --locked -p fastmcp-rust --test server_protocol_qualification
+cargo test --locked -p fastmcp-server --test http_disconnect_cancellation
+```
 
 The `416f49a3` re-measurement (2026-12-09, `x86_64-unknown-linux-gnu` on `csd`,
 pinned `nightly-2026-12-02` / `rustc 1.102.0-nightly (852931e6d 2026-12-01)`,

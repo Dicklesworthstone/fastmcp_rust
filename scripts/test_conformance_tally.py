@@ -151,21 +151,111 @@ def tally_fresh_both_roles(parent):
             assert code == 0 and not any(status.values()), output
             report = load_report(attempt / "tally.json")
             assert report["role"] == role
+            assert set(report["severity_counts"]) == set(subject.ORDERED_STATUSES)
+            assert report["verdict"]["independent_of_other_role"] is True
             rows = report["observations"]
             if full and role == "server":
                 assert len(report["expected"]) == 40
                 assert len({(row["scenario"], row["id"]) for row in rows}) == 99
                 assert len(rows) - 99 == 16
+                assert report["unique_check_pairs"] == 99
+                assert report["repeated_check_occurrences"] == 16
+                assert report["unrun"]["unrun_role_count"] == 0
+                assert report["unrun"]["unrun_out_of_spec_count"] == 21
+                assert report["verdict"]["complete_role_selection"] is True
+                assert report["verdict"]["eligible_for_role_only"] is True
+                assert report["verdict"]["status"] == "qualified_clean"
+                assert report["protocol_inventory"]["supported_server_revisions"] == [
+                    "2026-07-28", "2024-11-05"
+                ]
+                assert report["protocol_inventory"]["unsupported_server_revision_count"] == 3
             elif full:
                 assert len(report["expected"]) == 32
                 assert sum(report["partitions"]["auth"].values()) == 100
                 assert sum(report["partitions"]["non-auth"].values()) == 55
                 assert report["counts"]["INFO"] == 25
                 assert report["counts"]["WARNING"] == report["counts"]["SKIPPED"] == 1
+                assert report["severity_counts"]["SKIPPED"] == 1
+                # A suite with SKIPPED checks must NEVER appear as supported/eligible.
+                assert report["verdict"]["eligible_for_role_only"] is False
+                assert report["verdict"]["status"] == "incomplete_skipped_checks"
             elif role == "server":
                 assert [o["occurrence"] for o in rows if o["id"] == DOUBLE] == [1, 2]
+                # A partial single-scenario run must report unrun scenarios and NEVER look supported.
+                assert report["unrun"]["unrun_role_count"] == 39
+                assert report["verdict"]["complete_role_selection"] is False
+                assert report["verdict"]["eligible_for_role_only"] is False
+                assert report["verdict"]["status"] == "incomplete_unrun_scenarios"
             else:
                 assert [o["id"] for o in rows] == ["tool-add-numbers"]
+                assert report["unrun"]["unrun_role_count"] == 31
+                assert report["verdict"]["eligible_for_role_only"] is False
+                assert report["verdict"]["status"] == "incomplete_unrun_scenarios"
+
+
+def tally_non_success_explanations_and_spec_refusals(parent):
+    # Documented 112 SUCCESS / 2 WARNING / 1 INFO server standing.
+    root = parent / "documented-server"
+    expected = subject.inventory("server", "all", "")
+    for scenario, ids in expected.items():
+        records = [record(check) for check in ids]
+        for item in records:
+            doc = subject.DOCUMENTED_SERVER_NON_SUCCESSES.get((scenario, item["id"]))
+            if doc:
+                item["status"] = doc["expected_status"]
+        emit(root, "server", scenario, records)
+    report = subject.tally(root, "server", expected, 0)
+    assert report["severity_counts"] == {
+        "SUCCESS": 112, "FAILURE": 0, "WARNING": 2, "INFO": 1, "SKIPPED": 0
+    }
+    assert report["unique_check_pairs"] == 99
+    assert report["repeated_check_occurrences"] == 16
+    assert len(report["non_successes"]) == 3
+    assert all(item["documented"] for item in report["non_successes"])
+    assert report["verdict"]["status"] == "qualified_with_documented_non_successes"
+    assert report["verdict"]["eligible_for_role_only"] is True
+    assert report["verdict"]["unexplained_non_success_count"] == 0
+
+    # Planted negative: a single SKIPPED check disqualifies even with 0 FAILUREs.
+    skipped_root = parent / "skipped-server"
+    for scenario, ids in expected.items():
+        records = [record(check) for check in ids]
+        if scenario == "tools-list":
+            records[0]["status"] = "SKIPPED"
+        emit(skipped_root, "server", scenario, records)
+    skipped_report = subject.tally(skipped_root, "server", expected, 0)
+    assert skipped_report["severity_counts"]["SKIPPED"] == 1
+    assert skipped_report["severity_counts"]["FAILURE"] == 0
+    assert skipped_report["verdict"]["eligible_for_role_only"] is False
+    assert skipped_report["verdict"]["status"] == "incomplete_skipped_checks"
+
+    # Planted negative: undocumented WARNING is surfaced as unexplained.
+    unexplained_root = parent / "unexplained-warning-server"
+    for scenario, ids in expected.items():
+        records = [record(check) for check in ids]
+        if scenario == "tools-list":
+            records[0]["status"] = "WARNING"
+        emit(unexplained_root, "server", scenario, records)
+    unexplained = subject.tally(unexplained_root, "server", expected, 0)
+    assert unexplained["verdict"]["unexplained_non_success_count"] == 1
+    assert unexplained["verdict"]["status"] == "qualified_with_unexplained_non_successes"
+
+    # Unsupported and non-suite spec versions fail closed in run_official_conformance.sh.
+    adapter = parent / "bin" / "adapter"
+    for spec_version, expected_snippet in [
+        ("2024-11-05", "server_protocol_qualification"),
+        ("2025-03-26", "unsupported by fastmcp-rust"),
+        ("2025-06-18", "unsupported by fastmcp-rust"),
+        ("2025-11-25", "unsupported by fastmcp-rust"),
+        ("not-a-version", "unsupported or malformed --spec-version"),
+    ]:
+        proc = subprocess.run(
+            ["bash", str(RUNNER), "--mode", "server", "--bin", str(adapter),
+             "--spec-version", spec_version, "--out", str(parent)],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        assert proc.returncode == 2, (spec_version, proc.returncode, proc.stderr)
+        assert expected_snippet in proc.stderr, (spec_version, proc.stderr)
 
 
 def tally_stale_or_corrupt_refused(parent):
@@ -241,6 +331,27 @@ def verify_selection(suite_js):
         names = re.findall(r"^  - (\S+)", listed.stdout, flags=re.MULTILINE)
         assert sorted(names) == sorted(subject.inventory(role, "all", ""))
         print(f"{role} inventory matches {len(names)} pinned scenarios")
+    unfiltered = subprocess.run(["node", str(suite_js), "list", "--server"],
+                                text=True, capture_output=True, timeout=20, check=True)
+    all_server_names = re.findall(r"^  - (\S+)", unfiltered.stdout, flags=re.MULTILINE)
+    accounted = (
+        set(subject.server_checks())
+        | set(subject.UNRUN_2025_ONLY_SERVER_SCENARIOS)
+        | set(subject.UNRUN_EXTENSION_SERVER_SCENARIOS)
+    )
+    assert sorted(all_server_names) == sorted(accounted), (
+        set(all_server_names) ^ accounted
+    )
+    print(f"all {len(all_server_names)} server scenarios in pinned suite accounted for "
+          f"(40 2026-07-28 + 11 2025-only + 10 extension)")
+    for version, info in subject.UNSUPPORTED_SERVER_REVISIONS.items():
+        listed = subprocess.run(["node", str(suite_js), "list", "--spec-version", version,
+                                 "--server"], text=True, capture_output=True, timeout=20, check=True)
+        names = re.findall(r"^  - (\S+)", listed.stdout, flags=re.MULTILINE)
+        assert len(names) == info["suite_server_scenarios"], (version, len(names), info)
+    legacy_probe = subprocess.run(["node", str(suite_js), "list", "--spec-version", "2024-11-05",
+                                   "--server"], text=True, capture_output=True, timeout=20, check=False)
+    assert legacy_probe.returncode != 0, "expected pinned suite to reject 2024-11-05"
 
 
 def main():
@@ -262,7 +373,8 @@ def main():
                 listener.settimeout(12)
             while True:
                 listener.accept()[0].close()
-    controls = {f.__name__: f for f in (tally_fresh_both_roles, tally_stale_or_corrupt_refused,
+    controls = {f.__name__: f for f in (tally_fresh_both_roles, tally_non_success_explanations_and_spec_refusals,
+                                        tally_stale_or_corrupt_refused,
                                         tally_wrapper_propagates_failure)}
     parent = Path(tempfile.mkdtemp(prefix="fastmcp-tally-control-"))
     print(f"retained attempts {parent}", flush=True)

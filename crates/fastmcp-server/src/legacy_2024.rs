@@ -980,9 +980,14 @@ where
                 .ok_or(Legacy2024AdapterError::invalid_params(
                     "initialize requires exact 2024 object params",
                 ))?;
-        if !params.get("protocolVersion").is_some_and(Value::is_string) {
+        let Some(protocol_version) = params.get("protocolVersion").and_then(Value::as_str) else {
             return Err(Legacy2024AdapterError::invalid_params(
                 "initialize protocolVersion must be a string",
+            ));
+        };
+        if !fastmcp_protocol::is_valid_protocol_version_token(protocol_version) {
+            return Err(Legacy2024AdapterError::invalid_params(
+                "initialize protocolVersion must be a non-empty printable ASCII token",
             ));
         }
         // An unsupported proposal still negotiates our supported version in
@@ -1807,19 +1812,27 @@ mod tests {
         let mut adapter = adapter();
         let before = adapter.snapshot();
 
-        let mut malformed = initialize();
-        malformed["params"]["protocolVersion"] = json!(2025);
-        let response = adapter.receive(binding, malformed).unwrap();
-        let Legacy2024Outbound::Response(response) = response else {
-            panic!("invalid initialize request must receive a JSON-RPC error response");
-        };
-        assert_eq!(response["error"]["code"], -32600);
-        assert_eq!(
-            response["error"]["message"],
-            "invalid exact MCP 2024-11-05 envelope"
-        );
-        assert_eq!(adapter.snapshot(), before);
-        assert_eq!(adapter.handler.methods.len(), 0);
+        for malformed_version in [
+            json!(2025),
+            json!(""),
+            json!("   "),
+            json!(" 2024-11-05"),
+            json!("2024-11-05\r\n"),
+        ] {
+            let mut malformed = initialize();
+            malformed["params"]["protocolVersion"] = malformed_version.clone();
+            let response = adapter.receive(binding, malformed).unwrap();
+            let Legacy2024Outbound::Response(response) = response else {
+                panic!("invalid initialize request must receive a JSON-RPC error response");
+            };
+            assert_eq!(response["error"]["code"], -32600, "{malformed_version:?}");
+            assert_eq!(
+                response["error"]["message"], "invalid exact MCP 2024-11-05 envelope",
+                "{malformed_version:?}"
+            );
+            assert_eq!(adapter.snapshot(), before);
+            assert_eq!(adapter.handler.methods.len(), 0);
+        }
     }
 
     #[test]

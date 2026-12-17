@@ -288,6 +288,14 @@ path = "tests/readme_examples.rs"
 # tests need the three opt-in readme_* binaries above.
 required-features = ["legacy-2024-11-05"]
 
+[[test]]
+name = "server_protocol_qualification"
+path = "tests/server_protocol_qualification.rs"
+# Exercises both advertised server protocol revisions (2026-07-28 and
+# 2024-11-05) and compares the production Server against the live
+# `conformance_server` binary using an independent raw wire client.
+required-features = ["legacy-2024-11-05", "tasks"]
+
 [[example]]
 name = "bench"
 path = "examples/bench.rs"
