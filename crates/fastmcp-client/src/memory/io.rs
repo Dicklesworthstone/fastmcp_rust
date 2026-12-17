@@ -6,8 +6,8 @@
 //! ingress, cancellation, subscription, and typed-result machinery.
 
 use super::{
-    MemoryExecutor, admit_frame, checkpoint, fail_transport, subscriptions, transport_error_to_mcp,
-    wait_turn,
+    MemoryExecutor, Submission, admit_frame, checkpoint, fail_transport, subscriptions,
+    transport_error_to_mcp, wait_turn,
 };
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
@@ -39,7 +39,13 @@ type NativeWriter = AsyncStdioSendHalf<Box<dyn AsyncWrite + Unpin + Send>>;
 // Both halves are polled serially by the same connection driver.
 struct NativeInput<R> {
     reader: R,
-    partial_document: Arc<AtomicBool>,
+    state: Arc<NativeInputState>,
+}
+
+#[derive(Default)]
+struct NativeInputState {
+    partial_document: AtomicBool,
+    read_pending: AtomicBool,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for NativeInput<R> {
@@ -50,11 +56,17 @@ impl<R: AsyncRead + Unpin> AsyncRead for NativeInput<R> {
     ) -> Poll<std::io::Result<()>> {
         let start = buffer.filled().len();
         let result = Pin::new(&mut self.reader).poll_read(task, buffer);
+        // The codec can also yield voluntarily between chunks. Only a
+        // pending read means we have exhausted the immediately ready bytes.
+        self.state
+            .read_pending
+            .store(result.is_pending(), Ordering::Relaxed);
         if let Poll::Ready(Ok(())) = &result {
             // A chunk of spaces alone leaves the previous prefix intact.
             for &byte in buffer.filled().iter().skip(start).rev() {
                 if byte == b'\n' || !byte.is_ascii_whitespace() {
-                    self.partial_document
+                    self.state
+                        .partial_document
                         .store(byte != b'\n', Ordering::Relaxed);
                     break;
                 }
@@ -88,7 +100,7 @@ pub(super) enum ClientReceiver {
 
 pub(super) struct StdioClientSender {
     writer: Option<NativeWriter>,
-    partial_document: Arc<AtomicBool>,
+    input: Arc<NativeInputState>,
     staged: Option<JsonRpcMessage>,
     control: Option<PendingControlWrite>,
 }
@@ -162,10 +174,10 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let partial_document = Arc::new(AtomicBool::new(false));
+    let input = Arc::new(NativeInputState::default());
     let reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(NativeInput {
         reader,
-        partial_document: Arc::clone(&partial_document),
+        state: Arc::clone(&input),
     });
     let writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(writer);
     let (receiver, sender) = AsyncStdioTransport::from_io(reader, writer).into_split();
@@ -173,7 +185,7 @@ where
         ClientReceiver::Stdio(Some(receiver)),
         ClientSender::Stdio(Box::new(StdioClientSender {
             writer: Some(sender),
-            partial_document,
+            input,
             staged: None,
             control: None,
         })),
@@ -300,7 +312,7 @@ impl ClientSender {
         cancellation: &McpRequestCancellation,
         deadline: Instant,
         before_send: &mut F,
-        publication: Option<&PublicationObservation>,
+        publication: Submission<&PublicationObservation>,
     ) -> McpResult<()>
     where
         F: FnMut() -> McpResult<()>,
@@ -528,7 +540,7 @@ impl ClientSender {
         deadline: Instant,
         message: &JsonRpcMessage,
         before_send: &mut F,
-        publication: Option<&PublicationObservation>,
+        publication: Submission<&PublicationObservation>,
     ) -> McpResult<()>
     where
         F: FnMut() -> McpResult<()>,
@@ -540,7 +552,7 @@ impl ClientSender {
                 TransportError::Closed,
             ));
         };
-        let partial_document = &stdio.partial_document;
+        let input = &stdio.input;
         let Some(writer) = stdio.writer.as_mut() else {
             return Err(fail_transport(
                 executor,
@@ -561,16 +573,19 @@ impl ClientSender {
                 cx,
                 message,
                 || {
-                    if let Some(publication) = publication {
-                        publication.mark_published();
+                    if let Submission::Tracked(observation) = publication {
+                        observation.mark_published();
                     }
                 },
                 || {
-                    let partial = partial_document.load(Ordering::Relaxed);
+                    let partial = input.partial_document.load(Ordering::Relaxed);
                     executor.external_frame_written(message, partial);
                     line_written.store(true, Ordering::Relaxed);
                 },
             ));
+            const PROXY_READ_BATCH: usize = 64;
+            let proxy = matches!(publication, Submission::Proxy);
+            let mut ready_frames = 0;
             loop {
                 let maintenance = executor.poll_timeouts_at(cx, Instant::now());
                 subscriptions.discard_failed_events();
@@ -581,12 +596,31 @@ impl ClientSender {
                 // A stalled writer can become writable while a sibling is
                 // receiving a batch of lines. Preserve their earlier ownership
                 // until the delimiter is written, then give flush priority.
-                let buffered =
-                    !line_written.load(Ordering::Relaxed) && receiver.has_buffered_stdio_frame();
+                let buffered = !proxy
+                    && !line_written.load(Ordering::Relaxed)
+                    && receiver.has_buffered_stdio_frame();
                 let mut receiving = pin!(receiver.recv_with_source_async(cx));
                 let mut progress = pin!(poll_fn(|task| {
                     if buffered {
                         return receiving.as_mut().poll(task).map(WriteTurn::Received);
+                    }
+                    // Unread lines may still be waiting in the underlying
+                    // reader, including when read and write wake together.
+                    // Probe before each proxy write until its delimiter.
+                    let probe = proxy && !line_written.load(Ordering::Relaxed);
+                    if probe {
+                        if let Poll::Ready(frame) = receiving.as_mut().poll(task) {
+                            return Poll::Ready(WriteTurn::Received(frame));
+                        }
+                        if !input.read_pending.load(Ordering::Relaxed) {
+                            return Poll::Pending;
+                        }
+                        if let Err(error) = checkpoint(cx, cancellation) {
+                            return Poll::Ready(WriteTurn::Refused(error));
+                        }
+                        if Instant::now() >= deadline {
+                            return Poll::Ready(WriteTurn::Refused(McpError::request_cancelled()));
+                        }
                     }
                     // Capacity and a retained flush may outlive the operation's
                     // authority. Revalidate before polling the actual writer,
@@ -598,7 +632,13 @@ impl ClientSender {
                     if let Poll::Ready(result) = sending.as_mut().poll(task) {
                         return Poll::Ready(WriteTurn::Sent(result));
                     }
-                    receiving.as_mut().poll(task).map(WriteTurn::Received)
+                    // The write itself can synchronously release a reply.
+                    // When only flush is pending, route it on this same turn.
+                    if probe && !line_written.load(Ordering::Relaxed) {
+                        Poll::Pending
+                    } else {
+                        receiving.as_mut().poll(task).map(WriteTurn::Received)
+                    }
                 }));
                 match wait_turn(cx, cancellation, Some(deadline), progress.as_mut()).await? {
                     Some(WriteTurn::Sent(Ok(()))) => break Ok(()),
@@ -606,6 +646,15 @@ impl ClientSender {
                     Some(WriteTurn::Sent(Err(error))) => break Err(transport_error_to_mcp(error)),
                     Some(WriteTurn::Received(Ok(frame))) => {
                         admit_frame(executor, subscriptions, cx, frame)?;
+                        // A continuously readable peer must still let the
+                        // caller cancel or run other work between batches.
+                        if proxy && !line_written.load(Ordering::Relaxed) {
+                            ready_frames += 1;
+                            if ready_frames == PROXY_READ_BATCH {
+                                asupersync::runtime::yield_now().await;
+                                ready_frames = 0;
+                            }
+                        }
                     }
                     Some(WriteTurn::Received(Err(TransportError::Cancelled))) => {
                         break Err(McpError::request_cancelled());

@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     MemoryClient, MemoryClientBuilder, MemoryExtensionEvent, MemoryRequestEvent,
-    MemoryRequestExecution, checkpoint,
+    MemoryRequestExecution, Submission, checkpoint,
 };
 use crate::session::{ClientExtensionResultAdmission, ClientExtensionRuntime};
 use crate::{
@@ -237,7 +237,7 @@ impl MemoryClient {
             parameters,
             self.timeout_policy,
             true,
-            None,
+            Submission::Proxy,
         )
         .await
     }
@@ -624,9 +624,12 @@ impl MemoryClient {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
         let admission = self.require_tasks()?.admit_request(method)?;
-        let parameters = match metadata {
-            Some(metadata) => self.parameters_with_proxy_metadata(parameters, metadata, true)?,
-            None => self.parameters_with_tasks(parameters, true)?,
+        let (parameters, publication) = match metadata {
+            Some(metadata) => (
+                self.parameters_with_proxy_metadata(parameters, metadata, true)?,
+                Submission::Proxy,
+            ),
+            None => (self.parameters_with_tasks(parameters, true)?, Submission::Direct),
         };
         let mut execution = self
             .execute_admitted_extension_checked(
@@ -636,6 +639,7 @@ impl MemoryClient {
                 parameters,
                 self.timeout_policy,
                 admission,
+                publication,
                 before_send,
             )
             .await?;

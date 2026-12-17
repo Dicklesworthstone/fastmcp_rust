@@ -132,6 +132,16 @@ struct SubmissionAttempt {
     execution: Option<MemoryRequestExecution>,
 }
 
+// A proxy reuses one upstream across downstream callers. Its writer must
+// service readable input before letting a new caller own notifications.
+// Only a tracked Task submission needs evidence of the first accepted byte.
+#[derive(Clone, Copy)]
+enum Submission<T> {
+    Direct,
+    Proxy,
+    Tracked(T),
+}
+
 /// One independently owned ordinary modern request on a [`MemoryClient`].
 ///
 /// Dropping an unfinished handle elects local cancellation immediately. Its
@@ -817,7 +827,7 @@ impl MemoryClient {
             parameters,
             self.timeout_policy,
             false,
-            None,
+            Submission::Proxy,
         )
         .await
     }
@@ -1000,7 +1010,7 @@ impl MemoryClient {
             parameters,
             timeout_policy,
             allow_tasks,
-            attempt,
+            attempt.map_or(Submission::Direct, Submission::Tracked),
         )
         .await
     }
@@ -1013,7 +1023,7 @@ impl MemoryClient {
         parameters: Value,
         timeout_policy: RequestTimeoutPolicy,
         allow_tasks: bool,
-        attempt: Option<&mut SubmissionAttempt>,
+        submission: Submission<&mut SubmissionAttempt>,
     ) -> McpResult<MemoryRequestExecution> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
@@ -1032,9 +1042,13 @@ impl MemoryClient {
         self.sender.check_request(&wire)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         let deferred = self.sender.is_stdio();
-        let (publication, slot) = match attempt {
-            Some(attempt) => (Some(&attempt.publication), Some(&mut attempt.execution)),
-            None => (None, None),
+        let (publication, slot) = match submission {
+            Submission::Tracked(attempt) => (
+                Submission::Tracked(&attempt.publication),
+                Some(&mut attempt.execution),
+            ),
+            Submission::Direct => (Submission::Direct, None),
+            Submission::Proxy => (Submission::Proxy, None),
         };
         let inner = loop {
             self.flush_controls(cx, cancellation, deadline).await?;
@@ -1058,8 +1072,8 @@ impl MemoryClient {
                     timeout_policy,
                     |message| {
                         queued = permit.send_memory_request(receiver, message)?;
-                        if let Some(publication) = publication {
-                            publication.mark_published();
+                        if let Submission::Tracked(observation) = publication {
+                            observation.mark_published();
                         }
                         Ok(())
                     },
@@ -1195,6 +1209,7 @@ impl MemoryClient {
             parameters,
             timeout_policy,
             admission,
+            Submission::Direct,
             || Ok(()),
         )
         .await
@@ -1202,7 +1217,7 @@ impl MemoryClient {
 
     /// Revalidates retained operation authority at the publication boundary.
     /// A full channel may outlive authority that was valid at initial admission.
-    pub(super) async fn execute_admitted_extension_checked<F>(
+    async fn execute_admitted_extension_checked<F>(
         &mut self,
         cx: &Cx,
         cancellation: &McpRequestCancellation,
@@ -1210,6 +1225,7 @@ impl MemoryClient {
         mut parameters: Value,
         timeout_policy: RequestTimeoutPolicy,
         admission: ClientExtensionResultAdmission,
+        publication: Submission<&io::PublicationObservation>,
         mut before_send: F,
     ) -> McpResult<MemoryExtensionExecution>
     where
@@ -1266,7 +1282,7 @@ impl MemoryClient {
                 }
             }
         };
-        self.flush_staged_checked(cx, cancellation, deadline, &mut before_send, None)
+        self.flush_staged_checked(cx, cancellation, deadline, &mut before_send, publication)
             .await?;
         if deferred {
             self.executor.confirm_external_commit(&mut inner)?;
@@ -2071,8 +2087,14 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         deadline: Instant,
     ) -> McpResult<()> {
-        self.flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()), None)
-            .await
+        self.flush_staged_checked(
+            cx,
+            cancellation,
+            deadline,
+            &mut || Ok(()),
+            Submission::Direct,
+        )
+        .await
     }
 
     async fn flush_staged_checked<F>(
@@ -2081,7 +2103,7 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         deadline: Instant,
         before_send: &mut F,
-        publication: Option<&io::PublicationObservation>,
+        publication: Submission<&io::PublicationObservation>,
     ) -> McpResult<()>
     where
         F: FnMut() -> McpResult<()>,

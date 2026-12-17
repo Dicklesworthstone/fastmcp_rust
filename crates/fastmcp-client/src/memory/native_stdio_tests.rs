@@ -17,6 +17,8 @@ struct Wire {
     output: Vec<u8>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
+    cancel_on_idle_read: Option<McpRequestCancellation>,
+    reply_on_delimiter: Option<String>,
     write_budget: Option<usize>,
     // Accept only a prefix on one poll, then immediately allow the rest.
     next_write_limit: Option<usize>,
@@ -89,6 +91,10 @@ impl AsyncRead for Reader {
         let mut wire = self.0.0.lock().unwrap();
         if wire.input.is_empty() {
             wire.read_waker = Some(task.waker().clone());
+            if let Some(cancellation) = wire.cancel_on_idle_read.take() {
+                drop(wire);
+                cancellation.cancel();
+            }
             return Poll::Pending;
         }
         let count = buffer.remaining().min(wire.input.len());
@@ -125,6 +131,12 @@ impl AsyncWrite for Writer {
         wire.output.extend_from_slice(&buffer[..count]);
         if let Some(budget) = &mut wire.write_budget {
             *budget -= count;
+        }
+        if buffer[..count].ends_with(b"\n")
+            && let Some(reply) = wire.reply_on_delimiter.take()
+        {
+            drop(wire);
+            self.0.input(&reply);
         }
         Poll::Ready(Ok(count))
     }
@@ -1023,20 +1035,194 @@ fn async_stdio_client_admits_replies_and_progress_only_after_the_complete_line()
     });
 }
 
+fn log_frame(data: &str) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc":"2.0", "method":"notifications/message",
+            "params":{"level":"info","data":data},
+        }),
+    )
+}
+
+async fn proxy_list(
+    cx: &Cx,
+    client: &mut AsyncStdioClient,
+    cancellation: &McpRequestCancellation,
+) -> McpResult<AsyncStdioRequestExecution> {
+    let implementation = client.session.modern_client_implementation();
+    client
+        .execute_core_for_proxy(
+            cx,
+            cancellation,
+            "tools/list",
+            serde_json::json!({}),
+            &implementation,
+            &ClientCapabilities::default(),
+        )
+        .await
+}
+
+#[test]
+fn async_stdio_proxy_probes_unread_frames_before_initial_and_resumed_writes() {
+    run(|cx| async move {
+        for budget in [None, Some(0), Some(7)] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            peer.0.lock().unwrap().write_budget = budget;
+            let mut sending = Box::pin(proxy_list(&cx, &mut client, &live));
+            if budget.is_some() {
+                assert!(poll_once(sending.as_mut()).await.is_pending());
+            }
+            // The old result and a log prefix become readable at the same
+            // time as the writer. The suffix needs the outgoing delimiter.
+            peer.result(2, tools());
+            let old = log_frame("old");
+            let (prefix, suffix) = old.split_at(12);
+            peer.input(prefix);
+            peer.resume();
+            let mut owner = sending.await.unwrap();
+            assert_eq!(owner.request_id(), &RequestId::Number(2));
+            assert_eq!(peer.messages().len(), 2);
+            let unmatched = client.take_uncorrelated_responses();
+            assert_eq!(unmatched.len(), 1);
+            assert_eq!(unmatched[0].id, Some(RequestId::Number(2)));
+            peer.input(suffix);
+            peer.input(&log_frame("live"));
+            peer.result(2, tools());
+            let mut observed = Vec::new();
+            let event = client
+                .next_event_with_server_notifications(&cx, &live, &mut owner, &mut |notice| {
+                    observed.push(notice.params.unwrap()["data"].clone());
+                })
+                .await
+                .unwrap();
+            assert!(matches!(event, Some(AsyncStdioRequestEvent::Result(_))));
+            assert_eq!(observed, ["live"]);
+            let retained = client.take_server_notifications();
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].params.as_ref().unwrap()["data"], "old");
+            assert!(client.take_uncorrelated_responses().is_empty());
+        }
+    });
+}
+
+#[test]
+fn async_stdio_proxy_ignores_unread_logs_across_read_turns() {
+    run(|cx| async move {
+        for cancel in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let token = McpRequestCancellation::new();
+            // Blank input alone crosses a cooperative codec yield. There
+            // is no unfinished JSON prefix to protect the log that follows.
+            peer.input(&" ".repeat(80 * 1024));
+            peer.input("\n");
+            peer.input(&log_frame("queued"));
+            let mut sending = Box::pin(proxy_list(&cx, &mut client, &token));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            assert_eq!(peer.messages().len(), 1);
+            let live = McpRequestCancellation::new();
+            let mut owner = if cancel {
+                token.cancel();
+                assert_eq!(
+                    sending.await.unwrap_err().code,
+                    McpErrorCode::RequestCancelled
+                );
+                assert_eq!(peer.messages().len(), 1);
+                assert!(client.executor.pending_records().is_empty());
+                assert!(!client.executor.has_external_controls(&cx).unwrap());
+                proxy_list(&cx, &mut client, &live).await.unwrap()
+            } else {
+                sending.await.unwrap()
+            };
+            assert_eq!(owner.request_id(), &RequestId::Number(2));
+            assert_eq!(peer.messages().len(), 2);
+            peer.result(2, tools());
+            let mut observed = Vec::new();
+            let event = client
+                .next_event_with_server_notifications(&cx, &live, &mut owner, &mut |notice| {
+                    observed.push(notice);
+                })
+                .await
+                .unwrap();
+            assert!(matches!(event, Some(AsyncStdioRequestEvent::Result(_))));
+            assert!(observed.is_empty());
+            let retained = client.take_server_notifications();
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].params.as_ref().unwrap()["data"], "queued");
+        }
+    });
+}
+
+#[test]
+fn async_stdio_proxy_rechecks_cancellation_and_routes_an_inline_reply_before_flush() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let stopped = McpRequestCancellation::new();
+        let before = {
+            let mut wire = peer.0.lock().unwrap();
+            wire.cancel_on_idle_read = Some(stopped.clone());
+            wire.output.clone()
+        };
+        let error = proxy_list(&cx, &mut client, &stopped).await.unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert!(stopped.is_cancel_requested());
+        assert_eq!(peer.0.lock().unwrap().output, before);
+        assert!(client.executor.pending_records().is_empty());
+        assert!(!client.executor.has_external_controls(&cx).unwrap());
+        peer.assert_handles_dropped(false);
+
+        let live = McpRequestCancellation::new();
+        {
+            let mut wire = peer.0.lock().unwrap();
+            wire.hold_flush = true;
+            wire.reply_on_delimiter = Some(format!(
+                "{}\n",
+                serde_json::json!({"jsonrpc":"2.0","id":2,"result":tools()}),
+            ));
+        }
+        let mut sending = Box::pin(proxy_list(&cx, &mut client, &live));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        {
+            let wire = peer.0.lock().unwrap();
+            assert!(wire.reply_on_delimiter.is_none());
+            assert!(wire.input.is_empty());
+        }
+        peer.resume();
+        let mut owner = sending.await.unwrap();
+        assert_eq!(owner.request_id(), &RequestId::Number(2));
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut owner).await,
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+        assert_eq!(peer.messages().len(), 2);
+    });
+}
+
+#[test]
+fn async_stdio_proxy_terminal_ingress_prevents_publication() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let before = peer.0.lock().unwrap().output.clone();
+        peer.input("{malformed}\n");
+        let error = proxy_list(&cx, &mut client, &McpRequestCancellation::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert_eq!(error.message, crate::TRANSPORT_CODEC_ERROR);
+        assert_eq!(peer.0.lock().unwrap().output, before);
+        assert!(client.executor.pending_records().is_empty());
+        assert!(client.take_cancellation_events().is_empty());
+        assert!(client.is_closed());
+        peer.assert_handles_dropped(true);
+    });
+}
+
 #[test]
 fn async_stdio_observer_excludes_early_and_late_logs_during_flush() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;
         let live = McpRequestCancellation::new();
-        let log = |data: &str| {
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "jsonrpc":"2.0", "method":"notifications/message",
-                    "params":{"level":"info","data":data},
-                }),
-            )
-        };
         {
             let mut wire = peer.0.lock().unwrap();
             wire.write_budget = Some(7);
@@ -1045,9 +1231,9 @@ fn async_stdio_observer_excludes_early_and_late_logs_during_flush() {
         let mut sending =
             Box::pin(client.execute_core(&cx, &live, "tools/list", serde_json::json!({})));
         assert!(poll_once(sending.as_mut()).await.is_pending());
-        let split = log("split");
+        let split = log_frame("split");
         let (prefix, suffix) = split.split_at(12);
-        peer.input(&log("early"));
+        peer.input(&log_frame("early"));
         peer.input(prefix);
         assert!(poll_once(sending.as_mut()).await.is_pending());
         assert!(peer.0.lock().unwrap().input.is_empty());
@@ -1058,9 +1244,9 @@ fn async_stdio_observer_excludes_early_and_late_logs_during_flush() {
         assert!(poll_once(sending.as_mut()).await.is_pending());
         assert_eq!(peer.messages().len(), 2);
         peer.input(suffix);
-        peer.input(&log("live"));
+        peer.input(&log_frame("live"));
         peer.result(2, tools());
-        peer.input(&log("late"));
+        peer.input(&log_frame("late"));
         assert!(poll_once(sending.as_mut()).await.is_pending());
         assert!(peer.0.lock().unwrap().input.is_empty());
         peer.resume();
@@ -1884,6 +2070,85 @@ fn async_stdio_client_retained_control_deadline_fails_connection_without_canceli
         );
         assert_eq!(peer.0.lock().unwrap().output.len(), before);
         assert!(!live.is_cancel_requested());
+    });
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn async_stdio_proxy_task_creation_and_get_exclude_unread_logs() {
+    run(|cx| async move {
+        let (mut client, peer) = connect_with(
+            &cx,
+            builder().with_tasks(),
+            serde_json::json!({"extensions":{"io.modelcontextprotocol/tasks":{}}}),
+        )
+        .await;
+        let live = McpRequestCancellation::new();
+        let implementation = client.session.modern_client_implementation();
+        let capabilities = ClientCapabilities {
+            extensions: Some(BTreeMap::from([(
+                TASKS_EXTENSION_NAME.to_owned(),
+                serde_json::json!({}),
+            )])),
+            ..ClientCapabilities::default()
+        };
+        peer.input(&log_frame("before creation"));
+        let mut owner = client
+            .execute_task_core_for_proxy(
+                &cx,
+                &live,
+                serde_json::json!({"name":"work", "arguments":{}}),
+                &implementation,
+                &capabilities,
+            )
+            .await
+            .unwrap();
+        let mut result = serde_json::json!({
+            "resultType":"task", "taskId":"native-task", "status":"working",
+            "createdAt":"2026-07-28T12:00:00Z", "lastUpdatedAt":"2026-07-28T12:00:00Z",
+            "ttlMs":60_000,
+        });
+        peer.input(&log_frame("creating"));
+        peer.result(2, result.clone());
+        let mut observed = Vec::new();
+        let event = client
+            .next_event_with_server_notifications(&cx, &live, &mut owner, &mut |notice| {
+                observed.push(notice.params.unwrap()["data"].clone());
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            event,
+            Some(AsyncStdioRequestEvent::Result(result))
+                if matches!(*result, CoreResult::Final(FinalCoreResult::ToolsCallTask { .. }))
+        ));
+        assert_eq!(observed, ["creating"]);
+
+        peer.input(&log_frame("before get"));
+        let mut on_log = |message: fastmcp_protocol::FinalLogMessageParams| {
+            observed.push(message.data);
+        };
+        let id = crate::FinalTaskId::parse("native-task").unwrap();
+        let mut read = Box::pin(client.get_task_final_with_metadata(
+            &cx,
+            &live,
+            id.clone(),
+            FinalRequestMeta::new(capabilities),
+            &mut on_log,
+        ));
+        assert!(poll_once(read.as_mut()).await.is_pending());
+        assert_eq!(peer.messages().len(), 3);
+        peer.input(&log_frame("reading"));
+        result["resultType"] = serde_json::json!("complete");
+        peer.result(3, result);
+        assert_eq!(read.await.unwrap().task.base().task_id, id);
+        assert_eq!(observed, ["creating", "reading"]);
+        let retained: Vec<_> = client
+            .take_server_notifications()
+            .into_iter()
+            .map(|notice| notice.params.unwrap()["data"].clone())
+            .collect();
+        assert_eq!(retained, ["before creation", "before get"]);
     });
 }
 

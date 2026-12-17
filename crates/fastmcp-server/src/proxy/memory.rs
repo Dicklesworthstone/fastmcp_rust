@@ -2320,14 +2320,13 @@ mod tests {
                 )
             };
             let invalid = log("invalid", "malformed");
-            for malformed_is_current in [false, true] {
-                // Only the position of the malformed frame changes. Discovery
-                // and the earlier log arrive in the same physical read.
-                let (before, after) = if malformed_is_current {
-                    ("", invalid.as_str())
-                } else {
-                    (invalid.as_str(), "")
-                };
+            // Move only the malformed frame between discovery read-ahead,
+            // unread input and the response to the new request.
+            for (before, unread, after) in [
+                (invalid.as_str(), "", ""),
+                ("", invalid.as_str(), ""),
+                ("", "", invalid.as_str()),
+            ] {
                 let capabilities = json!({"tools":{},"logging":{}});
                 let discovery_batch = format!(
                     "{}\n{}{before}",
@@ -2354,6 +2353,11 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(peer.lock().unwrap().input.is_empty());
+                {
+                    let mut wire = peer.lock().unwrap();
+                    wire.input.extend(log("info", "queued").bytes());
+                    wire.input.extend(unread.bytes());
+                }
                 let proxy = ProxyClient::from_async_stdio(client, 29).unwrap();
                 let sink = Arc::new(Notifications::default());
                 let ctx = McpContext::new(cx.clone(), 14)
@@ -2368,7 +2372,7 @@ mod tests {
                     )
                     .await;
                 assert_eq!(*sink.logs.lock().unwrap(), [json!("current")]);
-                if malformed_is_current {
+                if !after.is_empty() {
                     let error = result.unwrap_err();
                     assert_eq!(error.code, McpErrorCode::InvalidRequest);
                     assert_eq!(

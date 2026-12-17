@@ -738,7 +738,17 @@ fn native_memory_tasks_silent_listener_yields_receive_custody_to_control_request
     });
 }
 
+// A reply becomes readable only after the corresponding request line.
+// A pre-publication read must neither cancel the caller nor consume a reply.
+#[derive(Default)]
+struct NativeOutput {
+    bytes: Vec<u8>,
+    requests: usize,
+    reader: Option<std::task::Waker>,
+}
+
 struct NativeReader {
+    output: Arc<StdMutex<NativeOutput>>,
     frames: std::collections::VecDeque<Vec<u8>>,
     offset: usize,
     delivered: usize,
@@ -748,12 +758,19 @@ struct NativeReader {
 impl AsyncRead for NativeReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        task: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let Some(frame) = self.frames.front() else {
             return Poll::Ready(Ok(()));
         };
+        {
+            let mut output = self.output.lock().unwrap();
+            if self.delivered >= output.requests {
+                output.reader = Some(task.waker().clone());
+                return Poll::Pending;
+            }
+        }
         let size = frame.len();
         let count = buffer.remaining().min(size - self.offset);
         buffer.put_slice(&frame[self.offset..self.offset + count]);
@@ -772,14 +789,23 @@ impl AsyncRead for NativeReader {
     }
 }
 
-struct NativeWriter(Arc<StdMutex<Vec<u8>>>);
+struct NativeWriter(Arc<StdMutex<NativeOutput>>);
 impl AsyncWrite for NativeWriter {
     fn poll_write(
         self: Pin<&mut Self>,
         _: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        let mut output = self.0.lock().unwrap();
+        output.bytes.extend_from_slice(bytes);
+        if bytes.ends_with(b"\n") {
+            output.requests += 1;
+            let reader = output.reader.take();
+            drop(output);
+            if let Some(reader) = reader {
+                reader.wake();
+            }
+        }
         Poll::Ready(Ok(bytes.len()))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -803,7 +829,7 @@ fn native_async_stdio_tasks_receipt_survives_cancellation_and_connection_remains
         .into_iter()
         .map(|frame| format!("{frame}\n").into_bytes())
         .collect();
-        let output = Arc::new(StdMutex::new(Vec::new()));
+        let output = Arc::new(StdMutex::new(NativeOutput::default()));
         let client = MemoryClient::builder(ClientInfo {
             name: "native-gateway".to_owned(),
             version: "1".to_owned(),
@@ -812,6 +838,7 @@ fn native_async_stdio_tasks_receipt_survives_cancellation_and_connection_remains
         .connect_stdio_io(
             &cx,
             NativeReader {
+                output: output.clone(),
                 frames,
                 offset: 0,
                 delivered: 0,
@@ -845,7 +872,7 @@ fn native_async_stdio_tasks_receipt_survives_cancellation_and_connection_remains
         };
         assert_eq!(serde_json::to_string(&result).unwrap(), EXACT_RESULT);
         backend.close(&cx).await.unwrap();
-        let wire = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let wire = String::from_utf8(output.lock().unwrap().bytes.clone()).unwrap();
         let methods: Vec<String> = wire
             .lines()
             .map(|line| serde_json::from_str::<JsonRpcRequest>(line).unwrap().method)
@@ -872,7 +899,7 @@ fn native_async_stdio_proxy_stop_preserves_only_a_committed_task_creation_receip
             .into_iter()
             .map(|frame| format!("{frame}\n").into_bytes())
             .collect();
-            let output = Arc::new(StdMutex::new(Vec::new()));
+            let output = Arc::new(StdMutex::new(NativeOutput::default()));
             let client = MemoryClient::builder(ClientInfo {
                 name: "native-gateway".to_owned(),
                 version: "1".to_owned(),
@@ -881,6 +908,7 @@ fn native_async_stdio_proxy_stop_preserves_only_a_committed_task_creation_receip
             .connect_stdio_io(
                 &cx,
                 NativeReader {
+                    output: output.clone(),
                     frames,
                     offset: 0,
                     delivered: 0,
@@ -926,7 +954,7 @@ fn native_async_stdio_proxy_stop_preserves_only_a_committed_task_creation_receip
             assert!(ctx.ensure_live().is_ok());
             assert!(backend.prepare_native_memory_request().is_err());
             backend.close(&cx).await.unwrap();
-            let wire = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+            let wire = String::from_utf8(output.lock().unwrap().bytes.clone()).unwrap();
             let methods: Vec<String> = wire
                 .lines()
                 .map(|line| serde_json::from_str::<JsonRpcRequest>(line).unwrap().method)
@@ -949,7 +977,7 @@ fn native_async_stdio_task_read_withholds_same_turn_cancelled_result_and_reuses_
         .into_iter()
         .map(|frame| format!("{frame}\n").into_bytes())
         .collect();
-        let output = Arc::new(StdMutex::new(Vec::new()));
+        let output = Arc::new(StdMutex::new(NativeOutput::default()));
         let client = MemoryClient::builder(ClientInfo {
             name: "native-gateway".to_owned(),
             version: "1".to_owned(),
@@ -958,6 +986,7 @@ fn native_async_stdio_task_read_withholds_same_turn_cancelled_result_and_reuses_
         .connect_stdio_io(
             &cx,
             NativeReader {
+                output: output.clone(),
                 frames,
                 offset: 0,
                 delivered: 0,
@@ -992,7 +1021,7 @@ fn native_async_stdio_task_read_withholds_same_turn_cancelled_result_and_reuses_
         };
         assert_eq!(serde_json::to_string(&result).unwrap(), EXACT_RESULT);
         backend.close(&cx).await.unwrap();
-        let wire = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let wire = String::from_utf8(output.lock().unwrap().bytes.clone()).unwrap();
         let requests: Vec<JsonRpcRequest> = wire
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
