@@ -1328,6 +1328,35 @@ impl MemoryClient {
             .await
     }
 
+    /// Takes an already routed core result without driving the transport or
+    /// invoking callbacks. The executor checks both the owner and generation.
+    fn try_take_core_result(
+        &mut self,
+        execution: &mut MemoryRequestExecution,
+    ) -> McpResult<Option<Box<CoreResult>>> {
+        let Some((response, source, _, received_at)) = self
+            .executor
+            .try_take_received_response(&mut execution.inner)?
+        else {
+            return Ok(None);
+        };
+        execution.finished = true;
+        execution.received_at = Some(received_at);
+        let (result, diagnostic) = decode_response(
+            &execution.request,
+            response,
+            source.as_deref(),
+            execution.allow_tasks,
+        )?;
+        if let Some(diagnostic) = diagnostic {
+            if self.cache_diagnostics.len() == MAX_DIAGNOSTICS {
+                self.cache_diagnostics.pop_front();
+            }
+            self.cache_diagnostics.push_back(diagnostic);
+        }
+        Ok(Some(Box::new(result)))
+    }
+
     async fn next_event_observed(
         &mut self,
         cx: &Cx,
@@ -1364,25 +1393,8 @@ impl MemoryClient {
             if let Some(notification) = execution.inner.pop_stream_notification() {
                 return Ok(Some(MemoryRequestEvent::Notification(notification)));
             }
-            if let Some((response, source, _, received_at)) = self
-                .executor
-                .try_take_received_response(&mut execution.inner)?
-            {
-                execution.finished = true;
-                execution.received_at = Some(received_at);
-                let result = decode_response(
-                    &execution.request,
-                    response,
-                    source.as_deref(),
-                    execution.allow_tasks,
-                )?;
-                if let Some(diagnostic) = result.1 {
-                    if self.cache_diagnostics.len() == MAX_DIAGNOSTICS {
-                        self.cache_diagnostics.pop_front();
-                    }
-                    self.cache_diagnostics.push_back(diagnostic);
-                }
-                return Ok(Some(MemoryRequestEvent::Result(Box::new(result.0))));
+            if let Some(result) = self.try_take_core_result(execution)? {
+                return Ok(Some(MemoryRequestEvent::Result(result)));
             }
             maintenance?;
             self.ensure_open()?;

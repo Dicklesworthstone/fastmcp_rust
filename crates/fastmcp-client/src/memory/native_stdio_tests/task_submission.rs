@@ -242,6 +242,215 @@ fn early_task_reply(peer: &Peer, wire_id: &str) {
     ));
 }
 
+fn assert_early_task(outcome: FinalToolCallOutcome) {
+    assert!(
+        matches!(
+            outcome,
+            FinalToolCallOutcome::Task(receipt)
+                if receipt.task.base().task_id.as_str() == "early-task"
+                    && serde_json::to_string(&receipt)
+                        .is_ok_and(|source| source.contains("7.30e-2"))
+        ),
+        "the interrupted operation must retain the exact Task ID and numeric extras"
+    );
+}
+
+#[test]
+fn async_stdio_tasks_mrtr_cancellation_only_recovers_a_matched_task() {
+    run(|cx| async move {
+        for reply in ["task", "wrong-id", "missing", "invalid", "complete", "input"] {
+            let (mut client, peer) = tasks_client(&cx).await;
+            let executor = client.executor.clone();
+            let token = McpRequestCancellation::new();
+            let mut callbacks = 0;
+            peer.0.lock().unwrap().hold_flush = true;
+            let mut call = Box::pin(client.call_tool_final_outcome_with_mrtr_retry(
+                &cx,
+                &token,
+                Instant::now() + Duration::from_secs(3),
+                "work",
+                serde_json::json!({}),
+                |_| {
+                    callbacks += 1;
+                    Ok(crate::MrtrInputResponses::new())
+                },
+            ));
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            let sent = peer.0.lock().unwrap().output.clone();
+            assert_eq!(peer.messages().len(), 2);
+            match reply {
+                "task" => early_task_reply(&peer, "2.00"),
+                "wrong-id" => early_task_reply(&peer, r#""2""#),
+                "missing" => {}
+                "invalid" => peer.result(
+                    2,
+                    serde_json::json!({"resultType":"task","taskId":"incomplete"}),
+                ),
+                "complete" => {
+                    peer.result(2, serde_json::json!({"resultType":"complete","content":[]}));
+                }
+                _ => peer.result(
+                    2,
+                    serde_json::json!({"resultType":"input_required","requestState":"waiting"}),
+                ),
+            }
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            let matched = !matches!(reply, "wrong-id" | "missing");
+            assert_eq!(executor.pending_records().is_empty(), matched);
+            if matched {
+                assert_eq!(
+                    executor.terminal_records()[0].terminal_reason,
+                    crate::ExecutionTerminalReason::FinalResponse
+                );
+            }
+            token.cancel();
+            let result = call.await;
+            if reply == "task" {
+                assert_early_task(result.unwrap());
+            } else {
+                assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+            }
+            assert_eq!(callbacks, 0);
+            assert!(client.is_closed());
+            assert!(executor.pending_records().is_empty());
+            assert!(executor.terminal_records().is_empty());
+            assert_eq!(peer.0.lock().unwrap().output, sent);
+        }
+    });
+}
+
+#[test]
+fn async_stdio_tasks_mrtr_deadline_keeps_a_receipt_from_the_continuation() {
+    run(|cx| async move {
+        for task in [false, true] {
+            let (mut client, peer) = tasks_client(&cx).await;
+            let executor = client.executor.clone();
+            let live = McpRequestCancellation::new();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut callbacks = 0;
+            let mut call = Box::pin(client.call_tool_final_outcome_with_async_mrtr_retry(
+                &cx,
+                &live,
+                deadline,
+                "work",
+                serde_json::json!({}),
+                |_, _| {
+                    callbacks += 1;
+                    Box::pin(async { Ok(crate::MrtrInputResponses::new()) })
+                },
+            ));
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            peer.0.lock().unwrap().hold_flush = true;
+            peer.result(
+                2,
+                serde_json::json!({"resultType":"input_required","requestState":"step-two"}),
+            );
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            assert!(matches!(
+                peer.messages().as_slice(),
+                [_, _, JsonRpcMessage::Request(retry)]
+                    if retry.method == "tools/call"
+                        && retry.id == Some(RequestId::Number(3))
+                        && retry.params.as_ref().is_some_and(|p| p["requestState"] == "step-two")
+            ));
+            let sent = peer.0.lock().unwrap().output.clone();
+            if task {
+                early_task_reply(&peer, "3");
+            } else {
+                peer.result(3, serde_json::json!({"resultType":"complete","content":[]}));
+            }
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            assert!(executor.pending_records().is_empty());
+            // Leave flush stalled until the outer MRTR timer ends the wait.
+            let result = call.await;
+            assert!(Instant::now() >= deadline);
+            if task {
+                assert_early_task(result.unwrap());
+            } else {
+                assert_eq!(result.unwrap_err().data.unwrap()["timeoutSource"], "absolute");
+            }
+            assert_eq!(callbacks, 1);
+            assert!(client.is_closed());
+            assert!(executor.terminal_records().is_empty());
+            assert_eq!(peer.0.lock().unwrap().output, sent);
+        }
+    });
+}
+
+#[test]
+fn async_stdio_tasks_mrtr_installed_handler_retains_a_task_without_late_effects() {
+    run(|cx| async move {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for task in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            let handlers = crate::ReverseRequestHandlers::new().with_modern_roots_list(
+                move |_, _, _| {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(async {
+                        Ok(crate::FinalEmbeddedRootsListResult { roots: Vec::new() })
+                    })
+                },
+            );
+            let (mut client, peer) = connect_with(
+                &cx,
+                builder().with_tasks().reverse_request_handlers(handlers),
+                serde_json::json!({"extensions":{"io.modelcontextprotocol/tasks":{}}}),
+            )
+            .await;
+            let executor = client.executor.clone();
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let token = McpRequestCancellation::new();
+            let mut call = Box::pin(client.call_tool_final_outcome_with_handlers(
+                &cx,
+                &token,
+                "work",
+                serde_json::json!({}),
+            ));
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            let challenge = serde_json::json!({
+                "resultType":"input_required","requestState":"wait",
+                "inputRequests":{"roots":{"method":"roots/list"}}
+            });
+            peer.0.lock().unwrap().hold_flush = true;
+            peer.result(3, challenge.clone());
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let sent = peer.0.lock().unwrap().output.clone();
+            assert_eq!(peer.messages().len(), 4);
+            peer.result(2, tools());
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            if task {
+                early_task_reply(&peer, "4");
+            } else {
+                peer.result(4, challenge);
+            }
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            assert!(executor.pending_records().is_empty());
+            token.cancel();
+            let result = call.await;
+            if task {
+                assert_early_task(result.unwrap());
+            } else {
+                assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+            }
+            assert!(client.is_closed());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                client.next_event(&cx, &live, &mut sibling).await.unwrap(),
+                Some(MemoryRequestEvent::Result(_))
+            ));
+            assert!(executor.terminal_records().is_empty());
+            assert_eq!(peer.0.lock().unwrap().output, sent);
+        }
+    });
+}
+
 #[test]
 fn async_stdio_task_submission_retains_elected_reply_when_flush_is_interrupted() {
     run(|cx| async move {

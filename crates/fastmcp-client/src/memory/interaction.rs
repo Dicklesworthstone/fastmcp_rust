@@ -16,7 +16,7 @@ use fastmcp_core::{McpError, McpRequestCancellation, McpResult};
 use fastmcp_protocol::{CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, InputRequiredResult};
 use serde_json::Value;
 
-use super::{MemoryClient, MemoryClientBuilder, MemoryRequestEvent, checkpoint};
+use super::{MemoryClient, MemoryClientBuilder, MemoryRequestEvent, SubmissionAttempt, checkpoint};
 use crate::execution::{MrtrDriver, MrtrDriverLimits};
 use crate::{
     FinalCachePolicy, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES,
@@ -361,11 +361,10 @@ impl MemoryClient {
         let original_parameters = self.parameters_with_tasks(original_parameters, allow_tasks)?;
         let capabilities = original_parameters["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY].clone();
         let mut completed = None;
-        let outcome: McpResult<()> = Box::pin(wait_for_mrtr_operation(
-            cx,
-            Some(cancellation),
-            deadline,
-            async {
+        // The operation guard can stop before polling a suspended send again.
+        // Keep that round's execution alive until we inspect its elected reply.
+        let mut staged = SubmissionAttempt::default();
+        let operation = async {
             let mut parameters = original_parameters.clone();
             let mut first_round = true;
             loop {
@@ -382,7 +381,7 @@ impl MemoryClient {
                             parameters,
                             self.timeout_policy,
                             true,
-                            None,
+                            Some(&mut staged),
                         )
                         .await?;
                     loop {
@@ -437,16 +436,30 @@ impl MemoryClient {
                 parameters =
                     mrtr_retry_parameters(original_parameters.clone(), input_required, responses)?;
             }
-        }))
+        };
+        let outcome: McpResult<()> = Box::pin(wait_for_mrtr_operation(
+            cx,
+            Some(cancellation),
+            deadline,
+            operation,
+        ))
         .await;
-        // The outer deadline guard is deliberately cancellation-first for
-        // callbacks and ordinary results. Its post-poll checkpoint must not
-        // discard an already admitted Task creation receipt.
-        if allow_tasks && completed.as_ref().is_some_and(is_task_receipt) {
-            return completed
-                .ok_or_else(|| McpError::internal_error("Memory Task receipt is absent"));
+        if let Err(error) = outcome {
+            if !allow_tasks {
+                return Err(error);
+            }
+            // The deadline guard can stop before polling a stalled flush or
+            // just after a round completes. Only a typed Task wins either race.
+            // Read the elected response without driving I/O or callbacks, and
+            // preserve the original error if the peer sent an invalid result.
+            if let Some(mut execution) = staged.execution
+                && execution.has_final_response()
+                && let Ok(Some(result)) = self.try_take_core_result(&mut execution)
+            {
+                completed = Some(*result);
+            }
+            return completed.filter(is_task_receipt).ok_or(error);
         }
-        outcome?;
         completed.ok_or_else(|| McpError::internal_error("Memory MRTR result is absent"))
     }
 }
