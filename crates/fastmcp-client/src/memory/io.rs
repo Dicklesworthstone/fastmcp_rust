@@ -11,7 +11,6 @@ use super::{
 };
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Instant;
@@ -37,8 +36,8 @@ type NativeWriter = AsyncStdioSendHalf<Box<dyn AsyncWrite + Unpin + Send>>;
 /// One application publication's evidence, independent of response ownership.
 /// Only the memory permit or this attempt's native writer records possible
 /// publication. A reader can close the same connection without sending a byte.
-#[derive(Clone, Default)]
-pub(super) struct PublicationObservation(Arc<AtomicBool>);
+#[derive(Default)]
+pub(super) struct PublicationObservation(AtomicBool);
 
 impl PublicationObservation {
     pub(super) fn mark_published(&self) {

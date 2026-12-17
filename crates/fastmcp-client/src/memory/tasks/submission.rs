@@ -15,8 +15,7 @@ use fastmcp_protocol::protocol_policy::ProtocolEra;
 use fastmcp_protocol::{CoreRequest, JsonRpcRequest, RequestId};
 use serde_json::Value;
 
-use super::super::io::PublicationObservation;
-use super::super::{MemoryClient, MemoryRequestEvent, MemoryRequestExecution};
+use super::super::{MemoryClient, MemoryRequestEvent, MemoryRequestExecution, SubmissionAttempt};
 use super::tool_outcome;
 use crate::{FinalToolCallOutcome, RequestTimeoutPolicy};
 
@@ -28,7 +27,7 @@ pub enum FinalTaskSubmissionState {
     /// This consumed attempt stopped before any possible publication.
     /// Another attempt still requires an explicit application decision.
     NotDispatched,
-    /// The request was published and its exact execution still owns the reply.
+    /// Read the original execution, even if its reply preceded a failed flush.
     AwaitingResponse,
     /// Partial/full delivery may have occurred, but no complete admitted
     /// outcome was returned. A Task or other tool effect may already exist.
@@ -109,9 +108,10 @@ pub enum FinalTaskSubmissionEvent {
 /// Request IDs are correlation only, never idempotency keys.
 ///
 /// Dropping an unpolled send leaves `Prepared`. Dropping a polled send consumes
-/// the attempt: a zero-byte wait is `NotDispatched`, while a partial/complete
-/// native frame or committed memory message becomes `DeliveryUnknown` unless
-/// its execution was returned. A fresh caller cannot resend that owner.
+/// the attempt. A zero-byte wait leaves `NotDispatched`. Possible publication
+/// leaves `DeliveryUnknown` unless the executor already owns the matching final
+/// response. In that case the state is `AwaitingResponse` and [`Self::next_event`]
+/// can read it even if the interrupted flush closed the connection.
 ///
 /// Dropping a read keeps `AwaitingResponse` and the same execution. The shared
 /// receive driver retains partial frames, so a later read resumes observation
@@ -128,9 +128,8 @@ pub struct FinalTaskSubmission {
     owner: Arc<()>,
     parameters: Option<Value>,
     timeout_policy: RequestTimeoutPolicy,
-    publication: PublicationObservation,
+    attempt: SubmissionAttempt,
     state: FinalTaskSubmissionState,
-    execution: Option<MemoryRequestExecution>,
     cancellation: Option<McpRequestCancellation>,
     request_id: Option<RequestId>,
 }
@@ -193,9 +192,8 @@ impl MemoryClient {
             owner: Arc::clone(&self.owner),
             parameters: Some(parameters),
             timeout_policy,
-            publication: PublicationObservation::default(),
+            attempt: SubmissionAttempt::default(),
             state: FinalTaskSubmissionState::Prepared,
-            execution: None,
             cancellation: None,
             request_id: None,
         })
@@ -209,7 +207,7 @@ impl FinalTaskSubmission {
         self.state
     }
 
-    /// Returns the request's correlation ID once its execution was returned.
+    /// Returns the request's correlation ID once its execution is retained.
     /// Absence does not prove no bytes escaped, and this is never a Task ID.
     #[must_use]
     pub const fn request_id(&self) -> Option<&RequestId> {
@@ -218,7 +216,9 @@ impl FinalTaskSubmission {
 
     /// Sends this attempt once on its original connection. The explicit caller
     /// and token remain the execution's lifetime even when another caller later
-    /// drives it. Dropping this polled future records the publication evidence.
+    /// drives it. Success means the execution is available to [`Self::next_event`].
+    /// A matching final response can win before the native flush completes.
+    /// Check [`Self::state`] after dropping a polled send.
     pub fn send<'a>(
         &'a mut self,
         client: &'a mut MemoryClient,
@@ -234,13 +234,11 @@ impl FinalTaskSubmission {
                 .parameters
                 .take()
                 .ok_or(FinalTaskSubmissionError::InvalidState)?;
-            self.cancellation = Some(cancellation.clone());
             // This guard predates the awaited send. On abandonment, the inner
             // write future and its publication guard are destroyed first.
-            let guard = SubmissionSendGuard {
-                state: &mut self.state,
-                publication: self.publication.clone(),
-                finished: false,
+            let mut guard = SubmissionSendGuard {
+                submission: self,
+                cancellation,
             };
             let result = client
                 .execute_core_admitted(
@@ -248,19 +246,29 @@ impl FinalTaskSubmission {
                     cancellation,
                     "tools/call",
                     parameters,
-                    self.timeout_policy,
+                    guard.submission.timeout_policy,
                     true,
-                    Some(&self.publication),
+                    Some(&mut guard.submission.attempt),
                 )
                 .await;
             match result {
                 Ok(execution) => {
-                    self.request_id = Some(execution.request_id().clone());
-                    self.execution = Some(execution);
-                    guard.finish(FinalTaskSubmissionState::AwaitingResponse);
+                    guard.retain(execution);
                     Ok(())
                 }
-                Err(error) => Err(guard.fail(error)),
+                Err(error) => {
+                    guard.interrupt();
+                    match guard.submission.state {
+                        FinalTaskSubmissionState::AwaitingResponse => Ok(()),
+                        FinalTaskSubmissionState::DeliveryUnknown => Err(
+                            FinalTaskSubmissionError::TaskCreationDeliveryUnknown(Box::new(error)),
+                        ),
+                        FinalTaskSubmissionState::NotDispatched => {
+                            Err(FinalTaskSubmissionError::NotDispatched(Box::new(error)))
+                        }
+                        _ => Err(FinalTaskSubmissionError::InvalidState),
+                    }
+                }
             }
         })
     }
@@ -285,6 +293,7 @@ impl FinalTaskSubmission {
                 return Err(self.phase_error());
             }
             let execution = self
+                .attempt
                 .execution
                 .as_mut()
                 .ok_or(FinalTaskSubmissionError::InvalidState)?;
@@ -299,7 +308,7 @@ impl FinalTaskSubmission {
                 }
                 Ok(Some(MemoryRequestEvent::Result(result))) => match tool_outcome(*result) {
                     Ok(result) => {
-                        self.execution.take();
+                        self.attempt.execution.take();
                         self.cancellation.take();
                         self.state = FinalTaskSubmissionState::Resolved;
                         Ok(Some(FinalTaskSubmissionEvent::Result(Box::new(result))))
@@ -319,7 +328,7 @@ impl FinalTaskSubmission {
     /// I/O occurs here and the shared connection remains independently owned.
     pub fn close(&mut self) {
         self.parameters.take();
-        self.execution.take();
+        self.attempt.execution.take();
         self.cancellation.take();
         self.state = match self.state {
             FinalTaskSubmissionState::Prepared => FinalTaskSubmissionState::NotDispatched,
@@ -355,36 +364,38 @@ impl FinalTaskSubmission {
 }
 
 struct SubmissionSendGuard<'a> {
-    state: &'a mut FinalTaskSubmissionState,
-    publication: PublicationObservation,
-    finished: bool,
+    submission: &'a mut FinalTaskSubmission,
+    cancellation: &'a McpRequestCancellation,
 }
 
 impl SubmissionSendGuard<'_> {
-    fn finish(mut self, state: FinalTaskSubmissionState) {
-        *self.state = state;
-        self.finished = true;
+    fn retain(&mut self, execution: MemoryRequestExecution) {
+        self.submission.request_id = Some(execution.request_id().clone());
+        self.submission.cancellation = Some(self.cancellation.clone());
+        self.submission.attempt.execution = Some(execution);
+        self.submission.state = FinalTaskSubmissionState::AwaitingResponse;
     }
 
-    fn fail(self, error: McpError) -> FinalTaskSubmissionError {
-        if self.publication.may_have_published() {
-            self.finish(FinalTaskSubmissionState::DeliveryUnknown);
-            FinalTaskSubmissionError::TaskCreationDeliveryUnknown(Box::new(error))
-        } else {
-            self.finish(FinalTaskSubmissionState::NotDispatched);
-            FinalTaskSubmissionError::NotDispatched(Box::new(error))
+    fn interrupt(&mut self) {
+        if self.submission.state != FinalTaskSubmissionState::Prepared {
+            return;
         }
+        if let Some(execution) = self.submission.attempt.execution.take()
+            && execution.has_final_response()
+        {
+            self.retain(execution);
+            return;
+        }
+        self.submission.state = if self.submission.attempt.publication.may_have_published() {
+            FinalTaskSubmissionState::DeliveryUnknown
+        } else {
+            FinalTaskSubmissionState::NotDispatched
+        };
     }
 }
 
 impl Drop for SubmissionSendGuard<'_> {
     fn drop(&mut self) {
-        if !self.finished {
-            *self.state = if self.publication.may_have_published() {
-                FinalTaskSubmissionState::DeliveryUnknown
-            } else {
-                FinalTaskSubmissionState::NotDispatched
-            };
-        }
+        self.interrupt();
     }
 }

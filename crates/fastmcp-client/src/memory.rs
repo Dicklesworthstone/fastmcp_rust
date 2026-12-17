@@ -124,6 +124,14 @@ impl Transport for ExternalMemoryTransport {
 
 type MemoryExecutor = RequestExecutor<ExternalMemoryTransport>;
 
+/// The submission outlives its send future. A reply can arrive after the
+/// native delimiter is written but before the writer finishes flushing.
+#[derive(Default)]
+struct SubmissionAttempt {
+    publication: io::PublicationObservation,
+    execution: Option<MemoryRequestExecution>,
+}
+
 /// One independently owned ordinary modern request on a [`MemoryClient`].
 ///
 /// Dropping an unfinished handle elects local cancellation immediately. Its
@@ -153,6 +161,10 @@ impl MemoryRequestExecution {
     #[must_use]
     pub fn request_id(&self) -> &RequestId {
         self.inner.request_id()
+    }
+
+    fn has_final_response(&self) -> bool {
+        self.inner.terminal_reason() == Some(crate::ExecutionTerminalReason::FinalResponse)
     }
 }
 
@@ -910,7 +922,7 @@ impl MemoryClient {
         parameters: Value,
         timeout_policy: RequestTimeoutPolicy,
         allow_tasks: bool,
-        publication: Option<&io::PublicationObservation>,
+        attempt: Option<&mut SubmissionAttempt>,
     ) -> McpResult<MemoryRequestExecution> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
@@ -948,7 +960,7 @@ impl MemoryClient {
             parameters,
             timeout_policy,
             allow_tasks,
-            publication,
+            attempt,
         )
         .await
     }
@@ -961,7 +973,7 @@ impl MemoryClient {
         parameters: Value,
         timeout_policy: RequestTimeoutPolicy,
         allow_tasks: bool,
-        publication: Option<&io::PublicationObservation>,
+        attempt: Option<&mut SubmissionAttempt>,
     ) -> McpResult<MemoryRequestExecution> {
         self.ensure_open()?;
         checkpoint(cx, cancellation)?;
@@ -980,7 +992,11 @@ impl MemoryClient {
         self.sender.check_request(&wire)?;
         let deadline = Instant::now() + SEND_ADMISSION_TIMEOUT;
         let deferred = self.sender.is_stdio();
-        let mut inner = loop {
+        let (publication, slot) = match attempt {
+            Some(attempt) => (Some(&attempt.publication), Some(&mut attempt.execution)),
+            None => (None, None),
+        };
+        let inner = loop {
             self.flush_controls(cx, cancellation, deadline).await?;
             let permit = reserve_capacity(
                 &mut self.sender,
@@ -1022,20 +1038,33 @@ impl MemoryClient {
                 ControlFlow::Break(inner) => break inner,
             }
         };
-        self.flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()), publication)
-            .await?;
-        if deferred {
-            self.executor.confirm_external_commit(&mut inner)?;
-        }
-        self.next_id = next_id;
-        Ok(MemoryRequestExecution {
+        // Install ownership before the first poll that can route a reply.
+        // Dropping the send must not release an already elected Task receipt.
+        let mut local = None;
+        let slot = slot.unwrap_or(&mut local);
+        let execution = slot.insert(MemoryRequestExecution {
             owner: Arc::clone(&self.owner),
             inner,
             request,
             allow_tasks,
             received_at: None,
             finished: false,
-        })
+        });
+        let flushed = self
+            .flush_staged_checked(cx, cancellation, deadline, &mut || Ok(()), publication)
+            .await;
+        if let Err(error) = flushed {
+            // The write guard still closes the connection. Only this exact
+            // execution can yield its buffered response for typed admission.
+            if !allow_tasks || method != "tools/call" || !execution.has_final_response() {
+                return Err(error);
+            }
+        } else if deferred {
+            self.executor.confirm_external_commit(&mut execution.inner)?;
+        }
+        self.next_id = next_id;
+        slot.take()
+            .ok_or_else(|| McpError::internal_error("Missing staged request execution"))
     }
 
     /// Publishes one negotiated client-to-server extension request.

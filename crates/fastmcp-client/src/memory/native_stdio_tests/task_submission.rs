@@ -231,6 +231,202 @@ fn async_stdio_task_submission_distinguishes_zero_writes_from_invalid_counts() {
     });
 }
 
+fn early_task_reply(peer: &Peer, wire_id: &str) {
+    const RESULT: &str = concat!(
+        r#"{"resultType":"task","taskId":"early-task","status":"working","#,
+        r#""createdAt":"2026-07-28T12:00:00Z","lastUpdatedAt":"2026-07-28T12:00:00Z","#,
+        r#""ttlMs":null,"vendor":{"exact":7.30e-2}}"#,
+    );
+    peer.input(&format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{wire_id},\"result\":{RESULT}}}\n"
+    ));
+}
+
+#[test]
+fn async_stdio_task_submission_retains_elected_reply_when_flush_is_interrupted() {
+    run(|cx| async move {
+        use FinalTaskSubmissionState::{AwaitingResponse, DeliveryUnknown, Resolved};
+        for stop in ["drop", "cancel", "ingress"] {
+            // The numeric alias owns this request. The same digits in a
+            // string do not, even when the rest of the frame is identical.
+            for (wire_id, matched) in [("3.00", true), (r#""3""#, false)] {
+                let (mut client, peer) = tasks_client(&cx).await;
+                let live = McpRequestCancellation::new();
+                let mut sibling = client
+                    .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                    .await
+                    .unwrap();
+                let executor = client.executor.clone();
+                let token = McpRequestCancellation::new();
+                let mut submission = client
+                    .prepare_task_submission("work", serde_json::json!({}))
+                    .unwrap();
+                peer.0.lock().unwrap().hold_flush = true;
+                let mut sending = Box::pin(assert_send(submission.send(&mut client, &cx, &token)));
+                assert!(poll_once(sending.as_mut()).await.is_pending());
+                let sent = peer.0.lock().unwrap().output.clone();
+                assert_eq!(sent.last(), Some(&b'\n'));
+                assert_eq!(peer.messages().len(), 3);
+                early_task_reply(&peer, wire_id);
+                assert!(poll_once(sending.as_mut()).await.is_pending());
+                let pending = executor.pending_records();
+                assert_eq!(pending.len(), if matched { 1 } else { 2 });
+                if matched {
+                    assert_eq!(pending[0].request_id, *sibling.request_id());
+                }
+                if stop != "drop" {
+                    if stop == "cancel" {
+                        token.cancel();
+                    } else {
+                        peer.input("{malformed}\n");
+                    }
+                    let result = sending.as_mut().await;
+                    if matched {
+                        result.unwrap();
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(FinalTaskSubmissionError::TaskCreationDeliveryUnknown(_))
+                        ));
+                    }
+                }
+                drop(sending);
+                assert!(client.is_closed());
+                assert!(executor.pending_records().is_empty());
+                assert!(client.next_event(&cx, &live, &mut sibling).await.is_err());
+                let retry = submission.send(&mut client, &cx, &live).await.unwrap_err();
+                if matched {
+                    assert!(matches!(retry, FinalTaskSubmissionError::InvalidState));
+                    assert_eq!(submission.state(), AwaitingResponse);
+                    assert_eq!(submission.request_id(), Some(&RequestId::Number(3)));
+                    let FinalToolCallOutcome::Task(receipt) =
+                        outcome(&cx, &mut client, &mut submission).await
+                    else {
+                        panic!("the matching Task response must survive the interrupted flush");
+                    };
+                    assert_eq!(receipt.task.base().task_id.as_str(), "early-task");
+                    assert!(serde_json::to_string(&receipt).unwrap().contains("7.30e-2"));
+                    assert_eq!(submission.state(), Resolved);
+                    assert!(
+                        submission
+                            .next_event(&mut client, &cx)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                } else {
+                    assert_failed_submission(&submission, &retry, DeliveryUnknown);
+                    let error = submission.next_event(&mut client, &cx).await.unwrap_err();
+                    assert_failed_submission(&submission, &error, DeliveryUnknown);
+                }
+                assert!(executor.terminal_records().is_empty());
+                assert_eq!(peer.0.lock().unwrap().output, sent);
+            }
+        }
+    });
+}
+
+#[test]
+fn async_stdio_task_submission_retained_reply_still_requires_a_valid_task() {
+    run(|cx| async move {
+        let (mut client, peer) = tasks_client(&cx).await;
+        let token = McpRequestCancellation::new();
+        let mut submission = client
+            .prepare_task_submission("work", serde_json::json!({}))
+            .unwrap();
+        peer.0.lock().unwrap().hold_flush = true;
+        let mut sending = Box::pin(submission.send(&mut client, &cx, &token));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        peer.result(
+            2,
+            serde_json::json!({"resultType":"task", "taskId":"incomplete"}),
+        );
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        token.cancel();
+        sending.await.unwrap();
+        assert_eq!(
+            submission.state(),
+            FinalTaskSubmissionState::AwaitingResponse
+        );
+        let error = submission.next_event(&mut client, &cx).await.unwrap_err();
+        let FinalTaskSubmissionError::TaskCreationDeliveryUnknown(cause) = error else {
+            panic!("invalid Task delivery must stay uncertain");
+        };
+        assert_eq!(cause.code, McpErrorCode::InvalidRequest);
+        assert_eq!(
+            submission.state(),
+            FinalTaskSubmissionState::DeliveryUnknown
+        );
+        assert!(client.is_closed());
+        assert_eq!(peer.messages().len(), 2);
+    });
+}
+
+#[test]
+fn async_stdio_task_call_preserves_early_receipt_on_flush_failure() {
+    run(|cx| async move {
+        for task in [false, true] {
+            let (mut client, peer) = tasks_client(&cx).await;
+            let live = McpRequestCancellation::new();
+            peer.0.lock().unwrap().hold_flush = true;
+            let mut call = Box::pin(client.call_tool_final_outcome(
+                &cx,
+                &live,
+                "work",
+                serde_json::json!({}),
+            ));
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            if task {
+                early_task_reply(&peer, "2");
+            } else {
+                peer.result(2, serde_json::json!({"resultType":"complete","content":[]}));
+            }
+            assert!(poll_once(call.as_mut()).await.is_pending());
+            peer.input("{malformed}\n");
+            match call.await.unwrap() {
+                FinalToolCallOutcome::Task(receipt) if task => {
+                    assert_eq!(receipt.task.base().task_id.as_str(), "early-task");
+                }
+                FinalToolCallOutcome::Complete(result) if !task => {
+                    assert!(result.payload.content.is_empty());
+                }
+                _ => panic!("the direct call must return the original result family"),
+            }
+            assert!(client.is_closed());
+            assert_eq!(peer.messages().len(), 2);
+        }
+    });
+}
+
+#[test]
+fn async_stdio_ordinary_call_does_not_hide_flush_failure() {
+    run(|cx| async move {
+        let (mut client, peer) = tasks_client(&cx).await;
+        let live = McpRequestCancellation::new();
+        let executor = client.executor.clone();
+        peer.0.lock().unwrap().hold_flush = true;
+        let mut call = Box::pin(client.execute_core(
+            &cx,
+            &live,
+            "tools/call",
+            serde_json::json!({"name":"work","arguments":{}}),
+        ));
+        assert!(poll_once(call.as_mut()).await.is_pending());
+        peer.result(2, serde_json::json!({"resultType":"complete","content":[]}));
+        assert!(poll_once(call.as_mut()).await.is_pending());
+        assert!(executor.pending_records().is_empty());
+        assert_eq!(
+            executor.terminal_records()[0].terminal_reason,
+            crate::ExecutionTerminalReason::FinalResponse
+        );
+        peer.input("{malformed}\n");
+        assert_eq!(call.await.unwrap_err().message, crate::TRANSPORT_CODEC_ERROR);
+        assert!(client.is_closed());
+        assert!(executor.terminal_records().is_empty());
+        assert_eq!(peer.messages().len(), 2);
+    });
+}
+
 #[test]
 fn async_stdio_task_submission_dropped_partial_result_read_resumes_without_resending() {
     run(|cx| async move {
