@@ -429,9 +429,12 @@ struct ClientIo<'a> {
 impl Drop for ClientIo<'_> {
     fn drop(&mut self) {
         // A dropped application send unwinds its transport and write guards
-        // first. Only terminal failure warrants discarding the other half.
-        // Stdio close just releases handles, even under a stopped caller.
-        if self.sender.is_stdio() && self.executor.terminal_error().is_some() {
+        // first. Control overflow can also fail a Memory connection. Neither
+        // path guarantees another poll to release failed listeners' data.
+        if (self.sender.is_stdio() || self.subscriptions.queued_event_bytes() != 0)
+            && self.executor.terminal_error().is_some()
+        {
+            self.subscriptions.discard_failed_events();
             self.sender.release_stdio(self.receiver);
         }
     }
@@ -1813,8 +1816,10 @@ impl MemoryClient {
     fn ensure_open(&mut self) -> McpResult<()> {
         // A detached request can overflow the control queue in Drop. Its
         // handle owns no I/O, so release it on the next client admission.
-        self.check_open()
-            .inspect_err(|_| self.sender.release_stdio(&mut self.receiver))
+        self.check_open().inspect_err(|_| {
+            self.subscriptions.discard_failed_events();
+            self.sender.release_stdio(&mut self.receiver);
+        })
     }
 
     fn check_open(&self) -> McpResult<()> {
@@ -2255,18 +2260,22 @@ fn admit_frame(
     // before the newly arrived frame competes for the shared queue budget.
     subscriptions.discard_failed_events();
     maintenance?;
-    match subscriptions.route(executor, cx, &frame, received_at) {
-        Ok(false) => {}
+    // A well-formed frame can still fail the connection during routing.
+    // Propagate that election before any driver can yield or publish again.
+    let terminal = match subscriptions.route(executor, cx, &frame, received_at) {
+        Ok(false) => {
+            subscriptions.observe_unowned_catalog_frame(&frame);
+            executor
+                .drive_frame_observed(cx, frame, Some(received_at))
+                .map_err(|error| fail_connection(executor, subscriptions, error))?
+        }
         consumed => {
             executor.finish_subscription_frame();
-            return consumed.map(|_| ());
+            consumed?;
+            executor.terminal_error()
         }
-    }
-    subscriptions.observe_unowned_catalog_frame(&frame);
-    if let Err(error) = executor.drive_frame_observed(cx, frame, Some(received_at)) {
-        return Err(fail_connection(executor, subscriptions, error));
-    }
-    Ok(())
+    };
+    terminal.map_or(Ok(()), Err)
 }
 
 /// Capacity waits keep ingress live, including when both capacity-one queues
@@ -3190,9 +3199,10 @@ mod tests {
                 peer.send_async(&cx, &response(778, json!({})))
                     .await
                     .unwrap();
-                client.drive_once(&cx, &live).await.unwrap();
+                let admission = client.drive_once(&cx, &live).await;
                 let retained = client.take_uncorrelated_responses();
                 if drain {
+                    admission.unwrap();
                     assert_eq!(retained.len(), 1);
                     assert_eq!(retained[0].id, Some(RequestId::Number(778)));
                     assert_eq!(client.executor.pending_records(), pending);
@@ -3203,6 +3213,9 @@ mod tests {
                     ));
                     assert!(!client.is_closed());
                 } else {
+                    let failure = admission.unwrap_err();
+                    assert_eq!(failure.code, McpErrorCode::InternalError);
+                    assert_eq!(failure.message, "Client uncorrelated-response queue is full");
                     assert_full(&retained);
                     let error = client.next_event(&cx, &live, &mut owner).await.unwrap_err();
                     assert_eq!(error.code, McpErrorCode::InternalError);

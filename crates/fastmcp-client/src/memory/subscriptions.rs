@@ -354,6 +354,10 @@ pub(super) struct MemorySubscriptionRegistry {
 }
 
 impl MemorySubscriptionRegistry {
+    pub(super) fn queued_event_bytes(&self) -> usize {
+        self.queue_budget.bytes.load(Ordering::Acquire)
+    }
+
     /// Releases data belonging to cancelled or failed executions. Queues with
     /// an already elected successful or peer-teardown terminal outcome remain
     /// readable through their handles, including after connection close.
@@ -2318,6 +2322,106 @@ mod tests {
                 McpErrorCode::InvalidRequest
             );
             ordinary_survives(&cx, &mut client, &mut peer).await;
+        });
+    }
+
+    #[test]
+    fn memory_subscription_terminal_frame_releases_queues_in_the_same_turn() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut owner = open(&cx, &mut client, &mut peer, &live).await;
+            peer.send_async(&cx, &acknowledgement(2, json!({"toolsListChanged":true})))
+                .await
+                .unwrap();
+            client.drive_once(&cx, &live).await.unwrap();
+            let retained = client.subscriptions.queued_event_bytes();
+            assert!(retained > 0);
+
+            // An unknown ID is diagnostic only. Omitting the same ID makes
+            // this a connection failure even though the codec accepts both.
+            let mut reply = JsonRpcResponse::error(
+                Some(RequestId::Number(99)),
+                McpError::invalid_request("request refused").into(),
+            );
+            peer.send_async(&cx, &JsonRpcMessage::Response(reply.clone()))
+                .await
+                .unwrap();
+            client.drive_once(&cx, &live).await.unwrap();
+            assert!(!client.is_closed());
+            assert_eq!(client.subscriptions.queued_event_bytes(), retained);
+            let diagnostic = reply.clone();
+            reply.id = None;
+            peer.send_async(&cx, &JsonRpcMessage::Response(reply))
+                .await
+                .unwrap();
+            let error = client.drive_once(&cx, &live).await.unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            assert_eq!(error.message, "Peer response omitted a request ID");
+            assert!(client.is_closed());
+            assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+            assert_eq!(client.take_uncorrelated_responses(), [diagnostic]);
+            let failure = client
+                .next_subscription_event(&cx, &live, &mut owner)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.message, error.message);
+            assert!(
+                client
+                    .next_subscription_event(&cx, &live, &mut owner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn memory_subscription_control_overflow_releases_failed_siblings() {
+        run(|cx| async move {
+            for detached in [false, true] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let live = McpRequestCancellation::new();
+                let mut owner = open(&cx, &mut client, &mut peer, &live).await;
+                peer.send_async(&cx, &acknowledgement(2, json!({"toolsListChanged":true})))
+                    .await
+                    .unwrap();
+                client.drive_once(&cx, &live).await.unwrap();
+                // Leave the application request in the only outbound slot.
+                // Each peer request must now queue a rejection.
+                let mut request = client
+                    .execute_core(&cx, &live, "tools/list", json!({}))
+                    .await
+                    .unwrap();
+                let reverse = JsonRpcMessage::Request(JsonRpcRequest::new(
+                    "roots/list",
+                    Some(json!({})),
+                    99,
+                ));
+                for _ in 0..crate::execution::DEFAULT_MAX_IN_FLIGHT_EXECUTIONS {
+                    peer.send_async(&cx, &reverse).await.unwrap();
+                    client.drive_once(&cx, &live).await.unwrap();
+                }
+                assert!(client.subscriptions.queued_event_bytes() > 0);
+                assert!(!client.is_closed());
+                let error = if detached {
+                    drop(request);
+                    assert!(client.is_closed());
+                    client.list_tools(&cx, &live, None).await.unwrap_err()
+                } else {
+                    client.cancel(&cx, &mut request).unwrap_err()
+                };
+                assert_eq!(error.message, "Client cancellation control queue is full");
+                assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+                let failure = client
+                    .next_subscription_event(&cx, &live, &mut owner)
+                    .await
+                    .unwrap_err();
+                assert_eq!(failure.message, error.message);
+                assert!(!live.is_cancel_requested());
+                let sent = receive(&cx, &mut peer, "tools/list").await;
+                assert_eq!(sent.id, Some(RequestId::Number(3)));
+            }
         });
     }
 

@@ -997,6 +997,99 @@ fn async_stdio_client_partial_write_drop_fails_siblings_without_appending_anothe
 }
 
 #[test]
+fn async_stdio_client_dropped_write_releases_only_failed_listener_queues() {
+    run(|cx| async move {
+        for (budget, teardown) in [(0, false), (7, false), (0, true), (7, true)] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut ended = client
+                .subscribe(&cx, &live, crate::SubscriptionFilter::default())
+                .await
+                .unwrap();
+            let mut pending = client
+                .subscribe(&cx, &live, crate::SubscriptionFilter::default())
+                .await
+                .unwrap();
+            for id in [2, 3] {
+                let ack = serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged",
+                    "params":{
+                        "notifications":{},
+                        "_meta":{"io.modelcontextprotocol/subscriptionId":id}
+                    }
+                });
+                peer.input(&format!("{ack}\n"));
+            }
+            let meta = serde_json::json!({"io.modelcontextprotocol/subscriptionId":2});
+            if teardown {
+                let cancelled = serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/cancelled",
+                    "params":{"requestId":2, "_meta":meta}
+                });
+                peer.input(&format!("{cancelled}\n"));
+            } else {
+                peer.result(2, serde_json::json!({"resultType":"complete", "_meta":meta}));
+            }
+            client.drive_once(&cx, &live).await.unwrap();
+            let elected_bytes = client.subscriptions.queued_event_bytes();
+            assert!(elected_bytes > 0);
+            client.drive_once(&cx, &live).await.unwrap();
+            client.drive_once(&cx, &live).await.unwrap();
+            let both = client.subscriptions.queued_event_bytes();
+            assert!(both > elected_bytes);
+
+            let before = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.write_budget = Some(budget);
+                wire.output.clone()
+            };
+            let mut sending =
+                Box::pin(client.execute_core(&cx, &live, "tools/list", serde_json::json!({})));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            drop(sending);
+            // Observe Drop itself, before polling either owner can reclaim data.
+            let partial = budget != 0;
+            assert_eq!(
+                client.subscriptions.queued_event_bytes(),
+                if partial { elected_bytes } else { both }
+            );
+            peer.assert_handles_dropped(partial);
+            let stopped = peer.0.lock().unwrap().output.clone();
+            assert!(stopped.starts_with(&before));
+            assert_eq!(stopped.len(), before.len() + budget);
+            assert!(matches!(
+                client
+                    .next_subscription_event(&cx, &live, &mut ended)
+                    .await
+                    .unwrap(),
+                Some(AsyncStdioSubscriptionEvent::Acknowledged { .. })
+            ));
+            assert!(matches!(
+                client
+                    .next_subscription_event(&cx, &live, &mut ended)
+                    .await
+                    .unwrap(),
+                Some(AsyncStdioSubscriptionEvent::Terminal)
+            ));
+            assert_eq!(ended.terminal_result().is_none(), teardown);
+            let event = client
+                .next_subscription_event(&cx, &live, &mut pending)
+                .await;
+            if partial {
+                assert_eq!(event.unwrap_err().code, McpErrorCode::InternalError);
+            } else {
+                assert!(matches!(
+                    event.unwrap(),
+                    Some(AsyncStdioSubscriptionEvent::Acknowledged { .. })
+                ));
+            }
+            assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+            assert_eq!(peer.0.lock().unwrap().output, stopped);
+        }
+    });
+}
+
+#[test]
 fn async_stdio_client_terminal_cache_probe_releases_both_handles() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;

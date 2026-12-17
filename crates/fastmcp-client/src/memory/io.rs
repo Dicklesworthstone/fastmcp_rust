@@ -677,12 +677,6 @@ impl ClientSender {
                     Some(WriteTurn::Sent(Err(error))) => break Err(transport_error_to_mcp(error)),
                     Some(WriteTurn::Received(Ok(frame))) => {
                         admit_frame(executor, subscriptions, cx, frame)?;
-                        // Routing can elect connection loss even for a valid
-                        // frame. Retire failed queues before yielding custody.
-                        if let Some(error) = executor.terminal_error() {
-                            subscriptions.discard_failed_events();
-                            break Err(error);
-                        }
                         // A continuously readable peer must still let the
                         // caller cancel or run other work between batches.
                         if proxy && !line_written.load(Ordering::Relaxed) {
