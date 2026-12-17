@@ -323,18 +323,35 @@ impl ClientSender {
         let message = stdio.staged.take().ok_or_else(|| {
             McpError::internal_error("Native client publication omitted its staged frame")
         })?;
-        self.write_stdio(
-            receiver,
-            executor,
-            subscriptions,
-            cx,
-            cancellation,
-            deadline,
-            &message,
-            before_send,
-            publication,
-        )
-        .await
+        // Preserve the application owner, admission deadline and read budget
+        // across controls discovered after the request was staged.
+        let mut ready_frames = 0;
+        while !self
+            .write_stdio(
+                receiver,
+                executor,
+                subscriptions,
+                cx,
+                cancellation,
+                deadline,
+                &message,
+                before_send,
+                publication,
+                &mut ready_frames,
+            )
+            .await?
+        {
+            self.flush_control(
+                receiver,
+                executor,
+                subscriptions,
+                cx,
+                cancellation,
+                deadline,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Services one deferred control without removing it before actual flush.
@@ -530,6 +547,8 @@ impl ClientSender {
         result
     }
 
+    /// Returns false only when a priority control needs the writer and this
+    /// attempt has not accepted any bytes. A partial line stays pinned.
     async fn write_stdio<F>(
         &mut self,
         receiver: &mut ClientReceiver,
@@ -541,7 +560,8 @@ impl ClientSender {
         message: &JsonRpcMessage,
         before_send: &mut F,
         publication: Submission<&PublicationObservation>,
-    ) -> McpResult<()>
+        ready_frames: &mut usize,
+    ) -> McpResult<bool>
     where
         F: FnMut() -> McpResult<()>,
     {
@@ -568,11 +588,13 @@ impl ClientSender {
         let result = {
             // Retain this future across ingress and timer turns. Recreating
             // it would abandon a partially written line and poison framing.
+            let started = AtomicBool::new(false);
             let line_written = AtomicBool::new(false);
             let mut sending = pin!(guard.writer.send_async_with_write_observers(
                 cx,
                 message,
                 || {
+                    started.store(true, Ordering::Relaxed);
                     if let Submission::Tracked(observation) = publication {
                         observation.mark_published();
                     }
@@ -585,14 +607,7 @@ impl ClientSender {
             ));
             const PROXY_READ_BATCH: usize = 64;
             let proxy = matches!(publication, Submission::Proxy);
-            let mut ready_frames = 0;
             loop {
-                let maintenance = executor.poll_timeouts_at(cx, Instant::now());
-                subscriptions.discard_failed_events();
-                maintenance?;
-                if let Some(error) = executor.terminal_error() {
-                    break Err(error);
-                }
                 // A stalled writer can become writable while a sibling is
                 // receiving a batch of lines. Preserve their earlier ownership
                 // until the delimiter is written, then give flush priority.
@@ -601,6 +616,10 @@ impl ClientSender {
                     && receiver.has_buffered_stdio_frame();
                 let mut receiving = pin!(receiver.recv_with_source_async(cx));
                 let mut progress = pin!(poll_fn(|task| {
+                    if let Some(error) = executor.terminal_error() {
+                        subscriptions.discard_failed_events();
+                        return Poll::Ready(WriteTurn::Refused(error));
+                    }
                     if buffered {
                         return receiving.as_mut().poll(task).map(WriteTurn::Received);
                     }
@@ -608,18 +627,29 @@ impl ClientSender {
                     // reader, including when read and write wake together.
                     // Probe before each proxy write until its delimiter.
                     let probe = proxy && !line_written.load(Ordering::Relaxed);
+                    if probe && let Poll::Ready(frame) = receiving.as_mut().poll(task) {
+                        return Poll::Ready(WriteTurn::Received(frame));
+                    }
+                    // A sibling can stop while the writer is parked or
+                    // inside the reader's poll. Reconcile it on this wake.
+                    let controls = executor.has_external_controls(cx);
+                    subscriptions.discard_failed_events();
+                    match controls {
+                        Err(error) => return Poll::Ready(WriteTurn::Refused(error)),
+                        Ok(true) if !started.load(Ordering::Relaxed) => {
+                            return Poll::Ready(WriteTurn::Control);
+                        }
+                        Ok(_) => {}
+                    }
                     if probe {
-                        if let Poll::Ready(frame) = receiving.as_mut().poll(task) {
-                            return Poll::Ready(WriteTurn::Received(frame));
-                        }
-                        if !input.read_pending.load(Ordering::Relaxed) {
-                            return Poll::Pending;
-                        }
                         if let Err(error) = checkpoint(cx, cancellation) {
                             return Poll::Ready(WriteTurn::Refused(error));
                         }
                         if Instant::now() >= deadline {
                             return Poll::Ready(WriteTurn::Refused(McpError::request_cancelled()));
+                        }
+                        if !input.read_pending.load(Ordering::Relaxed) {
+                            return Poll::Pending;
                         }
                     }
                     // Capacity and a retained flush may outlive the operation's
@@ -641,19 +671,31 @@ impl ClientSender {
                     }
                 }));
                 match wait_turn(cx, cancellation, Some(deadline), progress.as_mut()).await? {
-                    Some(WriteTurn::Sent(Ok(()))) => break Ok(()),
+                    Some(WriteTurn::Control) => break Ok(false),
+                    Some(WriteTurn::Sent(Ok(()))) => break Ok(true),
                     Some(WriteTurn::Refused(error)) => break Err(error),
                     Some(WriteTurn::Sent(Err(error))) => break Err(transport_error_to_mcp(error)),
                     Some(WriteTurn::Received(Ok(frame))) => {
                         admit_frame(executor, subscriptions, cx, frame)?;
+                        // Routing can elect connection loss even for a valid
+                        // frame. Retire failed queues before yielding custody.
+                        if let Some(error) = executor.terminal_error() {
+                            subscriptions.discard_failed_events();
+                            break Err(error);
+                        }
                         // A continuously readable peer must still let the
                         // caller cancel or run other work between batches.
                         if proxy && !line_written.load(Ordering::Relaxed) {
-                            ready_frames += 1;
-                            if ready_frames == PROXY_READ_BATCH {
+                            *ready_frames += 1;
+                            if *ready_frames == PROXY_READ_BATCH {
                                 asupersync::runtime::yield_now().await;
-                                ready_frames = 0;
+                                *ready_frames = 0;
                             }
+                        }
+                        // Service a reverse reply before another ready frame
+                        // can consume a control slot. Never split a line.
+                        if !started.load(Ordering::Relaxed) && executor.has_external_controls(cx)? {
+                            break Ok(false);
                         }
                     }
                     Some(WriteTurn::Received(Err(TransportError::Cancelled))) => {
@@ -672,6 +714,7 @@ impl ClientSender {
 }
 
 enum WriteTurn {
+    Control,
     Sent(Result<(), TransportError>),
     Received(Result<(ReceivedTransportFrame, Instant), TransportError>),
     Refused(McpError),

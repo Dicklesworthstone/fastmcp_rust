@@ -555,6 +555,206 @@ fn async_stdio_client_buffered_reverse_request_precedes_application_publication(
 }
 
 #[test]
+fn async_stdio_proxy_reverse_reply_precedes_only_an_unstarted_line() {
+    run(|cx| async move {
+        for budget in [None, Some(0), Some(7)] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            peer.0.lock().unwrap().write_budget = budget;
+            let mut sending = Box::pin(proxy_list(&cx, &mut client, &live));
+            if budget.is_some() {
+                assert!(poll_once(sending.as_mut()).await.is_pending());
+            }
+            // Same numeric ID in the opposite direction. The reply must
+            // echo the peer's spelling without claiming our pending call.
+            peer.input(concat!(
+                r#"{"jsonrpc":"2.0","id":2.00,"method":"roots/list","params":{}}"#,
+                "\n",
+            ));
+            peer.resume();
+            let mut owner = sending.await.unwrap();
+            let partial = budget == Some(7);
+            assert_eq!(client.executor.has_external_controls(&cx).unwrap(), partial);
+            client.flush_deferred_controls(&cx).await.unwrap();
+            let messages = peer.messages();
+            assert_eq!(messages.len(), 3);
+            let (reply, request) = if partial { (2, 1) } else { (1, 2) };
+            assert!(matches!(
+                &messages[reply],
+                JsonRpcMessage::Response(response)
+                    if response.id == Some(RequestId::Integer("2.00".to_owned()))
+                        && response.error.as_ref().and_then(|e| e.code.as_i32()) == Some(-32601)
+            ));
+            assert!(matches!(
+                &messages[request],
+                JsonRpcMessage::Request(request)
+                    if request.id == Some(RequestId::Number(2)) && request.method == "tools/list"
+            ));
+            peer.result(2, tools());
+            assert!(matches!(
+                final_result(&cx, &mut client, &mut owner).await,
+                CoreResult::Final(FinalCoreResult::ToolsList { .. })
+            ));
+            assert!(client.take_uncorrelated_responses().is_empty());
+        }
+    });
+}
+
+#[test]
+fn async_stdio_proxy_yields_during_a_burst_of_reverse_requests() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let ids = 100..180_i64;
+        let count = ids.clone().count();
+        for id in ids.clone() {
+            peer.input(&format!(
+                "{}\n",
+                serde_json::json!({"jsonrpc":"2.0","id":id,"method":"roots/list","params":{}}),
+            ));
+        }
+        // Both byte handles are ready. Retrying the staged frame after
+        // each control must not reset the driver's cooperative read budget.
+        let mut sending = Box::pin(proxy_list(&cx, &mut client, &live));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        let first_turn = peer.messages();
+        assert!((2..=count).contains(&first_turn.len()));
+        let mut owner = sending.await.unwrap();
+        let messages = peer.messages();
+        assert_eq!(messages.len(), count + 2);
+        for (id, message) in ids.zip(messages.iter().skip(1)) {
+            assert!(matches!(
+                message,
+                JsonRpcMessage::Response(reply)
+                    if reply.id == Some(RequestId::Number(id)) && reply.error.is_some()
+            ));
+        }
+        assert!(matches!(
+            messages.last(),
+            Some(JsonRpcMessage::Request(request))
+                if request.id == Some(RequestId::Number(2)) && request.method == "tools/list"
+        ));
+        peer.result(2, tools());
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut owner).await,
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+    });
+}
+
+#[test]
+fn async_stdio_client_unsent_write_yields_to_sibling_cancellation() {
+    run(|cx| async move {
+        for (budget, during_read) in [(0, false), (7, false), (0, true), (7, true)] {
+            let (mut client, peer) = connect(&cx).await;
+            let original = McpRequestCancellation::new();
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &original, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            peer.0.lock().unwrap().write_budget = Some(budget);
+            let mut sending = Box::pin(async {
+                if during_read {
+                    proxy_list(&cx, &mut client, &live).await
+                } else {
+                    client
+                        .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                        .await
+                }
+            });
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            if during_read {
+                peer.0.lock().unwrap().cancel_on_idle_read = Some(original.clone());
+            } else {
+                original.cancel();
+            }
+            peer.resume();
+            let mut owner = sending.await.unwrap();
+            assert!(original.is_cancel_requested());
+            client.flush_deferred_controls(&cx).await.unwrap();
+            let messages = peer.messages();
+            assert_eq!(messages.len(), 4);
+            let (control, request) = if budget == 0 { (2, 3) } else { (3, 2) };
+            assert!(matches!(
+                &messages[control],
+                JsonRpcMessage::Request(notice)
+                    if notice.method == "notifications/cancelled"
+                        && notice.id.is_none()
+                        && notice.params.as_ref().unwrap()["requestId"] == 2
+            ));
+            assert!(matches!(
+                &messages[request],
+                JsonRpcMessage::Request(request) if request.id == Some(RequestId::Number(3))
+            ));
+            let failure = client
+                .next_event(&cx, &live, &mut sibling)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.code, McpErrorCode::RequestCancelled);
+            assert!(!live.is_cancel_requested());
+            peer.result(3, tools());
+            assert!(matches!(
+                final_result(&cx, &mut client, &mut owner).await,
+                CoreResult::Final(FinalCoreResult::ToolsList { .. })
+            ));
+            assert_eq!(peer.messages().len(), 4);
+        }
+    });
+}
+
+#[test]
+fn async_stdio_proxy_abandoned_control_resumes_without_a_phantom_request() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let before = peer.0.lock().unwrap().output.len();
+        peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+        peer.0.lock().unwrap().write_budget = Some(7);
+        let mut sending = Box::pin(proxy_list(&cx, &mut client, &live));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
+        drop(sending);
+        peer.assert_handles_dropped(false);
+        assert!(client.executor.pending_records().is_empty());
+        assert!(client.executor.has_external_controls(&cx).unwrap());
+        assert!(client.take_cancellation_events().is_empty());
+
+        // Resuming must finish the partial control, then reuse ID 2 for
+        // this different method. No byte from tools/list may be replayed.
+        peer.resume();
+        let mut owner = client
+            .execute_core(
+                &cx,
+                &live,
+                "tools/call",
+                serde_json::json!({"name":"retry","arguments":{}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.request_id(), &RequestId::Number(2));
+        let messages = peer.messages();
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(
+            &messages[1],
+            JsonRpcMessage::Response(response)
+                if response.id == Some(RequestId::Number(99)) && response.error.is_some()
+        ));
+        assert!(matches!(
+            &messages[2],
+            JsonRpcMessage::Request(request)
+                if request.method == "tools/call" && request.id == Some(RequestId::Number(2))
+        ));
+        assert!(!client.executor.has_external_controls(&cx).unwrap());
+        peer.result(2, serde_json::json!({"resultType":"complete","content":[]}));
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut owner).await,
+            CoreResult::Final(FinalCoreResult::ToolsCall { .. })
+        ));
+    });
+}
+
+#[test]
 fn async_stdio_client_buffered_sibling_reply_precedes_a_resumed_write() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;
@@ -1215,6 +1415,28 @@ fn async_stdio_proxy_terminal_ingress_prevents_publication() {
         assert!(client.take_cancellation_events().is_empty());
         assert!(client.is_closed());
         peer.assert_handles_dropped(true);
+
+        // The 64th frame is syntactically valid but has no response ID.
+        // Its terminal election must win before the proxy's batch yield.
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let before = peer.0.lock().unwrap().output.clone();
+        peer.input(&log_frame("earlier").repeat(63));
+        peer.input(concat!(
+            r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"invalid"}}"#,
+            "\n",
+        ));
+        let mut sending = Box::pin(proxy_list(&cx, &mut client, &live));
+        assert!(matches!(
+            poll_once(sending.as_mut()).await,
+            Poll::Ready(Err(error)) if error.code == McpErrorCode::InvalidRequest
+                && error.message == "Peer response omitted a request ID"
+        ));
+        peer.assert_handles_dropped(true);
+        drop(sending);
+        assert_eq!(peer.0.lock().unwrap().output, before);
+        assert!(client.executor.pending_records().is_empty());
+        assert!(client.is_closed());
     });
 }
 
