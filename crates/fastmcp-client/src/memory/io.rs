@@ -461,7 +461,9 @@ impl ClientSender {
         let result = {
             // Retain this future across ingress and timer turns. Recreating
             // it would abandon a partially written line and poison framing.
-            let mut sending = pin!(guard.writer.send_async(cx, message));
+            let mut sending = pin!(guard.writer.send_async_with_frame_observer(cx, message, || {
+                executor.external_frame_written(message);
+            }));
             loop {
                 let maintenance = executor.poll_timeouts_at(cx, Instant::now());
                 subscriptions.discard_failed_events();

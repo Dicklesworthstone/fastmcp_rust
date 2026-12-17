@@ -1013,6 +1013,10 @@ impl std::ops::Deref for ExecutionTurn<'_> {
 #[derive(Debug)]
 struct PendingExecution {
     record: PendingRequestRecord,
+    /// A staged native request reserves its ID and progress token immediately.
+    /// Only a complete line can own peer traffic. The later successful flush
+    /// sets `record.send_committed` and arms the response clocks.
+    frame_written: bool,
     /// The execution's originating lifetime, not whichever sibling or
     /// connection driver happens to service the shared transport next.
     /// Retain the real context so its clock, masks and cancellation state
@@ -1708,6 +1712,22 @@ impl<T> ExecutorState<T> {
         self.external_codec.is_some()
     }
 
+    fn routable_requests(&self) -> impl Iterator<Item = &PendingExecution> {
+        self.pending.values().filter(|pending| pending.frame_written)
+    }
+
+    fn routable_request(&self, key: &CorrelationKey) -> Option<&PendingExecution> {
+        self.pending.get(key).filter(|pending| pending.frame_written)
+    }
+
+    fn progress_owner(&self, key: &CorrelationKey) -> Option<&PendingExecution> {
+        let mut owners = self
+            .routable_requests()
+            .filter(|pending| pending.advertised_progress_key.as_ref() == Some(key));
+        let owner = owners.next()?;
+        owners.next().is_none().then_some(owner)
+    }
+
     fn check_progress_available(&self, key: &CorrelationKey) -> McpResult<()> {
         if self.sequential_progress.upgrade().as_deref() == Some(key)
             || self
@@ -2314,6 +2334,18 @@ where
         )
     }
 
+    /// The sole external writer invokes this synchronously at the end of
+    /// the staged line, before it can drive ingress during a pending flush.
+    pub(crate) fn external_frame_written(&self, message: &JsonRpcMessage) {
+        if let JsonRpcMessage::Request(request) = message
+            && let Some(id) = &request.id
+            && let Ok(key) = id.correlation_key()
+            && let Some(pending) = self.state.borrow_mut().pending.get_mut(&key)
+        {
+            pending.frame_written = true;
+        }
+    }
+
     /// Arms the reserved request's clocks at the actual frame commitment.
     /// A response already received while flushing remains the first terminal.
     pub(crate) fn confirm_external_commit(
@@ -2355,6 +2387,7 @@ where
             .checked_add(pending.timeout_policy.idle_timeout())
             .ok_or_else(|| McpError::internal_error("Client idle deadline exceeds clock range"))?
             .min(pending.record.absolute_deadline);
+        pending.frame_written = true;
         pending.record.send_committed = true;
         #[cfg(unix)]
         if matches!(
@@ -2706,21 +2739,14 @@ where
         let Some(progress_key) = progress_marker_key(&marker) else {
             return false;
         };
-        self.state
-            .borrow()
-            .pending
-            .values()
-            .filter(|pending| pending.advertised_progress_key.as_ref() == Some(&progress_key))
-            .take(2)
-            .count()
-            == 1
+        self.state.borrow().progress_owner(&progress_key).is_some()
     }
 
     /// Selects only an inert extension notification candidate for ingress.
     /// The complete source frame must still pass `drive_frame`, which rechecks
     /// caller lifetime and the frozen negotiation before queueing any event.
     pub(crate) fn owns_extension_notification(&self, notification: &JsonRpcRequest) -> bool {
-        self.state.borrow().pending.values().any(|pending| {
+        self.state.borrow().routable_requests().any(|pending| {
             pending.extension_result.as_ref().is_some_and(|admission| {
                 admission
                     .matches_notification_candidate(notification, &pending.record.correlation_key)
@@ -2762,7 +2788,7 @@ where
         {
             return false;
         }
-        state.pending.values().any(|pending| {
+        state.routable_requests().any(|pending| {
             pending.method == SUBSCRIPTIONS_LISTEN
                 && pending
                     .record
@@ -3140,6 +3166,7 @@ where
         state.pending.insert(
             correlation_key.clone(),
             PendingExecution {
+                frame_written: send_committed,
                 caller: cx.cx.clone(),
                 request_cancellation,
                 record: PendingRequestRecord {
@@ -3298,6 +3325,7 @@ where
             .map_err(|_| McpError::invalid_params("Subscription request ID is invalid"))?;
         let mut state = self.state.borrow_mut();
         if let Some(pending) = state.pending.get_mut(&key)
+            && pending.frame_written
             && pending.record.execution_generation == execution.generation
         {
             return Self::record_subscription_activity_at(pending, received_at);
@@ -4049,7 +4077,7 @@ where
         let Ok(key) = subscription_id.correlation_key() else {
             return false;
         };
-        state.pending.get(&key).is_some_and(|pending| {
+        state.routable_request(&key).is_some_and(|pending| {
             state.task_subscriptions.contains_key(&(
                 pending.record.request_id.clone(),
                 pending.record.execution_generation,
@@ -4229,18 +4257,14 @@ where
         let cx = &turn;
         execution.ensure_owner(&self.state)?;
         let mut state = self.state.borrow_mut();
+        let key = execution.request_id.correlation_key().map_err(|_| {
+            McpError::invalid_params("Request execution owns an invalid JSON-RPC request ID")
+        })?;
         let is_active_modern_subscription = state.result_peer_era == ResultPeerEra::Modern
-            && state
-                .pending
-                .get(&execution.request_id.correlation_key().map_err(|_| {
-                    McpError::invalid_params(
-                        "Request execution owns an invalid JSON-RPC request ID",
-                    )
-                })?)
-                .is_some_and(|pending| {
-                    pending.record.execution_generation == execution.generation
-                        && pending.method == SUBSCRIPTIONS_LISTEN
-                });
+            && state.routable_request(&key).is_some_and(|pending| {
+                pending.record.execution_generation == execution.generation
+                    && pending.method == SUBSCRIPTIONS_LISTEN
+            });
         if !is_active_modern_subscription {
             return Err(McpError::invalid_request(
                 "Peer cancellation is only valid for an active modern subscriptions/listen request",
@@ -4285,7 +4309,7 @@ where
         let key = owner.0.correlation_key().map_err(|_| {
             McpError::invalid_params("Subscription execution has an invalid request ID")
         })?;
-        if state.pending.get(&key).is_none_or(|pending| {
+        if state.routable_request(&key).is_none_or(|pending| {
             pending.record.execution_generation != owner.1 || pending.method != SUBSCRIPTIONS_LISTEN
         }) {
             return Ok(());
@@ -4326,6 +4350,7 @@ where
             .borrow()
             .pending
             .values()
+            .filter(|pending| pending.record.send_committed)
             .fold(None, |earliest, pending| {
                 let deadline = pending
                     .record
@@ -4657,7 +4682,7 @@ where
             }
             return Ok(());
         }
-        let Some(pending) = state.pending.get(&correlation_key) else {
+        let Some(pending) = state.routable_request(&correlation_key) else {
             if !state.retain_uncorrelated_response(response) {
                 state.fail_all(
                     McpError::internal_error("Client uncorrelated-response queue is full"),
@@ -4919,7 +4944,7 @@ where
         let Some(pending) = state.pending.get(&correlation_key) else {
             return Ok(None);
         };
-        if !pending.record.send_committed {
+        if !pending.frame_written {
             // This path also handles a prepared owner's Drop that could not
             // obtain the state lock. It never published a complete request:
             // release the reservation without a wire cancellation, tombstone,
@@ -5074,7 +5099,7 @@ where
                 {
                     return Ok(true);
                 }
-                let active_subscription_id = state.pending.values().find_map(|pending| {
+                let active_subscription_id = state.routable_requests().find_map(|pending| {
                     (pending.method == SUBSCRIPTIONS_LISTEN
                         && pending
                             .record
@@ -5132,8 +5157,7 @@ where
             return Ok(false);
         };
         let Some((owned_subscription_id, generation)) = state
-            .pending
-            .values()
+            .routable_requests()
             .find(|pending| pending.record.request_id.correlates_with(&subscription_id))
             .map(|pending| {
                 (
@@ -5202,8 +5226,7 @@ where
             return Ok(true);
         }
         let Some((owned_subscription_id, generation)) = state
-            .pending
-            .values()
+            .routable_requests()
             .find(|pending| pending.record.request_id.correlates_with(&subscription_id))
             .map(|pending| {
                 (
@@ -5502,18 +5525,7 @@ where
         let Some(progress_key) = progress_marker_key(&progress.progress_token) else {
             return Ok(false);
         };
-        let matching_keys = state
-            .pending
-            .iter()
-            .filter_map(|(key, pending)| {
-                (pending.advertised_progress_key.as_ref() == Some(&progress_key))
-                    .then_some(key.clone())
-            })
-            .collect::<Vec<_>>();
-        let [correlation_key] = matching_keys.as_slice() else {
-            return Ok(false);
-        };
-        let Some(pending) = state.pending.get(correlation_key) else {
+        let Some(pending) = state.progress_owner(&progress_key) else {
             return Ok(false);
         };
         if pending
@@ -5523,6 +5535,7 @@ where
         {
             return Ok(false);
         }
+        let correlation_key = pending.record.correlation_key.clone();
         let generation = pending.record.execution_generation;
         let owned_request_id = pending.record.request_id.clone();
         let stream_key = (owned_request_id, generation);
@@ -5576,7 +5589,7 @@ where
         state.stream_notifications.push(stream_key, retained)?;
         let pending = state
             .pending
-            .get_mut(correlation_key)
+            .get_mut(&correlation_key)
             .expect("the admitted progress owner remains live until stream commit");
         pending.last_progress = Some(progress.progress);
         if let Some(next_idle) = next_idle {
@@ -5594,7 +5607,7 @@ where
         // request retains the frozen descriptor and current negotiated settings
         // that can issue this capsule. Ordinary core requests cannot acquire
         // extension behavior from connection discovery or peer metadata.
-        let owner = state.pending.values().find_map(|pending| {
+        let owner = state.routable_requests().find_map(|pending| {
             let admission = pending.extension_result.as_ref()?;
             let correlation = admission.admit_stream_notification(
                 notification,
@@ -5780,7 +5793,7 @@ impl<T> RequestExecution<T> {
         self.subscription_lifetime.as_deref().cloned()
     }
 
-    /// Whether this exact generation still owns a live subscription request.
+    /// Whether this exact generation can receive subscription traffic.
     pub(crate) fn is_pending_subscription(&self) -> bool {
         if self.completed {
             return false;
@@ -5790,8 +5803,7 @@ impl<T> RequestExecution<T> {
         };
         self.state
             .borrow()
-            .pending
-            .get(&key)
+            .routable_request(&key)
             .is_some_and(|pending| {
                 pending.record.execution_generation == self.generation
                     && pending.method == SUBSCRIPTIONS_LISTEN
@@ -6228,6 +6240,57 @@ mod tests {
         ) {
             peer.send(cx, message).unwrap();
             executor.drive(cx).unwrap();
+        }
+
+        #[test]
+        fn staged_extension_cannot_claim_notifications_before_its_line_is_written() {
+            let cx = Cx::for_testing();
+            let executor = external_executor();
+            let request = JsonRpcRequest::new(METHOD, Some(json!({})), 17);
+            let mut owner = executor
+                .prepare_external(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    request.clone(),
+                    ExternalExecutionPolicy::Extension(
+                        RequestTimeoutPolicy::default(),
+                        admission(),
+                    ),
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .break_value()
+                .unwrap();
+            let pending = executor.pending_records();
+            let JsonRpcMessage::Request(notification) = event(json!(17), "changed") else {
+                unreachable!("event produces a notification");
+            };
+            let deliver_event = || {
+                let frame = source_frame(JsonRpcMessage::Request(notification.clone()));
+                executor.drive_frame(&cx, frame).unwrap();
+            };
+            let check_event = |events: Vec<JsonRpcRequest>| {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].method, notification.method);
+                assert_eq!(events[0].params, notification.params);
+            };
+            assert!(!executor.owns_extension_notification(&notification));
+            assert!(executor.next_pending_deadline().is_none());
+            deliver_event();
+            assert_eq!(executor.pending_records(), pending);
+            assert!(owner.take_stream_notifications().unwrap().is_empty());
+            check_event(executor.take_notifications());
+
+            executor.external_frame_written(&JsonRpcMessage::Request(request));
+            assert!(executor.owns_extension_notification(&notification));
+            assert!(executor.next_pending_deadline().is_none());
+            deliver_event();
+            assert_eq!(executor.pending_records(), pending);
+            check_event(owner.take_stream_notifications().unwrap());
+            assert!(executor.take_notifications().is_empty());
+            executor.confirm_external_commit(&mut owner).unwrap();
+            assert!(executor.pending_records()[0].send_committed);
+            assert!(executor.next_pending_deadline().is_some());
         }
 
         #[test]

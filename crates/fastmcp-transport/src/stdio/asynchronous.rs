@@ -429,6 +429,7 @@ async fn send<W: AsyncWrite + Unpin>(
     codec: &Codec,
     terminal: &Terminal,
     message: &JsonRpcMessage,
+    on_frame_written: impl FnOnce(),
 ) -> Result<(), TransportError> {
     if terminal.is_closed() || writer.is_none() {
         writer.take();
@@ -490,6 +491,9 @@ async fn send<W: AsyncWrite + Unpin>(
             asupersync::runtime::yield_now().await;
         }
     }
+    // The peer can now see a whole line even if the flush below suspends.
+    // Keep the partial-write guard armed until that flush succeeds.
+    on_frame_written();
     let result = await_io(cx, terminal, false, |task| {
         let Some(writer) = commit.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::new(
@@ -610,7 +614,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncStdioTransport<R, W> {
         cx: &Cx,
         message: &JsonRpcMessage,
     ) -> Result<(), TransportError> {
-        send(cx, &mut self.writer, &self.codec, &self.terminal, message).await
+        send(
+            cx,
+            &mut self.writer,
+            &self.codec,
+            &self.terminal,
+            message,
+            || {},
+        )
+        .await
     }
 
     /// Shuts down owned egress under the caller's budget and releases ingress.
@@ -773,7 +785,31 @@ impl<W: AsyncWrite + Unpin> AsyncStdioSendHalf<W> {
         cx: &Cx,
         message: &JsonRpcMessage,
     ) -> Result<(), TransportError> {
-        send(cx, &mut self.writer, &self.codec, &self.terminal, message).await
+        self.send_async_with_frame_observer(cx, message, || {}).await
+    }
+
+    /// Calls `on_frame_written` once after the writer accepts the terminating
+    /// newline and before polling flush. A split reader can start correlating
+    /// replies at this point. The callback must be nonblocking.
+    ///
+    /// A short or abandoned prefix never triggers the callback. A complete
+    /// line can still fail to flush, so only a successful return confirms
+    /// local publication. Neither observation guarantees peer receipt.
+    pub async fn send_async_with_frame_observer(
+        &mut self,
+        cx: &Cx,
+        message: &JsonRpcMessage,
+        on_frame_written: impl FnOnce(),
+    ) -> Result<(), TransportError> {
+        send(
+            cx,
+            &mut self.writer,
+            &self.codec,
+            &self.terminal,
+            message,
+            on_frame_written,
+        )
+        .await
     }
 
     /// Closes the connection and interrupts a silent pending receive.
@@ -1594,6 +1630,37 @@ mod tests {
             assert_eq!(output.dropped.load(Ordering::SeqCst), allowance != 0);
             assert_eq!(output.bytes.lock().unwrap().len(), allowance);
         }
+    }
+
+    #[test]
+    fn async_stdio_frame_observer_fires_once_between_delimiter_and_flush() {
+        let output = Output::new(0);
+        output.flush_ready.store(false, Ordering::SeqCst);
+        let (_reader, mut writer) =
+            AsyncStdioTransport::from_io(&b""[..], TestWriter(Arc::clone(&output))).into_split();
+        let cx = Cx::for_testing();
+        let document = JsonRpcRequest::new("test/async-stdio", None, 13);
+        let line = Codec::new().encode_ndjson_request(&document).unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        let message = JsonRpcMessage::Request(document);
+        let calls = AtomicUsize::new(0);
+        let mut sending = pin!(writer.send_async_with_frame_observer(&cx, &message, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }));
+        for allowed in [0, line.len() - 1, line.len()] {
+            output.allowance.store(allowed, Ordering::SeqCst);
+            // Poll again after a short-write yield or a stalled flush.
+            for _ in 0..2 {
+                assert!(poll(sending.as_mut(), Waker::noop()).is_pending());
+                assert_eq!(*output.bytes.lock().unwrap(), line[..allowed]);
+                let expected = usize::from(allowed == line.len());
+                assert_eq!(calls.load(Ordering::SeqCst), expected);
+            }
+        }
+        output.flush_ready.store(true, Ordering::SeqCst);
+        ready(sending.as_mut()).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*output.bytes.lock().unwrap(), line);
     }
 
     #[test]
