@@ -131,92 +131,104 @@ fn typed_request_notifications_reach_only_their_live_memory_execution() {
         .unwrap();
     runtime.block_on(async move {
         let cx = Cx::current().unwrap();
-        asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
-            let server = modern::ServerBuilder::new("request-notice-producer", "1")
-                .extension(producer(calls))
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(10),
+            async {
+                let server = modern::ServerBuilder::new("request-notice-producer", "1")
+                    .extension(producer(calls))
+                    .unwrap()
+                    .try_build()
+                    .unwrap();
+                let (transport, peer) = create_memory_transport_pair_with_capacity(1);
+                let mut serving = cx
+                    .spawn(
+                        move |server_cx| async move { server.serve_memory(&server_cx, peer).await },
+                    )
+                    .unwrap();
+                let (id, registry, discovery) = consumer();
+                let mut client = modern::MemoryClient::builder(ClientInfo {
+                    name: "request-notice-consumer".into(),
+                    version: "1".into(),
+                })
+                .extension_registry(registry, discovery, || compatible)
                 .unwrap()
-                .try_build()
-                .unwrap();
-            let (transport, peer) = create_memory_transport_pair_with_capacity(1);
-            let mut serving = cx
-                .spawn(move |server_cx| async move { server.serve_memory(&server_cx, peer).await })
-                .unwrap();
-            let (id, registry, discovery) = consumer();
-            let mut client = modern::MemoryClient::builder(ClientInfo {
-                name: "request-notice-consumer".into(),
-                version: "1".into(),
-            })
-            .extension_registry(registry, discovery, || compatible)
-            .unwrap()
-            .connect(&cx, transport)
-            .await
-            .unwrap();
-            let cancellation = McpRequestCancellation::new();
-            let mut first = client
-                .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 7}))
+                .connect(&cx, transport)
                 .await
                 .unwrap();
-            let mut second = client
-                .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 9}))
-                .await
-                .unwrap();
-            for (execution, value) in [(&mut second, 27), (&mut first, 21)] {
-                let expected_id = execution.request_id().clone();
-                let Some(MemoryExtensionEvent::Notification(notification)) = client
-                    .next_extension_event(&cx, &cancellation, execution)
+                let cancellation = McpRequestCancellation::new();
+                let mut first = client
+                    .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 7}))
                     .await
-                    .unwrap()
-                else {
-                    panic!("the typed notification precedes its own result");
-                };
-                assert_eq!(notification.method, EVENT);
-                assert!(notification.id.is_none());
-                let params = notification.params.unwrap();
-                assert_eq!(params["value"], value);
-                assert_eq!(
-                    params["_meta"][OWNER],
-                    serde_json::to_value(expected_id).unwrap()
-                );
-                let Some(MemoryExtensionEvent::Result(result)) = client
-                    .next_extension_event(&cx, &cancellation, execution)
+                    .unwrap();
+                let mut second = client
+                    .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 9}))
                     .await
-                    .unwrap()
-                else {
-                    panic!("each owner retains its final response");
-                };
-                assert_eq!(result, json!({"value": value}));
-                assert!(
-                    client
+                    .unwrap();
+                for (execution, value) in [(&mut second, 27), (&mut first, 21)] {
+                    let expected_id = execution.request_id().clone();
+                    let Some(MemoryExtensionEvent::Notification(notification)) = client
                         .next_extension_event(&cx, &cancellation, execution)
                         .await
                         .unwrap()
-                        .is_none()
+                    else {
+                        panic!("the typed notification precedes its own result");
+                    };
+                    assert_eq!(notification.method, EVENT);
+                    assert!(notification.id.is_none());
+                    let params = notification.params.unwrap();
+                    assert_eq!(params["value"], value);
+                    assert_eq!(
+                        params["_meta"][OWNER],
+                        serde_json::to_value(expected_id).unwrap()
+                    );
+                    let Some(MemoryExtensionEvent::Result(result)) = client
+                        .next_extension_event(&cx, &cancellation, execution)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("each owner retains its final response");
+                    };
+                    assert_eq!(result, json!({"value": value}));
+                    assert!(
+                        client
+                            .next_extension_event(&cx, &cancellation, execution)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                for value in [10, 11, 12] {
+                    client
+                        .request_final_extension(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            METHOD,
+                            json!({"value": value}),
+                        )
+                        .await
+                        .expect_err("invalid typed payload cannot publish a notification");
+                    assert!(client.take_server_notifications().is_empty());
+                }
+                assert_eq!(
+                    client
+                        .request_final_extension(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            METHOD,
+                            json!({"value": 5}),
+                        )
+                        .await
+                        .unwrap(),
+                    json!({"value": 15})
                 );
-            }
-            for value in [10, 11, 12] {
-                client
-                    .request_final_extension(
-                        &cx,
-                        &cancellation,
-                        &id,
-                        METHOD,
-                        json!({"value": value}),
-                    )
-                    .await
-                    .expect_err("invalid typed payload cannot publish a notification");
                 assert!(client.take_server_notifications().is_empty());
-            }
-            assert_eq!(
-                client
-                    .request_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 5}),)
-                    .await
-                    .unwrap(),
-                json!({"value": 15})
-            );
-            assert!(client.take_server_notifications().is_empty());
-            client.close(&cx).unwrap();
-            serving.join(&cx).await.unwrap().unwrap();
-        })
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+            },
+        ))
         .await
         .expect("bounded typed notification exchange and cleanup");
     });

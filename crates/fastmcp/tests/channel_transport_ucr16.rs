@@ -899,171 +899,176 @@ fn ucr16_server_and_client_modes_independently_testable() {
         .unwrap();
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-            // --- 1. Server mode standalone over raw caller channels ---
-            {
-                let (to_server_tx, to_server_rx) = channel(2);
-                let (from_server_tx, mut from_server_rx) = channel(2);
-                let server_transport = MemoryTransport::from_channels(from_server_tx, to_server_rx);
-                let stopped = Arc::new(AtomicBool::new(false));
-                let server =
-                    build_modern_test_server(Arc::clone(&stopped), Arc::new(AtomicBool::new(true)));
-                let mut serving = cx
-                    .spawn(move |serve_cx| async move {
-                        server.serve_memory(&serve_cx, server_transport).await
-                    })
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(8),
+            async {
+                // --- 1. Server mode standalone over raw caller channels ---
+                {
+                    let (to_server_tx, to_server_rx) = channel(2);
+                    let (from_server_tx, mut from_server_rx) = channel(2);
+                    let server_transport =
+                        MemoryTransport::from_channels(from_server_tx, to_server_rx);
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let server = build_modern_test_server(
+                        Arc::clone(&stopped),
+                        Arc::new(AtomicBool::new(true)),
+                    );
+                    let mut serving = cx
+                        .spawn(move |serve_cx| async move {
+                            server.serve_memory(&serve_cx, server_transport).await
+                        })
+                        .unwrap();
+
+                    let meta = json!({
+                        FINAL_PROTOCOL_VERSION_META_KEY: modern::PROTOCOL_VERSION,
+                        FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                    });
+                    let discover = ChannelFrame::encode(&JsonRpcMessage::Request(
+                        JsonRpcRequest::new("server/discover", Some(json!({"_meta": meta})), 1_i64),
+                    ))
+                    .unwrap();
+                    to_server_tx.send(&cx, discover).await.unwrap();
+                    let reply = from_server_rx.recv(&cx).await.unwrap();
+                    let JsonRpcMessage::Response(resp) = reply.decode().unwrap() else {
+                        panic!("expected server/discover response");
+                    };
+                    assert!(resp.error.is_none());
+                    assert_eq!(resp.id, Some(RequestId::Number(1)));
+
+                    // Unknown method yields -32601 without tearing down the server.
+                    let bad = ChannelFrame::encode(&JsonRpcMessage::Request(JsonRpcRequest::new(
+                        "nerve/unknownMethod",
+                        Some(json!({"_meta": meta})),
+                        2_i64,
+                    )))
+                    .unwrap();
+                    to_server_tx.send(&cx, bad).await.unwrap();
+                    let bad_reply = from_server_rx.recv(&cx).await.unwrap();
+                    let JsonRpcMessage::Response(bad_resp) = bad_reply.decode().unwrap() else {
+                        panic!("expected error response");
+                    };
+                    assert_eq!(bad_resp.error.unwrap().code.as_i32(), Some(-32601));
+
+                    drop(to_server_tx);
+                    serving.join(&cx).await.unwrap().unwrap();
+                    assert!(stopped.load(Ordering::Acquire));
+                }
+
+                // --- 2. Client mode standalone against scripted raw channel peer ---
+                {
+                    let (client_to_peer_tx, mut client_to_peer_rx) = channel(2);
+                    let (peer_to_client_tx, peer_to_client_rx) = channel(2);
+                    let client_transport =
+                        MemoryTransport::from_channels(client_to_peer_tx, peer_to_client_rx);
+
+                    let mut peer_task = cx
+                        .spawn(move |peer_cx| async move {
+                            // Answer server/discover.
+                            let req = client_to_peer_rx.recv(&peer_cx).await.unwrap();
+                            let JsonRpcMessage::Request(r) = req.decode().unwrap() else {
+                                panic!("expected discover request");
+                            };
+                            assert_eq!(r.method, "server/discover");
+                            let discover_ok = ChannelFrame::from_json_bytes(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": r.id,
+                                    "result": {
+                                        "resultType": "complete",
+                                        "supportedVersions": [modern::PROTOCOL_VERSION],
+                                        "capabilities": {"tools": {}},
+                                        "ttlMs": 0,
+                                        "cacheScope": "private",
+                                    }
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                            .unwrap();
+                            peer_to_client_tx.send(&peer_cx, discover_ok).await.unwrap();
+
+                            // Read tools/call, send one mismatched-ID frame, then the real reply.
+                            let call_req = client_to_peer_rx.recv(&peer_cx).await.unwrap();
+                            let JsonRpcMessage::Request(call_r) = call_req.decode().unwrap() else {
+                                panic!("expected tools/call");
+                            };
+                            assert_eq!(call_r.method, "tools/call");
+                            let mismatch = ChannelFrame::from_json_bytes(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 9999,
+                                    "result": {
+                                        "resultType": "complete",
+                                        "content": [{"type": "text", "text": "wrong-id"}],
+                                        "isError": false,
+                                    }
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                            .unwrap();
+                            peer_to_client_tx.send(&peer_cx, mismatch).await.unwrap();
+
+                            let matched = ChannelFrame::from_json_bytes(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": call_r.id,
+                                    "result": {
+                                        "resultType": "complete",
+                                        "content": [{"type": "text", "text": "scripted-ok"}],
+                                        "isError": false,
+                                    }
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                            .unwrap();
+                            peer_to_client_tx.send(&peer_cx, matched).await.unwrap();
+
+                            // Read next request, then abruptly disconnect to verify client error.
+                            let _drop_req = client_to_peer_rx.recv(&peer_cx).await.unwrap();
+                            drop(peer_to_client_tx);
+                        })
+                        .unwrap();
+
+                    let mut client = modern::MemoryClient::connect(
+                        &cx,
+                        client_transport,
+                        ClientInfo {
+                            name: "ucr16-standalone-client".to_owned(),
+                            version: "1.0.0".to_owned(),
+                        },
+                        ClientCapabilities::default(),
+                    )
+                    .await
                     .unwrap();
 
-                let meta = json!({
-                    FINAL_PROTOCOL_VERSION_META_KEY: modern::PROTOCOL_VERSION,
-                    FINAL_CLIENT_CAPABILITIES_META_KEY: {},
-                });
-                let discover = ChannelFrame::encode(&JsonRpcMessage::Request(JsonRpcRequest::new(
-                    "server/discover",
-                    Some(json!({"_meta": meta})),
-                    1_i64,
-                )))
-                .unwrap();
-                to_server_tx.send(&cx, discover).await.unwrap();
-                let reply = from_server_rx.recv(&cx).await.unwrap();
-                let JsonRpcMessage::Response(resp) = reply.decode().unwrap() else {
-                    panic!("expected server/discover response");
-                };
-                assert!(resp.error.is_none());
-                assert_eq!(resp.id, Some(RequestId::Number(1)));
+                    let cancel = McpRequestCancellation::new();
+                    let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = client
+                        .call_tool(&cx, &cancel, "any_tool", json!({}))
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected scripted tools/call response");
+                    };
+                    assert_eq!(
+                        serde_json::to_value(result.payload).unwrap()["content"][0]["text"],
+                        "scripted-ok"
+                    );
 
-                // Unknown method yields -32601 without tearing down the server.
-                let bad = ChannelFrame::encode(&JsonRpcMessage::Request(JsonRpcRequest::new(
-                    "nerve/unknownMethod",
-                    Some(json!({"_meta": meta})),
-                    2_i64,
-                )))
-                .unwrap();
-                to_server_tx.send(&cx, bad).await.unwrap();
-                let bad_reply = from_server_rx.recv(&cx).await.unwrap();
-                let JsonRpcMessage::Response(bad_resp) = bad_reply.decode().unwrap() else {
-                    panic!("expected error response");
-                };
-                assert_eq!(bad_resp.error.unwrap().code.as_i32(), Some(-32601));
+                    // Next call observes abrupt peer disconnect cleanly.
+                    let err = client
+                        .list_tools(&cx, &cancel, None)
+                        .await
+                        .expect_err("abrupt peer disconnect must fail in-flight client call");
+                    assert_ne!(err.code, McpErrorCode::RequestCancelled);
 
-                drop(to_server_tx);
-                serving.join(&cx).await.unwrap().unwrap();
-                assert!(stopped.load(Ordering::Acquire));
-            }
-
-            // --- 2. Client mode standalone against scripted raw channel peer ---
-            {
-                let (client_to_peer_tx, mut client_to_peer_rx) = channel(2);
-                let (peer_to_client_tx, peer_to_client_rx) = channel(2);
-                let client_transport =
-                    MemoryTransport::from_channels(client_to_peer_tx, peer_to_client_rx);
-
-                let mut peer_task = cx
-                    .spawn(move |peer_cx| async move {
-                        // Answer server/discover.
-                        let req = client_to_peer_rx.recv(&peer_cx).await.unwrap();
-                        let JsonRpcMessage::Request(r) = req.decode().unwrap() else {
-                            panic!("expected discover request");
-                        };
-                        assert_eq!(r.method, "server/discover");
-                        let discover_ok = ChannelFrame::from_json_bytes(
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": r.id,
-                                "result": {
-                                    "resultType": "complete",
-                                    "supportedVersions": [modern::PROTOCOL_VERSION],
-                                    "capabilities": {"tools": {}},
-                                    "ttlMs": 0,
-                                    "cacheScope": "private",
-                                }
-                            })
-                            .to_string()
-                            .into_bytes(),
-                        )
-                        .unwrap();
-                        peer_to_client_tx.send(&peer_cx, discover_ok).await.unwrap();
-
-                        // Read tools/call, send one mismatched-ID frame, then the real reply.
-                        let call_req = client_to_peer_rx.recv(&peer_cx).await.unwrap();
-                        let JsonRpcMessage::Request(call_r) = call_req.decode().unwrap() else {
-                            panic!("expected tools/call");
-                        };
-                        assert_eq!(call_r.method, "tools/call");
-                        let mismatch = ChannelFrame::from_json_bytes(
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": 9999,
-                                "result": {
-                                    "resultType": "complete",
-                                    "content": [{"type": "text", "text": "wrong-id"}],
-                                    "isError": false,
-                                }
-                            })
-                            .to_string()
-                            .into_bytes(),
-                        )
-                        .unwrap();
-                        peer_to_client_tx.send(&peer_cx, mismatch).await.unwrap();
-
-                        let matched = ChannelFrame::from_json_bytes(
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": call_r.id,
-                                "result": {
-                                    "resultType": "complete",
-                                    "content": [{"type": "text", "text": "scripted-ok"}],
-                                    "isError": false,
-                                }
-                            })
-                            .to_string()
-                            .into_bytes(),
-                        )
-                        .unwrap();
-                        peer_to_client_tx.send(&peer_cx, matched).await.unwrap();
-
-                        // Read next request, then abruptly disconnect to verify client error.
-                        let _drop_req = client_to_peer_rx.recv(&peer_cx).await.unwrap();
-                        drop(peer_to_client_tx);
-                    })
-                    .unwrap();
-
-                let mut client = modern::MemoryClient::connect(
-                    &cx,
-                    client_transport,
-                    ClientInfo {
-                        name: "ucr16-standalone-client".to_owned(),
-                        version: "1.0.0".to_owned(),
-                    },
-                    ClientCapabilities::default(),
-                )
-                .await
-                .unwrap();
-
-                let cancel = McpRequestCancellation::new();
-                let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = client
-                    .call_tool(&cx, &cancel, "any_tool", json!({}))
-                    .await
-                    .unwrap()
-                else {
-                    panic!("expected scripted tools/call response");
-                };
-                assert_eq!(
-                    serde_json::to_value(result.payload).unwrap()["content"][0]["text"],
-                    "scripted-ok"
-                );
-
-                // Next call observes abrupt peer disconnect cleanly.
-                let err = client
-                    .list_tools(&cx, &cancel, None)
-                    .await
-                    .expect_err("abrupt peer disconnect must fail in-flight client call");
-                assert_ne!(err.code, McpErrorCode::RequestCancelled);
-
-                client.close(&cx).unwrap();
-                peer_task.join(&cx).await.unwrap();
-            }
-        })
+                    client.close(&cx).unwrap();
+                    peer_task.join(&cx).await.unwrap();
+                }
+            },
+        ))
         .await
         .expect("independent server/client test timed out");
     });

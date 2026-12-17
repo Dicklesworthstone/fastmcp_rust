@@ -3176,9 +3176,9 @@ mod tests {
                     // 2 still occupies the only outbound slot.
                     if sending {
                         let sibling = client.execute_core(&cx, &live, "tools/list", json!({}));
-                        check_wait(sibling, fits).await;
+                        Box::pin(check_wait(sibling, fits)).await;
                     } else {
-                        check_wait(client.next_event(&cx, &live, &mut first), fits).await;
+                        Box::pin(check_wait(client.next_event(&cx, &live, &mut first), fits)).await;
                     }
                     assert_eq!(client.executor.has_external_controls(&cx).unwrap(), fits);
                     if fits {
@@ -3563,35 +3563,39 @@ mod tests {
             // The current-thread root is a registered obligation holder;
             // a request-only Cx cannot commit the setup messages.
             let healthy = Cx::current().unwrap();
-            asupersync::time::timeout(healthy.now(), Duration::from_secs(3), async {
-                let (mut client, mut peer) = connected(&healthy).await;
-                let live = McpRequestCancellation::new();
-                let first = client
-                    .execute_core(&healthy, &live, "tools/list", json!({}))
-                    .await
-                    .unwrap();
-                let before = client.executor.pending_records();
-                let limited = runtime.request_cx_with_budget(
-                    asupersync::Budget::INFINITE
-                        .with_deadline(healthy.now().saturating_add_nanos(40_000_000)),
-                );
-                let started = Instant::now();
-                assert_eq!(
-                    client
-                        .execute_core(&limited, &live, "tools/list", json!({}))
+            Box::pin(asupersync::time::timeout(
+                healthy.now(),
+                Duration::from_secs(3),
+                async {
+                    let (mut client, mut peer) = connected(&healthy).await;
+                    let live = McpRequestCancellation::new();
+                    let first = client
+                        .execute_core(&healthy, &live, "tools/list", json!({}))
                         .await
-                        .unwrap_err()
-                        .code,
-                    McpErrorCode::RequestCancelled
-                );
-                assert!(started.elapsed() < Duration::from_secs(1));
-                assert!(!live.is_cancel_requested());
-                assert_eq!(client.next_id, 3);
-                assert_eq!(client.executor.pending_records(), before);
-                receive(&healthy, &mut peer, "tools/list", Some(2)).await;
-                client.close(&healthy).unwrap();
-                drop(first);
-            })
+                        .unwrap();
+                    let before = client.executor.pending_records();
+                    let limited = runtime.request_cx_with_budget(
+                        asupersync::Budget::INFINITE
+                            .with_deadline(healthy.now().saturating_add_nanos(40_000_000)),
+                    );
+                    let started = Instant::now();
+                    assert_eq!(
+                        client
+                            .execute_core(&limited, &live, "tools/list", json!({}))
+                            .await
+                            .unwrap_err()
+                            .code,
+                        McpErrorCode::RequestCancelled
+                    );
+                    assert!(started.elapsed() < Duration::from_secs(1));
+                    assert!(!live.is_cancel_requested());
+                    assert_eq!(client.next_id, 3);
+                    assert_eq!(client.executor.pending_records(), before);
+                    receive(&healthy, &mut peer, "tools/list", Some(2)).await;
+                    client.close(&healthy).unwrap();
+                    drop(first);
+                },
+            ))
             .await
             .unwrap();
         });

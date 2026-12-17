@@ -2,6 +2,7 @@
 //!
 //! Each test is deliberately at this integration crate's root so the frozen
 //! runner can select its literal ID with `--exact`.
+#![recursion_limit = "256"]
 
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write};

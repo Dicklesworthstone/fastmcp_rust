@@ -251,14 +251,14 @@ fn tool_watch_replaces_contracts_and_refuses_stale_calls() {
 #[test]
 fn tool_watch_invalid_replacement_refuses_all_handles() {
     isolated("tool_watch_invalid_replacement_refuses_all_handles", || {
-        run(Case::MalformedReplacement)
+        run(Case::MalformedReplacement);
     });
 }
 
 #[test]
 fn tool_watch_cancellation_keeps_login_usable() {
     isolated("tool_watch_cancellation_keeps_login_usable", || {
-        run(Case::Cancel)
+        run(Case::Cancel);
     });
 }
 
@@ -541,7 +541,7 @@ fn tool_watch_recovery_refused_ack_never_collects_a_replacement() {
 #[test]
 fn tool_watch_recovery_stop_at_gap_never_reconnects() {
     isolated("tool_watch_recovery_stop_at_gap_never_reconnects", || {
-        run_recovery(RecoveryCase::StopAtGap)
+        run_recovery(RecoveryCase::StopAtGap);
     });
 }
 

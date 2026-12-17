@@ -14709,7 +14709,7 @@ mod tests {
                             );
                         }
                         Case::CommitThenCancel => {
-                            assert!(matches!(task, FinalTask::Completed { .. }))
+                            assert!(matches!(task, FinalTask::Completed { .. }));
                         }
                         Case::Cancel => assert!(
                             matches!(task, FinalTask::Cancelled(_)),

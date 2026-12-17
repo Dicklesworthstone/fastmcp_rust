@@ -3062,7 +3062,7 @@ fn task_recovery_async_post_claim_corruption_and_provider_errors_remain_failures
                             base.ttl_ms = Some(final_task_duration(60_001).unwrap());
                         }
                         "wrong-task" => {
-                            base.task_id = FinalTaskId::parse("substituted-task").unwrap()
+                            base.task_id = FinalTaskId::parse("substituted-task").unwrap();
                         }
                         _ => unreachable!(),
                     }

@@ -16,6 +16,7 @@
 //! Every scenario runs on a real asupersync runtime (`fastmcp_core::block_on`),
 //! never `Cx::for_testing`, and is bounded by a join deadline on a worker
 //! thread: a regression fails the test instead of hanging CI.
+#![recursion_limit = "256"]
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};

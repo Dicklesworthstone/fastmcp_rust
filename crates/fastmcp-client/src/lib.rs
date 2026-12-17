@@ -9145,7 +9145,7 @@ where
                 && subscription.request_id.correlates_with(&request_id)
             {
                 update_websocket_delivery(&subscription.delivery, |state| {
-                    state.finish_retirement(settled.clone())
+                    state.finish_retirement(settled.clone());
                 });
             }
             #[cfg(feature = "tasks")]
@@ -9153,7 +9153,7 @@ where
                 && subscription.request_id.correlates_with(&request_id)
             {
                 update_websocket_delivery(&subscription.delivery, |state| {
-                    state.finish_retirement(settled)
+                    state.finish_retirement(settled);
                 });
             }
             if failed {
@@ -11061,6 +11061,8 @@ where
         } else {
             (operation, parameters)
         };
+        #[cfg(not(feature = "tasks"))]
+        let _ = &operation;
         let request = CoreRequest::decode(era, method, Some(&parameters)).map_err(|_| {
             McpError::invalid_params(
                 "WebSocket request parameters do not match the negotiated method contract",
@@ -90051,7 +90053,7 @@ case "$initialized" in *'"method":"notifications/initialized"'*) ;; *) exit 13 ;
             ] {
                 let error = client
                     .request_core_with_cancellation(&cx, &cancellation, method, parameters, |_| {
-                        committed.set(true)
+                        committed.set(true);
                     })
                     .expect_err("invalid client core requests must fail before publication");
                 assert_eq!(error.code, McpErrorCode::InvalidParams, "{method}: {error}");

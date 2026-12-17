@@ -94,7 +94,7 @@ fn main() -> ExitCode {
         match flag {
             "--reservations-json" if snapshot_source.is_none() => snapshot_source = Some(value),
             "--declaration-json" if declaration_source.is_none() => {
-                declaration_source = Some(value)
+                declaration_source = Some(value);
             }
             "--claimed-at" if claimed_at.is_none() => match value.parse::<i64>() {
                 Ok(seconds) => claimed_at = Some(seconds),

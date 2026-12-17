@@ -537,64 +537,68 @@ fn public_file_final_task_store_survives_full_server_restart() {
 
     let created_task_id: FinalTaskId = runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-            let store = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
-            let tasks = FinalTaskRuntime::new(
-                store.clone(),
-                FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
-                Arc::new(|_| {}),
-            );
-            let started = Arc::new(Mutex::new(Vec::new()));
-            let server = modern::ServerBuilder::new("durable-peer-1", "1")
-                .tool(SubmittedBackground)
-                .final_tasks(tasks.clone())
-                .unwrap()
-                .task_supervisor(Arc::new(CompleteSubmittedTask(Arc::clone(&started))))
-                .build();
-            let (server_input, client_output) = create_native_pipe(&cx).unwrap();
-            let (client_input, server_output) = create_native_pipe(&cx).unwrap();
-            let mut serving = cx
-                .spawn(move |server_cx| async move {
-                    server
-                        .serve_stdio_io(&server_cx, server_input, server_output)
-                        .await
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(8),
+            async {
+                let store = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
+                let tasks = FinalTaskRuntime::new(
+                    store.clone(),
+                    FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+                    Arc::new(|_| {}),
+                );
+                let started = Arc::new(Mutex::new(Vec::new()));
+                let server = modern::ServerBuilder::new("durable-peer-1", "1")
+                    .tool(SubmittedBackground)
+                    .final_tasks(tasks.clone())
+                    .unwrap()
+                    .task_supervisor(Arc::new(CompleteSubmittedTask(Arc::clone(&started))))
+                    .build();
+                let (server_input, client_output) = create_native_pipe(&cx).unwrap();
+                let (client_input, server_output) = create_native_pipe(&cx).unwrap();
+                let mut serving = cx
+                    .spawn(move |server_cx| async move {
+                        server
+                            .serve_stdio_io(&server_cx, server_input, server_output)
+                            .await
+                    })
+                    .unwrap();
+                let mut client = AsyncStdioClient::builder(ClientInfo {
+                    name: "durable-consumer-1".to_owned(),
+                    version: "1".to_owned(),
                 })
-                .unwrap();
-            let mut client = AsyncStdioClient::builder(ClientInfo {
-                name: "durable-consumer-1".to_owned(),
-                version: "1".to_owned(),
-            })
-            .with_tasks()
-            .connect_stdio_io(&cx, client_input, client_output)
-            .await
-            .unwrap();
-            let live = McpRequestCancellation::new();
-            let FinalToolCallOutcome::Task(created) = client
-                .call_tool_final_outcome(
-                    &cx,
-                    &live,
-                    "submitted_background",
-                    json!({"label": "survives-restart"}),
-                )
+                .with_tasks()
+                .connect_stdio_io(&cx, client_input, client_output)
                 .await
-                .unwrap()
-            else {
-                panic!("submitted_background must create a Task");
-            };
-            let task_id = created.task.base().task_id.clone();
-            loop {
-                if matches!(
-                    tasks.get_task(&task_id).unwrap().task,
-                    FinalTask::Completed { .. }
-                ) {
-                    break;
+                .unwrap();
+                let live = McpRequestCancellation::new();
+                let FinalToolCallOutcome::Task(created) = client
+                    .call_tool_final_outcome(
+                        &cx,
+                        &live,
+                        "submitted_background",
+                        json!({"label": "survives-restart"}),
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("submitted_background must create a Task");
+                };
+                let task_id = created.task.base().task_id.clone();
+                loop {
+                    if matches!(
+                        tasks.get_task(&task_id).unwrap().task,
+                        FinalTask::Completed { .. }
+                    ) {
+                        break;
+                    }
+                    asupersync::runtime::yield_now().await;
                 }
-                asupersync::runtime::yield_now().await;
-            }
-            client.close(&cx).unwrap();
-            serving.join(&cx).await.unwrap().unwrap();
-            task_id
-        })
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+                task_id
+            },
+        ))
         .await
         .expect("server #1 must complete cleanly")
     });

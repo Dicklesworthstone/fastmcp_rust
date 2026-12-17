@@ -213,7 +213,7 @@ fn oidc_protected_pending_flow_refuses_configuration_and_snapshot_substitution_w
                             Duration::ZERO,
                             Duration::from_secs(60),
                         )
-                        .unwrap()
+                        .unwrap();
                 }
                 7 => snapshot = subject_mappings(&profile(&["write"])).snapshot().clone(),
                 _ => unreachable!(),

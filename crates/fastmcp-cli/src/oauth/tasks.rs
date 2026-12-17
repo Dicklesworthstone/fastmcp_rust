@@ -504,7 +504,7 @@ mod tests {
                 5 => connection.oauth.oauth_issuer = Some("http://issuer.example".to_owned()),
                 6 => {
                     connection.oauth.oauth_scope =
-                        vec!["tasks:read".to_owned(), "tasks:read".to_owned()]
+                        vec!["tasks:read".to_owned(), "tasks:read".to_owned()];
                 }
                 _ => unreachable!(),
             }
