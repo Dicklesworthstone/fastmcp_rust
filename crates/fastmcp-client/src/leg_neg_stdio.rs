@@ -162,8 +162,9 @@ pub enum StdioFirstWireSignal {
     /// The same `MethodNotFound` refusal carrying a different response `id`.
     /// Uncorrelated, so it proves nothing about the peer and never downgrades.
     UncorrelatedDiscoveryRefusal,
-    /// A correlated modern JSON-RPC error other than `MethodNotFound`, such as
-    /// invalid params. Proof the peer speaks the modern era, never a downgrade.
+    /// A correlated recognized modern JSON-RPC protocol error (`-32020`,
+    /// `-32021`, or `-32022`). Proof the peer speaks the modern era, never a
+    /// downgrade.
     RecognizedModernError,
     /// No modern probe is sent at all, as under `LegacyOnly`.
     NoModernProbe,

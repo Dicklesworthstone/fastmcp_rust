@@ -1031,7 +1031,10 @@ fn shutdown_discards_deferred_controls_before_later_live_maintenance() {
     drop(abandoned);
     stopped.set_cancel_requested(true);
 
-    executor.shutdown(&stopped).unwrap();
+    let shutdown_error = executor
+        .shutdown(&stopped)
+        .expect_err("shutdown under a cancelled context must surface unsent cancellation controls");
+    assert_eq!(shutdown_error.code, McpErrorCode::RequestCancelled);
     assert_eq!(probe.0.borrow().send_attempts, 2);
     assert_eq!(probe.0.borrow().close_attempts, 1);
     assert!(probe.closed());
@@ -1045,7 +1048,11 @@ fn shutdown_discards_deferred_controls_before_later_live_maintenance() {
     cloned.poll_timeouts_at(&live, Instant::now()).unwrap();
     assert!(cloned.drive(&live).is_err());
     assert!(cloned.execute(&live, request(813)).is_err());
-    cloned.shutdown(&live).unwrap();
+    let repeated_shutdown = cloned
+        .shutdown(&live)
+        .expect_err("a later live shutdown must repeat the recorded cleanup error");
+    assert_eq!(repeated_shutdown.code, shutdown_error.code);
+    assert_eq!(repeated_shutdown.message, shutdown_error.message);
     assert_eq!(
         probe.0.borrow().send_attempts,
         2,

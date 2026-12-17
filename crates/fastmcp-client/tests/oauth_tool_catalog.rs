@@ -182,7 +182,12 @@ fn run(case: Case) {
                 peer.call(100, 2).await;
                 first_done_rx.recv(&cx).await.unwrap();
                 if case != Case::Cancel {
-                    chunk(&mut stream, r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#, false).await;
+                    chunk(
+                        &mut stream,
+                        r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":10}}}"#,
+                        false,
+                    )
+                    .await;
                     peer.catalog(12, 10, case == Case::MalformedReplacement).await;
                     if case == Case::Replace {
                         peer.call(101, 10).await;

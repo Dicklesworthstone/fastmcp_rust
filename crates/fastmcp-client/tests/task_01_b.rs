@@ -247,7 +247,7 @@ exec sleep 5
                 .await
                 .unwrap();
 
-            let caller_cx = Cx::for_request();
+            let caller_cx = connection_cx.clone();
             let cancellation = McpRequestCancellation::new();
 
             let result = match entrypoint {

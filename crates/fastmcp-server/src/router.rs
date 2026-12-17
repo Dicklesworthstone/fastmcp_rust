@@ -27922,14 +27922,14 @@ mod router_tests {
             &continuation_connection,
         );
         let continuation_context = continuation_inbound.request_context();
+        assert!(origin_context.session_cache_partition().is_none());
+        assert!(continuation_context.session_cache_partition().is_none());
         let origin_partition = origin_context
-            .session_cache_partition()
-            .expect("a modern origin context has a durable partition")
-            .0;
+            .retained_continuation_partition()
+            .expect("a modern origin context has a durable continuation partition");
         let continuation_partition = continuation_context
-            .session_cache_partition()
-            .expect("a modern continuation context has a durable partition")
-            .0;
+            .retained_continuation_partition()
+            .expect("a modern continuation context has a durable continuation partition");
         assert_ne!(
             origin_partition, continuation_partition,
             "distinct modern connections have distinct durable partitions"

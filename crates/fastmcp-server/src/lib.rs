@@ -67226,8 +67226,8 @@ mod lib_unit_tests {
                 "_meta": {
                     MODERN_PROTOCOL_VERSION_METADATA_KEY: version,
                     FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                    "password": "private-canary",
                 },
-                "password": "private-canary",
             })),
             905,
         ));

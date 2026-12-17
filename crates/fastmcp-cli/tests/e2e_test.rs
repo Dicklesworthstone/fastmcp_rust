@@ -3859,15 +3859,33 @@ done
         ]);
         let output = run_with_deadline(command, Duration::from_secs(10))
             .expect("inspection must settle and close child/group output pipes");
-        assert_eq!(
-            observed_protocol_wire(&output).len(),
-            requests,
-            "{}",
-            stderr_str(&output)
-        );
+        let wire = observed_protocol_wire(&output);
+        let (observed_requests, observed_notifications): (Vec<_>, Vec<_>) = wire
+            .into_iter()
+            .partition(|frame| frame.get("id").is_some());
+        assert_eq!(observed_requests.len(), requests, "{}", stderr_str(&output));
         if success {
+            assert!(
+                observed_notifications.is_empty(),
+                "successful inspect must not emit cancellation notifications: {}",
+                stderr_str(&output)
+            );
             assert_inspect_complete_catalog(&output);
         } else {
+            assert!(
+                observed_notifications.len() <= 1,
+                "timed-out inspect may emit at most one cancellation notification: {}",
+                stderr_str(&output)
+            );
+            if let Some(cancel) = observed_notifications.first() {
+                assert_eq!(cancel["method"], "notifications/cancelled");
+                assert_eq!(
+                    cancel["params"]["requestId"],
+                    serde_json::json!(requests),
+                    "{}",
+                    stderr_str(&output)
+                );
+            }
             assert_inspect_timeout(&output);
         }
     }

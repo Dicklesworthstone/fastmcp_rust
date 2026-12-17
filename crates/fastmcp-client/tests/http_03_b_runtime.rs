@@ -1909,7 +1909,7 @@ fn http_03_b_subscription_valid_comments_refresh_idle_but_absolute_expires_negat
         begin_sse_response(&mut stream);
         write_sse_event(&mut stream, &subscription_ack_event(&server_filter))
             .expect("write comment acknowledgement");
-        for index in 0..20 {
+        for index in 0..200 {
             thread::sleep(Duration::from_millis(15));
             if write_sse_comment(&mut stream, &format!("bounded-{index}")).is_err() {
                 return;

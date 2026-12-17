@@ -282,8 +282,19 @@ fn configuration_errors_do_not_echo_credentials_or_input_text() {
 fn jsonc_string_lexer_preserves_every_ascii_scalar() {
     for byte in 0_u8..=127 {
         let text = format!("left{}right", char::from(byte));
+        // Every ASCII scalar including NUL survives JSONC string lexing.
+        let keyed = json!({"mcpServers":{&text:{"command":"server"}}});
+        let keyed_config = McpConfig::from_jsonc(&keyed.to_string()).unwrap();
+        assert!(keyed_config.get_server(&text).is_some());
+
+        // Stdio launch validation intentionally refuses NUL in process argv
+        // while preserving every process-representable ASCII scalar.
         let value = json!({"mcpServers":{"local":{"command":"server","args":[text]}}});
-        let config = McpConfig::from_jsonc(&value.to_string()).unwrap();
-        assert_eq!(config.get_server("local").unwrap().args, [text]);
+        if byte == 0 {
+            assert!(McpConfig::from_jsonc(&value.to_string()).is_err());
+        } else {
+            let config = McpConfig::from_jsonc(&value.to_string()).unwrap();
+            assert_eq!(config.get_server("local").unwrap().args, [text]);
+        }
     }
 }

@@ -83,7 +83,7 @@ if [ "$era" = modern ]; then
             printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no discovery"}}\n' "$3"
             exec sleep 5;;
         recognized-modern-error)
-            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"invalid params"}}\n' "$3"
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32022,"message":"unsupported protocol version"}}\n' "$3"
             exec sleep 5;;
         modern-result)
             printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{},"ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"leg-neg-01-a-peer","version":"1"}}}}'

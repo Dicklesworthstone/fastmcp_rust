@@ -22483,8 +22483,12 @@ mod tests {
         malformed_base.status = FinalTaskStatus::Cancelled;
         store.replace_snapshot_for_read(FinalTask::Working(malformed_base));
         let before = store.snapshot();
-        let before_wire = serde_json::to_value(before.task())
-            .expect("serialize malformed custom-store snapshot before rejection");
+        assert!(
+            serde_json::to_value(before.task()).is_err(),
+            "serialization must reject a mismatched task status and variant"
+        );
+        let before_base = before.task().base().clone();
+        let before_debug = format!("{:?}", before.task());
 
         let error = runtime
             .get_task(&task_id)
@@ -22492,11 +22496,20 @@ mod tests {
         assert_eq!(error.code, fastmcp_core::McpErrorCode::InternalError);
 
         let after = store.snapshot();
+        assert!(
+            serde_json::to_value(after.task()).is_err(),
+            "rejected custom-store read must remain unserializable"
+        );
+        assert!(matches!(after.task(), FinalTask::Working(_)));
         assert_eq!(
-            serde_json::to_value(after.task())
-                .expect("serialize malformed custom-store snapshot after rejection"),
-            before_wire,
+            after.task().base(),
+            &before_base,
             "the runtime must not rewrite a malformed custom-store read"
+        );
+        assert_eq!(
+            format!("{:?}", after.task()),
+            before_debug,
+            "the runtime must not mutate any field of a malformed custom-store read"
         );
         assert_eq!(
             after.generation(),
