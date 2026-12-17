@@ -134,7 +134,6 @@ pub struct MemoryRequestExecution {
     owner: Arc<()>,
     inner: RequestExecution<ExternalMemoryTransport>,
     request: CoreRequest,
-    notifications: VecDeque<JsonRpcRequest>,
     allow_tasks: bool,
     received_at: Option<Instant>,
     finished: bool,
@@ -175,7 +174,6 @@ pub enum MemoryRequestEvent {
 pub struct MemoryExtensionExecution {
     owner: Arc<()>,
     inner: RequestExecution<ExternalMemoryTransport>,
-    notifications: VecDeque<JsonRpcRequest>,
     raw_result_source: Option<String>,
     finished: bool,
 }
@@ -1034,7 +1032,6 @@ impl MemoryClient {
             owner: Arc::clone(&self.owner),
             inner,
             request,
-            notifications: VecDeque::new(),
             allow_tasks,
             received_at: None,
             finished: false,
@@ -1211,7 +1208,6 @@ impl MemoryClient {
         Ok(MemoryExtensionExecution {
             owner: Arc::clone(&self.owner),
             inner,
-            notifications: VecDeque::new(),
             raw_result_source: None,
             finished: false,
         })
@@ -1326,7 +1322,6 @@ impl MemoryClient {
                 }
             }
             if let Some(error) = execution.inner.terminal_error() {
-                execution.notifications.clear();
                 execution.finished = true;
                 // Consume the selected terminal receipt exactly once.
                 let _ = self.executor.try_take_response(&mut execution.inner);
@@ -1337,13 +1332,7 @@ impl MemoryClient {
                     observer(notification);
                 }
             }
-            if let Some(notification) = execution.notifications.pop_front() {
-                return Ok(Some(MemoryRequestEvent::Notification(notification)));
-            }
-            execution
-                .notifications
-                .extend(execution.inner.take_stream_notifications()?);
-            if let Some(notification) = execution.notifications.pop_front() {
+            if let Some(notification) = execution.inner.pop_stream_notification() {
                 return Ok(Some(MemoryRequestEvent::Notification(notification)));
             }
             if let Some((response, source, _, received_at)) = self
@@ -1431,7 +1420,6 @@ impl MemoryClient {
                 }
             }
             if let Some(error) = execution.inner.terminal_error() {
-                execution.notifications.clear();
                 execution.finished = true;
                 let _ = self.executor.try_take_response(&mut execution.inner);
                 return Err(error);
@@ -1441,13 +1429,7 @@ impl MemoryClient {
                     observer(notification)?;
                 }
             }
-            if let Some(notification) = execution.notifications.pop_front() {
-                return Ok(Some(MemoryExtensionEvent::Notification(notification)));
-            }
-            execution
-                .notifications
-                .extend(execution.inner.take_stream_notifications()?);
-            if let Some(notification) = execution.notifications.pop_front() {
+            if let Some(notification) = execution.inner.pop_stream_notification() {
                 return Ok(Some(MemoryExtensionEvent::Notification(notification)));
             }
             if let Some((response, source)) = self
@@ -1643,6 +1625,8 @@ impl MemoryClient {
     /// Returns connection-level notifications without guessing a request owner.
     /// In particular, identifier-free logs and unmatched progress do not become
     /// another request's callback or extend any response deadline.
+    /// Draining releases this queue's 1,024-message and 16 MiB serialized
+    /// JSON budget independently of the unmatched response queue.
     pub fn take_server_notifications(&mut self) -> Vec<JsonRpcRequest> {
         self.executor.take_notifications()
     }
@@ -1652,8 +1636,8 @@ impl MemoryClient {
     ///
     /// Unknown IDs and duplicates of completed requests can appear here.
     /// Late replies to cancelled requests are discarded while their tombstones
-    /// remain active. A further unmatched reply when this bounded queue is
-    /// full fails the connection. Treat returned peer payloads as sensitive.
+    /// remain active. Exceeding 1,024 queued replies or 16 MiB of serialized
+    /// JSON fails the connection. Treat returned peer payloads as sensitive.
     pub fn take_uncorrelated_responses(&mut self) -> Vec<JsonRpcResponse> {
         self.executor.take_uncorrelated_responses()
     }
@@ -2336,7 +2320,7 @@ mod tests {
     use fastmcp_transport::memory::create_memory_transport_pair_with_capacity;
     use serde_json::json;
 
-    fn run<F: Future<Output = ()>>(test: impl FnOnce(Cx) -> F) {
+    pub(super) fn run<F: Future<Output = ()>>(test: impl FnOnce(Cx) -> F) {
         let runtime = RuntimeBuilder::current_thread()
             .blocking_threads(0, 0)
             .build()
@@ -2363,7 +2347,7 @@ mod tests {
             "capabilities":{}, "ttlMs":0, "cacheScope":"private"})
     }
 
-    fn tools() -> Value {
+    pub(super) fn tools() -> Value {
         json!({"resultType":"complete", "tools":[], "ttlMs":0, "cacheScope":"private"})
     }
 
@@ -2371,11 +2355,11 @@ mod tests {
         json!({"resultType":"complete", "content":[]})
     }
 
-    fn response(id: i64, result: Value) -> JsonRpcMessage {
+    pub(super) fn response(id: i64, result: Value) -> JsonRpcMessage {
         JsonRpcMessage::Response(JsonRpcResponse::success(RequestId::Number(id), result))
     }
 
-    async fn receive(
+    pub(super) async fn receive(
         cx: &Cx,
         peer: &mut MemoryTransport,
         method: &str,
@@ -3705,7 +3689,7 @@ mod tests {
     #[test]
     fn memory_current_waiter_cancellation_precedes_buffered_progress() {
         run(|cx| async move {
-            for handle_buffered in [false, true] {
+            for first_delivered in [false, true] {
                 for terminal_before_wait in [false, true] {
                     for cause in ["live", "token", "caller", "deadline"] {
                         let (mut client, mut peer) = connected(&cx).await;
@@ -3739,10 +3723,11 @@ mod tests {
                             .unwrap();
                             client.drive_once(&cx, &live).await.unwrap();
                         }
-                        if handle_buffered {
+                        if first_delivered {
                             assert!(matches!(
                                 client.next_event(&cx, &live, &mut owner).await.unwrap(),
-                                Some(MemoryRequestEvent::Notification(_))
+                                Some(MemoryRequestEvent::Notification(event))
+                                    if event.params.as_ref().unwrap()["progress"] == 1
                             ));
                         }
                         if terminal_before_wait {
@@ -3765,10 +3750,19 @@ mod tests {
                         }
                         let event = client.next_event(&waiter, &observer, &mut owner).await;
                         if cause == "live" || terminal_before_wait {
+                            let expected = if first_delivered { 2 } else { 1 };
                             assert!(matches!(
                                 event.unwrap(),
-                                Some(MemoryRequestEvent::Notification(_))
+                                Some(MemoryRequestEvent::Notification(event))
+                                    if event.params.as_ref().unwrap()["progress"] == expected
                             ));
+                            if !first_delivered {
+                                // A single read must leave the second event charged.
+                                assert!(matches!(
+                                    owner.inner.pop_stream_notification(),
+                                    Some(event) if event.params.as_ref().unwrap()["progress"] == 2
+                                ));
+                            }
                             if !terminal_before_wait {
                                 peer.send_async(&cx, &response(2, tools())).await.unwrap();
                             }
@@ -3790,7 +3784,7 @@ mod tests {
                                     .unwrap()
                                     .is_none()
                             );
-                            assert!(owner.notifications.is_empty());
+                            assert!(owner.inner.pop_stream_notification().is_none());
                             let events = client.take_cancellation_events();
                             assert_eq!(events.len(), 1);
                             assert_eq!(events[0].request_id, RequestId::Number(2));

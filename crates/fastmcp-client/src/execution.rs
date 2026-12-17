@@ -101,6 +101,10 @@ pub const DEFAULT_MAX_RESPONSE_CORRELATIONS: usize = 4_096;
 pub const DEFAULT_TOMBSTONE_RETENTION: Duration = Duration::from_mins(10);
 
 pub(super) const MAX_RETAINED_PEER_ACTIVITY: usize = 1_024;
+// Allow a full transport frame in any one queue. Unowned notifications and
+// unmatched replies have separate budgets so neither can starve live streams.
+const MAX_PEER_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REQUEST_STREAM_BYTES: usize = 32 * 1024 * 1024;
 
 // Task data can contain a complete result; it is not a small lifetime-control
 // message. Bound both one listener and all listeners sharing this executor.
@@ -1537,6 +1541,90 @@ fn send_failure_cause(error: TransportSendError) -> TransportError {
     }
 }
 
+/// Charge the serialized envelope, including IDs and error data, without
+/// allocating an encoded copy. Keep the charge with each event for FIFO reads.
+#[derive(Debug)]
+struct PeerQueue<T> {
+    messages: VecDeque<(T, usize)>,
+    bytes: usize,
+}
+
+impl<T: serde::Serialize> PeerQueue<T> {
+    const fn new() -> Self {
+        Self {
+            messages: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, message: T, available: usize) -> Option<usize> {
+        if self.messages.len() >= MAX_RETAINED_PEER_ACTIVITY {
+            return None;
+        }
+        let remaining = (MAX_PEER_QUEUE_BYTES - self.bytes).min(available);
+        let bytes = crate::measure_serialized_bytes(&message, remaining).ok()?;
+        self.messages.push_back((message, bytes));
+        self.bytes += bytes;
+        Some(bytes)
+    }
+
+    fn take(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        self.messages
+            .drain(..)
+            .map(|(message, _)| message)
+            .collect()
+    }
+}
+
+/// Progress and extension events share the same owner and removal paths.
+/// Keep the aggregate charge here so every retirement releases it exactly once.
+#[derive(Debug, Default)]
+struct RequestStreams {
+    queues: HashMap<(RequestId, u64), PeerQueue<JsonRpcRequest>>,
+    bytes: usize,
+}
+
+impl RequestStreams {
+    fn push(&mut self, key: (RequestId, u64), message: JsonRpcRequest) -> McpResult<()> {
+        let available = MAX_REQUEST_STREAM_BYTES - self.bytes;
+        let full = || McpError::internal_error("Client request stream queue is full");
+        let bytes = if let Some(queue) = self.queues.get_mut(&key) {
+            queue.push(message, available).ok_or_else(full)?
+        } else {
+            let mut queue = PeerQueue::new();
+            let bytes = queue.push(message, available).ok_or_else(full)?;
+            self.queues.insert(key, queue);
+            bytes
+        };
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn pop_front(&mut self, key: &(RequestId, u64)) -> Option<JsonRpcRequest> {
+        let queue = self.queues.get_mut(key)?;
+        let (event, bytes) = queue.messages.pop_front()?;
+        queue.bytes -= bytes;
+        self.bytes -= bytes;
+        if queue.messages.is_empty() {
+            debug_assert_eq!(queue.bytes, 0);
+            self.queues.remove(key);
+        }
+        Some(event)
+    }
+
+    fn remove(&mut self, key: &(RequestId, u64)) -> Option<PeerQueue<JsonRpcRequest>> {
+        let queue = self.queues.remove(key)?;
+        self.bytes -= queue.bytes;
+        Some(queue)
+    }
+
+    fn take(&mut self, key: &(RequestId, u64)) -> Vec<JsonRpcRequest> {
+        self.remove(key)
+            .map_or_else(Vec::new, |mut queue| queue.take())
+    }
+}
+
 #[derive(Debug)]
 struct ExecutorState<T> {
     transport: T,
@@ -1552,11 +1640,11 @@ struct ExecutorState<T> {
     sequential_progress: Weak<CorrelationKey>,
     completed: HashMap<(RequestId, u64), ExecutionOutcome>,
     tombstones: HashMap<CorrelationKey, Tombstone>,
-    notifications: VecDeque<JsonRpcRequest>,
+    notifications: PeerQueue<JsonRpcRequest>,
     reverse_requests: VecDeque<ReverseRequest>,
     pending_reverse_requests: HashMap<CorrelationKey, ActiveReverseRequest>,
-    stream_notifications: HashMap<(RequestId, u64), VecDeque<JsonRpcRequest>>,
-    uncorrelated_responses: VecDeque<JsonRpcResponse>,
+    stream_notifications: RequestStreams,
+    uncorrelated_responses: PeerQueue<JsonRpcResponse>,
     terminal_records: HashMap<(RequestId, u64), ExecutionTerminalRecord>,
     terminal_expirations: HashMap<(RequestId, u64), Instant>,
     cancellation_events: VecDeque<CancellationRequested>,
@@ -1655,19 +1743,15 @@ impl<T> ExecutorState<T> {
     }
 
     fn retain_notification(&mut self, request: JsonRpcRequest) -> bool {
-        if self.notifications.len() >= MAX_RETAINED_PEER_ACTIVITY {
-            return false;
-        }
-        self.notifications.push_back(request);
-        true
+        self.notifications
+            .push(request, MAX_PEER_QUEUE_BYTES)
+            .is_some()
     }
 
     fn retain_uncorrelated_response(&mut self, response: JsonRpcResponse) -> bool {
-        if self.uncorrelated_responses.len() >= MAX_RETAINED_PEER_ACTIVITY {
-            return false;
-        }
-        self.uncorrelated_responses.push_back(response);
-        true
+        self.uncorrelated_responses
+            .push(response, MAX_PEER_QUEUE_BYTES)
+            .is_some()
     }
 
     fn retain_reverse_request(&mut self, request: JsonRpcRequest) -> McpResult<()> {
@@ -2015,11 +2099,11 @@ where
                 sequential_progress: Weak::new(),
                 completed: HashMap::new(),
                 tombstones: HashMap::new(),
-                notifications: VecDeque::new(),
+                notifications: PeerQueue::new(),
                 reverse_requests: VecDeque::new(),
                 pending_reverse_requests: HashMap::new(),
-                stream_notifications: HashMap::new(),
-                uncorrelated_responses: VecDeque::new(),
+                stream_notifications: RequestStreams::default(),
+                uncorrelated_responses: PeerQueue::new(),
                 terminal_records: HashMap::new(),
                 terminal_expirations: HashMap::new(),
                 cancellation_events: VecDeque::new(),
@@ -3980,8 +4064,10 @@ where
     }
 
     /// Removes and returns retained peer notifications in arrival order.
+    /// Draining releases this queue's 1,024-message and 16 MiB serialized
+    /// JSON budget independently of unmatched replies and request streams.
     pub fn take_notifications(&self) -> Vec<JsonRpcRequest> {
-        self.state.borrow_mut().notifications.drain(..).collect()
+        self.state.borrow_mut().notifications.take()
     }
 
     /// Removes and returns exact-legacy peer requests that require a client response.
@@ -4365,13 +4451,10 @@ where
     /// Drains only buffered diagnostics, without reading the transport. These
     /// can include unknown IDs and duplicates of completed requests. Late
     /// responses to cancelled requests are discarded while their tombstones
-    /// remain active. Treat returned peer payloads as sensitive.
+    /// remain active. Draining releases this queue's 1,024-message and 16 MiB
+    /// serialized JSON budget. Treat returned peer payloads as sensitive.
     pub fn take_uncorrelated_responses(&self) -> Vec<JsonRpcResponse> {
-        self.state
-            .borrow_mut()
-            .uncorrelated_responses
-            .drain(..)
-            .collect()
+        self.state.borrow_mut().uncorrelated_responses.take()
     }
 
     fn handle_application_send_error_locked(
@@ -5438,15 +5521,6 @@ where
         let generation = pending.record.execution_generation;
         let owned_request_id = pending.record.request_id.clone();
         let stream_key = (owned_request_id, generation);
-        if state
-            .stream_notifications
-            .get(&stream_key)
-            .is_some_and(|stream| stream.len() >= MAX_RETAINED_PEER_ACTIVITY)
-        {
-            return Err(McpError::internal_error(
-                "Client request stream queue is full",
-            ));
-        }
         let next_idle = if pending.timeout_policy.resets_idle_on_matching_progress() {
             let next_idle = received_at
                 .checked_add(pending.timeout_policy.idle_timeout())
@@ -5493,6 +5567,8 @@ where
                 Value::Number(marker.to_number()),
             );
         }
+        // Only a retained event may advance progress or renew the idle clock.
+        state.stream_notifications.push(stream_key, retained)?;
         let pending = state
             .pending
             .get_mut(correlation_key)
@@ -5501,8 +5577,6 @@ where
         if let Some(next_idle) = next_idle {
             pending.record.idle_deadline = next_idle;
         }
-        let stream = state.stream_notifications.entry(stream_key).or_default();
-        stream.push_back(retained);
         Ok(true)
     }
 
@@ -5532,15 +5606,11 @@ where
         let Some(owner) = owner else {
             return Ok(false);
         };
-        let stream = state.stream_notifications.entry(owner).or_default();
-        if stream.len() >= MAX_RETAINED_PEER_ACTIVITY {
-            return Err(McpError::internal_error(
-                "Client request stream queue is full",
-            ));
-        }
         // Extensions have no implicit progress semantics. Retaining an event
         // cannot extend idle/absolute bounds or change terminal selection.
-        stream.push_back(notification.clone());
+        state
+            .stream_notifications
+            .push(owner, notification.clone())?;
         Ok(true)
     }
 }
@@ -5769,6 +5839,10 @@ impl<T> RequestExecution<T> {
     /// and descriptor-correlated notifications for explicit negotiated extension
     /// requests. Extension events do not reset idle deadlines. Generic or
     /// unowned notifications remain executor-level activity.
+    ///
+    /// Each stream holds at most 1,024 events or 16 MiB of serialized JSON,
+    /// whichever comes first. Draining also releases its share of the 32 MiB
+    /// budget across ordinary progress and extension streams.
     pub fn take_stream_notifications(&mut self) -> McpResult<Vec<JsonRpcRequest>> {
         if self.completed {
             return Err(McpError::invalid_request(
@@ -5779,8 +5853,15 @@ impl<T> RequestExecution<T> {
             .state
             .borrow_mut()
             .stream_notifications
-            .remove(&(self.request_id.clone(), self.generation))
-            .map_or_else(Vec::new, |events| events.into_iter().collect()))
+            .take(&(self.request_id.clone(), self.generation)))
+    }
+
+    /// Single-event readers must leave unread siblings charged to the executor.
+    pub(super) fn pop_stream_notification(&mut self) -> Option<JsonRpcRequest> {
+        self.state
+            .borrow_mut()
+            .stream_notifications
+            .pop_front(&(self.request_id.clone(), self.generation))
     }
 
     fn ensure_owner(&self, state: &SharedExecutorState<T>) -> McpResult<()> {
@@ -5862,10 +5943,7 @@ impl<T> RequestExecution<T> {
         };
         state.terminal_records.remove(&key);
         state.terminal_expirations.remove(&key);
-        let stream = state
-            .stream_notifications
-            .remove(&key)
-            .map_or_else(Vec::new, |events| events.into_iter().collect());
+        let stream = state.stream_notifications.take(&key);
         self.completed = true;
         Ok(Some((outcome, stream)))
     }
@@ -6514,13 +6592,18 @@ mod tests {
             for _ in 0..MAX_RETAINED_PEER_ACTIVITY {
                 deliver(&executor, &mut peer, &cx, &event(json!(17), "bounded"));
             }
+            let retained = || executor.state.borrow().stream_notifications.bytes;
+            let full = retained();
+            assert!(full > 0);
             peer.send(&cx, &event(json!(17), "overflow")).unwrap();
             assert_eq!(
                 executor.drive(&cx).unwrap_err().message,
                 "Client request stream queue is full"
             );
             assert_eq!(executor.pending_records(), before);
+            assert_eq!(retained(), full);
             let events = owner.take_stream_notifications().unwrap();
+            assert_eq!(retained(), 0);
             assert_eq!(events.len(), MAX_RETAINED_PEER_ACTIVITY);
             assert!(
                 events
@@ -9098,6 +9181,101 @@ mod tests {
         assert_eq!(executor.take_uncorrelated_responses().len(), 0);
     }
 
+    // Size fixtures from the actual JSON envelope, independently of the
+    // executor's counting writer. ASCII padding needs no JSON escapes.
+    fn sized_peer_message(
+        bytes: usize,
+        build: impl Fn(String) -> JsonRpcMessage,
+    ) -> JsonRpcMessage {
+        let overhead = serde_json::to_vec(&build(String::new())).unwrap().len();
+        build("x".repeat(bytes - overhead))
+    }
+
+    fn sized_diagnostic(notification: bool, bytes: usize) -> JsonRpcMessage {
+        sized_peer_message(bytes, |padding| {
+            if notification {
+                JsonRpcRequest::notification(
+                    "notifications/message",
+                    Some(serde_json::json!({"level": "info", "data": padding})),
+                )
+                .into()
+            } else {
+                response(91, Value::String(padding))
+            }
+        })
+    }
+
+    fn drive_typed(
+        executor: &RequestExecutor<ScriptedTransport>,
+        cx: &Cx,
+        message: JsonRpcMessage,
+    ) -> McpResult<()> {
+        executor
+            .state
+            .borrow_mut()
+            .transport
+            .received
+            .push_back(Ok(message));
+        executor.drive(cx)
+    }
+
+    #[test]
+    fn peer_diagnostic_queue_byte_limits_are_independent_and_reusable() {
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::new(ScriptedTransport::new([]));
+        let mut owner = executor.execute(&cx, request(42)).unwrap();
+        let pending = executor.pending_records();
+        let half = MAX_PEER_QUEUE_BYTES / 2;
+        for notification in [false, true] {
+            for _ in 0..2 {
+                drive_typed(&executor, &cx, sized_diagnostic(notification, half)).unwrap();
+            }
+        }
+        assert_eq!(executor.pending_records(), pending);
+        assert_eq!(executor.take_uncorrelated_responses().len(), 2);
+        drive_typed(&executor, &cx, sized_diagnostic(false, half)).unwrap();
+        assert_eq!(executor.take_notifications().len(), 2);
+        drive_typed(&executor, &cx, sized_diagnostic(true, half)).unwrap();
+        assert_eq!(executor.take_uncorrelated_responses().len(), 1);
+        assert_eq!(executor.take_notifications().len(), 1);
+        let reply = response(42, serde_json::json!({"content":[]}));
+        drive_typed(&executor, &cx, reply).unwrap();
+        assert_eq!(
+            executor.wait(&cx, &mut owner).unwrap().id,
+            Some(RequestId::Number(42))
+        );
+    }
+
+    #[test]
+    fn peer_diagnostic_overflow_rejects_one_extra_byte_without_evicting() {
+        let cx = Cx::for_testing();
+        let half = MAX_PEER_QUEUE_BYTES / 2;
+        for notification in [false, true] {
+            let executor = RequestExecutor::new(ScriptedTransport::new([]));
+            let mut owner = executor.execute(&cx, request(42)).unwrap();
+            drive_typed(&executor, &cx, sized_diagnostic(notification, half)).unwrap();
+            let overflow = drive_typed(&executor, &cx, sized_diagnostic(notification, half + 1));
+            let expected = if notification {
+                let retained = executor.take_notifications();
+                assert_eq!(retained.len(), 1);
+                assert_eq!(serde_json::to_vec(&retained[0]).unwrap().len(), half);
+                let message = "Client peer-activity queue is full";
+                assert_eq!(overflow.unwrap_err().message, message);
+                message
+            } else {
+                // Response routing delivers the elected failure to the owner.
+                overflow.unwrap();
+                let retained = executor.take_uncorrelated_responses();
+                assert_eq!(retained.len(), 1);
+                assert_eq!(serde_json::to_vec(&retained[0]).unwrap().len(), half);
+                "Client uncorrelated-response queue is full"
+            };
+            assert_eq!(executor.wait(&cx, &mut owner).unwrap_err().message, expected);
+            assert!(executor.pending_records().is_empty());
+            assert!(executor.terminal_error().is_some());
+        }
+    }
+
     #[test]
     fn progress_renews_idle_from_receipt_without_crossing_absolute_deadline() {
         let cx = Cx::for_testing();
@@ -9356,6 +9534,96 @@ mod tests {
             .drive(&cx)
             .expect("unchanged valid sibling is accepted");
         assert_eq!(execution.take_stream_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn executor_progress_byte_overflow_preserves_progress_and_deadline() {
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::new(ScriptedTransport::new([]));
+        let mut owner = executor.execute(&cx, request(42)).unwrap();
+        let half = MAX_PEER_QUEUE_BYTES / 2;
+        drive_typed(&executor, &cx, sized_progress(42, 1, half)).unwrap();
+        let before = executor.pending_records();
+        let oversized = || sized_progress(42, 2, half + 1);
+        let error = drive_typed(&executor, &cx, oversized()).unwrap_err();
+        assert_eq!(error.message, "Client request stream queue is full");
+        assert_eq!(executor.pending_records(), before);
+        let events = owner.take_stream_notifications().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].params.as_ref().unwrap()["progress"], 1);
+        // An advanced marker would make this retry an unowned duplicate.
+        drive_typed(&executor, &cx, oversized()).unwrap();
+        let retried = owner.take_stream_notifications().unwrap();
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].params.as_ref().unwrap()["progress"], 2);
+        assert!(executor.take_notifications().is_empty());
+    }
+
+    fn sized_progress(token: i64, progress: u64, bytes: usize) -> JsonRpcMessage {
+        sized_peer_message(bytes, |padding| {
+            JsonRpcRequest::notification(
+                "notifications/progress",
+                Some(serde_json::json!({
+                    "progressToken":token, "progress":progress, "message":padding
+                })),
+            )
+            .into()
+        })
+    }
+
+    #[test]
+    fn request_stream_bytes_are_shared_and_released_with_the_owner() {
+        let cx = Cx::for_testing();
+        let executor = RequestExecutor::new(ScriptedTransport::new([]));
+        let mut first = executor.execute(&cx, request(41)).unwrap();
+        let second = executor.execute(&cx, request(42)).unwrap();
+        let mut third = executor.execute(&cx, request(43)).unwrap();
+        let retained = || executor.state.borrow().stream_notifications.bytes;
+        for token in [41, 42] {
+            for progress in [1, 2] {
+                let event = sized_progress(token, progress, MAX_PEER_QUEUE_BYTES / 2);
+                drive_typed(&executor, &cx, event).unwrap();
+            }
+        }
+        assert_eq!(retained(), MAX_REQUEST_STREAM_BYTES);
+        let before = executor.pending_records();
+        let next = || sized_progress(43, 1, 256);
+        let error = drive_typed(&executor, &cx, next()).unwrap_err();
+        assert_eq!(error.message, "Client request stream queue is full");
+        assert_eq!(executor.pending_records(), before);
+        assert_eq!(retained(), MAX_REQUEST_STREAM_BYTES);
+        assert!(third.take_stream_notifications().unwrap().is_empty());
+
+        let event = first.pop_stream_notification().unwrap();
+        assert_eq!(event.params.as_ref().unwrap()["progress"], 1);
+        assert_eq!(retained(), MAX_REQUEST_STREAM_BYTES - MAX_PEER_QUEUE_BYTES / 2);
+        drop(event);
+        executor.cancel(&cx, &mut first).unwrap();
+        assert_eq!(retained(), MAX_PEER_QUEUE_BYTES);
+        drive_typed(&executor, &cx, next()).unwrap();
+        assert_eq!(retained(), MAX_PEER_QUEUE_BYTES + 256);
+        drop(second);
+        assert_eq!(retained(), 256);
+        let reply = response(43, serde_json::json!({"content":[]}));
+        drive_typed(&executor, &cx, reply).unwrap();
+        assert_eq!(retained(), 256);
+        let (reply, events) = executor.wait_with_stream(&cx, &mut third).unwrap();
+        assert_eq!(reply.id, Some(RequestId::Number(43)));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].params.as_ref().unwrap()["progressToken"], 43);
+        assert_eq!(retained(), 0);
+
+        // An unclaimed terminal owns its stream only until receipt expiry.
+        let mut last = executor.execute(&cx, request(44)).unwrap();
+        drive_typed(&executor, &cx, sized_progress(44, 1, 256)).unwrap();
+        let reply = response(44, serde_json::json!({"content":[]}));
+        drive_typed(&executor, &cx, reply).unwrap();
+        assert_eq!(retained(), 256);
+        let key = (last.request_id().clone(), last.generation());
+        let expiry = executor.state.borrow().terminal_expirations[&key];
+        executor.state.borrow_mut().prune_retained_terminals(expiry);
+        assert_eq!(retained(), 0);
+        assert!(last.take_stream_notifications().unwrap().is_empty());
     }
 
     #[test]

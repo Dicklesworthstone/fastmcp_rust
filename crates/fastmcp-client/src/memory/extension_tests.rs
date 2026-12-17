@@ -1,5 +1,5 @@
+use super::tests::{receive, response, run, tools};
 use super::*;
-use asupersync::runtime::RuntimeBuilder;
 use fastmcp_protocol::extensions::{
     ExtensionDescriptor, ExtensionDirection, ExtensionFallbackPolicy, ExtensionHttpEraDisposition,
     ExtensionMethodDescriptor, ExtensionNegotiationError, ExtensionNegotiationResolver,
@@ -14,21 +14,6 @@ const METHOD: &str = "example/echo";
 const NOTIFICATION: &str = "example/event";
 const RESULT: &str = "com.example/raw-result";
 const PROOF: &str = "com.example/activation";
-
-fn run<F: Future<Output = ()>>(test: impl FnOnce(Cx) -> F) {
-    let runtime = RuntimeBuilder::current_thread()
-        .blocking_threads(0, 0)
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let cx = Cx::current().unwrap();
-        assert!(cx.blocking_pool_handle().is_none());
-        asupersync::time::timeout(cx.now(), Duration::from_secs(5), test(cx))
-            .await
-            .expect("memory extensions must progress on the caller runtime");
-    });
-    assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
-}
 
 fn id() -> ExtensionId {
     ExtensionId::parse("com.example/raw").unwrap()
@@ -120,31 +105,6 @@ fn discovery(advertise: bool) -> Value {
         "capabilities":{"extensions":extensions}, "ttlMs":0, "cacheScope":"private"})
 }
 
-fn response(request_id: i64, result: Value) -> JsonRpcMessage {
-    JsonRpcMessage::Response(JsonRpcResponse::success(
-        RequestId::Number(request_id),
-        result,
-    ))
-}
-
-fn tools() -> Value {
-    json!({"resultType":"complete", "tools":[], "ttlMs":0, "cacheScope":"private"})
-}
-
-async fn receive(
-    cx: &Cx,
-    peer: &mut MemoryTransport,
-    method: &str,
-    request_id: Option<i64>,
-) -> JsonRpcRequest {
-    let JsonRpcMessage::Request(request) = peer.recv_async(cx).await.unwrap() else {
-        panic!("expected client request");
-    };
-    assert_eq!(request.method, method);
-    assert_eq!(request.id, request_id.map(RequestId::Number));
-    request
-}
-
 async fn connected_with(
     cx: &Cx,
     builder: MemoryClientBuilder,
@@ -176,13 +136,12 @@ async fn extension_result(
     execution: &mut MemoryExtensionExecution,
 ) -> McpResult<Value> {
     loop {
-        match client
+        if let MemoryExtensionEvent::Result(value) = client
             .next_extension_event(cx, &McpRequestCancellation::new(), execution)
             .await?
+            .expect("extension lost its terminal result")
         {
-            Some(MemoryExtensionEvent::Result(value)) => return Ok(value),
-            Some(MemoryExtensionEvent::Notification(_)) => {}
-            None => panic!("extension lost its terminal result"),
+            return Ok(value);
         }
     }
 }
@@ -212,16 +171,18 @@ fn memory_extension_current_waiter_cancellation_precedes_buffered_progress() {
                     .await
                     .unwrap();
                 receive(&cx, &mut peer, METHOD, Some(3)).await;
-                peer.send_async(
-                    &cx,
-                    &JsonRpcMessage::Request(JsonRpcRequest::notification(
-                        "notifications/progress",
-                        Some(json!({"progressToken":"buffered","progress":1})),
-                    )),
-                )
-                .await
-                .unwrap();
-                client.drive_once(&cx, &live).await.unwrap();
+                for progress in [1, 2] {
+                    peer.send_async(
+                        &cx,
+                        &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                            "notifications/progress",
+                            Some(json!({"progressToken":"buffered","progress":progress})),
+                        )),
+                    )
+                    .await
+                    .unwrap();
+                    client.drive_once(&cx, &live).await.unwrap();
+                }
                 if terminal_before_wait {
                     peer.send_async(&cx, &response(2, json!({"resultType":RESULT,"value":7})))
                         .await
@@ -248,7 +209,13 @@ fn memory_extension_current_waiter_cancellation_precedes_buffered_progress() {
                 if cause == "live" || terminal_before_wait {
                     assert!(matches!(
                         event.unwrap(),
-                        Some(MemoryExtensionEvent::Notification(_))
+                        Some(MemoryExtensionEvent::Notification(event))
+                            if event.params.as_ref().unwrap()["progress"] == 1
+                    ));
+                    // The unread event must still occupy its executor queue.
+                    assert!(matches!(
+                        owner.inner.pop_stream_notification(),
+                        Some(event) if event.params.as_ref().unwrap()["progress"] == 2
                     ));
                     if !terminal_before_wait {
                         peer.send_async(&cx, &response(2, json!({"resultType":RESULT,"value":7})))
@@ -276,7 +243,7 @@ fn memory_extension_current_waiter_cancellation_precedes_buffered_progress() {
                             .unwrap()
                             .is_none()
                     );
-                    assert!(owner.notifications.is_empty());
+                    assert!(owner.inner.pop_stream_notification().is_none());
                     assert!(owner.raw_result_source().is_none());
                     let events = client.take_cancellation_events();
                     assert_eq!(events.len(), 1);
