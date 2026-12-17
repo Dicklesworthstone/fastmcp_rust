@@ -424,7 +424,7 @@ pub struct FileFinalTaskStore {
     inner: InMemoryFinalTaskStore,
     dir: Dir,
     // Held open for the lifetime of the store to retain the exclusive advisory lock.
-    _lock_file: StdFile,
+    lock_file: StdFile,
     // Serializes authoritative reads and commits; always locked BEFORE inner.state.
     // Once true, no Task authority may escape until this store is dropped.
     tx_lock: Mutex<bool>,
@@ -450,7 +450,7 @@ impl Drop for FileFinalTaskStore {
         // a pre-exec O_CLOEXEC duplicate of the same open file description.
         // Never unlock if this handle was inherited across fork() without exec.
         if self.inner.process.verify().is_ok() {
-            let _ = self._lock_file.unlock();
+            let _ = self.lock_file.unlock();
         }
     }
 }
@@ -562,7 +562,7 @@ impl FileFinalTaskStore {
         let store = Self {
             inner,
             dir,
-            _lock_file: lock_file,
+            lock_file,
             tx_lock: Mutex::new(false),
             persisted_tool_names: Mutex::new(BTreeMap::new()),
             unix_ms_clock,
