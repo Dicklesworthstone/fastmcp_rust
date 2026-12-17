@@ -1405,6 +1405,242 @@ fn async_stdio_client_stopped_unsent_control_attempt_does_not_cancel_new_waiter(
 }
 
 #[test]
+fn async_stdio_client_stopped_control_isolated_from_next_publication() {
+    run(|cx| async move {
+        for budget in [Some(0), Some(7), None] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut elected = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let mut retiring = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            peer.result(2, tools());
+            client.drive_once(&cx, &live).await.unwrap();
+            peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+            client.drive_once(&cx, &live).await.unwrap();
+            let before = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.write_budget = budget;
+                wire.hold_flush = true;
+                wire.output.len()
+            };
+            let stopped = McpRequestCancellation::new();
+            let mut flushing = Box::pin(client.flush_controls(
+                &cx,
+                &stopped,
+                Instant::now() + Duration::from_secs(5),
+            ));
+            assert!(poll_once(flushing.as_mut()).await.is_pending());
+            drop(flushing);
+            let written = peer.0.lock().unwrap().output.clone();
+            if let Some(count) = budget {
+                assert_eq!(written.len(), before + count);
+            } else {
+                assert!(written.len() > before);
+                assert_eq!(written.last(), Some(&b'\n'));
+            }
+
+            // The selected rejection keeps its place even when cancellation
+            // enters the other control queue before the next driver resumes.
+            client.cancel(&cx, &mut retiring).unwrap();
+            stopped.cancel();
+            peer.resume();
+            let next = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await;
+            assert!(!live.is_cancel_requested());
+            if budget == Some(0) {
+                let mut next = next.unwrap();
+                let messages = peer.messages();
+                assert_eq!(messages.len(), 6);
+                assert!(matches!(
+                    &messages[3],
+                    JsonRpcMessage::Response(reply)
+                        if reply.id == Some(RequestId::Number(99)) && reply.error.is_some()
+                ));
+                assert!(matches!(
+                    &messages[4],
+                    JsonRpcMessage::Request(cancel)
+                        if cancel.method == "notifications/cancelled"
+                            && cancel.params.as_ref().unwrap()["requestId"] == 3
+                ));
+                assert_eq!(next.request_id(), &RequestId::Number(4));
+                peer.result(4, tools());
+                final_result(&cx, &mut client, &mut next).await;
+                assert!(!client.is_closed());
+            } else {
+                assert_eq!(next.unwrap_err().code, McpErrorCode::InternalError);
+                assert!(client.is_closed());
+                let wire = peer.0.lock().unwrap();
+                assert!(wire.read_dropped && wire.write_dropped);
+                assert_eq!(wire.output, written);
+            }
+            assert!(matches!(
+                final_result(&cx, &mut client, &mut elected).await,
+                CoreResult::Final(FinalCoreResult::ToolsList { .. })
+            ));
+            assert_eq!(
+                client
+                    .next_event(&cx, &live, &mut retiring)
+                    .await
+                    .unwrap_err()
+                    .code,
+                McpErrorCode::RequestCancelled
+            );
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_unsent_control_retry_keeps_first_deadline() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut request = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        client.cancel(&cx, &mut request).unwrap();
+        peer.0.lock().unwrap().write_budget = Some(0);
+        let before = peer.0.lock().unwrap().output.clone();
+        let stopped = McpRequestCancellation::new();
+        let first_deadline = Instant::now() + Duration::from_millis(200);
+        let mut first = Box::pin(client.flush_controls(&cx, &stopped, first_deadline));
+        assert!(poll_once(first.as_mut()).await.is_pending());
+        drop(first);
+        stopped.cancel();
+
+        // No bytes escaped. A new driver may retry, but cannot buy the
+        // stalled control another five seconds of connection ownership.
+        let error = asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(2),
+            client.flush_controls(&cx, &live, Instant::now() + Duration::from_secs(5)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(Instant::now() >= first_deadline);
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert_eq!(
+            error.message,
+            "Native client control publication deadline expired"
+        );
+        assert!(!live.is_cancel_requested());
+        assert!(client.is_closed());
+        let wire = peer.0.lock().unwrap();
+        assert!(wire.read_dropped && wire.write_dropped);
+        assert_eq!(wire.output, before);
+    });
+}
+
+#[test]
+fn async_stdio_client_control_expiry_beats_the_driving_admission_timer() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+        client.drive_once(&cx, &live).await.unwrap();
+        let before = peer.0.lock().unwrap().output.clone();
+        let error = client
+            .flush_controls(&cx, &live, Instant::now())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert_eq!(
+            error.message,
+            "Native client control publication deadline expired"
+        );
+        assert!(!live.is_cancel_requested());
+        assert!(client.is_closed());
+        let wire = peer.0.lock().unwrap();
+        assert!(wire.read_dropped && wire.write_dropped);
+        assert_eq!(wire.output, before);
+    });
+}
+
+#[test]
+fn async_stdio_client_short_driver_can_leave_a_live_control_pending() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+        client.drive_once(&cx, &live).await.unwrap();
+        let before = peer.0.lock().unwrap().output.len();
+        peer.0.lock().unwrap().write_budget = Some(7);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first = Box::pin(client.flush_controls(&cx, &live, deadline));
+        assert!(poll_once(first.as_mut()).await.is_pending());
+        drop(first);
+        let prefix = peer.0.lock().unwrap().output.clone();
+        assert_eq!(prefix.len(), before + 7);
+        peer.resume();
+
+        // The current driver has no time left. It cannot write even though
+        // the retained control is still live and the peer is now writable.
+        let error = client
+            .flush_controls(&cx, &live, Instant::now())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert_eq!(peer.0.lock().unwrap().output, prefix);
+        assert!(!client.is_closed());
+        client.flush_controls(&cx, &live, deadline).await.unwrap();
+        let messages = peer.messages();
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[1],
+            JsonRpcMessage::Response(reply)
+                if reply.id == Some(RequestId::Number(99)) && reply.error.is_some()
+        ));
+        assert!(!client.executor.has_external_controls(&cx).unwrap());
+    });
+}
+
+#[test]
+fn async_stdio_client_terminal_ingress_releases_retained_control() {
+    run(|cx| async move {
+        for (input, code) in [
+            ("{malformed}\n", McpErrorCode::InternalError),
+            (
+                "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"invalid\"}}\n",
+                McpErrorCode::InvalidRequest,
+            ),
+        ] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            peer.input("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n");
+            client.drive_once(&cx, &live).await.unwrap();
+            let before = peer.0.lock().unwrap().output.len();
+            peer.0.lock().unwrap().write_budget = Some(7);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut flushing = Box::pin(client.flush_controls(&cx, &live, deadline));
+            assert!(poll_once(flushing.as_mut()).await.is_pending());
+            let prefix = peer.0.lock().unwrap().output.clone();
+            assert_eq!(prefix.len(), before + 7);
+            peer.input(input);
+            let error = flushing.await.unwrap_err();
+            assert_eq!(error.code, code);
+            let expected = if code == McpErrorCode::InvalidRequest {
+                "Peer response omitted a request ID"
+            } else {
+                crate::TRANSPORT_CODEC_ERROR
+            };
+            assert_eq!(error.message, expected);
+            assert_eq!(client.executor.terminal_error().unwrap().message, expected);
+            assert!(client.is_closed());
+            let wire = peer.0.lock().unwrap();
+            assert!(wire.read_dropped && wire.write_dropped);
+            assert_eq!(wire.output, prefix);
+        }
+    });
+}
+
+#[test]
 fn async_stdio_client_retained_control_deadline_fails_connection_without_canceling_later_waiter() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;

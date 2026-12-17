@@ -97,10 +97,14 @@ pub(super) enum ClientSender {
     Stdio(Box<StdioClientSender>),
 }
 
-pub(super) struct PendingControlWrite {
+type ControlWriteFuture = Pin<Box<dyn Future<Output = (NativeWriter, McpResult<()>)> + Send>>;
+
+struct PendingControlWrite {
     receipt: PreparedExternalControl,
     deadline: Instant,
-    writing: Pin<Box<dyn Future<Output = (NativeWriter, McpResult<()>)> + Send>>,
+    // A known-unsent attempt can return the writer to a new caller. The
+    // selected queue entry and its original admission bound stay together.
+    writing: Option<ControlWriteFuture>,
 }
 
 pub(super) enum ClientSendPermit<'a> {
@@ -336,10 +340,21 @@ impl ClientSender {
         let StdioClientSender {
             writer, control, ..
         } = &mut **stdio;
-        if control.is_none() {
+        let pending = if let Some(pending) = control {
+            pending
+        } else {
             let Some(receipt) = executor.next_external_control()? else {
                 return Ok(true);
             };
+            control.insert(PendingControlWrite {
+                receipt,
+                deadline,
+                writing: None,
+            })
+        };
+        let writing = if let Some(writing) = &mut pending.writing {
+            writing
+        } else {
             let Some(mut owned_writer) = writer.take() else {
                 return Err(fail_transport(
                     executor,
@@ -347,13 +362,13 @@ impl ClientSender {
                     TransportError::Closed,
                 ));
             };
-            let message = receipt.message().clone();
+            let message = pending.receipt.message().clone();
+            let control_deadline = pending.deadline;
             let origin = cx.clone();
             let original_cancellation = cancellation.clone();
             let retained_executor = executor.clone();
-            // Both the original caller and the absolute admission deadline
-            // survive every later driver turn. This future owns its writer,
-            // rather than borrowing a field that would force a self-reference.
+            // Each attempt retains its caller until it returns the writer.
+            // The original control deadline also survives a zero-byte retry.
             let writing = CallerContextFuture::new(cx, async move {
                 let mut guard = WriteGuard {
                     writer: &mut owned_writer,
@@ -366,7 +381,7 @@ impl ClientSender {
                         if let Some(result) = wait_turn(
                             &origin,
                             &original_cancellation,
-                            Some(deadline),
+                            Some(control_deadline),
                             sending.as_mut(),
                         )
                         .await?
@@ -380,12 +395,8 @@ impl ClientSender {
                 drop(guard);
                 (owned_writer, result)
             });
-            *control = Some(PendingControlWrite {
-                receipt,
-                deadline,
-                writing: Box::pin(writing),
-            });
-        }
+            pending.writing.insert(Box::pin(writing))
+        };
         let maintenance = executor.poll_timeouts_at(cx, Instant::now());
         subscriptions.discard_failed_events();
         maintenance?;
@@ -393,65 +404,65 @@ impl ClientSender {
             return Err(error);
         }
         let turn = {
-            let pending = control.as_mut().expect("control was prepared above");
+            // Let the write observe its own expiry and retire the connection.
+            // A shorter driving call may still stop waiting independently.
+            let driver_deadline = (deadline < pending.deadline).then_some(deadline);
             let mut receiving = pin!(receiver.recv_with_source_async(cx));
             let mut progress = pin!(poll_fn(|task| {
                 // The newly supplied caller is an additional effect ceiling.
                 // Polling retained work cannot restore an older, broader one.
-                if let Poll::Ready(result) =
-                    with_caller_context(cx, || pending.writing.as_mut().poll(task))
-                {
+                let sent = with_caller_context(cx, || writing.as_mut().poll(task));
+                if let Poll::Ready(result) = sent {
                     return Poll::Ready(ControlTurn::Sent(result));
                 }
                 receiving.as_mut().poll(task).map(ControlTurn::Received)
             }));
-            wait_turn(cx, cancellation, Some(deadline), progress.as_mut()).await?
+            wait_turn(cx, cancellation, driver_deadline, progress.as_mut()).await?
         };
-        match turn {
+        let result = match turn {
             Some(ControlTurn::Sent((returned_writer, result))) => {
                 let closed = returned_writer.is_closed();
                 *writer = Some(returned_writer);
-                let pending = control
-                    .take()
-                    .expect("completed control retains its receipt");
+                pending.writing = None;
                 match result {
                     Ok(()) => {
-                        executor.confirm_external_control(pending.receipt)?;
-                        Ok(true)
+                        // The peer has the full document. A lost queue entry
+                        // must be terminal, since retrying would duplicate it.
+                        let confirmed = control
+                            .take()
+                            .ok_or_else(|| {
+                                McpError::internal_error("Missing native control receipt")
+                            })
+                            .and_then(|sent| executor.confirm_external_control(sent.receipt));
+                        let Err(error) = confirmed else {
+                            return Ok(true);
+                        };
+                        executor.fail_connection(error.clone());
+                        Err(error)
                     }
                     Err(_) if Instant::now() >= pending.deadline => {
-                        // This is the original connection-owned control bound,
-                        // not cancellation of whichever application waiter is
-                        // driving now. Do not restart that bound on a later turn.
+                        // Expiry belongs to the connection, even when a
+                        // different application caller drives the last turn.
                         let error = McpError::internal_error(
                             "Native client control publication deadline expired",
                         );
                         executor.fail_connection(error.clone());
-                        subscriptions.discard_failed_events();
-                        writer.take();
-                        let _ = receiver.close(cx);
                         Err(error)
                     }
                     Err(error)
                         if !closed
                             && error.code == McpErrorCode::RequestCancelled
-                            && Instant::now() < pending.deadline
                             && checkpoint(cx, cancellation).is_ok() =>
                     {
-                        // An older waiter stopped before any bytes escaped.
-                        // Its cancellation must not cancel this live waiter.
-                        // Keep the exact queued control for a fresh attempt.
+                        // No bytes escaped. Resume this control under the
+                        // live caller without resetting its deadline.
                         Ok(false)
                     }
-                    Err(error) => {
-                        subscriptions.discard_failed_events();
-                        Err(error)
-                    }
+                    Err(error) => Err(error),
                 }
             }
             Some(ControlTurn::Received(Ok(frame))) => {
-                admit_frame(executor, subscriptions, cx, frame)?;
-                Ok(false)
+                admit_frame(executor, subscriptions, cx, frame).map(|()| false)
             }
             Some(ControlTurn::Received(Err(TransportError::Cancelled))) => {
                 Err(McpError::request_cancelled())
@@ -459,8 +470,26 @@ impl ClientSender {
             Some(ControlTurn::Received(Err(error))) => {
                 Err(fail_transport(executor, subscriptions, error))
             }
-            None => Ok(false),
+            None => return Ok(false),
+        };
+        if let Some(terminal) = executor.terminal_error() {
+            // Either ingress or the write guard can retire the connection.
+            // Release the writer even if a suspended control still owns it.
+            control.take();
+            writer.take();
+            let _ = receiver.close(cx);
+            subscriptions.discard_failed_events();
+            // A later live sender sees connection loss, never the stopped
+            // writer's cancellation. Preserve specific I/O and codec errors.
+            if let Err(error) = result
+                && (error.code != McpErrorCode::RequestCancelled
+                    || checkpoint(cx, cancellation).is_err())
+            {
+                return Err(error);
+            }
+            return Err(terminal);
         }
+        result
     }
 
     async fn write_stdio<F>(
