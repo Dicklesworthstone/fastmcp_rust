@@ -1576,13 +1576,24 @@ impl<T: serde::Serialize> PeerQueue<T> {
         Some(bytes)
     }
 
-    fn take(&mut self) -> Vec<T> {
+    fn drain(&mut self) -> impl Iterator<Item = T> {
         self.bytes = 0;
-        self.messages
-            .drain(..)
-            .map(|(message, _)| message)
-            .collect()
+        self.messages.drain(..).map(|(message, _)| message)
     }
+
+    fn take(&mut self) -> Vec<T> {
+        self.drain().collect()
+    }
+}
+
+/// Only the wire envelope counts against the connection queue's byte budget.
+/// The observation window is local bookkeeping, never a correlation claim.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+struct ConnectionNotification {
+    request: JsonRpcRequest,
+    #[serde(skip)]
+    observed_during: Option<u64>,
 }
 
 /// Progress and extension events share the same owner and removal paths.
@@ -1651,7 +1662,7 @@ struct ExecutorState<T> {
     sequential_progress: Weak<CorrelationKey>,
     completed: HashMap<(RequestId, u64), ExecutionOutcome>,
     tombstones: HashMap<CorrelationKey, Tombstone>,
-    notifications: PeerQueue<JsonRpcRequest>,
+    notifications: PeerQueue<ConnectionNotification>,
     reverse_requests: VecDeque<ReverseRequest>,
     pending_reverse_requests: HashMap<CorrelationKey, ActiveReverseRequest>,
     stream_notifications: RequestStreams,
@@ -1780,9 +1791,27 @@ impl<T> ExecutorState<T> {
         }
     }
 
+    // A native proxy serializes requests but can keep independent listeners
+    // open. Freeze eligibility at ingress, before a later send or completion
+    // can change which request appears to be active.
+    fn notification_window(&self) -> Option<u64> {
+        if !self.has_external_writer() {
+            return None;
+        }
+        let mut requests = self
+            .routable_requests()
+            .filter(|p| matches!(p.timeout_policy, ExecutionTimeoutPolicy::Request(_)));
+        let generation = requests.next()?.record.execution_generation;
+        requests.next().is_none().then_some(generation)
+    }
+
     fn retain_notification(&mut self, request: JsonRpcRequest) -> bool {
+        let event = ConnectionNotification {
+            request,
+            observed_during: self.notification_window(),
+        };
         self.notifications
-            .push(request, MAX_PEER_QUEUE_BYTES)
+            .push(event, MAX_PEER_QUEUE_BYTES)
             .is_some()
     }
 
@@ -4138,7 +4167,12 @@ where
     /// Draining releases this queue's 1,024-message and 16 MiB serialized
     /// JSON budget independently of unmatched replies and request streams.
     pub fn take_notifications(&self) -> Vec<JsonRpcRequest> {
-        self.state.borrow_mut().notifications.take()
+        self.state
+            .borrow_mut()
+            .notifications
+            .drain()
+            .map(|event| event.request)
+            .collect()
     }
 
     /// Removes and returns exact-legacy peer requests that require a client response.
@@ -5920,6 +5954,27 @@ impl<T> RequestExecution<T> {
             .borrow_mut()
             .stream_notifications
             .take(&(self.request_id.clone(), self.generation)))
+    }
+
+    /// Keep earlier, later and ambiguous traffic available to the connection.
+    /// Move each retained event at most once and release only the selected
+    /// charges. The caller invokes its observer after this lock is released.
+    pub(super) fn take_observed_notifications(&mut self) -> Vec<JsonRpcRequest> {
+        let mut state = self.state.borrow_mut();
+        let queue = &mut state.notifications;
+        let mut selected = Vec::new();
+        for _ in 0..queue.messages.len() {
+            let Some((event, bytes)) = queue.messages.pop_front() else {
+                break;
+            };
+            if event.observed_during == Some(self.generation) {
+                queue.bytes -= bytes;
+                selected.push(event.request);
+            } else {
+                queue.messages.push_back((event, bytes));
+            }
+        }
+        selected
     }
 
     /// Single-event readers must leave unread siblings charged to the executor.
@@ -9333,6 +9388,52 @@ mod tests {
             .received
             .push_back(Ok(message));
         executor.drive(cx)
+    }
+
+    #[test]
+    fn observer_drain_preserves_unselected_charge_order_and_deadlines() {
+        let cx = Cx::for_testing();
+        let executor = external_executor();
+        let publish = |id| {
+            executor
+                .execute_external(
+                    &cx,
+                    &McpRequestCancellation::new(),
+                    request(id),
+                    RequestTimeoutPolicy::default(),
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .break_value()
+                .unwrap()
+        };
+        let log = |bytes| {
+            executor
+                .drive_frame(&cx, source_frame(sized_diagnostic(true, bytes)))
+                .unwrap();
+        };
+        let sizes = |events: Vec<JsonRpcRequest>| {
+            events
+                .iter()
+                .map(|event| serde_json::to_vec(event).unwrap().len())
+                .collect::<Vec<_>>()
+        };
+        log(200);
+        let mut first = publish(42);
+        let pending = executor.pending_records();
+        log(201);
+        log(202);
+        assert_eq!(executor.pending_records(), pending);
+        let mut second = publish(43);
+        log(203);
+        assert!(second.take_observed_notifications().is_empty());
+        assert_eq!(executor.state.borrow().notifications.bytes, 806);
+        assert_eq!(sizes(first.take_observed_notifications()), [201, 202]);
+        assert_eq!(executor.state.borrow().notifications.bytes, 403);
+        assert!(first.take_observed_notifications().is_empty());
+        assert_eq!(sizes(executor.take_notifications()), [200, 203]);
+        assert_eq!(executor.state.borrow().notifications.bytes, 0);
+        assert_eq!(executor.pending_records().len(), 2);
     }
 
     #[test]

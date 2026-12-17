@@ -706,7 +706,8 @@ mod tests {
         ProgressReporter,
     };
     use fastmcp_protocol::{
-        ClientInfo, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, RequestId, SubscriptionFilter,
+        ClientInfo, FinalCoreResult, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, RequestId,
+        SubscriptionFilter,
     };
     use fastmcp_transport::memory::{MemoryTransport, create_memory_transport_pair_with_capacity};
     use serde_json::{Value, json};
@@ -2244,6 +2245,84 @@ mod tests {
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[0].method, "server/discover");
             assert_eq!(messages[1].method, "tools/call");
+        });
+    }
+
+    #[test]
+    fn native_async_stdio_proxy_rejects_only_current_malformed_logs() {
+        run(|cx| async move {
+            let log = |level: &str, data: &str| {
+                format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc":"2.0", "method":"notifications/message",
+                        "params":{"level":level,"data":data},
+                    }),
+                )
+            };
+            let invalid = log("invalid", "malformed");
+            for malformed_is_current in [false, true] {
+                // Only the position of the malformed frame changes. Discovery
+                // and the earlier log arrive in the same physical read.
+                let (before, after) = if malformed_is_current {
+                    ("", invalid.as_str())
+                } else {
+                    (invalid.as_str(), "")
+                };
+                let capabilities = json!({"tools":{},"logging":{}});
+                let discovery_batch = format!(
+                    "{}\n{}{before}",
+                    serde_json::to_string(&response(1, discovery(capabilities))).unwrap(),
+                    log("info", "earlier"),
+                );
+                let complete = json!({"resultType":"complete","content":[]});
+                let call_batch = format!(
+                    "{}{after}{}\n",
+                    log("info", "current"),
+                    serde_json::to_string(&response(2, complete)).unwrap(),
+                );
+                let peer = Arc::new(StdMutex::new(PeerBytes::default()));
+                let client = fastmcp_client::AsyncStdioClient::connect_stdio_io(
+                    &cx,
+                    BytesReader(Arc::clone(&peer)),
+                    BytesWriter {
+                        peer: Arc::clone(&peer),
+                        batches: [discovery_batch, call_batch].into_iter(),
+                    },
+                    info(),
+                    ClientCapabilities::default(),
+                )
+                .await
+                .unwrap();
+                assert!(peer.lock().unwrap().input.is_empty());
+                let proxy = ProxyClient::from_async_stdio(client, 29).unwrap();
+                let sink = Arc::new(Notifications::default());
+                let ctx = McpContext::new(cx.clone(), 14)
+                    .with_final_request_surface(true)
+                    .with_min_log_level(Some(McpLogLevel::Info))
+                    .with_log_sender(sink.clone());
+                let result = proxy
+                    .try_custom_async_request(
+                        &ctx,
+                        "tools/call",
+                        json!({"name":"echo","arguments":{}}),
+                    )
+                    .await;
+                assert_eq!(*sink.logs.lock().unwrap(), [json!("current")]);
+                if malformed_is_current {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                    assert_eq!(
+                        error.message,
+                        "Proxy memory upstream returned an invalid log notification"
+                    );
+                } else {
+                    assert!(matches!(
+                        result.unwrap(),
+                        Some(CoreResult::Final(FinalCoreResult::ToolsCall { .. }))
+                    ));
+                }
+            }
         });
     }
 

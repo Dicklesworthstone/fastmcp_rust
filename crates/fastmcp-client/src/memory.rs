@@ -1329,10 +1329,13 @@ impl MemoryClient {
     /// Drives one execution while observing admitted connection notifications.
     ///
     /// The observer consumes identifier-free logs and unmatched notifications
-    /// that otherwise remain in [`Self::take_server_notifications`]. These do
-    /// not acquire a request owner or extend response deadlines. Hosts must
-    /// establish exclusive connection custody before associating logs with a
-    /// request; concurrent executions should use [`Self::next_event`] instead.
+    /// admitted while this was the sole published, pending request. Independent
+    /// subscriptions can remain open. Earlier, later and ambiguous notifications
+    /// stay in [`Self::take_server_notifications`], including native lines that
+    /// started before publication. This window cannot establish the origin of
+    /// a log or extend a deadline. Hosts must hold exclusive connection custody
+    /// before associating logs with a request. Concurrent executions should use
+    /// [`Self::next_event`] instead.
     /// Matching progress still arrives as [`MemoryRequestEvent::Notification`].
     pub async fn next_event_with_server_notifications(
         &mut self,
@@ -1402,7 +1405,7 @@ impl MemoryClient {
                 return Err(error);
             }
             if let Some(observer) = on_notification.as_mut() {
-                for notification in self.take_server_notifications() {
+                for notification in execution.inner.take_observed_notifications() {
                     observer(notification);
                 }
             }
@@ -1481,7 +1484,7 @@ impl MemoryClient {
                 return Err(error);
             }
             if let Some(observer) = on_notification.as_mut() {
-                for notification in self.take_server_notifications() {
+                for notification in execution.inner.take_observed_notifications() {
                     observer(notification)?;
                 }
             }

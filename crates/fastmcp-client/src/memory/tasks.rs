@@ -480,7 +480,9 @@ impl MemoryClient {
     /// Metadata must select the final protocol and the negotiated empty Tasks
     /// settings. Identity and reverse capabilities are not retained in the
     /// connection. The host must hold exclusive custody before associating
-    /// identifier-free logs with this request and discard any earlier logs.
+    /// identifier-free logs with this request. Only logs admitted while this
+    /// is the sole published, pending request reach the callback. Other logs
+    /// remain available through [`Self::take_server_notifications`].
     pub async fn get_task_final_with_metadata(
         &mut self,
         cx: &Cx,
@@ -1117,6 +1119,69 @@ mod tests {
             client.get_task_final(&cx, &token, task_id).await.unwrap();
             let _peer = server.join(&cx).await.unwrap();
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_tasks_observe_only_logs_admitted_during_the_current_request() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &token, "tools/list", json!({}))
+                .await
+                .unwrap();
+            let log = |data| {
+                JsonRpcMessage::Request(JsonRpcRequest::notification(
+                    "notifications/message",
+                    Some(json!({"level":"info","data":data})),
+                ))
+            };
+            // The sibling occupies the single outbound slot. The Tasks
+            // admission wait must service ingress before it can publish.
+            peer.send_async(&cx, &log("earlier")).await.unwrap();
+            let mut observed = Vec::new();
+            let mut on_log = |message: FinalLogMessageParams| observed.push(message.data);
+            let id = FinalTaskId::parse("proxy-task").unwrap();
+            let mut read = Box::pin(client.get_task_final_with_metadata(
+                &cx,
+                &token,
+                id.clone(),
+                proxy_metadata(),
+                &mut on_log,
+            ));
+            assert!(
+                poll_fn(|context| Poll::Ready(read.as_mut().poll(context)))
+                    .await
+                    .is_pending()
+            );
+            receive(&cx, &mut peer, "tools/list", Some(2)).await;
+            peer.send_async(&cx, &response(2, tools())).await.unwrap();
+            assert!(
+                poll_fn(|context| Poll::Ready(read.as_mut().poll(context)))
+                    .await
+                    .is_pending()
+            );
+            receive(&cx, &mut peer, TASK_GET, Some(3)).await;
+            peer.send_async(&cx, &log("current")).await.unwrap();
+            assert!(
+                poll_fn(|context| Poll::Ready(read.as_mut().poll(context)))
+                    .await
+                    .is_pending()
+            );
+            peer.send_async(&cx, &response(3, snapshot("proxy-task")))
+                .await
+                .unwrap();
+            assert_eq!(read.await.unwrap().task.base().task_id, id);
+            assert_eq!(observed, [json!("current")]);
+            let earlier = client.take_server_notifications();
+            assert_eq!(earlier.len(), 1);
+            assert_eq!(earlier[0].params.as_ref().unwrap()["data"], "earlier");
+            assert!(matches!(
+                client.next_event(&cx, &token, &mut sibling).await.unwrap(),
+                Some(MemoryRequestEvent::Result(_))
+            ));
+            assert!(client.take_server_notifications().is_empty());
         });
     }
 

@@ -1024,6 +1024,68 @@ fn async_stdio_client_admits_replies_and_progress_only_after_the_complete_line()
 }
 
 #[test]
+fn async_stdio_observer_excludes_early_and_late_logs_during_flush() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let log = |data: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/message",
+                    "params":{"level":"info","data":data},
+                }),
+            )
+        };
+        {
+            let mut wire = peer.0.lock().unwrap();
+            wire.write_budget = Some(7);
+            wire.hold_flush = true;
+        }
+        let mut sending =
+            Box::pin(client.execute_core(&cx, &live, "tools/list", serde_json::json!({})));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        let split = log("split");
+        let (prefix, suffix) = split.split_at(12);
+        peer.input(&log("early"));
+        peer.input(prefix);
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        assert!(peer.0.lock().unwrap().input.is_empty());
+
+        // Finish the outgoing line. While flush is still blocked the reader
+        // can see a stale suffix, a live log, a result and a later log.
+        peer.0.lock().unwrap().write_budget = None;
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        assert_eq!(peer.messages().len(), 2);
+        peer.input(suffix);
+        peer.input(&log("live"));
+        peer.result(2, tools());
+        peer.input(&log("late"));
+        assert!(poll_once(sending.as_mut()).await.is_pending());
+        assert!(peer.0.lock().unwrap().input.is_empty());
+        peer.resume();
+        let mut owner = sending.await.unwrap();
+        let mut observed = Vec::new();
+        let event = client
+            .next_event_with_server_notifications(&cx, &live, &mut owner, &mut |notice| {
+                observed.push(notice.params.unwrap()["data"].clone());
+            })
+            .await
+            .unwrap();
+        assert!(matches!(event, Some(AsyncStdioRequestEvent::Result(_))));
+        assert_eq!(observed, [serde_json::json!("live")]);
+        let retained: Vec<_> = client
+            .take_server_notifications()
+            .into_iter()
+            .map(|notice| notice.params.unwrap()["data"].clone())
+            .collect();
+        assert_eq!(retained, ["early", "split", "late"]);
+        assert!(client.take_server_notifications().is_empty());
+        assert_eq!(peer.messages().len(), 2);
+    });
+}
+
+#[test]
 fn async_stdio_client_prefix_during_write_cannot_claim_progress() {
     const PREFIX: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","#;
     const SUFFIX: &str = "\"params\":{\"progressToken\":\"work\",\"progress\":1}}\n";
