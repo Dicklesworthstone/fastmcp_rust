@@ -35,7 +35,8 @@ type NativeReader = AsyncStdioRecvHalf<Box<dyn AsyncRead + Unpin + Send>>;
 type NativeWriter = AsyncStdioSendHalf<Box<dyn AsyncWrite + Unpin + Send>>;
 
 /// One application publication's evidence, independent of response ownership.
-/// A poisoned native write is uncertain; it never proves remote rollback.
+/// Only the memory permit or this attempt's native writer records possible
+/// publication. A reader can close the same connection without sending a byte.
 #[derive(Clone, Default)]
 pub(super) struct PublicationObservation(Arc<AtomicBool>);
 
@@ -322,7 +323,6 @@ impl ClientSender {
                     writer: &mut owned_writer,
                     executor: retained_executor,
                     complete: false,
-                    publication: None,
                 };
                 let result = async {
                     let mut sending = pin!(guard.writer.send_async(&origin, &message));
@@ -460,16 +460,24 @@ impl ClientSender {
             writer,
             executor: executor.clone(),
             complete: false,
-            publication,
         };
         let result = {
             // Retain this future across ingress and timer turns. Recreating
             // it would abandon a partially written line and poison framing.
             let line_written = AtomicBool::new(false);
-            let mut sending = pin!(guard.writer.send_async_with_frame_observer(cx, message, || {
-                executor.external_frame_written(message);
-                line_written.store(true, Ordering::Relaxed);
-            }));
+            let mut sending = pin!(guard.writer.send_async_with_write_observers(
+                cx,
+                message,
+                || {
+                    if let Some(publication) = publication {
+                        publication.mark_published();
+                    }
+                },
+                || {
+                    executor.external_frame_written(message);
+                    line_written.store(true, Ordering::Relaxed);
+                },
+            ));
             loop {
                 let maintenance = executor.poll_timeouts_at(cx, Instant::now());
                 subscriptions.discard_failed_events();
@@ -539,19 +547,12 @@ struct WriteGuard<'a> {
     writer: &'a mut NativeWriter,
     executor: MemoryExecutor,
     complete: bool,
-    publication: Option<&'a PublicationObservation>,
 }
 
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
-        // The transport's inner write future drops first. A zero-byte wait
-        // leaves it usable; a partial frame poisons it. A successful flush is
-        // publication even if a later correlation/receipt step fails.
-        if (self.complete || self.writer.is_closed())
-            && let Some(publication) = self.publication
-        {
-            publication.mark_published();
-        }
+        // The transport's write future drops first. A partial frame or an
+        // ingress failure closes the connection and retires its other owners.
         if !self.complete && self.writer.is_closed() {
             self.executor.fail_connection(McpError::internal_error(
                 "Native client connection closed during frame publication",

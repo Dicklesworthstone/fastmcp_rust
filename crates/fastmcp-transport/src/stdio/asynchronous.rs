@@ -439,7 +439,7 @@ impl<W> WriteCommit<'_, W> {
 
 impl<W> Drop for WriteCommit<'_, W> {
     fn drop(&mut self) {
-        if self.started && !self.complete {
+        if self.started && !self.complete && self.writer.is_some() {
             self.fail();
         }
     }
@@ -451,6 +451,7 @@ async fn send<W: AsyncWrite + Unpin>(
     codec: &Codec,
     terminal: &Terminal,
     message: &JsonRpcMessage,
+    on_possible_write: impl FnOnce(),
     on_frame_written: impl FnOnce(),
 ) -> Result<(), TransportError> {
     if terminal.is_closed() || writer.is_none() {
@@ -468,6 +469,7 @@ async fn send<W: AsyncWrite + Unpin>(
         started: false,
         complete: false,
     };
+    let mut on_possible_write = Some(on_possible_write);
     let mut offset = 0;
     while offset < bytes.len() {
         let result = await_io(cx, terminal, false, |task| {
@@ -477,7 +479,20 @@ async fn send<W: AsyncWrite + Unpin>(
                     "async stdio writer closed",
                 )));
             };
-            Pin::new(writer).poll_write(task, &bytes[offset..])
+            let report = Pin::new(writer).poll_write(task, &bytes[offset..]);
+            // Observe this writer's report before yielding. An invalid positive
+            // count or opaque failure cannot establish that nothing escaped.
+            // A reader failure alone supplies no write report.
+            let possible = match &report {
+                Poll::Pending => false,
+                Poll::Ready(Ok(count)) => *count != 0,
+                Poll::Ready(Err(error)) => error.kind() != io::ErrorKind::Interrupted,
+            };
+            if possible && let Some(observe) = on_possible_write.take() {
+                commit.started = true;
+                observe();
+            }
+            report
         })
         .await;
         match result {
@@ -489,8 +504,6 @@ async fn send<W: AsyncWrite + Unpin>(
                 )));
             }
             Ok(count) if count <= bytes.len() - offset => {
-                // Record acceptance before the next await can be dropped.
-                commit.started = true;
                 offset += count;
             }
             Ok(_) => {
@@ -642,6 +655,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncStdioTransport<R, W> {
             &self.codec,
             &self.terminal,
             message,
+            || {},
             || {},
         )
         .await
@@ -818,7 +832,8 @@ impl<W: AsyncWrite + Unpin> AsyncStdioSendHalf<W> {
         cx: &Cx,
         message: &JsonRpcMessage,
     ) -> Result<(), TransportError> {
-        self.send_async_with_frame_observer(cx, message, || {}).await
+        self.send_async_with_write_observers(cx, message, || {}, || {})
+            .await
     }
 
     /// Calls `on_frame_written` once after the writer accepts the terminating
@@ -834,12 +849,31 @@ impl<W: AsyncWrite + Unpin> AsyncStdioSendHalf<W> {
         message: &JsonRpcMessage,
         on_frame_written: impl FnOnce(),
     ) -> Result<(), TransportError> {
+        self.send_async_with_write_observers(cx, message, || {}, on_frame_written)
+            .await
+    }
+
+    /// Observes possible publication and the completed line separately.
+    ///
+    /// The first callback runs once when the writer reports a positive count
+    /// (even an invalid one) or a non-interrupted error with no reliable count.
+    /// Pending, interrupted and zero-byte writes alone never trigger it.
+    /// The second callback requires a valid complete line and runs before
+    /// flush. Both must be nonblocking. Neither establishes peer receipt.
+    pub async fn send_async_with_write_observers(
+        &mut self,
+        cx: &Cx,
+        message: &JsonRpcMessage,
+        on_possible_write: impl FnOnce(),
+        on_frame_written: impl FnOnce(),
+    ) -> Result<(), TransportError> {
         send(
             cx,
             &mut self.writer,
             &self.codec,
             &self.terminal,
             message,
+            on_possible_write,
             on_frame_written,
         )
         .await
@@ -1743,6 +1777,44 @@ mod tests {
             assert_eq!(transport.is_closed(), allowance != 0);
             assert_eq!(output.dropped.load(Ordering::SeqCst), allowance != 0);
             assert_eq!(output.bytes.lock().unwrap().len(), allowance);
+        }
+    }
+
+    #[test]
+    fn async_stdio_write_observers_distinguish_prefix_delimiter_and_flush() {
+        let cx = Cx::for_testing();
+        let document = JsonRpcRequest::new("test/async-stdio", None, 14);
+        let line = Codec::new().encode_ndjson_request(&document).unwrap();
+        let message = JsonRpcMessage::Request(document);
+        for split in [false, true] {
+            let output = Output::new(0);
+            output.flush_ready.store(false, Ordering::SeqCst);
+            let transport = AsyncStdioTransport::from_io(&b""[..], TestWriter(Arc::clone(&output)));
+            let (_reader, mut writer) = transport.into_split();
+            let observed = Mutex::new(Vec::new());
+            let mut sending = pin!(writer.send_async_with_write_observers(
+                &cx,
+                &message,
+                || observed.lock().unwrap().push("first"),
+                || observed.lock().unwrap().push("line"),
+            ));
+            assert!(poll(sending.as_mut(), Waker::noop()).is_pending());
+            assert!(observed.lock().unwrap().is_empty());
+            if split {
+                for allowed in [1, 2, line.len() - 1] {
+                    output.allowance.store(allowed, Ordering::SeqCst);
+                    assert!(poll(sending.as_mut(), Waker::noop()).is_pending());
+                    assert_eq!(*output.bytes.lock().unwrap(), line[..allowed]);
+                    assert_eq!(*observed.lock().unwrap(), ["first"]);
+                }
+            }
+            output.allowance.store(line.len(), Ordering::SeqCst);
+            assert!(poll(sending.as_mut(), Waker::noop()).is_pending());
+            assert_eq!(*output.bytes.lock().unwrap(), line);
+            assert_eq!(*observed.lock().unwrap(), ["first", "line"]);
+            output.flush_ready.store(true, Ordering::SeqCst);
+            ready(sending.as_mut()).unwrap();
+            assert_eq!(*observed.lock().unwrap(), ["first", "line"]);
         }
     }
 

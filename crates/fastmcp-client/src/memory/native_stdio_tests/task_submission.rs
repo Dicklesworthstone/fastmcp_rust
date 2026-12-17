@@ -24,10 +24,10 @@ async fn outcome(
         match assert_send(submission.next_event(client, cx))
             .await
             .unwrap()
+            .expect("native submission must return its exact outcome")
         {
-            Some(FinalTaskSubmissionEvent::Result(result)) => return *result,
-            Some(FinalTaskSubmissionEvent::Notification(_)) => {}
-            None => panic!("native submission must return its exact outcome"),
+            FinalTaskSubmissionEvent::Result(result) => return *result,
+            FinalTaskSubmissionEvent::Notification(_) => {}
         }
     }
 }
@@ -67,9 +67,8 @@ fn async_stdio_task_submission_drop_and_cancel_observe_zero_partial_and_flushed_
                         stage == "zero"
                     );
                 }
-                // The inner transport must finish its Drop before this owner
-                // classifies a partial frame. Removing that observation makes
-                // the partial/flush cases falsely safe to retry.
+                // Dropping the send must preserve any progress recorded
+                // before the writer yielded or stalled on flush.
                 drop(sending);
                 assert_eq!(
                     submission.state(),
@@ -110,6 +109,124 @@ fn async_stdio_task_submission_drop_and_cancel_observe_zero_partial_and_flushed_
                 }
                 assert!(cx.checkpoint().is_ok());
             }
+        }
+    });
+}
+
+fn assert_failed_submission(
+    submission: &FinalTaskSubmission,
+    error: &FinalTaskSubmissionError,
+    expected: FinalTaskSubmissionState,
+) {
+    assert_eq!(submission.state(), expected);
+    assert!(submission.request_id().is_none());
+    assert!(matches!(
+        (expected, error),
+        (
+            FinalTaskSubmissionState::NotDispatched,
+            FinalTaskSubmissionError::NotDispatched(_)
+        ) | (
+            FinalTaskSubmissionState::DeliveryUnknown,
+            FinalTaskSubmissionError::TaskCreationDeliveryUnknown(_)
+        )
+    ));
+}
+
+#[test]
+fn async_stdio_task_submission_ingress_failure_tracks_only_its_own_bytes() {
+    run(|cx| async move {
+        use FinalTaskSubmissionState::{DeliveryUnknown, NotDispatched};
+        for (budget, expected) in [
+            (Some(0), NotDispatched),
+            (Some(1), DeliveryUnknown),
+            (Some(7), DeliveryUnknown),
+            (None, DeliveryUnknown),
+        ] {
+            let (mut client, peer) = tasks_client(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let before = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.write_budget = budget;
+                wire.hold_flush = true;
+                wire.output.clone()
+            };
+            let mut submission = client
+                .prepare_task_submission("work", serde_json::json!({}))
+                .unwrap();
+            let mut sending = Box::pin(assert_send(submission.send(&mut client, &cx, &live)));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            let stalled = peer.0.lock().unwrap().output.clone();
+            assert!(stalled.starts_with(&before));
+            match budget {
+                Some(count) => assert_eq!(stalled.len(), before.len() + count),
+                None => {
+                    assert_eq!(stalled.last(), Some(&b'\n'));
+                    assert_eq!(peer.messages().len(), 3);
+                }
+            }
+
+            // The identical read error closes both halves in every case.
+            peer.input("{malformed}\n");
+            let error = sending.await.unwrap_err();
+            assert_eq!(error.cause().unwrap().message, crate::TRANSPORT_CODEC_ERROR);
+            assert_failed_submission(&submission, &error, expected);
+            assert!(client.is_closed());
+            assert!(client.executor.pending_records().is_empty());
+            assert!(client.next_event(&cx, &live, &mut sibling).await.is_err());
+            assert!(submission.send(&mut client, &cx, &live).await.is_err());
+            assert_eq!(peer.0.lock().unwrap().output, stalled);
+        }
+    });
+}
+
+#[test]
+fn async_stdio_task_submission_distinguishes_zero_writes_from_invalid_counts() {
+    run(|cx| async move {
+        use FinalTaskSubmissionState::{DeliveryUnknown, NotDispatched};
+        for (report, detail, expected) in [
+            (Ok(0), "write returned zero", NotDispatched),
+            (
+                Err(std::io::ErrorKind::Interrupted.into()),
+                "write returned zero",
+                NotDispatched,
+            ),
+            (Ok(usize::MAX), "overreported accepted bytes", DeliveryUnknown),
+            (
+                Err(std::io::Error::other("writer failed")),
+                "writer failed",
+                DeliveryUnknown,
+            ),
+        ] {
+            let (mut client, peer) = tasks_client(&cx).await;
+            let live = McpRequestCancellation::new();
+            let interrupted = matches!(
+                &report,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted
+            );
+            let before = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.next_write_failure = Some(report);
+                // Only Interrupted permits another poll. Return a definite
+                // zero then, so a premature publication mark is observable.
+                wire.next_write_limit = Some(0);
+                wire.output.clone()
+            };
+            let mut submission = client
+                .prepare_task_submission("work", serde_json::json!({}))
+                .unwrap();
+            let error = submission.send(&mut client, &cx, &live).await.unwrap_err();
+            assert!(error.cause().unwrap().message.contains(detail));
+            assert_failed_submission(&submission, &error, expected);
+            assert!(client.is_closed());
+            assert!(submission.send(&mut client, &cx, &live).await.is_err());
+            let wire = peer.0.lock().unwrap();
+            assert!(wire.next_write_failure.is_none());
+            assert_eq!(wire.next_write_limit.is_none(), interrupted);
+            assert_eq!(wire.output, before);
         }
     });
 }

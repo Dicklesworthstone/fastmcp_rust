@@ -20,6 +20,8 @@ struct Wire {
     write_budget: Option<usize>,
     // Accept only a prefix on one poll, then immediately allow the rest.
     next_write_limit: Option<usize>,
+    // Inject one writer failure without copying bytes into the captured output.
+    next_write_failure: Option<io::Result<usize>>,
     hold_flush: bool,
     read_dropped: bool,
     write_dropped: bool,
@@ -106,6 +108,9 @@ impl AsyncWrite for Writer {
         if wire.write_budget == Some(0) {
             wire.write_waker = Some(task.waker().clone());
             return Poll::Pending;
+        }
+        if let Some(failure) = wire.next_write_failure.take() {
+            return Poll::Ready(failure);
         }
         let count = wire
             .write_budget
