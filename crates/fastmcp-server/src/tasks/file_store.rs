@@ -442,6 +442,19 @@ pub struct FileFinalTaskStore {
     persist_fault: Mutex<Option<SnapshotCommitFault>>,
 }
 
+impl Drop for FileFinalTaskStore {
+    fn drop(&mut self) {
+        // Explicitly release the exclusive advisory lock on clean owner drop so
+        // an immediate reopen in a multithreaded process cannot observe a
+        // transient WouldBlock if another thread is mid-fork()/execve() holding
+        // a pre-exec O_CLOEXEC duplicate of the same open file description.
+        // Never unlock if this handle was inherited across fork() without exec.
+        if self.inner.process.verify().is_ok() {
+            let _ = self._lock_file.unlock();
+        }
+    }
+}
+
 impl FileFinalTaskStore {
     /// Maximum original-operation records inspected by one inventory page.
     pub const MAX_REAUTHORIZATION_PAGE_SIZE: usize = 64;
