@@ -11,12 +11,13 @@ use super::{
 };
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use asupersync::Cx;
-use asupersync::io::{AsyncRead, AsyncWrite};
+use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use fastmcp_core::runtime::{CallerContextFuture, with_caller_context};
 use fastmcp_core::{McpError, McpErrorCode, McpRequestCancellation, McpResult};
 use fastmcp_protocol::{JsonRpcMessage, JsonRpcRequest};
@@ -32,6 +33,35 @@ use crate::execution::PreparedExternalControl;
 
 type NativeReader = AsyncStdioRecvHalf<Box<dyn AsyncRead + Unpin + Send>>;
 type NativeWriter = AsyncStdioSendHalf<Box<dyn AsyncWrite + Unpin + Send>>;
+
+// A pending receive can read more bytes between two polls of the same write.
+// Observe just the unfinished suffix while the codec owns the read buffer.
+// Both halves are polled serially by the same connection driver.
+struct NativeInput<R> {
+    reader: R,
+    partial_document: Arc<AtomicBool>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for NativeInput<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        task: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let start = buffer.filled().len();
+        let result = Pin::new(&mut self.reader).poll_read(task, buffer);
+        if let Poll::Ready(Ok(())) = &result {
+            // A chunk of spaces alone leaves the previous prefix intact.
+            for &byte in buffer.filled().iter().skip(start).rev() {
+                if byte == b'\n' || !byte.is_ascii_whitespace() {
+                    self.partial_document.store(byte != b'\n', Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        result
+    }
+}
 
 /// One application publication's evidence, independent of response ownership.
 /// Only the memory permit or this attempt's native writer records possible
@@ -57,6 +87,7 @@ pub(super) enum ClientReceiver {
 
 pub(super) struct StdioClientSender {
     writer: Option<NativeWriter>,
+    partial_document: Arc<AtomicBool>,
     staged: Option<JsonRpcMessage>,
     control: Option<PendingControlWrite>,
 }
@@ -107,13 +138,18 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(reader);
+    let partial_document = Arc::new(AtomicBool::new(false));
+    let reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(NativeInput {
+        reader,
+        partial_document: Arc::clone(&partial_document),
+    });
     let writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(writer);
     let (receiver, sender) = AsyncStdioTransport::from_io(reader, writer).into_split();
     (
         ClientReceiver::Stdio(Some(receiver)),
         ClientSender::Stdio(Box::new(StdioClientSender {
             writer: Some(sender),
+            partial_document,
             staged: None,
             control: None,
         })),
@@ -202,6 +238,7 @@ impl ClientSender {
                     writer: Some(writer),
                     staged,
                     control: None,
+                    ..
                 } if !writer.is_closed() && staged.is_none() => Ok(ClientSendPermit::Stdio(staged)),
                 _ => Err(TransportError::Closed),
             },
@@ -448,6 +485,7 @@ impl ClientSender {
                 TransportError::Closed,
             ));
         };
+        let partial_document = &stdio.partial_document;
         let Some(writer) = stdio.writer.as_mut() else {
             return Err(fail_transport(
                 executor,
@@ -473,7 +511,8 @@ impl ClientSender {
                     }
                 },
                 || {
-                    executor.external_frame_written(message);
+                    let partial = partial_document.load(Ordering::Relaxed);
+                    executor.external_frame_written(message, partial);
                     line_written.store(true, Ordering::Relaxed);
                 },
             ));

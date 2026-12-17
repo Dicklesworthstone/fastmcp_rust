@@ -489,7 +489,7 @@ impl MemorySubscriptionRegistry {
                     .and_then(Weak::upgrade);
                 if let Some(owner) = owner {
                     let mut state = lock(&owner);
-                    if !state.finished && state.inner.is_pending_subscription() {
+                    if !state.finished && state.inner.accepts_subscription_frame() {
                         let failed = executor.fail_subscription(
                             cx,
                             &mut state.inner,
@@ -508,7 +508,7 @@ impl MemorySubscriptionRegistry {
                 || method == "notifications/tasks");
         };
         let mut state = lock(&owner);
-        if state.finished || !state.inner.is_pending_subscription() {
+        if state.finished || !state.inner.accepts_subscription_frame() {
             return Ok(true);
         }
         let result = admit_notification(&mut state, executor, cx, frame, received_at);

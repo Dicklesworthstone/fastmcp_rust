@@ -1638,6 +1638,9 @@ struct ExecutorState<T> {
     external_codec: Option<fastmcp_transport::Codec>,
     receive_frame: Option<fn(&mut T, &Cx) -> Result<ReceivedTransportFrame, TransportError>>,
     ingress_owner: IngressOwner,
+    // One unfinished native document may span several writes. Its first
+    // ineligible generation restricts only ingress, never owner liveness.
+    next_frame_before: Option<u64>,
     pending: HashMap<CorrelationKey, PendingExecution>,
     // A blocking stdio call receives its own progress through Client. It
     // shares token admission with executor clones, but no executor waiter.
@@ -1712,12 +1715,23 @@ impl<T> ExecutorState<T> {
         self.external_codec.is_some()
     }
 
+    fn is_routable(&self, pending: &PendingExecution) -> bool {
+        pending.frame_written
+            && self
+                .next_frame_before
+                .is_none_or(|limit| pending.record.execution_generation < limit)
+    }
+
     fn routable_requests(&self) -> impl Iterator<Item = &PendingExecution> {
-        self.pending.values().filter(|pending| pending.frame_written)
+        self.pending
+            .values()
+            .filter(move |pending| self.is_routable(pending))
     }
 
     fn routable_request(&self, key: &CorrelationKey) -> Option<&PendingExecution> {
-        self.pending.get(key).filter(|pending| pending.frame_written)
+        self.pending
+            .get(key)
+            .filter(|pending| self.is_routable(pending))
     }
 
     fn progress_owner(&self, key: &CorrelationKey) -> Option<&PendingExecution> {
@@ -2115,6 +2129,7 @@ where
                 external_codec: None,
                 receive_frame,
                 ingress_owner: IngressOwner::Unclaimed,
+                next_frame_before: None,
                 pending: HashMap::new(),
                 sequential_progress: Weak::new(),
                 completed: HashMap::new(),
@@ -2336,14 +2351,26 @@ where
 
     /// The sole external writer invokes this synchronously at the end of
     /// the staged line, before it can drive ingress during a pending flush.
-    pub(crate) fn external_frame_written(&self, message: &JsonRpcMessage) {
+    pub(crate) fn external_frame_written(&self, message: &JsonRpcMessage, partial_document: bool) {
         if let JsonRpcMessage::Request(request) = message
             && let Some(id) = &request.id
             && let Ok(key) = id.correlation_key()
-            && let Some(pending) = self.state.borrow_mut().pending.get_mut(&key)
         {
+            let mut state = self.state.borrow_mut();
+            let Some(pending) = state.pending.get_mut(&key) else {
+                return;
+            };
             pending.frame_written = true;
+            if partial_document {
+                let generation = pending.record.execution_generation;
+                state.next_frame_before.get_or_insert(generation);
+            }
         }
+    }
+
+    /// A listener consumed the document outside `drive_frame_observed`.
+    pub(crate) fn finish_subscription_frame(&self) {
+        self.state.borrow_mut().next_frame_before = None;
     }
 
     /// Arms the reserved request's clocks at the actual frame commitment.
@@ -3513,7 +3540,9 @@ where
             self.service_deferred_rejections_locked(cx, &mut state, true)?;
         }
         let inbound = InboundMessage::Frame(frame);
-        self.route_inbound_message_locked(cx, &mut state, inbound, received_at)?;
+        let routed = self.route_inbound_message_locked(cx, &mut state, inbound, received_at);
+        state.next_frame_before = None;
+        routed?;
         if retry_rejections && !peer_request {
             self.service_deferred_rejections_locked(cx, &mut state, true)?;
         }
@@ -5793,21 +5822,32 @@ impl<T> RequestExecution<T> {
         self.subscription_lifetime.as_deref().cloned()
     }
 
-    /// Whether this exact generation can receive subscription traffic.
+    /// Queue readers can run while ingress still has an earlier partial line.
     pub(crate) fn is_pending_subscription(&self) -> bool {
+        self.matches_subscription(|_, pending| pending.frame_written)
+    }
+
+    /// Whether this exact generation can receive the current notification.
+    pub(crate) fn accepts_subscription_frame(&self) -> bool {
+        self.matches_subscription(ExecutorState::is_routable)
+    }
+
+    fn matches_subscription(
+        &self,
+        eligible: impl FnOnce(&ExecutorState<T>, &PendingExecution) -> bool,
+    ) -> bool {
         if self.completed {
             return false;
         }
         let Ok(key) = self.request_id.correlation_key() else {
             return false;
         };
-        self.state
-            .borrow()
-            .routable_request(&key)
-            .is_some_and(|pending| {
-                pending.record.execution_generation == self.generation
-                    && pending.method == SUBSCRIPTIONS_LISTEN
-            })
+        let state = self.state.borrow();
+        state.pending.get(&key).is_some_and(|pending| {
+            pending.record.execution_generation == self.generation
+                && pending.method == SUBSCRIPTIONS_LISTEN
+                && eligible(&state, pending)
+        })
     }
 
     /// Observes the winning terminal without consuming its owned outcome.
@@ -6281,7 +6321,7 @@ mod tests {
             assert!(owner.take_stream_notifications().unwrap().is_empty());
             check_event(executor.take_notifications());
 
-            executor.external_frame_written(&JsonRpcMessage::Request(request));
+            executor.external_frame_written(&JsonRpcMessage::Request(request), false);
             assert!(executor.owns_extension_notification(&notification));
             assert!(executor.next_pending_deadline().is_none());
             deliver_event();

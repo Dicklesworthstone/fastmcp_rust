@@ -2214,8 +2214,12 @@ fn admit_frame(
     // before the newly arrived frame competes for the shared queue budget.
     subscriptions.discard_failed_events();
     maintenance?;
-    if subscriptions.route(executor, cx, &frame, received_at)? {
-        return Ok(());
+    match subscriptions.route(executor, cx, &frame, received_at) {
+        Ok(false) => {}
+        consumed => {
+            executor.finish_subscription_frame();
+            return consumed.map(|_| ());
+        }
     }
     subscriptions.observe_unowned_catalog_frame(&frame);
     if let Err(error) = executor.drive_frame_observed(cx, frame, Some(received_at)) {

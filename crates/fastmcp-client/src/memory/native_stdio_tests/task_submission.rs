@@ -452,6 +452,61 @@ fn async_stdio_tasks_mrtr_installed_handler_retains_a_task_without_late_effects(
 }
 
 #[test]
+fn async_stdio_task_submission_cannot_adopt_a_receipt_started_before_publication() {
+    run(|cx| async move {
+        use FinalTaskSubmissionState::{AwaitingResponse, DeliveryUnknown, Resolved};
+        for fresh in [false, true] {
+            let (mut client, peer) = tasks_client(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut first = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            peer.result(2, tools());
+            peer.input(concat!(
+                r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"task","taskId":"stale","#,
+                r#""status":"working","createdAt":"2026-07-28T12:00:00Z","#,
+                r#""lastUpdatedAt":"2026-07-28T12:00:00Z","ttlMs":null}}"#,
+            ));
+            final_result(&cx, &mut client, &mut first).await;
+            assert!(peer.0.lock().unwrap().input.is_empty());
+
+            let executor = client.executor.clone();
+            let mut submission = client
+                .prepare_task_submission("work", serde_json::json!({}))
+                .unwrap();
+            peer.0.lock().unwrap().hold_flush = true;
+            let mut sending = Box::pin(assert_send(submission.send(&mut client, &cx, &live)));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            assert_eq!(peer.messages().len(), 3);
+            peer.input("\r\n");
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            assert_eq!(executor.pending_records().len(), 1);
+            let replies = executor.take_uncorrelated_responses();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].result.as_ref().unwrap()["taskId"], "stale");
+            if fresh {
+                early_task_reply(&peer, "3.00");
+                assert!(poll_once(sending.as_mut()).await.is_pending());
+                assert!(executor.pending_records().is_empty());
+            }
+            drop(sending);
+            assert!(client.is_closed());
+            if fresh {
+                assert_eq!(submission.state(), AwaitingResponse);
+                assert_early_task(outcome(&cx, &mut client, &mut submission).await);
+                assert_eq!(submission.state(), Resolved);
+            } else {
+                assert_eq!(submission.state(), DeliveryUnknown);
+                let error = submission.next_event(&mut client, &cx).await.unwrap_err();
+                assert_failed_submission(&submission, &error, DeliveryUnknown);
+            }
+            assert_eq!(peer.messages().len(), 3);
+        }
+    });
+}
+
+#[test]
 fn async_stdio_task_submission_retains_elected_reply_when_flush_is_interrupted() {
     run(|cx| async move {
         use FinalTaskSubmissionState::{AwaitingResponse, DeliveryUnknown, Resolved};
