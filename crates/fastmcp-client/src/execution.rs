@@ -3451,17 +3451,22 @@ where
     /// its one reader and pass each admitted frame here without creating a
     /// competing response path.
     pub fn drive_frame(&self, cx: &Cx, frame: ReceivedTransportFrame) -> McpResult<()> {
-        self.drive_frame_observed(cx, frame, None)
+        // As with drive(), a successfully routed response can elect a
+        // connection failure delivered through the pending owners.
+        self.drive_frame_observed(cx, frame, None).map(|_| ())
     }
 
     // Only the connection's elected reader can supply an earlier observation.
     // Replaying an owned frame through the public API must use the local clock.
+    // On successful routing, report any connection failure selected by this
+    // frame while still holding the lock. Readers sharing the transport with
+    // another registry need to retire those waiters in the same turn.
     pub(super) fn drive_frame_observed(
         &self,
         cx: &Cx,
         frame: ReceivedTransportFrame,
         received_at: Option<Instant>,
-    ) -> McpResult<()> {
+    ) -> McpResult<Option<McpError>> {
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
         let mut state = self.state.borrow_mut();
@@ -3484,7 +3489,7 @@ where
         if retry_rejections && !peer_request {
             self.service_deferred_rejections_locked(cx, &mut state, true)?;
         }
-        Ok(())
+        Ok(state.terminal_error.clone())
     }
 
     fn claim_ingress_owner_locked(
@@ -8428,7 +8433,6 @@ mod tests {
         JsonRpcMessage::Response(JsonRpcResponse::success(RequestId::Number(id), result))
     }
 
-    #[cfg(feature = "tasks")]
     fn source_frame(message: JsonRpcMessage) -> ReceivedTransportFrame {
         let source = serde_json::to_vec(&message).expect("scripted message serializes");
         ReceivedTransportFrame::admit(source.into_boxed_slice())
@@ -9277,6 +9281,40 @@ mod tests {
     }
 
     #[test]
+    fn observed_frame_reports_only_the_connection_failure_elected_by_this_turn() {
+        let cx = Cx::for_testing();
+        for id in [Some(RequestId::Number(42)), None] {
+            let executor = RequestExecutor::new(ScriptedTransport::new([]));
+            let mut owner = executor.execute(&cx, request(42)).unwrap();
+            let mut sibling = executor.execute(&cx, request(43)).unwrap();
+            let reply = JsonRpcResponse::error(
+                id.clone(),
+                McpError::invalid_request("request refused").into(),
+            );
+            let frame = source_frame(JsonRpcMessage::Response(reply));
+            let failure = executor
+                .drive_frame_observed(&cx, frame, Some(Instant::now()))
+                .unwrap();
+            if id.is_some() {
+                assert!(failure.is_none());
+                let response = executor.try_take_response(&mut owner).unwrap().unwrap();
+                assert_eq!(response.id, id);
+                assert_eq!(response.error.unwrap().message, "request refused");
+                assert!(executor.try_take_response(&mut sibling).unwrap().is_none());
+                assert!(executor.terminal_error().is_none());
+            } else {
+                let failure = failure.unwrap();
+                assert_eq!(failure.message, "Peer response omitted a request ID");
+                for pending in [&mut owner, &mut sibling] {
+                    let error = executor.try_take_response(pending).unwrap_err();
+                    assert_eq!(error.message, failure.message);
+                    assert_eq!(error.code, failure.code);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn progress_renews_idle_from_receipt_without_crossing_absolute_deadline() {
         let cx = Cx::for_testing();
         let executor = RequestExecutor::with_result_peer_era(
@@ -9303,9 +9341,10 @@ mod tests {
                 "params": {"progressToken": token, "progress": progress}
             });
             let frame = ReceivedTransportFrame::admit(serde_json::to_vec(&event).unwrap()).unwrap();
-            executor
+            let failure = executor
                 .drive_frame_observed(&cx, frame, Some(committed + Duration::from_secs(elapsed)))
                 .unwrap();
+            assert!(failure.is_none());
             let current = executor.pending_records().remove(0);
             assert_eq!(
                 current.idle_deadline,
@@ -9835,9 +9874,10 @@ mod tests {
             if service_first {
                 executor.poll_timeouts_at(&cx, observed).unwrap();
             }
-            executor
+            let failure = executor
                 .drive_frame_observed(&cx, frame, Some(observed))
                 .unwrap();
+            assert!(failure.is_none());
             let outcome = executor.try_take_response_with_raw_result(&mut owner);
             if before_deadline {
                 let (response, source) = outcome.unwrap().unwrap();
@@ -12715,9 +12755,10 @@ mod tests {
                     .into_boxed_slice(),
             )
             .unwrap();
-            executor
+            let failure = executor
                 .drive_frame_observed(&cx, frame, Some(instant))
                 .unwrap();
+            assert!(failure.is_none());
         }
         for (owner, id, expected) in [(&mut second, 85, later), (&mut first, 84, earlier)] {
             let (response, source, stream, received_at) =
@@ -14642,9 +14683,10 @@ mod tests {
                 .record
                 .idle_deadline = deadline;
             let received_at = deadline - Duration::from_nanos(1);
-            executor
+            let failure = executor
                 .drive_frame_observed(&cx, frame, Some(received_at))
                 .unwrap();
+            assert!(failure.is_none());
             let current = executor.pending_records().remove(0);
             assert_eq!(current.idle_deadline, received_at + idle);
             assert_eq!(current.absolute_deadline, absolute);

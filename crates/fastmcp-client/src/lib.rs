@@ -22432,8 +22432,12 @@ impl StdioRequestExecutor {
         frame: ReceivedTransportFrame,
         received_at: Instant,
     ) -> McpResult<()> {
+        // A duplicate can exhaust the diagnostic queue while routing
+        // succeeds. Fail the sole reader and its sequential waiters on
+        // that same turn, without sampling a later writer's failure.
         self.executor
-            .drive_frame_observed(cx, frame, Some(received_at))
+            .drive_frame_observed(cx, frame, Some(received_at))?
+            .map_or(Ok(()), Err)
     }
 
     fn fail_connection(&self, error: McpError) {
@@ -24164,13 +24168,30 @@ impl Client {
             .collect()
     }
 
+    /// Drains notifications that reached the multiplexed stdio executor but
+    /// were rejected by the request stream, in arrival order. For example,
+    /// a progress update can name a live token yet repeat an earlier value.
+    ///
+    /// This performs no I/O. It leaves request-owned events and the ordinary
+    /// final and legacy notification queues untouched. With no executor it
+    /// returns an empty vector. These diagnostics may contain invalid or
+    /// sensitive peer data. Drain them before the queue exceeds 1,024 entries
+    /// or 16 MiB of serialized JSON and fails the connection.
+    #[must_use]
+    pub fn take_uncorrelated_notifications(&mut self) -> Vec<JsonRpcRequest> {
+        self.multiplexed_executor
+            .as_ref()
+            .map_or_else(Vec::new, |executor| executor.executor.take_notifications())
+    }
+
     /// Drains the multiplexed stdio executor's buffered unmatched responses
     /// in arrival order, including duplicates of completed requests.
     ///
     /// This performs no I/O and returns an empty vector if no executor is
     /// installed. IDs outside the executor's ownership still go through the
-    /// sequential registry, which discards unknown replies. Treat the returned
-    /// peer payloads as sensitive.
+    /// sequential registry, which discards unknown replies. This queue has
+    /// its own limit of 1,024 entries or 16 MiB of serialized JSON. Exceeding
+    /// either fails the connection. Treat the returned peer payloads as sensitive.
     #[must_use]
     pub fn take_uncorrelated_responses(&mut self) -> Vec<JsonRpcResponse> {
         self.multiplexed_executor
@@ -73058,6 +73079,161 @@ IFS= read -r second || exit 91
         let reply = executor.try_take_response(&mut first).unwrap().unwrap();
         assert_eq!(reply.result.unwrap()["ttlMs"], 10);
         client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexed_stdio_notification_diagnostics_preserve_stream_and_connection_ownership() {
+        let script = r#"
+            IFS= read -r request || exit 1
+            case "$request" in *'"progressToken":7'*) ;; *) exit 2 ;; esac
+            progress() {
+                printf '{"jsonrpc":"2.0","method":"notifications/progress","params":%s}\n' "$1"
+            }
+            progress '{"progressToken":7,"progress":2}'
+            progress '{"progressToken":7e0,"progress":2,"message":"repeat"}'
+            progress '{"progressToken":7,"progress":1,"message":"late"}'
+            progress '{"progressToken":7,"progress":3,"message":null}'
+            progress '{"progressToken":"7","progress":4}'
+            progress '{"progressToken":7,"progress":3}'
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[]}}'
+            while IFS= read -r remaining; do :; done
+        "#;
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            script,
+            Duration::from_secs(5),
+            MODERN_PROTOCOL_VERSION,
+        );
+        let cx = Cx::for_request();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let mut owner = executor
+            .execute(
+                &cx,
+                "tools/list",
+                Some(serde_json::json!({"_meta":{"progressToken":7}})),
+            )
+            .unwrap();
+        assert!(client.take_uncorrelated_notifications().is_empty());
+        client.drive_multiplexed_stdio(&cx).unwrap();
+        let pending = executor.executor.pending_records();
+        for _ in 0..4 {
+            client.drive_multiplexed_stdio(&cx).unwrap();
+        }
+        let diagnostics = client.take_uncorrelated_notifications();
+        assert_eq!(diagnostics.len(), 3);
+        assert_eq!(diagnostics[0].params.as_ref().unwrap()["message"], "repeat");
+        assert_eq!(diagnostics[1].params.as_ref().unwrap()["message"], "late");
+        let invalid = diagnostics[2].params.as_ref().unwrap();
+        assert_eq!(invalid["progress"], 3);
+        assert_eq!(invalid.get("message"), Some(&serde_json::Value::Null));
+        assert!(client.take_uncorrelated_notifications().is_empty());
+        assert_eq!(executor.executor.pending_records(), pending);
+        let foreign = client.take_final_progress_notifications();
+        assert_eq!(foreign.len(), 1);
+        assert_eq!(foreign[0].progress_token, ProgressMarker::String("7".into()));
+        assert_eq!(foreign[0].progress.as_str(), "4");
+
+        client.drive_multiplexed_stdio(&cx).unwrap();
+        let stream = owner.take_stream_notifications().unwrap();
+        assert_eq!(stream.len(), 2);
+        assert_eq!(stream[0].params.as_ref().unwrap()["progress"], 2);
+        assert_eq!(stream[1].params.as_ref().unwrap()["progress"], 3);
+        assert!(client.take_uncorrelated_notifications().is_empty());
+        let reply = client.wait_multiplexed_request(&cx, &mut owner).unwrap();
+        assert_eq!(reply.id, Some(RequestId::Number(2)));
+        client.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexed_stdio_diagnostic_capacity_and_terminal_selection() {
+        use crate::execution::MAX_RETAINED_PEER_ACTIVITY;
+
+        for notifications in [false, true] {
+            let diagnostic = if notifications {
+                r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":7,"progress":1,"message":null}}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":2,"result":{"duplicate":true}}"#
+            };
+            let script = format!(
+                r#"
+                IFS= read -r first || exit 1
+                IFS= read -r second || exit 2
+                printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"resultType":"complete","owner":"first"}}}}'
+                count={}
+                while [ "$count" -gt 0 ]; do
+                    printf '%s\n' '{diagnostic}'
+                    count=$((count - 1))
+                done
+                printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"resultType":"complete","owner":"second"}}}}'
+                while IFS= read -r remaining; do :; done
+                "#,
+                MAX_RETAINED_PEER_ACTIVITY + 1
+            );
+            for drain in [true, false] {
+                let mut client = make_shell_scripted_initialized_client_for_version(
+                    &script,
+                    Duration::from_secs(15),
+                    MODERN_PROTOCOL_VERSION,
+                );
+                let cx = Cx::for_request();
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let mut first = executor.execute(&cx, "tools/list", None).unwrap();
+                let mut second = executor
+                    .execute(
+                        &cx,
+                        "tools/list",
+                        Some(serde_json::json!({"_meta":{"progressToken":7}})),
+                    )
+                    .unwrap();
+                let mut waiter = client.responses.register(RequestId::Number(99)).unwrap();
+                client.drive_multiplexed_stdio(&cx).unwrap();
+                for _ in 0..MAX_RETAINED_PEER_ACTIVITY {
+                    client.drive_multiplexed_stdio(&cx).unwrap();
+                }
+                assert!(client.is_initialized());
+                assert!(waiter.try_response().unwrap().is_none());
+                let drain_count = |client: &mut Client| {
+                    if notifications {
+                        assert!(client.take_uncorrelated_responses().is_empty());
+                        client.take_uncorrelated_notifications().len()
+                    } else {
+                        assert!(client.take_uncorrelated_notifications().is_empty());
+                        client.take_uncorrelated_responses().len()
+                    }
+                };
+                if drain {
+                    assert_eq!(drain_count(&mut client), MAX_RETAINED_PEER_ACTIVITY);
+                }
+                let turn = client.drive_multiplexed_stdio(&cx);
+                if drain {
+                    turn.unwrap();
+                    assert_eq!(drain_count(&mut client), 1);
+                    let reply = client.wait_multiplexed_request(&cx, &mut second).unwrap();
+                    assert_eq!(reply.result.unwrap()["owner"], "second");
+                    assert!(waiter.try_response().unwrap().is_none());
+                    assert!(!client.transport_is_closed());
+                } else {
+                    let error = turn.unwrap_err();
+                    let expected = if notifications {
+                        "Client peer-activity queue is full"
+                    } else {
+                        "Client uncorrelated-response queue is full"
+                    };
+                    assert_eq!(error.message, expected);
+                    assert!(!client.is_initialized());
+                    assert!(client.transport_is_closed());
+                    assert_eq!(waiter.try_response().unwrap_err().message, expected);
+                    let failure = executor.try_take_response(&mut second).unwrap_err();
+                    assert_eq!(failure.message, expected);
+                    assert_eq!(drain_count(&mut client), MAX_RETAINED_PEER_ACTIVITY);
+                }
+                assert_eq!(drain_count(&mut client), 0);
+                let reply = executor.try_take_response(&mut first).unwrap().unwrap();
+                assert_eq!(reply.result.unwrap()["owner"], "first");
+                client.close().unwrap();
+            }
+        }
     }
 
     #[cfg(unix)]
