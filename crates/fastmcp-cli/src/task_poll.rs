@@ -23,10 +23,15 @@ fn created(task: &Task) -> McpResult<i128> {
 }
 
 pub(super) fn interval(task: &Task) -> McpResult<Duration> {
-    task.base().poll_interval_ms.as_ref().map_or(Ok(DEFAULT_INTERVAL), |value| {
-        value.try_as_millis().map(Duration::from_millis)
-            .map_err(|_| McpError::invalid_request("invalid Task polling interval"))
-    })
+    task.base()
+        .poll_interval_ms
+        .as_ref()
+        .map_or(Ok(DEFAULT_INTERVAL), |value| {
+            value
+                .try_as_millis()
+                .map(Duration::from_millis)
+                .map_err(|_| McpError::invalid_request("invalid Task polling interval"))
+        })
 }
 
 pub(super) struct WatchClock {
@@ -56,10 +61,14 @@ impl WatchClock {
         let Some(ttl) = &task.base().ttl_ms else {
             return Ok(remaining);
         };
-        let millis = ttl.try_as_millis().map_err(|_| McpError::invalid_request("invalid Task TTL"))?;
+        let millis = ttl
+            .try_as_millis()
+            .map_err(|_| McpError::invalid_request("invalid Task TTL"))?;
         let expires = created(task)? + i128::from(millis) * 1_000_000;
         if expires <= self.last_wall {
-            return Err(McpError::invalid_request("Task retention expired during observation"));
+            return Err(McpError::invalid_request(
+                "Task retention expired during observation",
+            ));
         }
         // Meet a possibly huge millisecond TTL with the finite command budget
         // before narrowing to the local nanosecond clock.
@@ -70,7 +79,9 @@ impl WatchClock {
     pub(super) fn accept(&mut self, cx: &Cx, previous: &Task, next: &Task) -> McpResult<()> {
         self.remaining(cx, previous)?;
         if previous.base().task_id != next.base().task_id || created(previous)? != created(next)? {
-            return Err(McpError::invalid_request("task watch returned a different task identity"));
+            return Err(McpError::invalid_request(
+                "task watch returned a different task identity",
+            ));
         }
         self.remaining(cx, next)?;
         Ok(())
@@ -95,7 +106,12 @@ impl WatchClock {
         result.map_err(|_| McpError::invalid_request("Task retention expired during observation"))
     }
 
-    pub(super) fn output(&mut self, cx: &Cx, task: &Task, output: &TaskOutput) -> McpResult<TaskOutput> {
+    pub(super) fn output(
+        &mut self,
+        cx: &Cx,
+        task: &Task,
+        output: &TaskOutput,
+    ) -> McpResult<TaskOutput> {
         let start = Instant::now();
         let remaining = self.remaining(cx, task)?;
         Ok(TaskOutput {
@@ -118,12 +134,18 @@ pub(super) fn start(
 ) -> McpResult<Option<WatchClock>> {
     let mut clock = WatchClock::new(budget);
     if &task.base().task_id != expected {
-        return Err(McpError::invalid_request("task watch returned a different task identity"));
+        return Err(McpError::invalid_request(
+            "task watch returned a different task identity",
+        ));
     }
     let output = clock.output(cx, task, output)?;
     output.write_event(cx, "snapshot", task)?;
     if super::is_terminal_task_status(task.base().status) {
-        output.write_event(cx, "watch-ended", &serde_json::json!({"reason":"task-terminal","updates":0}))?;
+        output.write_event(
+            cx,
+            "watch-ended",
+            &serde_json::json!({"reason":"task-terminal","updates":0}),
+        )?;
         return Ok(None);
     }
     Ok(Some(clock))
@@ -163,7 +185,9 @@ pub(super) async fn watch<R: TaskPollRead>(
         let remaining = clock.remaining(cx, &latest)?;
         let result = asupersync::time::timeout(cx.now(), remaining, read.read(remaining)).await;
         clock.remaining(cx, &latest)?;
-        let next = result.map_err(|_| McpError::internal_error("task watch read exceeded its observation deadline"))??;
+        let next = result.map_err(|_| {
+            McpError::internal_error("task watch read exceeded its observation deadline")
+        })??;
         clock.accept(cx, &latest, &next)?;
         let event_output = clock.output(cx, &next, output)?;
         if reconcile_task_snapshot(cx, &event_output, &latest, &next, &mut updates, max_events)? {
@@ -212,7 +236,8 @@ mod tests {
             let initial: Task = serde_json::from_value(serde_json::json!({
                 "taskId":"clock", "status":"working", "createdAt":"2090-01-01T00:00:00.123456789Z",
                 "lastUpdatedAt":"2090-01-01T00:00:00.123456789Z", "ttlMs": 1000
-            })).unwrap();
+            }))
+            .unwrap();
             let cx = Cx::current().unwrap();
             let start = created(&initial).unwrap();
             for replacement in [serde_json::Value::Null, serde_json::json!(3000)] {

@@ -294,20 +294,24 @@ fn prt_01_integration_planted_negative() {
     }
 
     // Bypassed raw admission is observably weaker than the shipped path. Plain
-    // serde accepts a nested duplicate member with last-member-wins; every
-    // shipped ingress class refuses the identical bytes. This is the concrete
-    // difference the integration exists to enforce.
+    // `serde_json::Value` decoding accepts a nested duplicate member with
+    // last-member-wins; `JsonRpcRequest::deserialize` and every shipped ingress
+    // class refuse the identical bytes. This is the concrete difference the
+    // integration exists to enforce.
     let duplicated =
         br#"{"jsonrpc":"2.0","method":"tools/list","params":{"cursor":"a","cursor":"b"},"id":1}"#;
-    let bypassed: JsonRpcRequest = serde_json::from_slice(duplicated)
-        .expect("typed serde decoding alone accepts the duplicate member");
+    let bypassed: Value = serde_json::from_slice(duplicated)
+        .expect("unvalidated serde_json::Value decoding silently accepts the duplicate member");
     assert_eq!(
         bypassed
-            .params
-            .as_ref()
+            .get("params")
             .and_then(|params| params.get("cursor")),
         Some(&Value::String("b".to_owned())),
         "bypassing admission silently resolves the duplicate to the last member",
+    );
+    assert!(
+        serde_json::from_slice::<JsonRpcRequest>(duplicated).is_err(),
+        "JsonRpcRequest deserialization itself must refuse duplicate object members",
     );
     for (class, refused) in ingress_verdicts(duplicated) {
         assert!(

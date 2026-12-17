@@ -1060,7 +1060,8 @@ impl MemoryClient {
                 return Err(error);
             }
         } else if deferred {
-            self.executor.confirm_external_commit(&mut execution.inner)?;
+            self.executor
+                .confirm_external_commit(&mut execution.inner)?;
         }
         self.next_id = next_id;
         slot.take()
@@ -1280,12 +1281,11 @@ impl MemoryClient {
                 deadline,
             )
             .await?;
-            let published = self.executor.send_external_notification(
-                cx,
-                cancellation,
-                wire,
-                |message| permit.send(message),
-            )?;
+            let published =
+                self.executor
+                    .send_external_notification(cx, cancellation, wire, |message| {
+                        permit.send(message)
+                    })?;
             match published {
                 ControlFlow::Continue(unsent) => wire = unsent,
                 ControlFlow::Break(()) => break,
@@ -3092,7 +3092,9 @@ mod tests {
                 assert!(!client.is_closed());
                 assert_eq!(client.executor.pending_records(), pending);
 
-                peer.send_async(&cx, &response(778, json!({}))).await.unwrap();
+                peer.send_async(&cx, &response(778, json!({})))
+                    .await
+                    .unwrap();
                 client.drive_once(&cx, &live).await.unwrap();
                 let retained = client.take_uncorrelated_responses();
                 if drain {
@@ -3174,9 +3176,9 @@ mod tests {
                     // 2 still occupies the only outbound slot.
                     if sending {
                         let sibling = client.execute_core(&cx, &live, "tools/list", json!({}));
-                        check_wait(sibling, fits).await;
+                        Box::pin(check_wait(sibling, fits)).await;
                     } else {
-                        check_wait(client.next_event(&cx, &live, &mut first), fits).await;
+                        Box::pin(check_wait(client.next_event(&cx, &live, &mut first), fits)).await;
                     }
                     assert_eq!(client.executor.has_external_controls(&cx).unwrap(), fits);
                     if fits {
@@ -3260,7 +3262,9 @@ mod tests {
             assert_eq!(wire["params"]["arguments"]["value"], "x".repeat(room));
             peer.send_async(&cx, &response(2, tools())).await.unwrap();
             result(&cx, &mut client, &mut sibling).await;
-            peer.send_async(&cx, &response(3, complete())).await.unwrap();
+            peer.send_async(&cx, &response(3, complete()))
+                .await
+                .unwrap();
             result(&cx, &mut client, &mut exact).await;
             client.close(&cx).unwrap();
         });
@@ -3559,35 +3563,39 @@ mod tests {
             // The current-thread root is a registered obligation holder;
             // a request-only Cx cannot commit the setup messages.
             let healthy = Cx::current().unwrap();
-            asupersync::time::timeout(healthy.now(), Duration::from_secs(3), async {
-                let (mut client, mut peer) = connected(&healthy).await;
-                let live = McpRequestCancellation::new();
-                let first = client
-                    .execute_core(&healthy, &live, "tools/list", json!({}))
-                    .await
-                    .unwrap();
-                let before = client.executor.pending_records();
-                let limited = runtime.request_cx_with_budget(
-                    asupersync::Budget::INFINITE
-                        .with_deadline(healthy.now().saturating_add_nanos(40_000_000)),
-                );
-                let started = Instant::now();
-                assert_eq!(
-                    client
-                        .execute_core(&limited, &live, "tools/list", json!({}))
+            Box::pin(asupersync::time::timeout(
+                healthy.now(),
+                Duration::from_secs(3),
+                async {
+                    let (mut client, mut peer) = connected(&healthy).await;
+                    let live = McpRequestCancellation::new();
+                    let first = client
+                        .execute_core(&healthy, &live, "tools/list", json!({}))
                         .await
-                        .unwrap_err()
-                        .code,
-                    McpErrorCode::RequestCancelled
-                );
-                assert!(started.elapsed() < Duration::from_secs(1));
-                assert!(!live.is_cancel_requested());
-                assert_eq!(client.next_id, 3);
-                assert_eq!(client.executor.pending_records(), before);
-                receive(&healthy, &mut peer, "tools/list", Some(2)).await;
-                client.close(&healthy).unwrap();
-                drop(first);
-            })
+                        .unwrap();
+                    let before = client.executor.pending_records();
+                    let limited = runtime.request_cx_with_budget(
+                        asupersync::Budget::INFINITE
+                            .with_deadline(healthy.now().saturating_add_nanos(40_000_000)),
+                    );
+                    let started = Instant::now();
+                    assert_eq!(
+                        client
+                            .execute_core(&limited, &live, "tools/list", json!({}))
+                            .await
+                            .unwrap_err()
+                            .code,
+                        McpErrorCode::RequestCancelled
+                    );
+                    assert!(started.elapsed() < Duration::from_secs(1));
+                    assert!(!live.is_cancel_requested());
+                    assert_eq!(client.next_id, 3);
+                    assert_eq!(client.executor.pending_records(), before);
+                    receive(&healthy, &mut peer, "tools/list", Some(2)).await;
+                    client.close(&healthy).unwrap();
+                    drop(first);
+                },
+            ))
             .await
             .unwrap();
         });

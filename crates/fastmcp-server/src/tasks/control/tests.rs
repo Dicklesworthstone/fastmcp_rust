@@ -867,11 +867,15 @@ fn async_request_controls_cancel_silent_prewrite_waits_without_mutation() {
             let error = ready(operation.as_mut().poll(&mut poll)).unwrap_err();
             assert_eq!(error.code, McpError::request_cancelled().code);
             assert!(!error.message.contains("may have committed"));
-            assert!(!fixture.store.request_prewrite_gate.open.load(Ordering::SeqCst));
-            assert_eq!(fixture.snapshot().generation(), before.generation());
             assert!(
-                final_tasks_match_exactly(fixture.snapshot().task(), before.task()).unwrap()
+                !fixture
+                    .store
+                    .request_prewrite_gate
+                    .open
+                    .load(Ordering::SeqCst)
             );
+            assert_eq!(fixture.snapshot().generation(), before.generation());
+            assert!(final_tasks_match_exactly(fixture.snapshot().task(), before.task()).unwrap());
             assert_eq!(fixture.store.inner.retained_payload_bytes(), retained);
             assert!(
                 !fixture
@@ -902,11 +906,12 @@ fn async_request_controls_revalidate_authority_at_the_first_write() {
                 fixture.store.request_prewrite_gate.close();
                 if revoke_in_provider {
                     let ctx = fixture.ctx.clone();
-                    *fixture.store.before_request_write.lock().unwrap() = Some(Box::new(move || {
-                        if revoke {
-                            assert!(ctx.disable_tool("async-control"));
-                        }
-                    }));
+                    *fixture.store.before_request_write.lock().unwrap() =
+                        Some(Box::new(move || {
+                            if revoke {
+                                assert!(ctx.disable_tool("async-control"));
+                            }
+                        }));
                 }
                 let responses = roots_response();
                 let mut operation = request_control(&fixture, &responses, cancel);
@@ -923,7 +928,8 @@ fn async_request_controls_revalidate_authority_at_the_first_write() {
                     assert!(!error.message.contains("may have committed"));
                     assert_eq!(fixture.snapshot().generation(), before.generation());
                     assert!(
-                        final_tasks_match_exactly(fixture.snapshot().task(), before.task()).unwrap()
+                        final_tasks_match_exactly(fixture.snapshot().task(), before.task())
+                            .unwrap()
                     );
                     assert_eq!(fixture.store.inner.retained_payload_bytes(), retained);
                     assert!(
@@ -1025,7 +1031,13 @@ fn async_request_control_deadline_releases_silent_prewrite_without_mutation() {
         assert_eq!(error.code, McpError::request_cancelled().code);
         assert!(!error.message.contains("may have committed"));
         assert!(!caller.is_cancel_requested());
-        assert!(!fixture.store.request_prewrite_gate.open.load(Ordering::SeqCst));
+        assert!(
+            !fixture
+                .store
+                .request_prewrite_gate
+                .open
+                .load(Ordering::SeqCst)
+        );
         assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.store.inner.retained_payload_bytes(), retained);
         assert_eq!(fixture.snapshot().generation(), before.generation());
@@ -2198,11 +2210,9 @@ fn async_retention_nonmutating_receipts_require_authority_after_write_admission(
         for cancelled in [None, Some(false), Some(true)] {
             let now = Arc::new(Mutex::new(Instant::now()));
             let clock = Arc::clone(&now);
-            let inner = InMemoryFinalTaskStore::with_clock(
-                16,
-                Arc::new(move || *clock.lock().unwrap()),
-            )
-            .unwrap();
+            let inner =
+                InMemoryFinalTaskStore::with_clock(16, Arc::new(move || *clock.lock().unwrap()))
+                    .unwrap();
             let store = Arc::new(AsyncControlStore {
                 inner,
                 ..AsyncControlStore::new()
@@ -2425,7 +2435,6 @@ fn async_retention_audit_rejects_backend_page_and_cursor_widening() {
     }
 }
 
-
 #[test]
 fn async_control_caller_cancellation_wakes_parked_metadata_and_payload_reads() {
     for metadata in [true, false] {
@@ -2559,7 +2568,10 @@ fn async_retention_committed_receipt_survives_caller_cancellation() {
                 .runtime
                 .task_retention_audit_with_context(&fresh, None, 1)
         );
-        assert_eq!(ready(poll_once(audit.as_mut())).unwrap().records(), &[receipt]);
+        assert_eq!(
+            ready(poll_once(audit.as_mut())).unwrap().records(),
+            &[receipt]
+        );
         assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.store.inner.retained_payload_bytes(), 0);
         fixture.store.assert_async_only();
@@ -2590,7 +2602,11 @@ fn async_retention_inspection_preserves_zero_cost_and_sibling_authority() {
         "request admission is charged locally"
     );
     assert_eq!(ctx.budget().cost_quota, Some(0));
-    assert_eq!(cx.budget().poll_quota, 32, "the ambient budget is unchanged");
+    assert_eq!(
+        cx.budget().poll_quota,
+        32,
+        "the ambient budget is unchanged"
+    );
     assert!(!cx.is_cancel_requested());
     assert!(
         sibling.checkpoint().is_ok(),
@@ -2779,47 +2795,47 @@ fn async_control_deadlines_wake_parked_operations_and_follow_shared_tightening()
         let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let mut poll = Context::from_waker(&waker);
-        let mut pending: Pin<Box<dyn Future<Output = McpResult<()>> + Send + '_>> =
-            match operation {
-                0 => Box::pin(async {
-                    fixture
-                        .runtime
-                        .task_for_request_with_cx(
-                            &fixture.ctx,
-                            &fixture.task_id,
-                            TaskAccessAction::Get,
-                        )
-                        .await
-                        .map(|_| ())
-                }),
-                1 => Box::pin(async {
-                    fixture
-                        .runtime
-                        .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id)
-                        .await
-                        .map(|_| ())
-                }),
-                2 => Box::pin(async {
-                    fixture
-                        .runtime
-                        .task_retention_audit_with_context(&fixture.ctx, None, 1)
-                        .await
-                        .map(|_| ())
-                }),
-                _ => Box::pin(async {
-                    fixture
-                        .runtime
-                        .reclaim_task_retention_with_context(
-                            &fixture.ctx,
-                            &target,
-                            TaskRetentionReason::OperatorRequest,
-                        )
-                        .await
-                        .map(|_| ())
-                }),
-            };
+        let mut pending: Pin<Box<dyn Future<Output = McpResult<()>> + Send + '_>> = match operation
+        {
+            0 => Box::pin(async {
+                fixture
+                    .runtime
+                    .task_for_request_with_cx(&fixture.ctx, &fixture.task_id, TaskAccessAction::Get)
+                    .await
+                    .map(|_| ())
+            }),
+            1 => Box::pin(async {
+                fixture
+                    .runtime
+                    .inspect_task_retention_with_context(&fixture.ctx, &fixture.task_id)
+                    .await
+                    .map(|_| ())
+            }),
+            2 => Box::pin(async {
+                fixture
+                    .runtime
+                    .task_retention_audit_with_context(&fixture.ctx, None, 1)
+                    .await
+                    .map(|_| ())
+            }),
+            _ => Box::pin(async {
+                fixture
+                    .runtime
+                    .reclaim_task_retention_with_context(
+                        &fixture.ctx,
+                        &target,
+                        TaskRetentionReason::OperatorRequest,
+                    )
+                    .await
+                    .map(|_| ())
+            }),
+        };
         assert!(pending.as_mut().poll(&mut poll).is_pending());
-        assert_eq!(timer.pending_count(), 0, "an infinite budget needs no timer");
+        assert_eq!(
+            timer.pending_count(),
+            0,
+            "an infinite budget needs no timer"
+        );
         let before_tightening = wakes.0.load(Ordering::SeqCst);
         let _first_ceiling = fixture.ctx.clone().with_budget_ceiling(
             Budget::INFINITE.with_deadline(caller.now().saturating_add_nanos(3_000_000_000)),
@@ -3067,8 +3083,15 @@ fn async_retention_admitted_write_retires_deadline_and_settles_receipt_after_exp
             ready(poll_once(retry.as_mut())).unwrap(),
             TaskRetentionReclamation::AlreadyReclaimed(receipt.clone()),
         );
-        let mut audit = Box::pin(fixture.runtime.task_retention_audit_with_context(&fresh, None, 1));
-        assert_eq!(ready(poll_once(audit.as_mut())).unwrap().records(), &[receipt]);
+        let mut audit = Box::pin(
+            fixture
+                .runtime
+                .task_retention_audit_with_context(&fresh, None, 1),
+        );
+        assert_eq!(
+            ready(poll_once(audit.as_mut())).unwrap().records(),
+            &[receipt]
+        );
         assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.store.inner.retained_payload_bytes(), 0);
         fixture.store.assert_async_only();

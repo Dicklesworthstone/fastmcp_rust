@@ -2666,7 +2666,10 @@ fn e2e_cli_operations_http_invoke_read_and_prompt_once() {
 #[test]
 fn e2e_cli_operations_refuse_ambiguous_result_values() {
     for (reading, accepted) in [
-        (r#"{"label":"$serde_json::private::Number","amount":1.2300}"#, true),
+        (
+            r#"{"label":"$serde_json::private::Number","amount":1.2300}"#,
+            true,
+        ),
         (r#"{"\u0024serde_json::private::Number":"123"}"#, false),
         (r#"{"$serde_json::private::RawValue":"123"}"#, false),
         (r#"{"a":1,"$serde_json::private::Number":"123"}"#, false),
@@ -3524,7 +3527,12 @@ fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
             "--json",
         ]);
         wait_for_loopback_fixture(fixture, "HTTP connectivity probes");
-        assert_eq!(output.status.success(), !malformed_templates, "{}", stderr_str(&output));
+        assert_eq!(
+            output.status.success(),
+            !malformed_templates,
+            "{}",
+            stderr_str(&output)
+        );
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["schema"], "fastmcp.cli.test/v1");
         assert_eq!(report["success"], !malformed_templates);
@@ -3536,7 +3544,10 @@ fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
         assert_eq!(report["tests"].as_array().unwrap().len(), 6);
         assert_eq!(report["tests"][5]["name"], "list_resource_templates");
         for index in 2..6 {
-            assert_eq!(report["tests"][index]["success"], index != 5 || !malformed_templates);
+            assert_eq!(
+                report["tests"][index]["success"],
+                index != 5 || !malformed_templates
+            );
             assert_eq!(
                 report["tests"][index]["skipped"].as_bool().unwrap_or(false),
                 !catalogs
@@ -3848,15 +3859,33 @@ done
         ]);
         let output = run_with_deadline(command, Duration::from_secs(10))
             .expect("inspection must settle and close child/group output pipes");
-        assert_eq!(
-            observed_protocol_wire(&output).len(),
-            requests,
-            "{}",
-            stderr_str(&output)
-        );
+        let wire = observed_protocol_wire(&output);
+        let (observed_requests, observed_notifications): (Vec<_>, Vec<_>) = wire
+            .into_iter()
+            .partition(|frame| frame.get("id").is_some());
+        assert_eq!(observed_requests.len(), requests, "{}", stderr_str(&output));
         if success {
+            assert!(
+                observed_notifications.is_empty(),
+                "successful inspect must not emit cancellation notifications: {}",
+                stderr_str(&output)
+            );
             assert_inspect_complete_catalog(&output);
         } else {
+            assert!(
+                observed_notifications.len() <= 1,
+                "timed-out inspect may emit at most one cancellation notification: {}",
+                stderr_str(&output)
+            );
+            if let Some(cancel) = observed_notifications.first() {
+                assert_eq!(cancel["method"], "notifications/cancelled");
+                assert_eq!(
+                    cancel["params"]["requestId"],
+                    serde_json::json!(requests),
+                    "{}",
+                    stderr_str(&output)
+                );
+            }
             assert_inspect_timeout(&output);
         }
     }

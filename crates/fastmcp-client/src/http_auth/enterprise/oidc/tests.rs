@@ -150,8 +150,8 @@ pub(in crate::http_auth::enterprise) fn configuration() -> OidcCodeFlowConfigura
     .unwrap()
 }
 
-pub(in crate::http_auth::enterprise) fn configuration_and_profile(
-) -> (OidcCodeFlowConfiguration, EnterpriseProfile) {
+pub(in crate::http_auth::enterprise) fn configuration_and_profile()
+-> (OidcCodeFlowConfiguration, EnterpriseProfile) {
     let selected = configuration();
     let profile = selected.profile.clone();
     (selected, profile)

@@ -169,9 +169,10 @@ mod parameter_hygiene {
             ),
         ] {
             let request = test_ctx();
-            let content = expect_outcome_ok(run_outcome(async move {
-                Ctx.call_async(&request, wire).await
-            }));
+            let content =
+                expect_outcome_ok(run_outcome(
+                    async move { Ctx.call_async(&request, wire).await },
+                ));
             assert_eq!(expect_text(&content[0]), expected);
         }
         let request = test_ctx();
@@ -399,8 +400,7 @@ mod parameter_hygiene {
                     let FinalMethodOutcome::Complete(resource) = expect_outcome_ok(resource) else {
                         panic!("the resource returned a complete result");
                     };
-                    let EmbeddedResourceContents::Text { text, .. } =
-                        &resource.payload.contents[0]
+                    let EmbeddedResourceContents::Text { text, .. } = &resource.payload.contents[0]
                     else {
                         panic!("the resource returned its argument text");
                     };
@@ -421,17 +421,14 @@ mod parameter_hygiene {
                             .await
                     } else {
                         ArgumentsPrompt
-                            .get_final_outcome_async_in_request(
-                                &request,
-                                request.cx(),
-                                parameters,
-                            )
+                            .get_final_outcome_async_in_request(&request, request.cx(), parameters)
                             .await
                     };
                     let FinalMethodOutcome::Complete(prompt) = expect_outcome_ok(prompt) else {
                         panic!("the prompt returned a complete result");
                     };
-                    let ContentBlock::Text { text, .. } = &prompt.payload.messages[0].content else {
+                    let ContentBlock::Text { text, .. } = &prompt.payload.messages[0].content
+                    else {
                         panic!("the prompt returned its argument text");
                     };
                     assert_eq!(text, "prompt:11:true");
@@ -3793,7 +3790,12 @@ fn typed_prompt_arguments_parse_supplied_values_and_default_only_absent_values()
     let mut wire = HashMap::from([("arguments".to_owned(), "42".to_owned())]);
     let result = handler.get(&ctx, wire.clone()).unwrap();
     assert_eq!(expect_text(&result[0].content), "1 42 None 3 Some(2) None");
-    for (name, value) in [("ctx", "true"), ("count", "5"), ("page", "7"), ("layout", "narrow")] {
+    for (name, value) in [
+        ("ctx", "true"),
+        ("count", "5"),
+        ("page", "7"),
+        ("layout", "narrow"),
+    ] {
         wire.insert(name.to_owned(), value.to_owned());
     }
     let result = handler.get(&ctx, wire.clone()).unwrap();
@@ -6769,8 +6771,9 @@ mod internally_tagged_newtypes {
 
     #[test]
     fn json_schema_internal_newtype_extra_keys_obey_the_original_payload_policy() {
-        let schema = fastmcp_rust::schema::admit_final_schema(CommandData::try_json_schema().unwrap())
-            .unwrap();
+        let schema =
+            fastmcp_rust::schema::admit_final_schema(CommandData::try_json_schema().unwrap())
+                .unwrap();
         let mut extensions = flattened_typed_map_payload();
         extensions["kind"] = json!("Extensions");
         for valid in [
@@ -6800,7 +6803,12 @@ mod internally_tagged_newtypes {
     fn json_schema_internal_newtypes_refuse_collisions_and_budget_exhaustion() {
         let error = ConflictingCommand::try_json_schema()
             .expect_err("a payload field cannot overwrite the discriminator");
-        assert!(error.to_string().contains("conflicts with the serde tag key"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("conflicts with the serde tag key"),
+            "{error}"
+        );
         for (limits, expected) in [
             (
                 SchemaGenerationLimits {
@@ -6845,7 +6853,10 @@ mod internally_tagged_newtypes {
     async fn command_labels(ctx: &McpContext, collide: bool) -> McpResult<Command> {
         ctx.checkpoint()?;
         let name = if collide { "kind" } else { "label" };
-        Ok(Command::Labels(BTreeMap::from([(name.to_owned(), "finished".to_owned())])))
+        Ok(Command::Labels(BTreeMap::from([(
+            name.to_owned(),
+            "finished".to_owned(),
+        )])))
     }
 
     #[test]
@@ -6857,15 +6868,26 @@ mod internally_tagged_newtypes {
                 .unwrap();
             let connection = ModernConnection::new();
             let valid = schema_bound_complete(
-                schema_bound_wire_call(&server, &connection, "command_labels", json!({"collide": false}))
-                    .await,
+                schema_bound_wire_call(
+                    &server,
+                    &connection,
+                    "command_labels",
+                    json!({"collide": false}),
+                )
+                .await,
             );
             assert_schema_bound_success(&valid, &json!({"kind":"labels", "label":"finished"}));
             let refused = schema_bound_wire_call(
-                &server, &connection, "command_labels", json!({"collide": true}),
+                &server,
+                &connection,
+                "command_labels",
+                json!({"collide": true}),
             )
             .await;
-            assert!(refused.result.is_none(), "a different valid variant must never be published");
+            assert!(
+                refused.result.is_none(),
+                "a different valid variant must never be published"
+            );
             assert_eq!(refused.error.unwrap().code.as_i32(), Some(-32603));
         });
     }
@@ -7143,7 +7165,9 @@ mod missing_value_schema_presence {
         let schema = schema_for::<T>();
         schema.validate(&valid).unwrap();
         let decoded: T = serde_json::from_value(valid).unwrap();
-        schema.validate(&serde_json::to_value(decoded).unwrap()).unwrap();
+        schema
+            .validate(&serde_json::to_value(decoded).unwrap())
+            .unwrap();
         assert!(schema.validate(&invalid).is_err(), "{invalid}");
         assert!(serde_json::from_value::<T>(invalid).is_err());
     }
@@ -7156,10 +7180,7 @@ mod missing_value_schema_presence {
             json!({}),
             json!({"value": 256}),
         );
-        assert_wire_case::<Envelope<Transparent<MaybeCount>>>(
-            json!({}),
-            json!({"value": 256}),
-        );
+        assert_wire_case::<Envelope<Transparent<MaybeCount>>>(json!({}), json!({"value": 256}));
         assert_eq!(schema_for::<AliasFields>().schema()["required"], json!([]));
         for (name, invalid) in [
             ("alias", json!(256)),
@@ -7330,10 +7351,7 @@ mod missing_value_schema_presence {
         assert_wire_case::<CustomDeserializer>(json!({"value": null}), json!({}));
         assert_wire_case::<CustomDeserializer>(json!({"value": 255}), json!({"value": 256}));
         assert_wire_case::<DefaultedCustomDeserializer>(json!({}), json!({"value": 256}));
-        assert_wire_case::<ContainerDefaultedCustomDeserializer>(
-            json!({}),
-            json!({"value": 256}),
-        );
+        assert_wire_case::<ContainerDefaultedCustomDeserializer>(json!({}), json!({"value": 256}));
         assert_wire_case::<SerializeOnly>(json!({}), json!({"value": 256}));
     }
 
@@ -7472,16 +7490,15 @@ mod missing_value_schema_presence {
                 json!({"request": {"value": "bad"}}),
                 json!({}),
             ] {
-                let response = schema_bound_wire_call(
-                    &server,
-                    &connection,
-                    "echo_missing_generic",
-                    invalid,
-                )
-                .await;
+                let response =
+                    schema_bound_wire_call(&server, &connection, "echo_missing_generic", invalid)
+                        .await;
                 assert!(
                     response.error.is_some()
-                        || response.result.as_ref().is_some_and(|result| result["isError"] == json!(true)),
+                        || response
+                            .result
+                            .as_ref()
+                            .is_some_and(|result| result["isError"] == json!(true)),
                 );
                 assert_eq!(
                     TOOL_CALLS.load(std::sync::atomic::Ordering::SeqCst),
@@ -7789,7 +7806,10 @@ mod qualified_schema_types {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = wrong;
             assert!(schema.validate(&invalid).is_err(), "{path}: {invalid}");
-            assert!(serde_json::from_value::<Arguments>(invalid).is_err(), "{path}");
+            assert!(
+                serde_json::from_value::<Arguments>(invalid).is_err(),
+                "{path}"
+            );
         }
         let mut missing = valid;
         missing.as_object_mut().unwrap().remove("required");
@@ -10107,7 +10127,10 @@ fn tool_output_schema_resolves_self_and_super_paths_at_declaration_site() {
     let parent_schema = parent_handler
         .output_schema()
         .expect("super:: typed output schema resolves");
-    assert_eq!(parent_handler.definition().output_schema, Some(parent_schema.clone()));
+    assert_eq!(
+        parent_handler.definition().output_schema,
+        Some(parent_schema.clone())
+    );
     assert!(parent_schema["properties"].get("parent_value").is_some());
     assert_eq!(
         parent_handler.final_tool_error_structured_content(fastmcp_rust::ToolErrorKind::Handler),
@@ -10118,7 +10141,10 @@ fn tool_output_schema_resolves_self_and_super_paths_at_declaration_site() {
     let self_schema = self_handler
         .output_schema()
         .expect("self:: typed output schema resolves");
-    assert_eq!(self_handler.definition().output_schema, Some(self_schema.clone()));
+    assert_eq!(
+        self_handler.definition().output_schema,
+        Some(self_schema.clone())
+    );
     assert!(self_schema["properties"].get("local_count").is_some());
 
     let inline_handler = relative_output_schema_nested::WithSelfInlineOutput;

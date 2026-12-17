@@ -348,9 +348,9 @@ pub mod client {
         FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
         FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses, FinalTaskStatusNotification,
         FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
-        FinalTaskSubmissionState,
-        FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch, FinalTaskWatchEvent,
-        FinalToolCallOutcome, FinalUpdateTaskResult, StdioTaskSubscriptionEvent,
+        FinalTaskSubmissionState, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
+        FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult,
+        StdioTaskSubscriptionEvent,
     };
     /// Exact-2024 client staging is present only with the legacy adapter.
     #[cfg(feature = "legacy-2024-11-05")]
@@ -495,6 +495,11 @@ pub mod server {
     #[cfg(all(feature = "proxy", feature = "websocket-experimental"))]
     pub use fastmcp_server::ProxyWebSocketClient;
     pub use fastmcp_server::ResourceSubscriptionMatcher;
+    #[cfg(feature = "enterprise-auth")]
+    pub use fastmcp_server::auth::enterprise::{
+        ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
+        EnterpriseResourceConfiguration, EnterpriseResourceError, EnterpriseResourcePolicy,
+    };
     pub use fastmcp_server::bidirectional;
     pub use fastmcp_server::http_admission;
     pub use fastmcp_server::http_admission::HttpAdmissionLimits;
@@ -514,11 +519,6 @@ pub mod server {
         RequiredScopes, ScopeImplicationPolicy, ScopePolicyAuthProvider, ScopePolicyError,
     };
     pub use fastmcp_server::http_admission::security::{HttpSecurityError, HttpSecurityPolicy};
-    #[cfg(feature = "enterprise-auth")]
-    pub use fastmcp_server::auth::enterprise::{
-        ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
-        EnterpriseResourceConfiguration, EnterpriseResourceError, EnterpriseResourcePolicy,
-    };
     #[cfg(feature = "legacy-2024-11-05")]
     pub use fastmcp_server::legacy_2024;
     pub use fastmcp_server::{
@@ -544,27 +544,23 @@ pub mod server {
         ServerHttpEndpointResponse, ServerHttpRequestCancellation, ServerHttpSession,
         ServerHttpSseResponse, ServerLaunchPolicyError, ServerStats, Session, StaticTokenVerifier,
         StatsSnapshot, StdioOperatorHandle, SubscriptionListenHandle, TagFilters,
-        TokenAuthProvider, TokenVerifier,
-        ToolErrorKind, ToolExecutionMode, ToolHandler, TrafficVerbosity,
-        TransportElicitationSender, TransportRootsProvider, TransportSamplingSender, UriParams,
-        caching, create_context_with_progress, create_context_with_progress_and_senders, oauth,
-        oidc, providers, rate_limiting, transform,
+        TokenAuthProvider, TokenVerifier, ToolErrorKind, ToolExecutionMode, ToolHandler,
+        TrafficVerbosity, TransportElicitationSender, TransportRootsProvider,
+        TransportSamplingSender, UriParams, caching, create_context_with_progress,
+        create_context_with_progress_and_senders, oauth, oidc, providers, rate_limiting, transform,
     };
     #[cfg(feature = "tasks")]
     pub use fastmcp_server::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
+        FileFinalTaskStore, FileFinalTaskStoreConfig, FileTaskReauthorizationPage,
         FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskApplicationControlAdmission,
-        FinalTaskRequestControlAdmission,
-        FinalTaskCreationAdmission,
-        FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWork,
-        FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRetirementAdmission,
-        FinalTaskRetentionAdmission,
-        FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
+        FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
+        FinalTaskInitialWork, FinalTaskNotificationEmitter, FinalTaskOperation,
+        FinalTaskRequestControlAdmission, FinalTaskRetentionAdmission, FinalTaskRetentionAuthority,
+        FinalTaskRetentionDeadline, FinalTaskRetirementAdmission, FinalTaskRuntime,
         FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore, FinalTaskStoreFuture,
         FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor,
-        FinalTaskWorkerAdmission, FileFinalTaskStore, FileFinalTaskStoreConfig,
-        FileTaskReauthorizationPage,
-        InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer,
+        FinalTaskWorkerAdmission, InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer,
         TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
         TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy,
         TaskRetentionReason, TaskRetentionReceipt, TaskRetentionReclamation, TaskRetentionTarget,
@@ -712,8 +708,8 @@ pub use fastmcp_core::{
 pub use fastmcp_protocol::{
     CallToolParams, CallToolResult, ClientCapabilities, ClientInfo, ClientIngressFailureScope,
     CompletionsCapability, Content, CorrelationKey, ElicitationCapability,
-    FormElicitationCapability, GetPromptParams, GetPromptResult,
-    JSONRPC_VERSION, JsonRpcAdmissionError, JsonRpcEndpointRole, JsonRpcError, JsonRpcMessage,
+    FormElicitationCapability, GetPromptParams, GetPromptResult, JSONRPC_VERSION,
+    JsonRpcAdmissionError, JsonRpcEndpointRole, JsonRpcError, JsonRpcMessage,
     JsonRpcMessageDirection, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseAdmission,
     ListPromptsParams, ListPromptsResult, ListResourceTemplatesParams, ListResourceTemplatesResult,
     ListResourcesParams, ListResourcesResult, ListToolsParams, ListToolsResult, LogLevel,
@@ -884,9 +880,9 @@ pub use fastmcp_protocol::extensions::{
 pub use fastmcp_protocol::extensions::{
     OFFICIAL_TASKS_EMPTY_SETTINGS_CODEC_ID, OFFICIAL_TASKS_EMPTY_SETTINGS_SCHEMA_ID,
     OFFICIAL_TASKS_EXTENSION_ID, OFFICIAL_TASKS_METHODS, OFFICIAL_TASKS_NOTIFICATION,
-    OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver, TasksNegotiationResolver,
-    official_tasks_descriptor, official_tasks_empty_settings, official_tasks_extension_id,
-    register_official_tasks_extension,
+    OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver,
+    TasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings,
+    official_tasks_extension_id, register_official_tasks_extension,
 };
 
 pub use fastmcp_protocol::schema;
@@ -1076,16 +1072,15 @@ pub use fastmcp_server::{
 #[cfg(feature = "tasks")]
 pub use fastmcp_server::{
     ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
+    FileFinalTaskStore, FileFinalTaskStoreConfig, FileTaskReauthorizationPage,
     FinalTaskAcceptedInput, FinalTaskAcceptedInputClaim, FinalTaskAccessMetadata,
-    FinalTaskApplicationControlAdmission, FinalTaskRequestControlAdmission,
-    FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
-    FinalTaskInitialWork, FinalTaskInitialWorkClaim, FinalTaskNotificationEmitter,
-    FinalTaskOperation, FinalTaskRetirementAdmission, FinalTaskRetentionAdmission,
-    FinalTaskRetentionAuthority,
-    FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
+    FinalTaskApplicationControlAdmission, FinalTaskCreationAdmission, FinalTaskExecutionBudget,
+    FinalTaskExecutionLimits, FinalTaskInitialWork, FinalTaskInitialWorkClaim,
+    FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRequestControlAdmission,
+    FinalTaskRetentionAdmission, FinalTaskRetentionAuthority, FinalTaskRetentionDeadline,
+    FinalTaskRetirementAdmission, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
     FinalTaskStore, FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
-    FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, FileFinalTaskStore,
-    FileFinalTaskStoreConfig, FileTaskReauthorizationPage, InMemoryFinalTaskStore, TaskAccessAction,
+    FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, InMemoryFinalTaskStore, TaskAccessAction,
     TaskAccessAuthorizer, TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
     TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy, TaskRetentionReason,
     TaskRetentionReceipt, TaskRetentionReclamation, TaskRetentionTarget,
@@ -1120,8 +1115,8 @@ pub use fastmcp_server::{
     FinalProgressCallback, ProxyAsyncRequest, ProxyBackend, ProxyCatalog, ProxyCatalogCacheHint,
     ProxyClient, ProxyFinalCatalog, ProxyHttpUpstreamConfig, ProxyLegacyPeerNotifications,
     ProxyMemoryClient, ProxyPromptCatalog, ProxyResourceCatalog, ProxyResourceTemplateCatalog,
-    ProxyToolCatalog,
-    ProxyTypedCatalog, ProxyUpstreamAdapter, ProxyUpstreamBinding, ProxyUpstreamBindingRegistry,
+    ProxyToolCatalog, ProxyTypedCatalog, ProxyUpstreamAdapter, ProxyUpstreamBinding,
+    ProxyUpstreamBindingRegistry,
 };
 
 #[cfg(all(feature = "proxy", feature = "websocket-experimental"))]
@@ -1266,10 +1261,9 @@ pub use fastmcp_client::FinalTaskStreamWatch;
 #[cfg(feature = "tasks")]
 pub use fastmcp_client::{
     FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
-    FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+    FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses, FinalTaskStatusNotification,
     FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
-    FinalTaskSubmissionState,
-    FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
+    FinalTaskSubmissionState, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
     FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult, StdioTaskSubscriptionEvent,
 };
 
@@ -1320,6 +1314,9 @@ pub use fastmcp_client::{LegacyHttpRequest, LegacyHttpRequestCommit};
 // Public client HTTP execution and configuration surfaces.
 pub use fastmcp_client::http_auth;
 pub use fastmcp_client::http_auth::{BearerBindingError, BoundBearerCredential};
+pub use fastmcp_client::http_executor::parameter_headers::{
+    GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders, ToolHeaderDispatchError,
+};
 /// Exact-2024 SSE client support is available only with its adapter profile.
 #[cfg(feature = "legacy-2024-11-05")]
 pub use fastmcp_client::http_executor::{LegacySseHttpClient, LegacySseHttpClientError};
@@ -1333,10 +1330,6 @@ pub use fastmcp_client::http_executor::{
     ModernHttpSseResponseStream, ModernHttpSubscriptionListenCollector,
     ModernHttpSubscriptionListenError, ModernHttpSubscriptionListenEvent,
     ModernHttpSubscriptionListener, ModernHttpSubscriptionTermination, validate_response_head,
-};
-pub use fastmcp_client::http_executor::parameter_headers::{
-    GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
-    ToolHeaderDispatchError,
 };
 pub use fastmcp_client::mcp_config::{
     ConfigError, ConfigLoader, HttpEndpointConfig, HttpEndpointConfigError, McpConfig,
@@ -1371,6 +1364,13 @@ pub mod auto {
     };
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::StdioTaskSubscriptionEvent;
+    #[cfg(feature = "websocket-experimental")]
+    pub use fastmcp_client::WebSocketResponse;
+    pub use fastmcp_client::http_auth::BoundBearerCredential;
+    pub use fastmcp_client::http_executor::parameter_headers::{
+        GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
+        ToolHeaderDispatchError,
+    };
     pub use fastmcp_client::http_executor::{
         ModernHttpExecutorError, ModernHttpExtensionEvent, ModernHttpExtensionExecution,
         ModernHttpFinalCoreEvent, ModernHttpFinalCoreListenError, ModernHttpRequestControl,
@@ -1378,11 +1378,6 @@ pub mod auto {
         ModernHttpSubscriptionListenError, ModernHttpSubscriptionListenEvent,
         ModernHttpSubscriptionListener, ModernHttpSubscriptionTermination,
     };
-    pub use fastmcp_client::http_executor::parameter_headers::{
-        GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
-        ToolHeaderDispatchError,
-    };
-    pub use fastmcp_client::http_auth::BoundBearerCredential;
     pub use fastmcp_client::sse::{SseEndOfStream, SseLimits, SseParseError};
     pub use fastmcp_client::{
         Client, ClientHttpConnection, ClientHttpConnectionError, ClientHttpNegotiation,
@@ -1396,12 +1391,10 @@ pub mod auto {
         ModernElicitationRequestHandler, ModernRootsRequestHandler, ModernSamplingRequestHandler,
         MrtrInputResponses, MrtrResponderFuture, Request, RequestExecution, RequestExecutor,
         RequestTimeoutPolicy, ReverseRequest, ReverseRequestCancellation, ReverseRequestFuture,
-        ReverseRequestHandlers, RootsRequestHandler, SamplingRequestHandler,
-        StdioRequestExecution, StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter,
+        ReverseRequestHandlers, RootsRequestHandler, SamplingRequestHandler, StdioRequestExecution,
+        StdioRequestExecutor, StdioSubscriptionEvent, SubscriptionFilter,
         SubscriptionListenCollector, SubscriptionTimeoutPolicy,
     };
-    #[cfg(feature = "websocket-experimental")]
-    pub use fastmcp_client::WebSocketResponse;
     #[cfg(unix)]
     pub use fastmcp_client::{
         StdioInterruptedRequest, StdioProcessExit, StdioRecovery, StdioRestartError,
@@ -1441,6 +1434,8 @@ pub mod auto {
         UrlElicitationCapability, ValidationError, ValidationResult, admit_final_form_schema,
         admit_final_schema, validate_final_core_result,
     };
+    #[cfg(all(feature = "proxy", feature = "tasks"))]
+    pub use fastmcp_server::ProxyTaskRetentionPolicy;
     pub use fastmcp_server::caching::ResponseCachingMiddleware;
     #[cfg(feature = "extension-authoring")]
     pub use fastmcp_server::extensions::authoring::ExtensionRegistration;
@@ -1451,6 +1446,11 @@ pub mod auto {
     pub use fastmcp_server::providers::McpAppsUiResource;
     pub use fastmcp_server::rate_limiting::RateLimitingMiddleware;
     pub use fastmcp_server::transform::TransformedTool;
+    #[cfg(feature = "tasks")]
+    pub use fastmcp_server::{
+        ApplicationTaskSupervisor, FileFinalTaskStore, FinalTaskRuntime, FinalTaskSnapshot,
+        TaskAccessAuthorizer, TaskExecutionAuthorizer,
+    };
     pub use fastmcp_server::{
         AuthProvider, BannerStyle, BoundStdioServer, CompletionHandler, ConsoleConfig,
         DuplicateBehavior, ExtensionHandlerRegistry, FinalSubscriptionPublisher,
@@ -1459,17 +1459,10 @@ pub mod auto {
         ServerHttpEndpoint, ServerHttpEndpointError, ServerStats, StatsSnapshot,
         SubscriptionListenHandle, ToolHandler, TrafficVerbosity,
     };
-    #[cfg(feature = "tasks")]
-    pub use fastmcp_server::{
-        ApplicationTaskSupervisor, FileFinalTaskStore, FinalTaskRuntime, FinalTaskSnapshot,
-        TaskAccessAuthorizer, TaskExecutionAuthorizer,
-    };
-    #[cfg(feature = "proxy")]
-    pub use fastmcp_server::{ProxyCatalog, ProxyClient, ProxyTypedCatalog};
-    #[cfg(all(feature = "proxy", feature = "tasks"))]
-    pub use fastmcp_server::ProxyTaskRetentionPolicy;
     #[cfg(feature = "websocket-experimental")]
     pub use fastmcp_server::{BoundWebSocketServer, WebSocketServerShutdown};
+    #[cfg(feature = "proxy")]
+    pub use fastmcp_server::{ProxyCatalog, ProxyClient, ProxyTypedCatalog};
     pub use fastmcp_transport::Transport;
     pub use fastmcp_transport::memory::MemoryTransport;
     pub use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -1478,15 +1471,14 @@ pub mod auto {
     pub use fastmcp_client::FinalTaskStreamWatch;
     #[cfg(all(feature = "apps", feature = "tasks"))]
     pub use fastmcp_client::McpAppsServerTaskPolicy;
+    #[cfg(all(feature = "apps", feature = "websocket-experimental"))]
+    pub use fastmcp_client::McpAppsWebSocketClientWirePolicy;
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::{
         FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
-        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
-        FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy,
-        FinalToolCallOutcome, FinalUpdateTaskResult,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses, FinalTaskStatusNotification,
+        FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalToolCallOutcome, FinalUpdateTaskResult,
     };
-    #[cfg(all(feature = "apps", feature = "websocket-experimental"))]
-    pub use fastmcp_client::McpAppsWebSocketClientWirePolicy;
     #[cfg(feature = "apps")]
     pub use fastmcp_client::{
         McpAppsCatalogBinding, McpAppsClientWirePolicy, McpAppsHostError,
@@ -1501,8 +1493,7 @@ pub mod auto {
     pub use fastmcp_protocol::extensions::{
         OFFICIAL_TASKS_EXTENSION_ID, OFFICIAL_TASKS_RESULT_DISCRIMINATOR,
         OfficialTasksNegotiationResolver, TasksNegotiationResolver, official_tasks_descriptor,
-        official_tasks_empty_settings,
-        register_official_tasks_extension,
+        official_tasks_empty_settings, register_official_tasks_extension,
     };
     #[cfg(feature = "tasks")]
     pub use fastmcp_protocol::tasks_extension::TASK_UPDATE;
@@ -2015,10 +2006,11 @@ pub mod auto {
         where
             IO: Send + 'static,
         {
-            Box::pin(
-                self.inner
-                    .list_all_resource_templates_with_cancellation(cx, cancellation, params),
-            )
+            Box::pin(self.inner.list_all_resource_templates_with_cancellation(
+                cx,
+                cancellation,
+                params,
+            ))
             .await
         }
 
@@ -2320,7 +2312,6 @@ pub mod auto {
                 .await
         }
 
-
         /// Calls a modern tool with an asynchronous, operation-local input responder.
         ///
         /// The future runs on the supplied context and is dropped on cancellation
@@ -2344,7 +2335,12 @@ pub mod auto {
         {
             self.inner
                 .call_tool_with_async_mrtr_retry(
-                    cx, cancellation, deadline, name, arguments, respond,
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
                 )
                 .await
         }
@@ -2397,7 +2393,12 @@ pub mod auto {
         {
             self.inner
                 .get_prompt_with_async_mrtr_retry(
-                    cx, cancellation, deadline, name, arguments, respond,
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
                 )
                 .await
         }
@@ -2425,7 +2426,12 @@ pub mod auto {
         {
             self.inner
                 .call_tool_final_outcome_with_async_mrtr_retry(
-                    cx, cancellation, deadline, name, arguments, respond,
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
                 )
                 .await
         }
@@ -2758,10 +2764,12 @@ pub mod auto {
         where
             IO: Send + 'static,
         {
-            Box::pin(
-                self.inner
-                    .resolve_task_inputs_final(cx, task_id, max_inputs, max_payload_bytes),
-            )
+            Box::pin(self.inner.resolve_task_inputs_final(
+                cx,
+                task_id,
+                max_inputs,
+                max_payload_bytes,
+            ))
             .await
         }
 
@@ -3058,10 +3066,7 @@ pub mod auto {
 
         /// Sets the modern HTTP `subscriptions/listen` idle and absolute policy.
         #[must_use]
-        pub fn subscription_timeout_policy(
-            self,
-            policy: crate::SubscriptionTimeoutPolicy,
-        ) -> Self {
+        pub fn subscription_timeout_policy(self, policy: crate::SubscriptionTimeoutPolicy) -> Self {
             Self::from_inner(self.inner.subscription_timeout_policy(policy))
         }
 
@@ -4506,6 +4511,10 @@ pub mod modern {
     };
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::StdioTaskSubscriptionEvent;
+    pub use fastmcp_client::http_executor::parameter_headers::{
+        GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
+        ToolHeaderDispatchError,
+    };
     pub use fastmcp_client::http_executor::{
         MAX_MODERN_HTTP_PROBE_BODY_BYTES, MODERN_MCP_ACCEPT, MODERN_MCP_ACCEPT_ENCODING,
         MODERN_MCP_CONTENT_TYPE, ModernHttpClientError, ModernHttpExecutorError,
@@ -4514,10 +4523,6 @@ pub mod modern {
         ModernHttpSubscriptionListenCollector, ModernHttpSubscriptionListenError,
         ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionListener,
         ModernHttpSubscriptionTermination,
-    };
-    pub use fastmcp_client::http_executor::parameter_headers::{
-        GatewayToolHeaders, MAX_TOOL_HEADER_REQUEST_BYTES, ReviewedToolHeaders,
-        ToolHeaderDispatchError,
     };
     pub use fastmcp_client::sse::SseLimits;
     pub use fastmcp_client::{
@@ -4636,10 +4641,10 @@ pub mod modern {
         ProgressMarker, ProtocolVersionError as FinalProtocolVersionError, RawResultEnvelope,
         RequestAdmissionError, RequestId, RequestVersionMetadata, RequiredCapabilitiesError,
         ResultMeta, ReversibleResourceTemplate, Role, Root, RootsCapability,
-        SERVER_DISCOVER_METHOD,
-        SERVER_DISCOVER_SUPPORTED_VERSIONS, SUPPORTED_FINAL_PROTOCOL_VERSIONS, SamplingCapability,
-        SchemaAdmissionError, SchemaRegistryError, SchemaRegistryLimits, SchemaResourceRegistry,
-        ServerBehavior, ServerBehaviorRegistry, ServerDiscoverCapabilities, ServerDiscoverRequest,
+        SERVER_DISCOVER_METHOD, SERVER_DISCOVER_SUPPORTED_VERSIONS,
+        SUPPORTED_FINAL_PROTOCOL_VERSIONS, SamplingCapability, SchemaAdmissionError,
+        SchemaRegistryError, SchemaRegistryLimits, SchemaResourceRegistry, ServerBehavior,
+        ServerBehaviorRegistry, ServerDiscoverCapabilities, ServerDiscoverRequest,
         ServerDiscoverResult, ServerDiscoveryError, ServerInstructionError, ServerInstructions,
         ServerNotification, StopReason, TemplateValue, TemplateValues, TypedCompleteMembers,
         UNSUPPORTED_PROTOCOL_VERSION_ERROR_CODE, UnknownResultMembers,
@@ -4726,10 +4731,18 @@ pub mod modern {
             OFFICIAL_TASKS_EMPTY_SETTINGS_CODEC_ID, OFFICIAL_TASKS_EMPTY_SETTINGS_SCHEMA_ID,
             OFFICIAL_TASKS_EXTENSION_ID, OFFICIAL_TASKS_METHODS, OFFICIAL_TASKS_NOTIFICATION,
             OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver,
-            TasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings, official_tasks_extension_id,
-            register_official_tasks_extension,
+            TasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings,
+            official_tasks_extension_id, register_official_tasks_extension,
         };
     }
+    #[cfg(feature = "websocket-experimental")]
+    pub use fastmcp_client::WebSocketResponse;
+    pub use fastmcp_client::http_auth::BoundBearerCredential;
+    #[cfg(feature = "enterprise-auth")]
+    pub use fastmcp_server::auth::enterprise::{
+        ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
+        EnterpriseResourceConfiguration, EnterpriseResourceError, EnterpriseResourcePolicy,
+    };
     pub use fastmcp_server::bidirectional::{
         DEFAULT_MAX_MRTR_INPUT_REQUESTS_PER_ROUND, DEFAULT_MAX_MRTR_INPUT_REQUESTS_TOTAL,
         DEFAULT_MAX_MRTR_REQUEST_STATE_BYTES, DEFAULT_MAX_MRTR_REQUEST_STATES,
@@ -4741,14 +4754,6 @@ pub mod modern {
         MrtrInputRequired, MrtrInputResponse, MrtrInputResponses as ServerMrtrInputResponses,
         MrtrRequestState, MrtrRetry,
     };
-    #[cfg(feature = "enterprise-auth")]
-    pub use fastmcp_server::auth::enterprise::{
-        ENTERPRISE_AUTHORIZATION_EXTENSION_ID, EnterpriseAuthProvider,
-        EnterpriseResourceConfiguration, EnterpriseResourceError, EnterpriseResourcePolicy,
-    };
-    pub use fastmcp_client::http_auth::BoundBearerCredential;
-    #[cfg(feature = "websocket-experimental")]
-    pub use fastmcp_client::WebSocketResponse;
     pub use fastmcp_server::caching::ResponseCachingMiddleware;
     pub use fastmcp_server::oauth::OAuthHttpRoutes;
     pub use fastmcp_server::providers;
@@ -4760,9 +4765,9 @@ pub mod modern {
         AuthProvider, AuthRequest, BannerStyle, BoundStdioServer, BoxFuture, CompletionHandler,
         ConsoleConfig, DuplicateBehavior, ExtensionHandler, ExtensionHandlerInvocationError,
         ExtensionHandlerKey, ExtensionHandlerLookupError, ExtensionHandlerRegistrationError,
-        ExtensionHandlerRegistry, FinalElicitation, FinalElicitationContextExt,
-        FinalMethodOutcome, FinalResourceReadCacheHintProvenance, FinalRoots, FinalRootsContextExt,
-        FinalSampling, FinalSamplingContextExt, FinalSubscriptionPublisher, FinalToolOutcome,
+        ExtensionHandlerRegistry, FinalElicitation, FinalElicitationContextExt, FinalMethodOutcome,
+        FinalResourceReadCacheHintProvenance, FinalRoots, FinalRootsContextExt, FinalSampling,
+        FinalSamplingContextExt, FinalSubscriptionPublisher, FinalToolOutcome,
         FinalToolSchemaAuthority, HttpNonquiescentShutdown, HttpOperatorHandle, HttpServerConfig,
         HttpServerShutdown, HttpShutdownSettlement, LifespanHooks, LoggingConfig, Middleware,
         MiddlewareDecision, MountResult, PendingRequests, ProgressNotificationSender,
@@ -4792,10 +4797,9 @@ pub mod modern {
     #[cfg(feature = "tasks")]
     pub use fastmcp_client::{
         FinalTask, FinalTaskCancellationHandle, FinalTaskCancellationState, FinalTaskDrivePolicy,
-        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses,
+        FinalTaskDriver, FinalTaskHandle, FinalTaskInputResponses, FinalTaskStatusNotification,
         FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
-        FinalTaskSubmissionState,
-        FinalTaskStatusNotification, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
+        FinalTaskSubmissionState, FinalTaskWaitOutcome, FinalTaskWaitPolicy, FinalTaskWatch,
         FinalTaskWatchEvent, FinalToolCallOutcome, FinalUpdateTaskResult,
     };
     #[cfg(feature = "tasks")]
@@ -4804,8 +4808,7 @@ pub mod modern {
         OFFICIAL_TASKS_EXTENSION_ID, OFFICIAL_TASKS_METHODS, OFFICIAL_TASKS_NOTIFICATION,
         OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver,
         TasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings,
-        official_tasks_extension_id,
-        register_official_tasks_extension,
+        official_tasks_extension_id, register_official_tasks_extension,
     };
     #[cfg(feature = "tasks")]
     pub use fastmcp_protocol::tasks_extension::TASK_UPDATE;
@@ -4826,18 +4829,15 @@ pub mod modern {
     #[cfg(feature = "tasks")]
     pub use fastmcp_server::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
+        FileFinalTaskStore, FileFinalTaskStoreConfig, FileTaskReauthorizationPage,
         FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskApplicationControlAdmission,
-        FinalTaskRequestControlAdmission,
-        FinalTaskCreationAdmission,
-        FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskInitialWork,
-        FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRetirementAdmission,
-        FinalTaskRetentionAdmission,
-        FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
+        FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
+        FinalTaskInitialWork, FinalTaskNotificationEmitter, FinalTaskOperation,
+        FinalTaskRequestControlAdmission, FinalTaskRetentionAdmission, FinalTaskRetentionAuthority,
+        FinalTaskRetentionDeadline, FinalTaskRetirementAdmission, FinalTaskRuntime,
         FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStore, FinalTaskStoreFuture,
         FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWorkDescriptor,
-        FinalTaskWorkerAdmission, FileFinalTaskStore, FileFinalTaskStoreConfig,
-        FileTaskReauthorizationPage,
-        InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer,
+        FinalTaskWorkerAdmission, InMemoryFinalTaskStore, TaskAccessAction, TaskAccessAuthorizer,
         TaskExecutionAuthorizer, TaskOperatorHandle, TaskRetentionAdministrator,
         TaskRetentionAuditPage, TaskRetentionAuthorization, TaskRetentionPolicy,
         TaskRetentionReason, TaskRetentionReceipt, TaskRetentionReclamation, TaskRetentionTarget,
@@ -6341,9 +6341,7 @@ pub mod modern {
         where
             IO: Send + 'static,
         {
-            CollectedCatalog::from_inner(
-                Box::pin(self.inner.list_all_resources(cx, params)).await?,
-            )
+            CollectedCatalog::from_inner(Box::pin(self.inner.list_all_resources(cx, params)).await?)
         }
 
         /// Collects every resource page under a request-local cancellation domain.
@@ -6393,10 +6391,11 @@ pub mod modern {
             IO: Send + 'static,
         {
             CollectedCatalog::from_inner(
-                Box::pin(
-                    self.inner
-                        .list_all_resource_templates_with_cancellation(cx, cancellation, params),
-                )
+                Box::pin(self.inner.list_all_resource_templates_with_cancellation(
+                    cx,
+                    cancellation,
+                    params,
+                ))
                 .await?,
             )
         }
@@ -6711,10 +6710,12 @@ pub mod modern {
         where
             IO: Send + 'static,
         {
-            Box::pin(
-                self.inner
-                    .resolve_task_inputs_final(cx, task_id, max_inputs, max_payload_bytes),
-            )
+            Box::pin(self.inner.resolve_task_inputs_final(
+                cx,
+                task_id,
+                max_inputs,
+                max_payload_bytes,
+            ))
             .await
         }
 
@@ -6877,7 +6878,6 @@ pub mod modern {
                 .await
         }
 
-
         /// Calls a tool with an asynchronous, operation-local input responder.
         ///
         /// The responder borrows this round's input and the original caller
@@ -6894,15 +6894,17 @@ pub mod modern {
             respond: F,
         ) -> McpResult<FinalCoreResult>
         where
-            F: for<'cx> FnMut(
-                &'cx Cx,
-                &'cx InputRequiredResult,
-            ) -> MrtrResponderFuture<'cx>,
+            F: for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>,
             IO: Send + 'static,
         {
             self.inner
                 .call_tool_with_async_mrtr_retry(
-                    cx, cancellation, deadline, name, arguments, respond,
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
                 )
                 .await
         }
@@ -6921,10 +6923,7 @@ pub mod modern {
             respond: F,
         ) -> McpResult<FinalCoreResult>
         where
-            F: for<'cx> FnMut(
-                &'cx Cx,
-                &'cx InputRequiredResult,
-            ) -> MrtrResponderFuture<'cx>,
+            F: for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>,
             IO: Send + 'static,
         {
             self.inner
@@ -6947,15 +6946,17 @@ pub mod modern {
             respond: F,
         ) -> McpResult<FinalCoreResult>
         where
-            F: for<'cx> FnMut(
-                &'cx Cx,
-                &'cx InputRequiredResult,
-            ) -> MrtrResponderFuture<'cx>,
+            F: for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>,
             IO: Send + 'static,
         {
             self.inner
                 .get_prompt_with_async_mrtr_retry(
-                    cx, cancellation, deadline, name, arguments, respond,
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
                 )
                 .await
         }
@@ -6976,15 +6977,17 @@ pub mod modern {
             respond: F,
         ) -> McpResult<FinalToolCallOutcome>
         where
-            F: for<'cx> FnMut(
-                &'cx Cx,
-                &'cx InputRequiredResult,
-            ) -> MrtrResponderFuture<'cx>,
+            F: for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>,
             IO: Send + 'static,
         {
             self.inner
                 .call_tool_final_outcome_with_async_mrtr_retry(
-                    cx, cancellation, deadline, name, arguments, respond,
+                    cx,
+                    cancellation,
+                    deadline,
+                    name,
+                    arguments,
+                    respond,
                 )
                 .await
         }
@@ -7351,7 +7354,9 @@ pub mod modern {
             extension_id: &fastmcp_protocol::ExtensionId,
             method: &str,
             parameters: JsonValue,
-            on_notification: &mut (dyn FnMut(fastmcp_protocol::JsonRpcRequest) -> McpResult<()> + Send),
+            on_notification: &mut (
+                     dyn FnMut(fastmcp_protocol::JsonRpcRequest) -> McpResult<()> + Send
+                 ),
         ) -> McpResult<JsonValue> {
             self.inner
                 .request_final_extension_with_notifications(
@@ -7991,7 +7996,12 @@ pub mod modern {
                 "tools/call",
                 self.inner
                     .call_tool_with_async_mrtr_retry_with_cx(
-                        cx, cancellation, deadline, name, arguments, respond,
+                        cx,
+                        cancellation,
+                        deadline,
+                        name,
+                        arguments,
+                        respond,
                     )
                     .await?,
             )
@@ -8017,7 +8027,11 @@ pub mod modern {
                 "resources/read",
                 self.inner
                     .read_resource_with_async_mrtr_retry_with_cx(
-                        cx, cancellation, deadline, uri, respond,
+                        cx,
+                        cancellation,
+                        deadline,
+                        uri,
+                        respond,
                     )
                     .await?,
             )
@@ -8045,7 +8059,12 @@ pub mod modern {
                 "prompts/get",
                 self.inner
                     .get_prompt_with_async_mrtr_retry_with_cx(
-                        cx, cancellation, deadline, name, arguments, respond,
+                        cx,
+                        cancellation,
+                        deadline,
+                        name,
+                        arguments,
+                        respond,
                     )
                     .await?,
             )
@@ -8875,12 +8894,7 @@ pub mod modern {
             arguments: JsonValue,
         ) -> McpResult<FinalToolCallOutcome> {
             self.inner
-                .call_tool_final_outcome_with_handlers_with_cx(
-                    cx,
-                    cancellation,
-                    name,
-                    arguments,
-                )
+                .call_tool_final_outcome_with_handlers_with_cx(cx, cancellation, name, arguments)
                 .await
         }
 
@@ -9005,10 +9019,12 @@ pub mod modern {
             max_inputs: usize,
             max_payload_bytes: usize,
         ) -> McpResult<FinalUpdateTaskResult> {
-            Box::pin(
-                self.inner
-                    .resolve_task_inputs_final(cx, task_id, max_inputs, max_payload_bytes),
-            )
+            Box::pin(self.inner.resolve_task_inputs_final(
+                cx,
+                task_id,
+                max_inputs,
+                max_payload_bytes,
+            ))
             .await
         }
 
@@ -9223,12 +9239,8 @@ pub mod modern {
             task: &FinalTask,
             input_responses: FinalTaskInputResponses,
         ) -> McpResult<FinalUpdateTaskResult> {
-            self.inner.update_task_final_with_cancellation(
-                cx,
-                cancellation,
-                task,
-                input_responses,
-            )
+            self.inner
+                .update_task_final_with_cancellation(cx, cancellation, task, input_responses)
         }
 
         /// Requests task cancellation synchronously under a request-local
@@ -9692,10 +9704,12 @@ pub mod modern {
             max_inputs: usize,
             max_payload_bytes: usize,
         ) -> Result<FinalUpdateTaskResult, HttpClientError> {
-            Box::pin(
-                self.inner
-                    .resolve_task_inputs_final(cx, task_id, max_inputs, max_payload_bytes),
-            )
+            Box::pin(self.inner.resolve_task_inputs_final(
+                cx,
+                task_id,
+                max_inputs,
+                max_payload_bytes,
+            ))
             .await
         }
 
@@ -12646,6 +12660,8 @@ pub mod modern {
 /// ```
 #[cfg(feature = "legacy-2024-11-05")]
 pub mod legacy_2024 {
+    #[cfg(feature = "websocket-experimental")]
+    pub use fastmcp_client::WebSocketResponse;
     pub use fastmcp_client::{
         BoundedListPage, CreateMessageParams as LegacyCreateMessageParams,
         CreateMessageResult as LegacyCreateMessageResult, HttpClientError, ListPageLimits,
@@ -12655,8 +12671,6 @@ pub mod legacy_2024 {
         RootsRequestHandler as LegacyRootsRequestHandler,
         SamplingRequestHandler as LegacySamplingRequestHandler,
     };
-    #[cfg(feature = "websocket-experimental")]
-    pub use fastmcp_client::WebSocketResponse;
     pub use fastmcp_core::{
         CanonicalHttpUrl, ClientRoot, Cx, McpContext, McpError, McpOutcome, McpRequestCancellation,
         McpResult, RootsProvider, logging,
@@ -12687,6 +12701,9 @@ pub mod legacy_2024 {
         SetLogLevelParams, SubscribeResourceParams, Tool, ToolAnnotations, ToolsCapability,
         UnsubscribeResourceParams,
     };
+    pub use fastmcp_server::caching::ResponseCachingMiddleware;
+    pub use fastmcp_server::http_admission::security::scope_policy::request::ScopeRequestPolicy;
+    pub use fastmcp_server::http_admission::security::scope_policy::request::operation::OperationScopePolicy;
     pub use fastmcp_server::legacy_2024::{
         LEGACY_2024_MAX_ADAPTER_RESERVATIONS, Legacy2024AdapterError, Legacy2024Handler,
         Legacy2024HandlerError, Legacy2024Lifecycle, Legacy2024LiveServerLifecycle,
@@ -12696,9 +12713,6 @@ pub mod legacy_2024 {
         LegacyServerAdapterInstalledReceipt as ServerAdapterInstalledReceipt,
         legacy_2024_a_digest_preimage, legacy_2024_b_digest_preimage,
     };
-    pub use fastmcp_server::caching::ResponseCachingMiddleware;
-    pub use fastmcp_server::http_admission::security::scope_policy::request::ScopeRequestPolicy;
-    pub use fastmcp_server::http_admission::security::scope_policy::request::operation::OperationScopePolicy;
     pub use fastmcp_server::oauth::OAuthHttpRoutes;
     pub use fastmcp_server::rate_limiting::RateLimitingMiddleware;
     pub use fastmcp_server::transform::TransformedTool;
@@ -12710,12 +12724,12 @@ pub mod legacy_2024 {
         ServerStats, StatsSnapshot, ToolErrorKind, ToolExecutionMode, ToolHandler,
         TrafficVerbosity, UriParams,
     };
-    #[cfg(feature = "proxy")]
-    pub use fastmcp_server::{ProxyCatalog, ProxyClient, ProxyTypedCatalog};
     #[cfg(feature = "websocket-experimental")]
     pub use fastmcp_server::{
         BoundWebSocketServer, WebSocketNonquiescentShutdown, WebSocketServerShutdown,
     };
+    #[cfg(feature = "proxy")]
+    pub use fastmcp_server::{ProxyCatalog, ProxyClient, ProxyTypedCatalog};
     pub use fastmcp_transport::Transport;
     pub use fastmcp_transport::memory::MemoryTransport;
     pub use fastmcp_transport::sse::{
@@ -17212,25 +17226,23 @@ pub mod prelude {
     #[cfg(feature = "tasks")]
     pub use crate::{
         ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
-        FileFinalTaskStore, FileFinalTaskStoreConfig, FileTaskReauthorizationPage,
-        FinalTask, FinalTaskAcceptedInput,
-        FinalTaskAccessMetadata,
-        FinalTaskApplicationControlAdmission, FinalTaskCallToolResult, FinalTaskCreationAdmission,
-        FinalTaskExecutionBudget, FinalTaskExecutionLimits, FinalTaskHandle, FinalTaskId,
-        FinalTaskInitialWork, FinalTaskInputResponses, FinalTaskNotificationEmitter,
-        FinalTaskOperation, FinalTaskRequestControlAdmission, FinalTaskRetentionAdmission,
-        FinalTaskRetentionAuthority, FinalTaskRetentionDeadline, FinalTaskRuntime,
-        FinalTaskRuntimeConfig, FinalTaskSnapshot, FinalTaskStatusNotification, FinalTaskStore,
-        FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
-        FinalTaskSubmission, FinalTaskSubmissionError, FinalTaskSubmissionEvent,
-        FinalTaskSubmissionState,
-        FinalTaskWatch, FinalTaskWatchEvent, FinalTaskWorkDescriptor, FinalTaskWorkerAdmission,
-        FinalToolCallOutcome, FinalUpdateTaskResult, InMemoryFinalTaskStore,
-        OFFICIAL_TASKS_RESULT_DISCRIMINATOR, OfficialTasksNegotiationResolver, TASK_UPDATE,
-        TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer,
-        TaskRetentionAdministrator, TaskRetentionAuditPage, TaskRetentionAuthorization,
-        TaskRetentionPolicy, TaskRetentionReason, TaskRetentionReceipt, TaskRetentionReclamation,
-        TaskRetentionTarget, TasksNegotiationResolver, official_tasks_descriptor, official_tasks_empty_settings,
+        FileFinalTaskStore, FileFinalTaskStoreConfig, FileTaskReauthorizationPage, FinalTask,
+        FinalTaskAcceptedInput, FinalTaskAccessMetadata, FinalTaskApplicationControlAdmission,
+        FinalTaskCallToolResult, FinalTaskCreationAdmission, FinalTaskExecutionBudget,
+        FinalTaskExecutionLimits, FinalTaskHandle, FinalTaskId, FinalTaskInitialWork,
+        FinalTaskInputResponses, FinalTaskNotificationEmitter, FinalTaskOperation,
+        FinalTaskRequestControlAdmission, FinalTaskRetentionAdmission, FinalTaskRetentionAuthority,
+        FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
+        FinalTaskStatusNotification, FinalTaskStore, FinalTaskStoreFuture, FinalTaskSubmission,
+        FinalTaskSubmissionError, FinalTaskSubmissionEvent, FinalTaskSubmissionState,
+        FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskWatch, FinalTaskWatchEvent,
+        FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, FinalToolCallOutcome,
+        FinalUpdateTaskResult, InMemoryFinalTaskStore, OFFICIAL_TASKS_RESULT_DISCRIMINATOR,
+        OfficialTasksNegotiationResolver, TASK_UPDATE, TaskAccessAction, TaskAccessAuthorizer,
+        TaskExecutionAuthorizer, TaskRetentionAdministrator, TaskRetentionAuditPage,
+        TaskRetentionAuthorization, TaskRetentionPolicy, TaskRetentionReason, TaskRetentionReceipt,
+        TaskRetentionReclamation, TaskRetentionTarget, TasksNegotiationResolver,
+        official_tasks_descriptor, official_tasks_empty_settings,
         register_official_tasks_extension, tasks_extension,
     };
     pub use crate::{
@@ -17258,9 +17270,9 @@ pub mod prelude {
         PromptMessageRole, ReceivedTransportFrame, Request, RequestExecution, RequestExecutor,
         RequestSender, ResourceContentItem, ResourceHandler, ResourceReadResult, ResourceReader,
         ReverseRequest, ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers,
-        SamplingIncludeContext, SamplingMessageContent,
-        SamplingModelHint, SamplingModelPreferences, SamplingRequest, SamplingRequestMessage,
-        SamplingResponse, SamplingRole, SamplingSender, SamplingStopReason, ServerCapabilityInfo,
+        SamplingIncludeContext, SamplingMessageContent, SamplingModelHint,
+        SamplingModelPreferences, SamplingRequest, SamplingRequestMessage, SamplingResponse,
+        SamplingRole, SamplingSender, SamplingStopReason, ServerCapabilityInfo,
         StdioRequestExecution, StdioRequestExecutor, ToolCallResult, ToolCaller, ToolContentItem,
         ToolHandler, Transport, TransportElicitationSender, TransportRootsProvider,
         TransportSamplingSender, UriParams, decode_strict_jsonrpc_message,

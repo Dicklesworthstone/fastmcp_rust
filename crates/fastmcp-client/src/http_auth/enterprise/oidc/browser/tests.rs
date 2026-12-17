@@ -46,20 +46,21 @@ fn receipt_key(generation: u64, retain_until: SystemTime) -> OidcBrowserReceiptK
         "n": TEST_RSA_MODULUS, "e": "AQAB",
     }]});
     OidcBrowserReceiptKey::from_trusted_jwks(
-        generation, &serde_json::to_vec(&jwks).unwrap(), retain_until,
-    ).unwrap()
+        generation,
+        &serde_json::to_vec(&jwks).unwrap(),
+        retain_until,
+    )
+    .unwrap()
 }
 
 fn selected_browser(
     active: OidcBrowserReceiptKey,
     previous: Option<OidcBrowserReceiptKey>,
 ) -> Arc<OidcBrowserConfiguration> {
-    let verifier = OidcBrowserLaunchReceiptVerifier::new(
-        "browser-test-verifier", 19, active, previous,
-    ).unwrap();
-    Arc::new(OidcBrowserConfiguration::new(
-        [31; 32], [37; 32], 41, Arc::new(verifier),
-    ).unwrap())
+    let verifier =
+        OidcBrowserLaunchReceiptVerifier::new("browser-test-verifier", 19, active, previous)
+            .unwrap();
+    Arc::new(OidcBrowserConfiguration::new([31; 32], [37; 32], 41, Arc::new(verifier)).unwrap())
 }
 
 pub(in crate::http_auth::enterprise) fn configuration() -> Arc<OidcBrowserConfiguration> {
@@ -88,7 +89,9 @@ pub(in crate::http_auth::enterprise) fn signed_json(header: &[u8], claims: &[u8]
     let der = URL_SAFE_NO_PAD.decode(TEST_RSA_PKCS1).unwrap();
     let key = RsaKeyPair::from_der(&der).unwrap();
     let input = format!(
-        "{}.{}", URL_SAFE_NO_PAD.encode(header), URL_SAFE_NO_PAD.encode(claims),
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header),
+        URL_SAFE_NO_PAD.encode(claims),
     );
     let mut signature = vec![0_u8; key.public().modulus_len()];
     key.sign(
@@ -96,7 +99,8 @@ pub(in crate::http_auth::enterprise) fn signed_json(header: &[u8], claims: &[u8]
         &ring::rand::SystemRandom::new(),
         input.as_bytes(),
         &mut signature,
-    ).unwrap();
+    )
+    .unwrap();
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
 }
 
@@ -165,7 +169,10 @@ impl SigningBrowser {
     fn callback(&self, suffix: &str) -> String {
         let url = self.authorization_url();
         let query = url.split_once('?').unwrap().1;
-        let state = query.split('&').find_map(|field| field.strip_prefix("state=")).unwrap();
+        let state = query
+            .split('&')
+            .find_map(|field| field.strip_prefix("state="))
+            .unwrap();
         format!(
             "https://client.example/callback?state={state}&iss=https%3A%2F%2Fidp.example&{suffix}",
         )
@@ -181,13 +188,19 @@ impl EnterpriseIdentityAssertionBackend for SigningBrowser {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::AcqRel);
             assert_eq!(launch.method(), "GET");
-            assert_eq!(launch.authorization_endpoint(), "https://idp.example/authorize");
+            assert_eq!(
+                launch.authorization_endpoint(),
+                "https://idp.example/authorize"
+            );
             assert_eq!(launch.browser_session_reference(), SESSION);
             assert!(launch.deadline() < Time::MAX);
             assert!(launch.deadline() > cx.now());
             assert_eq!(
                 launch.request_target(),
-                launch.authorization_url().strip_prefix("https://idp.example").unwrap(),
+                launch
+                    .authorization_url()
+                    .strip_prefix("https://idp.example")
+                    .unwrap(),
             );
             let mut request_digest = launch.request_digest();
             if matches!(self.mode, BrowserMode::WrongDigest) {
@@ -218,7 +231,8 @@ impl EnterpriseIdentityAssertionBackend for SigningBrowser {
                 format!(
                     r#"{{"version":1,"version":1,"dispatch":"launched","request_sha256":"{}"}}"#,
                     hexadecimal(&request_digest),
-                ).into_bytes()
+                )
+                .into_bytes()
             } else {
                 serde_json::to_vec(&claims).unwrap()
             };
@@ -256,11 +270,11 @@ impl EnterpriseIdentityAssertionBackend for SigningBrowser {
     }
 }
 
-async fn prepared(
-    store: &OidcPendingFlowStore,
-    cx: &Cx,
-) -> PersistedOidcAuthorization {
-    store.prepare(cx, now(), Duration::from_secs(300), SESSION, Time::MAX).await.unwrap()
+async fn prepared(store: &OidcPendingFlowStore, cx: &Cx) -> PersistedOidcAuthorization {
+    store
+        .prepare(cx, now(), Duration::from_secs(300), SESSION, Time::MAX)
+        .await
+        .unwrap()
 }
 
 #[test]
@@ -272,16 +286,31 @@ fn oidc_browser_signed_launch_precedes_callback_and_receipts_survive_code_restar
         let first = prepared(&store, &cx).await;
         let prepared_revision = first.revision();
         drop(first);
-        let resumed = store.resume(&cx, prepared_revision, now(), Time::MAX).await.unwrap();
+        let resumed = store
+            .resume(&cx, prepared_revision, now(), Time::MAX)
+            .await
+            .unwrap();
         let browser = SigningBrowser::default();
-        let awaiting = resumed.launch(&cx, &browser, now(), Time::MAX).await.unwrap();
+        let awaiting = resumed
+            .launch(&cx, &browser, now(), Time::MAX)
+            .await
+            .unwrap();
         assert_eq!(browser.calls(), 1);
-        assert_eq!(browser.capability().generation(), prepared_revision.generation() + 1);
-        assert_eq!(awaiting.revision().generation(), prepared_revision.generation() + 2);
+        assert_eq!(
+            browser.capability().generation(),
+            prepared_revision.generation() + 1
+        );
+        assert_eq!(
+            awaiting.revision().generation(),
+            prepared_revision.generation() + 2
+        );
         let receipt_digest = {
             let captured = browser.captured.lock().unwrap();
             let captured = captured.as_ref().unwrap();
-            assert_eq!(captured.target, captured.url.strip_prefix("https://idp.example").unwrap());
+            assert_eq!(
+                captured.target,
+                captured.url.strip_prefix("https://idp.example").unwrap()
+            );
             assert_ne!(captured.request_digest, [0; 32]);
             super::super::digest(captured.receipt.as_bytes(), 16 * 1024).unwrap()
         };
@@ -289,27 +318,53 @@ fn oidc_browser_signed_launch_precedes_callback_and_receipts_survive_code_restar
         drop(awaiting);
         drop(store);
         let store = flow_store(&fixture, configuration());
-        let awaiting = store.resume(
-            &cx, awaiting_revision, now() + Duration::from_secs(10), Time::MAX,
-        ).await.unwrap();
+        let awaiting = store
+            .resume(
+                &cx,
+                awaiting_revision,
+                now() + Duration::from_secs(10),
+                Time::MAX,
+            )
+            .await
+            .unwrap();
         let callback = browser.callback("code=browser-bound-code");
-        let OidcCallbackOutcome::Code(grant) = awaiting.admit_callback(
-            &cx, &callback, SESSION, now() + Duration::from_secs(10), Time::MAX,
-        ).await.unwrap() else {
+        let OidcCallbackOutcome::Code(grant) = awaiting
+            .admit_callback(
+                &cx,
+                &callback,
+                SESSION,
+                now() + Duration::from_secs(10),
+                Time::MAX,
+            )
+            .await
+            .unwrap()
+        else {
             panic!("expected a protected code grant");
         };
         assert_eq!(grant.browser_launch_receipt_digest(), Some(&receipt_digest));
         let callback_receipt = *grant.authorization_callback_receipt_digest().unwrap();
         let code_revision = grant.persistent_revision().unwrap();
-        assert_eq!(code_revision.generation(), prepared_revision.generation() + 3);
+        assert_eq!(
+            code_revision.generation(),
+            prepared_revision.generation() + 3
+        );
         drop(grant);
         drop(store);
         let store = flow_store(&fixture, configuration());
-        let grant = store.resume_code(
-            &cx, code_revision, now() + Duration::from_secs(20), Time::MAX,
-        ).await.unwrap();
+        let grant = store
+            .resume_code(
+                &cx,
+                code_revision,
+                now() + Duration::from_secs(20),
+                Time::MAX,
+            )
+            .await
+            .unwrap();
         assert_eq!(grant.browser_launch_receipt_digest(), Some(&receipt_digest));
-        assert_eq!(grant.authorization_callback_receipt_digest(), Some(&callback_receipt));
+        assert_eq!(
+            grant.authorization_callback_receipt_digest(),
+            Some(&callback_receipt)
+        );
         assert_eq!(grant.expires_at(), now() + Duration::from_secs(300));
         assert_eq!(browser.calls(), 1);
     });
@@ -327,22 +382,26 @@ fn oidc_browser_competing_prepared_owners_dispatch_exactly_once() {
         let losing_browser = SigningBrowser::default();
         let winning_browser = SigningBrowser::default();
         let gate = fixture.pause_next_commit();
-        let mut losing = std::pin::pin!(first.launch(
-            &cx, &losing_browser, now(), Time::MAX,
-        ));
+        let mut losing = std::pin::pin!(first.launch(&cx, &losing_browser, now(), Time::MAX,));
         poll_fn(|task| {
             assert!(losing.as_mut().poll(task).is_pending());
             Poll::Ready(())
-        }).await;
+        })
+        .await;
         assert_eq!(losing_browser.calls(), 0);
-        let winner = second.launch(&cx, &winning_browser, now(), Time::MAX).await.unwrap();
+        let winner = second
+            .launch(&cx, &winning_browser, now(), Time::MAX)
+            .await
+            .unwrap();
         gate.release();
         assert!(losing.await.is_err());
         assert_eq!(losing_browser.calls(), 0);
         assert_eq!(winning_browser.calls(), 1);
         let callback = winning_browser.callback("code=only-launched-owner");
         assert!(matches!(
-            winner.admit_callback(&cx, &callback, SESSION, now(), Time::MAX).await,
+            winner
+                .admit_callback(&cx, &callback, SESSION, now(), Time::MAX)
+                .await,
             Ok(OidcCallbackOutcome::Code(_)),
         ));
         assert!(!fixture.store().is_quarantined());
@@ -354,10 +413,17 @@ fn oidc_browser_unverified_and_nonlaunch_outcomes_cannot_resume_or_relaunch() {
     run(async {
         let cx = Cx::current().unwrap();
         for mode in [
-            BrowserMode::NotLaunched, BrowserMode::Unknown, BrowserMode::WrongDigest,
-            BrowserMode::WrongType, BrowserMode::ExtraClaim, BrowserMode::WrongDispatch,
-            BrowserMode::WrongVersion, BrowserMode::WrongKey, BrowserMode::CorruptSignature,
-            BrowserMode::DuplicateHeader, BrowserMode::DuplicateClaim,
+            BrowserMode::NotLaunched,
+            BrowserMode::Unknown,
+            BrowserMode::WrongDigest,
+            BrowserMode::WrongType,
+            BrowserMode::ExtraClaim,
+            BrowserMode::WrongDispatch,
+            BrowserMode::WrongVersion,
+            BrowserMode::WrongKey,
+            BrowserMode::CorruptSignature,
+            BrowserMode::DuplicateHeader,
+            BrowserMode::DuplicateClaim,
         ] {
             let fixture = CredentialStoreFixture::new(&cx).await;
             let store = flow_store(&fixture, configuration());
@@ -368,13 +434,30 @@ fn oidc_browser_unverified_and_nonlaunch_outcomes_cannot_resume_or_relaunch() {
             assert!(first.launch(&cx, &browser, now(), Time::MAX).await.is_err());
             assert_eq!(browser.calls(), 1);
             let next_browser = SigningBrowser::default();
-            assert!(duplicate.launch(&cx, &next_browser, now(), Time::MAX).await.is_err());
+            assert!(
+                duplicate
+                    .launch(&cx, &next_browser, now(), Time::MAX)
+                    .await
+                    .is_err()
+            );
             assert_eq!(next_browser.calls(), 0);
             let terminal = fixture.current_revision(revision.record_id());
             assert!(store.resume(&cx, terminal, now(), Time::MAX).await.is_err());
-            assert!(store.resume_code(&cx, terminal, now(), Time::MAX).await.is_err());
-            let bytes = fixture.store().read(&cx, &terminal, Time::MAX).await.unwrap();
-            assert!(bytes.as_bytes().len() < 64, "terminal state must not retain challenges");
+            assert!(
+                store
+                    .resume_code(&cx, terminal, now(), Time::MAX)
+                    .await
+                    .is_err()
+            );
+            let bytes = fixture
+                .store()
+                .read(&cx, &terminal, Time::MAX)
+                .await
+                .unwrap();
+            assert!(
+                bytes.as_bytes().len() < 64,
+                "terminal state must not retain challenges"
+            );
             assert!(!fixture.store().is_quarantined());
         }
     });
@@ -390,23 +473,52 @@ fn oidc_browser_callback_before_launch_or_wrong_session_yields_no_code() {
         let revision = first.revision();
         let duplicate = store.resume(&cx, revision, now(), Time::MAX).await.unwrap();
         let invalid = "https://client.example/callback?code=must-not-be-parsed";
-        assert!(first.admit_callback(&cx, invalid, SESSION, now(), Time::MAX).await.is_err());
+        assert!(
+            first
+                .admit_callback(&cx, invalid, SESSION, now(), Time::MAX)
+                .await
+                .is_err()
+        );
         let browser = SigningBrowser::default();
-        assert!(duplicate.launch(&cx, &browser, now(), Time::MAX).await.is_err());
+        assert!(
+            duplicate
+                .launch(&cx, &browser, now(), Time::MAX)
+                .await
+                .is_err()
+        );
         assert_eq!(browser.calls(), 0);
-        assert!(store.resume_code(
-            &cx, fixture.current_revision(revision.record_id()), now(), Time::MAX,
-        ).await.is_err());
+        assert!(
+            store
+                .resume_code(
+                    &cx,
+                    fixture.current_revision(revision.record_id()),
+                    now(),
+                    Time::MAX,
+                )
+                .await
+                .is_err()
+        );
 
-        let awaiting = prepared(&store, &cx).await
-            .launch(&cx, &browser, now(), Time::MAX).await.unwrap();
+        let awaiting = prepared(&store, &cx)
+            .await
+            .launch(&cx, &browser, now(), Time::MAX)
+            .await
+            .unwrap();
         let revision = awaiting.revision();
         let callback = browser.callback("code=wrong-browser-session");
-        assert!(awaiting.admit_callback(
-            &cx, &callback, "another-browser-session", now(), Time::MAX,
-        ).await.is_err());
+        assert!(
+            awaiting
+                .admit_callback(&cx, &callback, "another-browser-session", now(), Time::MAX,)
+                .await
+                .is_err()
+        );
         let terminal = fixture.current_revision(revision.record_id());
-        assert!(store.resume_code(&cx, terminal, now(), Time::MAX).await.is_err());
+        assert!(
+            store
+                .resume_code(&cx, terminal, now(), Time::MAX)
+                .await
+                .is_err()
+        );
         assert!(store.resume(&cx, terminal, now(), Time::MAX).await.is_err());
     });
 }
@@ -426,17 +538,37 @@ fn oidc_browser_drop_during_adapter_wait_leaves_a_nonrelaunchable_attempt() {
             poll_fn(|task| {
                 assert!(launch.as_mut().poll(task).is_pending());
                 Poll::Ready(())
-            }).await;
+            })
+            .await;
             assert_eq!(browser.calls(), 1);
         }
         let attempted = fixture.current_revision(revision.record_id());
         assert_eq!(attempted.encode(), browser.capability().encode());
-        assert!(store.resume(&cx, attempted, now(), Time::MAX).await.is_err());
-        assert!(store.resume_code(&cx, attempted, now(), Time::MAX).await.is_err());
+        assert!(
+            store
+                .resume(&cx, attempted, now(), Time::MAX)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .resume_code(&cx, attempted, now(), Time::MAX)
+                .await
+                .is_err()
+        );
         let next_browser = SigningBrowser::default();
-        assert!(duplicate.launch(&cx, &next_browser, now(), Time::MAX).await.is_err());
+        assert!(
+            duplicate
+                .launch(&cx, &next_browser, now(), Time::MAX)
+                .await
+                .is_err()
+        );
         assert_eq!(next_browser.calls(), 0);
-        let bytes = fixture.store().read(&cx, &attempted, Time::MAX).await.unwrap();
+        let bytes = fixture
+            .store()
+            .read(&cx, &attempted, Time::MAX)
+            .await
+            .unwrap();
         assert!(bytes.as_bytes().len() < 64);
     });
 }
@@ -457,12 +589,22 @@ fn oidc_browser_unknown_launch_claim_or_receipt_commit_never_returns_callback_au
             } else {
                 fixture.lose_next_commit_response();
             }
-            assert!(pending.launch(&cx, &browser, now(), Time::MAX).await.is_err());
+            assert!(
+                pending
+                    .launch(&cx, &browser, now(), Time::MAX)
+                    .await
+                    .is_err()
+            );
             assert_eq!(browser.calls(), usize::from(after_dispatch));
             assert!(fixture.store().is_quarantined());
             let current = fixture.current_revision(revision.record_id());
             assert!(store.resume(&cx, current, now(), Time::MAX).await.is_err());
-            assert!(store.resume_code(&cx, current, now(), Time::MAX).await.is_err());
+            assert!(
+                store
+                    .resume_code(&cx, current, now(), Time::MAX)
+                    .await
+                    .is_err()
+            );
         }
     });
 }
@@ -479,41 +621,84 @@ fn oidc_browser_retained_previous_key_resumes_original_flow_without_renewal() {
         drop(original);
         let active = || receipt_key(8, now() + Duration::from_secs(7200));
         let rotated = selected_browser(
-            active(), Some(receipt_key(7, now() + Duration::from_secs(3600))),
+            active(),
+            Some(receipt_key(7, now() + Duration::from_secs(3600))),
         );
         let store = flow_store(&fixture, rotated);
-        let pending = store.resume(
-            &cx, revision, now() + Duration::from_secs(10), Time::MAX,
-        ).await.unwrap();
+        let pending = store
+            .resume(&cx, revision, now() + Duration::from_secs(10), Time::MAX)
+            .await
+            .unwrap();
         assert_eq!(pending.expires_at(), now() + Duration::from_secs(300));
         let browser = SigningBrowser::default();
-        let awaiting = pending.launch(
-            &cx, &browser, now() + Duration::from_secs(10), Time::MAX,
-        ).await.unwrap();
+        let awaiting = pending
+            .launch(&cx, &browser, now() + Duration::from_secs(10), Time::MAX)
+            .await
+            .unwrap();
         let awaiting_revision = awaiting.revision();
         drop(awaiting);
         let missing_previous = flow_store(&fixture, selected_browser(active(), None));
-        assert!(missing_previous.resume(
-            &cx, awaiting_revision, now() + Duration::from_secs(20), Time::MAX,
-        ).await.is_err());
+        assert!(
+            missing_previous
+                .resume(
+                    &cx,
+                    awaiting_revision,
+                    now() + Duration::from_secs(20),
+                    Time::MAX,
+                )
+                .await
+                .is_err()
+        );
         assert_eq!(
             fixture.current_revision(revision.record_id()).encode(),
             awaiting_revision.encode(),
         );
-        let awaiting = store.resume(
-            &cx, awaiting_revision, now() + Duration::from_secs(20), Time::MAX,
-        ).await.unwrap();
+        let awaiting = store
+            .resume(
+                &cx,
+                awaiting_revision,
+                now() + Duration::from_secs(20),
+                Time::MAX,
+            )
+            .await
+            .unwrap();
         let callback = browser.callback("code=old-key-pinned");
-        let OidcCallbackOutcome::Code(grant) = awaiting.admit_callback(
-            &cx, &callback, SESSION, now() + Duration::from_secs(20), Time::MAX,
-        ).await.unwrap() else { panic!("expected code"); };
+        let OidcCallbackOutcome::Code(grant) = awaiting
+            .admit_callback(
+                &cx,
+                &callback,
+                SESSION,
+                now() + Duration::from_secs(20),
+                Time::MAX,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected code");
+        };
         let code_revision = grant.persistent_revision().unwrap();
-        assert!(missing_previous.resume_code(
-            &cx, code_revision, now() + Duration::from_secs(30), Time::MAX,
-        ).await.is_err());
-        assert!(store.resume_code(
-            &cx, code_revision, now() + Duration::from_secs(30), Time::MAX,
-        ).await.is_ok());
+        assert!(
+            missing_previous
+                .resume_code(
+                    &cx,
+                    code_revision,
+                    now() + Duration::from_secs(30),
+                    Time::MAX,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .resume_code(
+                    &cx,
+                    code_revision,
+                    now() + Duration::from_secs(30),
+                    Time::MAX,
+                )
+                .await
+                .is_ok()
+        );
     });
 }
 
@@ -524,9 +709,12 @@ fn oidc_browser_rejects_short_key_retention_and_unbounded_receipts_before_effect
         let fixture = CredentialStoreFixture::new(&cx).await;
         let short = selected_browser(receipt_key(7, now() + Duration::from_secs(299)), None);
         let store = flow_store(&fixture, short);
-        assert!(store.prepare(
-            &cx, now(), Duration::from_secs(300), SESSION, Time::MAX,
-        ).await.is_err());
+        assert!(
+            store
+                .prepare(&cx, now(), Duration::from_secs(300), SESSION, Time::MAX,)
+                .await
+                .is_err()
+        );
         assert!(OidcBrowserLaunchReceipt::from_compact_jws(&"a".repeat(256 * 1024)).is_err());
         assert!(OidcBrowserLaunchReceipt::from_compact_jws("").is_err());
     });
@@ -537,7 +725,8 @@ fn oidc_browser_silent_and_ready_adapter_cancellation_release_no_callback_owner(
     for cancel_at_return in [false, true] {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
-            .build().unwrap();
+            .build()
+            .unwrap();
         let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
         runtime.block_on(async {
             let fixture = CredentialStoreFixture::new(&cx).await;
@@ -585,7 +774,8 @@ fn oidc_browser_silent_adapter_observes_the_original_finite_deadline() {
     let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
         .blocking_threads(0, 0)
         .with_timer_driver(timer.clone())
-        .build().unwrap();
+        .build()
+        .unwrap();
     let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
     let fixture = runtime.block_on(CredentialStoreFixture::new(&cx));
     let store = flow_store(&fixture, configuration());
@@ -609,8 +799,16 @@ fn oidc_browser_silent_adapter_observes_the_original_finite_deadline() {
     ));
     drop(launch);
     let attempted = fixture.current_revision(revision.record_id());
-    assert!(runtime.block_on(store.resume(&cx, attempted, now(), Time::MAX)).is_err());
-    assert!(runtime.block_on(store.resume_code(&cx, attempted, now(), Time::MAX)).is_err());
+    assert!(
+        runtime
+            .block_on(store.resume(&cx, attempted, now(), Time::MAX))
+            .is_err()
+    );
+    assert!(
+        runtime
+            .block_on(store.resume_code(&cx, attempted, now(), Time::MAX))
+            .is_err()
+    );
     assert_eq!(attempted.generation(), revision.generation() + 1);
     assert_eq!(browser.calls(), 1);
     drop(store);
@@ -646,10 +844,20 @@ fn oidc_browser_valid_signature_for_another_flow_does_not_admit_a_callback() {
         let fixture = CredentialStoreFixture::new(&cx).await;
         let store = flow_store(&fixture, configuration());
         let browser = SigningBrowser::default();
-        let original = prepared(&store, &cx).await
-            .launch(&cx, &browser, now(), Time::MAX).await.unwrap();
+        let original = prepared(&store, &cx)
+            .await
+            .launch(&cx, &browser, now(), Time::MAX)
+            .await
+            .unwrap();
         let replay = ReplayedBrowser {
-            receipt: browser.captured.lock().unwrap().as_ref().unwrap().receipt.clone(),
+            receipt: browser
+                .captured
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .receipt
+                .clone(),
             calls: AtomicUsize::new(0),
         };
         let other = prepared(&store, &cx).await;
@@ -658,11 +866,18 @@ fn oidc_browser_valid_signature_for_another_flow_does_not_admit_a_callback() {
         assert_eq!(replay.calls.load(Ordering::Acquire), 1);
         let terminal = fixture.current_revision(other_revision.record_id());
         assert!(store.resume(&cx, terminal, now(), Time::MAX).await.is_err());
-        assert!(store.resume_code(&cx, terminal, now(), Time::MAX).await.is_err());
+        assert!(
+            store
+                .resume_code(&cx, terminal, now(), Time::MAX)
+                .await
+                .is_err()
+        );
 
         let callback = browser.callback("code=original-flow-still-valid");
         assert!(matches!(
-            original.admit_callback(&cx, &callback, SESSION, now(), Time::MAX).await,
+            original
+                .admit_callback(&cx, &callback, SESSION, now(), Time::MAX)
+                .await,
             Ok(OidcCallbackOutcome::Code(_)),
         ));
         assert!(!fixture.store().is_quarantined());
@@ -684,9 +899,11 @@ fn oidc_browser_restart_rejects_adapter_and_verifier_authority_drift_without_mut
                     "n": TEST_RSA_MODULUS, "e": "AQAB",
                 }]});
                 OidcBrowserReceiptKey::from_trusted_jwks(
-                    7, &serde_json::to_vec(&jwks).unwrap(),
+                    7,
+                    &serde_json::to_vec(&jwks).unwrap(),
                     now() + Duration::from_secs(3600),
-                ).unwrap()
+                )
+                .unwrap()
             } else {
                 receipt_key(
                     if dimension == 7 { 8 } else { 7 },
@@ -694,30 +911,48 @@ fn oidc_browser_restart_rejects_adapter_and_verifier_authority_drift_without_mut
                 )
             };
             let verifier = OidcBrowserLaunchReceiptVerifier::new(
-                if dimension == 3 { "other-verifier" } else { "browser-test-verifier" },
+                if dimension == 3 {
+                    "other-verifier"
+                } else {
+                    "browser-test-verifier"
+                },
                 if dimension == 4 { 20 } else { 19 },
-                key, None,
-            ).unwrap();
+                key,
+                None,
+            )
+            .unwrap();
             let browser = OidcBrowserConfiguration::new(
                 if dimension == 0 { [32; 32] } else { [31; 32] },
                 if dimension == 1 { [38; 32] } else { [37; 32] },
                 if dimension == 2 { 42 } else { 41 },
                 Arc::new(verifier),
-            ).unwrap();
+            )
+            .unwrap();
             let changed = flow_store(&fixture, Arc::new(browser));
-            assert!(changed.resume(
-                &cx, revision, now() + Duration::from_secs(10), Time::MAX,
-            ).await.is_err(), "authority dimension {dimension}");
-            assert_eq!(fixture.current_revision(revision.record_id()).encode(), revision.encode());
+            assert!(
+                changed
+                    .resume(&cx, revision, now() + Duration::from_secs(10), Time::MAX,)
+                    .await
+                    .is_err(),
+                "authority dimension {dimension}"
+            );
+            assert_eq!(
+                fixture.current_revision(revision.record_id()).encode(),
+                revision.encode()
+            );
             assert!(!fixture.store().is_quarantined());
         }
         let browser = SigningBrowser::default();
-        let pending = original.resume(
-            &cx, revision, now() + Duration::from_secs(10), Time::MAX,
-        ).await.unwrap();
-        assert!(pending.launch(
-            &cx, &browser, now() + Duration::from_secs(10), Time::MAX,
-        ).await.is_ok());
+        let pending = original
+            .resume(&cx, revision, now() + Duration::from_secs(10), Time::MAX)
+            .await
+            .unwrap();
+        assert!(
+            pending
+                .launch(&cx, &browser, now() + Duration::from_secs(10), Time::MAX,)
+                .await
+                .is_ok()
+        );
         assert_eq!(browser.calls(), 1);
     });
 }

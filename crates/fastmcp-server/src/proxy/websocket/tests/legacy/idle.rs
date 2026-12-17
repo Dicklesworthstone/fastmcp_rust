@@ -72,28 +72,39 @@ fn legacy_proxy_idle_updates_follow_acknowledged_uri_rewrites_and_live_subscribe
             .with_log_sender(capture.clone())
             .with_resource_subscriptions([exposed]);
         acknowledge(&mut peer, &cx, 2).await;
-        proxy.change_resource_subscription_async(
-            &context, exposed, "file:///watched", true,
-        ).await.unwrap();
+        proxy
+            .change_resource_subscription_async(&context, exposed, "file:///watched", true)
+            .await
+            .unwrap();
         assert_control(&mut peer, &cx, "resources/subscribe", 2).await;
 
         update(&mut peer, &cx, "file:///unsubscribed").await;
-        assert_eq!(proxy.poll_legacy_resource_updates(&context).await.unwrap(), 0);
+        assert_eq!(
+            proxy.poll_legacy_resource_updates(&context).await.unwrap(),
+            0
+        );
         assert!(capture.0.lock().unwrap().is_empty());
         update(&mut peer, &cx, "file:///watched").await;
         assert_eq!(wait_for_delivery(&proxy, &context).await, 1);
         assert_eq!(*capture.0.lock().unwrap(), [exposed.to_owned()]);
 
         acknowledge(&mut peer, &cx, 3).await;
-        proxy.change_resource_subscription_async(
-            &context, exposed, "file:///watched", false,
-        ).await.unwrap();
+        proxy
+            .change_resource_subscription_async(&context, exposed, "file:///watched", false)
+            .await
+            .unwrap();
         assert_control(&mut peer, &cx, "resources/unsubscribe", 3).await;
         update(&mut peer, &cx, "file:///watched").await;
-        assert_eq!(proxy.poll_legacy_resource_updates(&context).await.unwrap(), 0);
+        assert_eq!(
+            proxy.poll_legacy_resource_updates(&context).await.unwrap(),
+            0
+        );
         assert_eq!(*capture.0.lock().unwrap(), [exposed.to_owned()]);
         backend.close(&cx).await.unwrap();
-        assert!(matches!(peer.recv(&cx).await, Err(fastmcp_transport::TransportError::Closed)));
+        assert!(matches!(
+            peer.recv(&cx).await,
+            Err(fastmcp_transport::TransportError::Closed)
+        ));
     });
 }
 
@@ -128,7 +139,10 @@ fn legacy_proxy_idle_receive_admits_retained_updates_before_relay() {
                 let mut client = OwnedMutexGuard::lock(Arc::clone(&backend.client), &cx)
                     .await
                     .unwrap();
-                client.subscribe_resource(&cx, "file:///watched").await.unwrap();
+                client
+                    .subscribe_resource(&cx, "file:///watched")
+                    .await
+                    .unwrap();
             }
             assert_control(&mut peer, &cx, "resources/subscribe", 2).await;
             let result = proxy.poll_legacy_resource_updates(&context).await;
@@ -153,11 +167,16 @@ fn legacy_proxy_idle_receive_releases_route_lock_and_cancellation_preserves_pend
             .with_log_sender(capture.clone())
             .with_resource_subscriptions(["file:///watched"]);
         acknowledge(&mut peer, &cx, 2).await;
-        proxy.subscribe_resource_async(&context, "file:///watched").await.unwrap();
+        proxy
+            .subscribe_resource_async(&context, "file:///watched")
+            .await
+            .unwrap();
         assert_control(&mut peer, &cx, "resources/subscribe", 2).await;
         update(&mut peer, &cx, "file:///watched").await;
 
-        let connection = OwnedMutexGuard::lock(Arc::clone(&backend.client), &cx).await.unwrap();
+        let connection = OwnedMutexGuard::lock(Arc::clone(&backend.client), &cx)
+            .await
+            .unwrap();
         let cancelled = McpContext::new(cx.clone(), 2)
             .with_log_sender(capture.clone())
             .with_resource_subscriptions(["file:///watched"]);
@@ -167,16 +186,24 @@ fn legacy_proxy_idle_receive_releases_route_lock_and_cancellation_preserves_pend
                 .await
                 .is_pending()
         );
-        assert!(proxy.inner.try_lock().is_ok(), "the route mutex is released before awaiting native ingress");
+        assert!(
+            proxy.inner.try_lock().is_ok(),
+            "the route mutex is released before awaiting native ingress"
+        );
         cancelled.request_cancellation().cancel();
-        assert_eq!(waiting.await.unwrap_err().code, McpErrorCode::RequestCancelled);
+        assert_eq!(
+            waiting.await.unwrap_err().code,
+            McpErrorCode::RequestCancelled
+        );
         assert!(capture.0.lock().unwrap().is_empty());
         drop(connection);
 
         assert_eq!(wait_for_delivery(&proxy, &context).await, 1);
         assert_eq!(*capture.0.lock().unwrap(), ["file:///watched".to_owned()]);
         backend.close(&cx).await.unwrap();
-        assert!(matches!(peer.recv(&cx).await, Err(fastmcp_transport::TransportError::Closed)));
+        assert!(matches!(
+            peer.recv(&cx).await,
+            Err(fastmcp_transport::TransportError::Closed)
+        ));
     });
 }
-

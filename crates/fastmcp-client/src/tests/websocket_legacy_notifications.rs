@@ -11,7 +11,10 @@ async fn subscribed_fixture(
 ) {
     let (mut client, mut peer) = websocket_live_log_test_fixture(cx, true).await;
     write_server_text_frame(&mut peer, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#).await;
-    client.subscribe_resource(cx, "file:///watched").await.unwrap();
+    client
+        .subscribe_resource(cx, "file:///watched")
+        .await
+        .unwrap();
     (client, peer)
 }
 
@@ -38,7 +41,10 @@ fn websocket_legacy_idle_poll_delivers_retained_and_idle_updates_without_request
         let notification = r#"{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"file:///watched"}}"#;
         write_server_text_frame(&mut peer_io, notification).await;
         write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#).await;
-        client.subscribe_resource(&cx, "file:///watched").await.unwrap();
+        client
+            .subscribe_resource(&cx, "file:///watched")
+            .await
+            .unwrap();
         assert_eq!(client.legacy_server_notifications.len(), 1);
         assert_eq!(
             next_notification(&mut client, &cx).await.params.unwrap()["uri"],
@@ -60,7 +66,10 @@ fn websocket_legacy_idle_poll_delivers_retained_and_idle_updates_without_request
         };
         assert_eq!(subscribe.method, "resources/subscribe");
         assert_eq!(subscribe.id, Some(RequestId::Number(2)));
-        assert_eq!(subscribe.params.unwrap(), serde_json::json!({"uri": "file:///watched"}));
+        assert_eq!(
+            subscribe.params.unwrap(),
+            serde_json::json!({"uri": "file:///watched"})
+        );
         assert!(matches!(peer.recv(&cx).await, Err(TransportError::Closed)));
     });
 }
@@ -86,7 +95,13 @@ fn websocket_legacy_idle_poll_timeout_and_drop_preserve_partial_frames() {
                     );
                     drop(waiting);
                 } else {
-                    assert!(client.poll_legacy_notification(&cx, None).await.unwrap().is_none());
+                    assert!(
+                        client
+                            .poll_legacy_notification(&cx, None)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
                 }
                 assert!(client.receiver.is_some());
                 assert!(!client.is_closed());
@@ -132,10 +147,17 @@ fn websocket_legacy_idle_poll_cancellation_preserves_subscription_and_sends_no_c
         )
         .await;
         assert_eq!(
-            client.poll_legacy_notification(&cx, Some(&cancellation)).await.unwrap_err().code,
+            client
+                .poll_legacy_notification(&cx, Some(&cancellation))
+                .await
+                .unwrap_err()
+                .code,
             McpErrorCode::RequestCancelled
         );
-        assert_eq!(next_notification(&mut client, &cx).await.method, "notifications/resources/updated");
+        assert_eq!(
+            next_notification(&mut client, &cx).await.method,
+            "notifications/resources/updated"
+        );
         client.close(&cx).await.unwrap();
         let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
         receive_websocket_catalog_test_handshake(&mut peer, &cx, true).await;
@@ -162,7 +184,9 @@ fn websocket_legacy_idle_poll_runs_configured_reverse_callbacks() {
         let handlers = ReverseRequestHandlers::new().with_roots_list(move |callback_cx, _, _| {
             let observed = Arc::clone(&observed);
             Box::pin(async move {
-                callback_cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
+                callback_cx
+                    .checkpoint()
+                    .map_err(|_| McpError::request_cancelled())?;
                 observed.fetch_add(1, Ordering::SeqCst);
                 Ok(ListRootsResult::new(Vec::new()))
             })
@@ -170,7 +194,10 @@ fn websocket_legacy_idle_poll_runs_configured_reverse_callbacks() {
         let mut client = WebSocketClient::connect_with_reverse_request_handlers_with_cx(
             &cx,
             ClientProtocolPlan::websocket(ProtocolPolicy::LegacyOnly),
-            ClientInfo { name: "catalog-client".to_owned(), version: "7".to_owned() },
+            ClientInfo {
+                name: "catalog-client".to_owned(),
+                version: "7".to_owned(),
+            },
             ClientCapabilities::default(),
             handlers,
             AsyncWsClientTransport::from_upgraded(client_io),
@@ -189,25 +216,36 @@ fn websocket_legacy_idle_poll_runs_configured_reverse_callbacks() {
         )
         .await
         .unwrap();
-        let mut upstream = cx.spawn(move |peer_cx| async move {
-            let JsonRpcMessage::Response(response) = peer.recv(&peer_cx).await.unwrap() else {
-                panic!("the callback response arrives without an outbound polling request");
-            };
-            assert_eq!(response.id, Some(RequestId::String("idle-roots".to_owned())));
-            assert!(response.error.is_none());
-            assert_eq!(response.result.unwrap()["roots"], serde_json::json!([]));
-            peer.send(
-                &peer_cx,
-                &JsonRpcMessage::Request(JsonRpcRequest::notification(
-                    "notifications/tools/list_changed",
-                    None,
-                )),
-            )
-            .await
+        let mut upstream = cx
+            .spawn(move |peer_cx| async move {
+                let JsonRpcMessage::Response(response) = peer.recv(&peer_cx).await.unwrap() else {
+                    panic!("the callback response arrives without an outbound polling request");
+                };
+                assert_eq!(
+                    response.id,
+                    Some(RequestId::String("idle-roots".to_owned()))
+                );
+                assert!(response.error.is_none());
+                assert_eq!(response.result.unwrap()["roots"], serde_json::json!([]));
+                peer.send(
+                    &peer_cx,
+                    &JsonRpcMessage::Request(JsonRpcRequest::notification(
+                        "notifications/tools/list_changed",
+                        None,
+                    )),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    peer.recv(&peer_cx).await,
+                    Err(TransportError::Closed)
+                ));
+            })
             .unwrap();
-            assert!(matches!(peer.recv(&peer_cx).await, Err(TransportError::Closed)));
-        }).unwrap();
-        assert_eq!(next_notification(&mut client, &cx).await.method, "notifications/tools/list_changed");
+        assert_eq!(
+            next_notification(&mut client, &cx).await.method,
+            "notifications/tools/list_changed"
+        );
         assert_eq!(callbacks.load(Ordering::SeqCst), 1);
         assert_eq!(client.next_id, 2);
         client.close(&cx).await.unwrap();
@@ -240,12 +278,18 @@ fn websocket_legacy_idle_poll_retires_only_the_abandoned_request_response() {
             )
             .await;
             if response_id == 2 {
-                assert_eq!(next_notification(&mut client, &cx).await.method, "notifications/tools/list_changed");
+                assert_eq!(
+                    next_notification(&mut client, &cx).await.method,
+                    "notifications/tools/list_changed"
+                );
                 assert!(client.retired_requests.is_empty());
                 assert!(!client.is_closed());
                 client.close(&cx).await.unwrap();
             } else {
-                let error = client.poll_legacy_notification(&cx, None).await.unwrap_err();
+                let error = client
+                    .poll_legacy_notification(&cx, None)
+                    .await
+                    .unwrap_err();
                 assert_eq!(error.code, McpErrorCode::InvalidRequest);
                 assert!(client.is_closed());
             }
@@ -272,7 +316,11 @@ fn websocket_legacy_idle_poll_rejects_wrong_era_and_malformed_notifications() {
         let cx = Cx::current().unwrap();
         let (mut modern, _peer) = websocket_catalog_test_fixture(&cx, false).await;
         assert_eq!(
-            modern.poll_legacy_notification(&cx, None).await.unwrap_err().code,
+            modern
+                .poll_legacy_notification(&cx, None)
+                .await
+                .unwrap_err()
+                .code,
             McpErrorCode::InvalidParams
         );
         assert_eq!(modern.next_id, 2);
@@ -286,15 +334,23 @@ fn websocket_legacy_idle_poll_rejects_wrong_era_and_malformed_notifications() {
                 &serde_json::json!({
                     "jsonrpc": "2.0", "method": "notifications/resources/updated",
                     "params": {"uri": uri},
-                }).to_string(),
+                })
+                .to_string(),
             )
             .await;
             if uri.is_string() {
-                assert_eq!(next_notification(&mut client, &cx).await.params.unwrap()["uri"], uri);
+                assert_eq!(
+                    next_notification(&mut client, &cx).await.params.unwrap()["uri"],
+                    uri
+                );
                 client.close(&cx).await.unwrap();
             } else {
                 assert_eq!(
-                    client.poll_legacy_notification(&cx, None).await.unwrap_err().code,
+                    client
+                        .poll_legacy_notification(&cx, None)
+                        .await
+                        .unwrap_err()
+                        .code,
                     McpErrorCode::InvalidRequest
                 );
                 assert!(client.is_closed());
@@ -310,11 +366,20 @@ fn websocket_legacy_idle_poll_refuses_an_ambient_timer_for_an_unbacked_caller() 
         let cx = Cx::current().unwrap();
         let (mut client, _peer_io) = subscribed_fixture(&cx).await;
         let unbacked = Cx::for_testing();
-        let error = client.poll_legacy_notification(&unbacked, None).await.unwrap_err();
+        let error = client
+            .poll_legacy_notification(&unbacked, None)
+            .await
+            .unwrap_err();
         assert_eq!(error.code, McpErrorCode::InternalError);
         assert!(error.message.contains("caller timer driver"));
         assert!(!client.is_closed());
-        assert!(client.poll_legacy_notification(&cx, None).await.unwrap().is_none());
+        assert!(
+            client
+                .poll_legacy_notification(&cx, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
         client.close(&cx).await.unwrap();
     });
 }
@@ -348,4 +413,3 @@ fn websocket_legacy_resource_controls_require_admitted_empty_result_acknowledgem
         }
     });
 }
-

@@ -213,7 +213,10 @@ impl CompletionHandler for Completion {
         params: LegacyCompletionParams,
     ) -> McpResult<CompletionValues> {
         ctx.ensure_live()?;
-        assert_eq!(serde_json::to_value(params.reference).unwrap()["name"], "welcome");
+        assert_eq!(
+            serde_json::to_value(params.reference).unwrap()["name"],
+            "welcome"
+        );
         assert_eq!(params.argument.name, "name");
         self.0.completions.fetch_add(1, Ordering::AcqRel);
         Ok(CompletionValues {
@@ -1637,11 +1640,7 @@ fn native_websocket_proxy_preserves_exact_legacy_catalogs_and_prefixed_core_call
             .await
             .unwrap();
         let CoreResult::Legacy(LegacyCoreResult::ToolsCall(called)) = downstream
-            .call_tool(
-                &cx,
-                "legacy/echo",
-                json!({"value": "legacy round trip"}),
-            )
+            .call_tool(&cx, "legacy/echo", json!({"value": "legacy round trip"}))
             .await
             .unwrap()
         else {

@@ -470,7 +470,8 @@ impl SupervisedStdioClient {
             if !caller.capabilities().entropy {
                 return Err(StdioRestartError::CallerUnavailable);
             }
-            validate_arguments(&builder, command, args).map_err(StdioRestartError::Configuration)?;
+            validate_arguments(&builder, command, args)
+                .map_err(StdioRestartError::Configuration)?;
             let (builder, command) = builder
                 .freeze_stdio_restart(command)
                 .map_err(StdioRestartError::Configuration)?;
@@ -801,19 +802,20 @@ impl SupervisedStdioClient {
             .as_ref()
             .is_some_and(|configured| {
                 !configured.lifetime.is_stopped()
-                    && self.client
-                    .live_catalog_subscription
-                    .as_ref()
-                    .is_some_and(|live| {
-                        configured
-                            .request_id
-                            .correlates_with(live.execution.request_id())
-                            && live.cancellation_failure.is_none()
-                            && matches!(
-                                live.execution.execution.terminal_reason(),
-                                None | Some(crate::ExecutionTerminalReason::ConnectionLost)
-                            )
-                    })
+                    && self
+                        .client
+                        .live_catalog_subscription
+                        .as_ref()
+                        .is_some_and(|live| {
+                            configured
+                                .request_id
+                                .correlates_with(live.execution.request_id())
+                                && live.cancellation_failure.is_none()
+                                && matches!(
+                                    live.execution.execution.terminal_reason(),
+                                    None | Some(crate::ExecutionTerminalReason::ConnectionLost)
+                                )
+                        })
             });
         if !restartable {
             self.catalog_subscription = None;
@@ -848,11 +850,7 @@ impl SupervisedStdioClient {
     /// A local listener stop may race the supervisor's preflight check. It
     /// does not make a healthy provisional connection unusable. Peer errors,
     /// failed control writes and cleanup failures retain their terminal path.
-    fn retire_local_subscription_stop(
-        &mut self,
-        cx: &Cx,
-        error: &McpError,
-    ) -> McpResult<bool> {
+    fn retire_local_subscription_stop(&mut self, cx: &Cx, error: &McpError) -> McpResult<bool> {
         let local_stop = error.code == McpErrorCode::RequestCancelled
             || (error.code == McpErrorCode::InternalError
                 && error.message == "Request timed out at the absolute deadline"
@@ -870,9 +868,11 @@ impl SupervisedStdioClient {
             || self.client.transport_is_closed()
             || self.client.has_pending_cleanup_error()
             || self.client.cleanup_error.is_some()
-            || self.client.multiplexed_executor.as_ref().is_none_or(|executor| {
-                executor.executor.terminal_error().is_some()
-            })
+            || self
+                .client
+                .multiplexed_executor
+                .as_ref()
+                .is_none_or(|executor| executor.executor.terminal_error().is_some())
         {
             return Ok(false);
         }
@@ -1121,18 +1121,17 @@ impl SupervisedStdioClient {
                             // even when this recovery caller is still live.
                             if let Err(error) = self.retire_stopped_catalog_subscription(&caller) {
                                 return Err(self
-                                    .fail_and_close(
-                                        &caller,
-                                        StdioRestartError::Subscription(error),
-                                    )
+                                    .fail_and_close(&caller, StdioRestartError::Subscription(error))
                                     .await);
                             }
-                            if self.client.selected_protocol_era() != Some(ProtocolEra::Modern2026) {
+                            if self.client.selected_protocol_era() != Some(ProtocolEra::Modern2026)
+                            {
                                 return self.publish_recovery(&caller, cancellation, None).await;
                             }
                             if let Some(configured) = &self.catalog_subscription {
-                                if let Err(error) =
-                                    self.client.open_subscriptions_listener_with_retained_lifetime(
+                                if let Err(error) = self
+                                    .client
+                                    .open_subscriptions_listener_with_retained_lifetime(
                                         &configured.lifetime.caller,
                                         configured.request.clone(),
                                         configured.timeout_policy,
@@ -1863,13 +1862,7 @@ done
     }
 
     async fn open_catalog(owner: &mut SupervisedStdioClient, cx: &Cx) -> RequestId {
-        open_catalog_with_lifetime(
-            owner,
-            cx,
-            cx,
-            &McpRequestCancellation::new(),
-        )
-        .await
+        open_catalog_with_lifetime(owner, cx, cx, &McpRequestCancellation::new()).await
     }
 
     async fn open_catalog_with_lifetime(
@@ -2032,20 +2025,30 @@ done
                     let live = owner.client.live_catalog_subscription.as_ref().unwrap();
                     let restored = live.execution.execution.subscription_lifetime().unwrap();
                     assert_eq!(
-                        restored.absolute_deadline,
-                        original_deadline,
+                        restored.absolute_deadline, original_deadline,
                         "restarting the process must not renew the listener lifetime"
                     );
                     assert_eq!(
-                        owner.catalog_subscription.as_ref().unwrap().lifetime.absolute_deadline,
+                        owner
+                            .catalog_subscription
+                            .as_ref()
+                            .unwrap()
+                            .lifetime
+                            .absolute_deadline,
                         original_deadline
                     );
                     assert!(matches!(
-                        owner.next_subscription_event_with_cx(&cx, &cancellation).await.unwrap(),
+                        owner
+                            .next_subscription_event_with_cx(&cx, &cancellation)
+                            .await
+                            .unwrap(),
                         StdioSubscriptionEvent::Acknowledged(_)
                     ));
                     assert!(matches!(
-                        owner.next_subscription_event_with_cx(&cx, &cancellation).await.unwrap(),
+                        owner
+                            .next_subscription_event_with_cx(&cx, &cancellation)
+                            .await
+                            .unwrap(),
                         StdioSubscriptionEvent::Notification(_)
                     ));
                 }
@@ -2067,13 +2070,8 @@ done
                 let fixture = Fixture::new();
                 let mut owner = fixture.connect(&cx, "effect", quick_policy(3)).await;
                 let cancellation = McpRequestCancellation::new();
-                open_catalog_with_lifetime(
-                    &mut owner,
-                    &cx,
-                    &subscription_caller,
-                    &cancellation,
-                )
-                .await;
+                open_catalog_with_lifetime(&mut owner, &cx, &subscription_caller, &cancellation)
+                    .await;
                 let _ = crash(&mut owner, &cx).await;
                 if cancel_caller {
                     subscription_caller.set_cancel_requested(true);
@@ -2118,13 +2116,7 @@ done
             let fixture = Fixture::new();
             let mut owner = fixture.connect(&cx, "gated", quick_policy(3)).await;
             let cancellation = McpRequestCancellation::new();
-            open_catalog_with_lifetime(
-                &mut owner,
-                &cx,
-                &subscription_caller,
-                &cancellation,
-            )
-            .await;
+            open_catalog_with_lifetime(&mut owner, &cx, &subscription_caller, &cancellation).await;
             let _ = crash(&mut owner, &cx).await;
             let recovery_cancellation = McpRequestCancellation::new();
             let mut recovery = Box::pin(owner.recover(&cx, &recovery_cancellation));

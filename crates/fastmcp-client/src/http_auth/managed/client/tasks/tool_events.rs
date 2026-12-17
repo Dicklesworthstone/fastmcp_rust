@@ -71,8 +71,7 @@ impl EventBudget {
         // through Value can change the spelling of an integer exponent.
         let next_progress = match notification {
             ServerNotification::Progress(progress) => {
-                if marker
-                    .is_none_or(|expected| !expected.correlates_with(&progress.progress_token))
+                if marker.is_none_or(|expected| !expected.correlates_with(&progress.progress_token))
                     || self
                         .last_progress
                         .as_ref()
@@ -330,7 +329,11 @@ mod tests {
         budget.admit(Some(&marker), &progress(alias, "1")).unwrap();
         let bytes = budget.bytes;
         for (token, value) in [(json!(42), "1.0"), (json!("42"), "9"), (json!(43), "9")] {
-            assert!(budget.admit(Some(&marker), &progress(token, value)).is_err());
+            assert!(
+                budget
+                    .admit(Some(&marker), &progress(token, value))
+                    .is_err()
+            );
             assert_eq!((budget.remaining, budget.bytes), (1, bytes));
             assert_eq!(budget.last_progress.as_ref().unwrap().as_str(), "1");
         }

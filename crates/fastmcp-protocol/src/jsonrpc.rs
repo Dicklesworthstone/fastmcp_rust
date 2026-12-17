@@ -232,7 +232,9 @@ fn encode_bounded_json<T: Serialize + ?Sized>(
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes.len() > self.max.saturating_sub(self.bytes.len()) {
                 self.exceeded = true;
-                return Err(io::Error::other("JSON encoding exceeds the configured byte limit"));
+                return Err(io::Error::other(
+                    "JSON encoding exceeds the configured byte limit",
+                ));
             }
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
@@ -493,8 +495,13 @@ pub fn admit_raw_json_for_value(
     document_byte_limit: usize,
     top_level: RawJsonTopLevel,
 ) -> Result<(), RawJsonAdmissionFailure> {
-    scan_raw_json_document(bytes, document_byte_limit, top_level, ScanMode::SerdeValue(0))
-        .map(|_| ())
+    scan_raw_json_document(
+        bytes,
+        document_byte_limit,
+        top_level,
+        ScanMode::SerdeValue(0),
+    )
+    .map(|_| ())
 }
 
 /// Additive costs of an admitted value, excluding its containing key or array slot.
@@ -2322,8 +2329,14 @@ mod tests {
         let result = br#"{"jsonrpc":"2.0","result":{"reading":{"$serde_json::private::Number":"123"}},"id":1}"#;
         let error = br#"{"jsonrpc":"2.0","error":{"code":-1,"message":"m","data":{"a":1,"$serde_json::private::Raw\u0056alue":"123"}},"id":1}"#;
         for frame in [request.as_slice(), result, error] {
-            assert_eq!(admit_raw_jsonrpc_document(frame, frame.len()), Err(reserved));
-            assert_eq!(admit_raw_jsonrpc_envelope(frame, frame.len()), Err(reserved));
+            assert_eq!(
+                admit_raw_jsonrpc_document(frame, frame.len()),
+                Err(reserved)
+            );
+            assert_eq!(
+                admit_raw_jsonrpc_envelope(frame, frame.len()),
+                Err(reserved)
+            );
             assert_eq!(
                 admit_frame(&mut frames, frame).unwrap_err(),
                 JsonRpcAdmissionError::Raw(reserved)
@@ -2349,14 +2362,16 @@ mod tests {
 
     #[test]
     fn direct_rpc_decoding_refuses_value_markers() {
-        let valid =
-            r#"{"jsonrpc":"2.0","method":"m","params":[{"label":"$serde_json::private::Number"}],"id":7}"#;
+        let valid = r#"{"jsonrpc":"2.0","method":"m","params":[{"label":"$serde_json::private::Number"}],"id":7}"#;
         let request = serde_json::from_str::<JsonRpcRequest>(valid).unwrap();
         assert_eq!(request.params.unwrap()[0]["label"], SERDE_JSON_NUMBER_TOKEN);
         let result = r#"{"jsonrpc":"2.0","result":null,"id":7}"#;
         let response = serde_json::from_str::<JsonRpcResponse>(result).unwrap();
         assert_eq!(response.result, Some(Value::Null));
-        assert_eq!(serde_json::from_str::<RequestId>("7").unwrap(), RequestId::Number(7));
+        assert_eq!(
+            serde_json::from_str::<RequestId>("7").unwrap(),
+            RequestId::Number(7)
+        );
         for raw in [
             r#"{"$serde_json::private::Number":"7"}"#,
             r#"{"\u0024serde_json::private::RawValue":"7"}"#,
@@ -2383,7 +2398,10 @@ mod tests {
         for count in [42, 43] {
             let escaped = r"\u0061".repeat(count);
             let frame = format!(r#"{{"jsonrpc":"2.0","result":null,"id":"{escaped}"}}"#);
-            assert_eq!(serde_json::from_str::<JsonRpcResponse>(&frame).is_ok(), count == 42);
+            assert_eq!(
+                serde_json::from_str::<JsonRpcResponse>(&frame).is_ok(),
+                count == 42
+            );
         }
     }
 
@@ -2469,8 +2487,14 @@ mod tests {
                 let error = format!(
                     r#"{{"jsonrpc":"2.0","error":{{"code":-1,"message":"m","data":{source}}},"id":7}}"#
                 );
-                assert_eq!(serde_json::from_str::<JsonRpcRequest>(&request).is_ok(), fits);
-                assert_eq!(serde_json::from_str::<JsonRpcResponse>(&result).is_ok(), fits);
+                assert_eq!(
+                    serde_json::from_str::<JsonRpcRequest>(&request).is_ok(),
+                    fits
+                );
+                assert_eq!(
+                    serde_json::from_str::<JsonRpcResponse>(&result).is_ok(),
+                    fits
+                );
                 assert_eq!(
                     serde_json::from_str::<JsonRpcResponse>(&error).is_ok(),
                     fits_error
@@ -2669,8 +2693,14 @@ mod tests {
             assert!(!id.correlates_with(&RequestId::String(expected.to_string())));
             let response = JsonRpcResponse::success(id, Value::Null);
             let echo = serde_json::to_string(&response).unwrap();
-            assert_eq!(echo, format!(r#"{{"jsonrpc":"2.0","result":null,"id":{lexeme}}}"#));
-            assert_eq!(serde_json::from_str::<JsonRpcResponse>(&echo).unwrap(), response);
+            assert_eq!(
+                echo,
+                format!(r#"{{"jsonrpc":"2.0","result":null,"id":{lexeme}}}"#)
+            );
+            assert_eq!(
+                serde_json::from_str::<JsonRpcResponse>(&echo).unwrap(),
+                response
+            );
         }
         for fractional in ["1E-1", "0.10E0", "-21E-1", "9007199254740993.01E0"] {
             assert!(serde_json::from_str::<RequestId>(fractional).is_err());
@@ -3192,7 +3222,11 @@ mod tests {
     fn strict_message_source_follows_direction() {
         let token = r#"{ "z":1E0, "a":"\u0061" }"#;
         for (fields, is_request, expected) in [
-            (format!(r#""method":"m","p\u0061rams": {token}"#), true, Some(token)),
+            (
+                format!(r#""method":"m","p\u0061rams": {token}"#),
+                true,
+                Some(token),
+            ),
             (format!(r#""r\u0065sult": {token}"#), false, Some(token)),
             (r#""method":"m""#.into(), true, None),
             (r#""method":"m","params":null"#.into(), true, Some("null")),
@@ -3204,11 +3238,13 @@ mod tests {
                 JsonRpcMessage::decode_strict_with_source(text.as_bytes(), text.len()).unwrap();
             assert_eq!(matches!(message, JsonRpcMessage::Request(_)), is_request);
             assert_eq!(source, expected);
-            assert!(JsonRpcMessage::decode_strict_with_source(text.as_bytes(), text.len() - 1)
-                .is_err());
+            assert!(
+                JsonRpcMessage::decode_strict_with_source(text.as_bytes(), text.len() - 1).is_err()
+            );
             let mixed = format!(r#"{{"jsonrpc":"2.0","id":1,{fields},"result":null}}"#);
-            assert!(JsonRpcMessage::decode_strict_with_source(mixed.as_bytes(), mixed.len())
-                .is_err());
+            assert!(
+                JsonRpcMessage::decode_strict_with_source(mixed.as_bytes(), mixed.len()).is_err()
+            );
         }
     }
 
@@ -3366,7 +3402,11 @@ mod tests {
                 message: "discovery refusal".to_owned(),
                 data: None,
             };
-            assert_eq!(error.is_recognized_modern_protocol_error(), modern, "{code}");
+            assert_eq!(
+                error.is_recognized_modern_protocol_error(),
+                modern,
+                "{code}"
+            );
             assert_eq!(error.code.as_str(), code, "classification preserves source");
         }
     }

@@ -31,8 +31,9 @@ use serde_json::{Map, Value};
 
 use super::credentials::EnterpriseCredentialProvenance;
 use super::identity::{
-    EnterpriseIdentitySnapshotKey, EnterpriseOidcRelyingPartyConfiguration, EnterpriseOidcSubjectType, OidcSectorDocumentReview,
-    OidcSectorRegistrationRole, OidcSubjectNamespace,
+    EnterpriseIdentitySnapshotKey, EnterpriseOidcRelyingPartyConfiguration,
+    EnterpriseOidcSubjectType, OidcSectorDocumentReview, OidcSectorRegistrationRole,
+    OidcSubjectNamespace,
 };
 use super::policy::{EnterpriseProfile, RequestedEnterpriseScopeSet, TOKEN_EXCHANGE_GRANT};
 use super::response::{
@@ -780,7 +781,9 @@ impl OidcCodeGrant {
     }
 
     pub(super) fn custody_deadline(&self) -> Option<std::time::Instant> {
-        self.persistent_custody.as_ref().map(|guard| guard.valid_until())
+        self.persistent_custody
+            .as_ref()
+            .map(|guard| guard.valid_until())
     }
 
     pub(super) fn admit_credential_snapshot(
@@ -977,12 +980,15 @@ impl OidcCodeResponseAdmission {
         credential: Option<EnterpriseCredentialProvenance>,
         provenance: &fastmcp_transport::GuardedHttpPeerProvenance,
     ) -> Result<EnterpriseResponseOutcome<EnterpriseIdentityAssertion>, OidcCodeFlowError> {
-        let native = credential.map(|credential| -> Result<_, OidcCodeFlowError> {
-            let response_digest = digest(
-                response.body, super::response::MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
-            )?;
-            Ok((credential, provenance.clone(), response_digest))
-        }).transpose()?;
+        let native = credential
+            .map(|credential| -> Result<_, OidcCodeFlowError> {
+                let response_digest = digest(
+                    response.body,
+                    super::response::MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
+                )?;
+                Ok((credential, provenance.clone(), response_digest))
+            })
+            .transpose()?;
         self.admit_token_response_inner(response, keys, received_at, native)
     }
 
@@ -1002,7 +1008,8 @@ impl OidcCodeResponseAdmission {
             return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
         }
         if let Some((credential, _, _)) = &native {
-            credential.check()
+            credential
+                .check()
                 .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
         }
         live(self.created_at, self.expires_at, received_at)?;
@@ -1023,14 +1030,18 @@ impl OidcCodeResponseAdmission {
         if let EnterpriseResponseOutcome::Success { value, .. } = &mut outcome
             && let Some((credential, provenance, response_digest)) = native
         {
-            let custody = self.persistent_custody.take()
+            let custody = self
+                .persistent_custody
+                .take()
                 .ok_or(OidcCodeFlowError::PersistentCustodyUnavailable)?
                 .into_assertion_custody()?;
-            credential.admit_binding(
-                &self.configuration.profile,
-                &custody.snapshot,
-                super::credentials::EnterpriseCredentialRole::Idp,
-            ).map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
+            credential
+                .admit_binding(
+                    &self.configuration.profile,
+                    &custody.snapshot,
+                    super::credentials::EnterpriseCredentialRole::Idp,
+                )
+                .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
             let mut evidence = OidcAuthorizationCodeAssertionEvidence {
                 identity_token_digest: *value.identity().compact_digest().as_bytes(),
                 temporary_access_token_digest: value.temporary_access_token_digest(),
@@ -1148,15 +1159,14 @@ impl OidcAuthorizationCodeAssertionEvidence {
     }
 
     /// Peer provenance already verified by the sealed native POST dispatcher.
-    pub const fn token_response_provenance(
-        &self,
-    ) -> &fastmcp_transport::GuardedHttpPeerProvenance {
+    pub const fn token_response_provenance(&self) -> &fastmcp_transport::GuardedHttpPeerProvenance {
         &self.provenance
     }
 
     pub(super) fn check(&self) -> Result<(), OidcCodeFlowError> {
         self.custody.check()?;
-        self.idp_credential.check()
+        self.idp_credential
+            .check()
             .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)
     }
 

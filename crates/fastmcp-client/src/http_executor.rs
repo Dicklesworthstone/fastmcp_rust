@@ -59,8 +59,6 @@ use fastmcp_protocol::tasks_extension::{
     TaskRequestMeta, TaskStatusNotification as FinalTaskStatusNotification,
     UpdateTaskParams as FinalUpdateTaskParams, UpdateTaskResult as FinalUpdateTaskResult,
 };
-#[cfg(feature = "legacy-2024-11-05")]
-use fastmcp_protocol::{CancellationSender, CancellationWireMessage, CorrelationKey};
 use fastmcp_protocol::{
     AdmittedJsonRpcEnvelope, ClientCapabilities, ClientInfo, CompleteResult, CoreDispatchError,
     CoreRequest, CoreResult, FINAL_CLIENT_CAPABILITIES_META_KEY, FINAL_CLIENT_INFO_META_KEY,
@@ -71,6 +69,8 @@ use fastmcp_protocol::{
     JsonRpcResponse, RequestId, SERVER_DISCOVER, ServerDiscoverResult, ServerNotification,
     SubscriptionFilter, decode_strict_jsonrpc_message, decode_strict_jsonrpc_response,
 };
+#[cfg(feature = "legacy-2024-11-05")]
+use fastmcp_protocol::{CancellationSender, CancellationWireMessage, CorrelationKey};
 
 #[cfg(feature = "tasks")]
 use crate::FinalToolCallOutcome;
@@ -85,9 +85,8 @@ use crate::sse::{BoundedSseParser, SseEndOfStream, SseLimits, SseParseError, Sse
 use crate::{
     AsyncMrtrResponderFn, ClientHttpNegotiation, ClientHttpNegotiationDecision,
     ClientHttpNegotiationError, ClientProtocolPlan, CoreMethod, HttpClientError,
-    MAX_MRTR_CONTINUATION_ROUNDS,
-    MAX_MRTR_TOTAL_INPUT_RESPONSES, MrtrInputResponses, MrtrResponderFuture, OperationMrtrResponder,
-    RequestTimeoutPolicy, RequestTimeoutSource,
+    MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES, MrtrInputResponses,
+    MrtrResponderFuture, OperationMrtrResponder, RequestTimeoutPolicy, RequestTimeoutSource,
     ResourceSubscriptionRelations, ReverseRequestHandlers, SubscriptionListenRequest,
     SubscriptionTimeoutPolicy, SyncMrtrResponderFn, mrtr_input_required_for_method,
     mrtr_retry_parameters, validate_protocol_plan_feature,
@@ -1628,7 +1627,10 @@ impl ModernHttpResponseStream {
             .await?;
         if admission == ModernHttpErrorBodyAdmission::JsonRpcError
             && let Ok(envelope) = AdmittedJsonRpcEnvelope::new(&body, maximum_bytes)
-            && envelope.members().iter().any(|member| member.name == "error")
+            && envelope
+                .members()
+                .iter()
+                .any(|member| member.name == "error")
             && let Ok((response, _)) = envelope.decode_response()
             && response.error.is_some()
         {
@@ -3639,7 +3641,11 @@ impl ModernHttpFinalCoreListener {
                     Ok(notification) => notification,
                     Err(error) => return self.fail(error),
                 };
-                if let Err(error) = self.stream.notification_policy.admit(&request, &notification) {
+                if let Err(error) = self
+                    .stream
+                    .notification_policy
+                    .admit(&request, &notification)
+                {
                     return self.fail(ModernHttpFinalCoreListenError::NotificationAdmission(error));
                 }
                 match notification {
@@ -3851,13 +3857,8 @@ async fn listener_from_json_tasks_tool_call(
     let JsonRpcMessage::Response(response) = message else {
         return Err(ModernHttpFinalCoreListenError::UnexpectedTerminalResult);
     };
-    let terminal = decode_final_core_terminal(
-        &core_request,
-        response,
-        source,
-        request_id.clone(),
-        true,
-    )?;
+    let terminal =
+        decode_final_core_terminal(&core_request, response, source, request_id.clone(), true)?;
     Ok(ModernHttpFinalCoreListener {
         stream: ModernHttpSseResponseStream::released(),
         immediate_terminal: Some(terminal),
@@ -5714,7 +5715,6 @@ impl From<McpError> for ModernHttpMrtrError {
 }
 
 impl crate::HttpClient {
-
     /// Calls a Tasks-capable tool and answers each admitted input-required
     /// round with the installed modern handlers.
     ///
@@ -5871,10 +5871,7 @@ impl crate::HttpClient {
         let mut driver = MrtrDriver::new(
             cx,
             deadline,
-            MrtrDriverLimits::new(
-                MAX_MRTR_CONTINUATION_ROUNDS,
-                MAX_MRTR_TOTAL_INPUT_RESPONSES,
-            )?,
+            MrtrDriverLimits::new(MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES)?,
         )?;
         let mut parameters = serde_json::json!({"name": name, "arguments": arguments});
         let mut original_parameters = None;
@@ -5925,11 +5922,8 @@ impl crate::HttpClient {
                     &input_required,
                 )
                 .await?;
-            parameters = mrtr_retry_parameters(
-                original_parameters.clone(),
-                &input_required,
-                responses,
-            )?;
+            parameters =
+                mrtr_retry_parameters(original_parameters.clone(), &input_required, responses)?;
         }
     }
     /// Calls a tool on a modern HTTP peer, awaiting a caller-owned responder
@@ -7345,8 +7339,10 @@ impl ClientHttpConnection {
         request_cx: &Cx,
         parameters: &serde_json::Value,
         request_id: RequestId,
-    ) -> Result<(Arc<LegacySsePersistentReceiver>, LegacyHttpReservedRequest), ClientHttpConnectionError>
-    {
+    ) -> Result<
+        (Arc<LegacySsePersistentReceiver>, LegacyHttpReservedRequest),
+        ClientHttpConnectionError,
+    > {
         let Self::LegacySse(LegacySseConnection {
             client,
             client_capabilities,
@@ -8193,7 +8189,13 @@ impl ClientHttpConnection {
             #[cfg(feature = "legacy-2024-11-05")]
             ClientHttpResponse::Legacy(JsonRpcMessage::Response(response)) => {
                 let result_source = response.retained_result_source().map(str::to_owned);
-                Ok((response, result_source, Instant::now(), Vec::new(), Vec::new()))
+                Ok((
+                    response,
+                    result_source,
+                    Instant::now(),
+                    Vec::new(),
+                    Vec::new(),
+                ))
             }
             #[cfg(feature = "legacy-2024-11-05")]
             ClientHttpResponse::Legacy(JsonRpcMessage::Request(_)) => {
@@ -9551,11 +9553,10 @@ async fn read_typed_http_sse_jsonrpc_response(
     task_method: Option<&'static str>,
 ) -> Result<(JsonRpcResponse, Option<String>), ModernHttpClientError> {
     let maximum_response_bytes = maximum_response_bytes.min(8 * 1024 * 1024);
-    let limits = jsonrpc_sse_limits(maximum_response_bytes, 32).ok_or(
-        ModernHttpClientError::Executor(ModernHttpExecutorError::ResponseBodyTooLarge {
-            maximum_bytes: 0,
-        }),
-    )?;
+    let limits =
+        jsonrpc_sse_limits(maximum_response_bytes, 32).ok_or(ModernHttpClientError::Executor(
+            ModernHttpExecutorError::ResponseBodyTooLarge { maximum_bytes: 0 },
+        ))?;
     let mut stream = response
         .into_sse_stream(limits)
         .map_err(ModernHttpClientError::Executor)?;
@@ -9600,8 +9601,8 @@ async fn read_typed_http_sse_jsonrpc_response(
                 return Ok((response, source.map(str::to_owned)));
             }
             JsonRpcMessage::Request(request) if request.is_notification() => {
-                interleaved_control_frames = interleaved_control_frames.checked_add(1).ok_or_else(
-                    || {
+                interleaved_control_frames =
+                    interleaved_control_frames.checked_add(1).ok_or_else(|| {
                         stream.close();
                         typed_http_response_error(
                             TypedHttpResponseAdmissionError::JsonRpc(
@@ -9609,8 +9610,7 @@ async fn read_typed_http_sse_jsonrpc_response(
                             ),
                             task_method,
                         )
-                    },
-                )?;
+                    })?;
                 if interleaved_control_frames > MAX_MODERN_HTTP_INTERLEAVED_CONTROL_FRAMES {
                     stream.close();
                     return Err(typed_http_response_error(
@@ -9620,18 +9620,16 @@ async fn read_typed_http_sse_jsonrpc_response(
                         task_method,
                     ));
                 }
-                let notification =
-                    decode_final_http_server_notification(&request, source).map_err(
-                        |_| {
-                            stream.close();
-                            typed_http_response_error(
-                                TypedHttpResponseAdmissionError::JsonRpc(
-                                    JsonRpcAdmissionError::InvalidEnvelope,
-                                ),
-                                task_method,
-                            )
-                        },
-                    )?;
+                let notification = decode_final_http_server_notification(&request, source)
+                    .map_err(|_| {
+                        stream.close();
+                        typed_http_response_error(
+                            TypedHttpResponseAdmissionError::JsonRpc(
+                                JsonRpcAdmissionError::InvalidEnvelope,
+                            ),
+                            task_method,
+                        )
+                    })?;
                 stream
                     .notification_policy
                     .admit(&request, &notification)
@@ -11084,7 +11082,8 @@ impl ModernHttpClient {
             );
             let (result, prepared_parameters) = match cancellation {
                 Some(token) => {
-                    crate::wait_for_mrtr_operation(cx, Some(token), driver.deadline(), round).await?
+                    crate::wait_for_mrtr_operation(cx, Some(token), driver.deadline(), round)
+                        .await?
                 }
                 None => await_mrtr_until(cx, driver.deadline(), round).await?,
             };
@@ -11136,7 +11135,6 @@ impl ModernHttpClient {
             parameters = retry_parameters;
         }
     }
-
 
     /// Executes one Tasks-authorized tool round without following it. Only the
     /// caller-owned driver selects whether another round is permitted.
@@ -12198,14 +12196,19 @@ impl LegacyHttpProgress {
                 .queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let notification = queue.notifications.pop_front().map(|(notification, bytes)| {
-                queue.bytes -= bytes;
-                notification
-            });
+            let notification = queue
+                .notifications
+                .pop_front()
+                .map(|(notification, bytes)| {
+                    queue.bytes -= bytes;
+                    notification
+                });
             let previous = if notification.is_some() {
                 queue.waker.take()
             } else {
-                queue.waker.replace(replacement.take().expect("replacement waker is present"))
+                queue
+                    .waker
+                    .replace(replacement.take().expect("replacement waker is present"))
             };
             (notification, previous)
         };
@@ -12572,12 +12575,13 @@ fn retire_abandoned_persistent_waiter(
         .progress_marker
         .clone()
     {
-        state
-            .retired_progress_markers
-            .insert(key.clone(), LegacyRetiredProgress {
+        state.retired_progress_markers.insert(
+            key.clone(),
+            LegacyRetiredProgress {
                 marker,
                 captured: waiter.progress.is_some(),
-            });
+            },
+        );
     }
     effects.retired_waiters.push(waiter);
     state.pending_changed(effects);
@@ -12623,12 +12627,13 @@ fn cancel_legacy_persistent_request(
             .progress_marker
             .clone()
         {
-            state
-                .retired_progress_markers
-                .insert(key, LegacyRetiredProgress {
+            state.retired_progress_markers.insert(
+                key,
+                LegacyRetiredProgress {
                     marker,
                     captured: waiter.progress.is_some(),
-                });
+                },
+            );
         }
         waiter
     };
@@ -12664,7 +12669,9 @@ fn route_legacy_persistent_progress(
         .and_then(|params| crate::parse_valid_client_progress(params, None));
     let bytes = admitted.as_ref().map(|_| {
         serde_json::to_vec(&notification)
-            .map_or(MAX_QUEUED_LEGACY_REQUEST_PROGRESS_BYTES + 1, |encoded| encoded.len())
+            .map_or(MAX_QUEUED_LEGACY_REQUEST_PROGRESS_BYTES + 1, |encoded| {
+                encoded.len()
+            })
     });
     let mut effects = LegacySseDeferredEffects::default();
     let retired = {
@@ -12726,7 +12733,10 @@ fn route_legacy_persistent_progress(
             return None;
         }
         drop(queue);
-        let waiter = state.pending.remove(&key).expect("progress owner is still pending");
+        let waiter = state
+            .pending
+            .remove(&key)
+            .expect("progress owner is still pending");
         state.pending_changed(&mut effects);
         // Admission reserves this slot before POST. Keep a defensive bound
         // for internal callers that construct state directly.
@@ -12735,14 +12745,21 @@ fn route_legacy_persistent_progress(
             state.stop(&mut effects);
             return None;
         }
-        state.cancelled_response_ids.push_back(owner.request_id.clone());
-        state.retired_progress_markers.insert(key, LegacyRetiredProgress {
-            marker: owner.marker.clone(),
-            captured: true,
-        });
+        state
+            .cancelled_response_ids
+            .push_back(owner.request_id.clone());
+        state.retired_progress_markers.insert(
+            key,
+            LegacyRetiredProgress {
+                marker: owner.marker.clone(),
+                captured: true,
+            },
+        );
         waiter
     };
-    let _ = retired.sender.send(cx, LegacyPersistentResponse::ProgressQueueFull);
+    let _ = retired
+        .sender
+        .send(cx, LegacyPersistentResponse::ProgressQueueFull);
     drop(effects);
     None
 }
@@ -13351,11 +13368,9 @@ impl LegacySsePersistentReceiver {
                                 Err(_) => break,
                             }
                         }
-                        let Some(notification) = route_legacy_persistent_progress(
-                            &task_state,
-                            &child_cx,
-                            notification,
-                        ) else {
+                        let Some(notification) =
+                            route_legacy_persistent_progress(&task_state, &child_cx, notification)
+                        else {
                             // Buffered SSE events may otherwise monopolize a
                             // scheduler turn and fill even an active owner's
                             // queue before its waiter can run.
@@ -13516,8 +13531,7 @@ impl LegacySsePersistentReceiver {
     async fn retire_with_cx(&self, cx: &Cx) -> Result<(), ClientHttpConnectionError> {
         self.stop();
         let deadline = cx.now().saturating_add_nanos(
-            u64::try_from(crate::REVERSE_CALLBACK_SHUTDOWN_TIMEOUT.as_nanos())
-                .unwrap_or(u64::MAX),
+            u64::try_from(crate::REVERSE_CALLBACK_SHUTDOWN_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
         );
         loop {
             cx.checkpoint().map_err(|_| {
@@ -13570,11 +13584,7 @@ impl LegacySsePersistentReceiver {
                 ));
             }
             let remaining = std::time::Duration::from_nanos(deadline.duration_since(now));
-            asupersync::time::sleep(
-                now,
-                remaining.min(crate::REVERSE_CALLBACK_POLL_SLICE),
-            )
-            .await;
+            asupersync::time::sleep(now, remaining.min(crate::REVERSE_CALLBACK_POLL_SLICE)).await;
         }
     }
 
@@ -13631,10 +13641,7 @@ impl LegacySsePersistentReceiver {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.stopped
-                && matches!(
-                    error.error,
-                    LegacySseHttpClientError::StreamGenerationEnded
-                )
+                && matches!(error.error, LegacySseHttpClientError::StreamGenerationEnded)
             {
                 state.stopped_error()
             } else {
@@ -13708,7 +13715,10 @@ impl LegacySsePersistentReceiver {
             // progress consumer can therefore fail locally without forcing
             // the reader to abandon sibling correlation state.
             if state.pending.len() >= MAX_PERSISTENT_LEGACY_RESPONSE_WAITERS
-                || state.pending.len().saturating_add(state.cancelled_response_ids.len())
+                || state
+                    .pending
+                    .len()
+                    .saturating_add(state.cancelled_response_ids.len())
                     >= MAX_QUEUED_LEGACY_CANCELLED_RESPONSE_IDS
             {
                 return Err(ClientHttpConnectionError::LegacyPersistentResponseQueueFull);
@@ -13727,20 +13737,19 @@ impl LegacySsePersistentReceiver {
             }
             if let Some(marker) = &marker
                 && (state.retired_progress_markers.values().any(|retired| {
-                        (progress.is_some() || retired.captured)
-                            && retired.marker.correlates_with(marker)
-                    })
-                    || state.pending.values().any(|waiter| {
-                        (progress.is_some() || waiter.progress.is_some())
-                            && waiter
-                                .deadline
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .response
-                                .progress_marker
-                                .as_ref()
-                                .is_some_and(|active| active.correlates_with(marker))
-                    }))
+                    (progress.is_some() || retired.captured)
+                        && retired.marker.correlates_with(marker)
+                }) || state.pending.values().any(|waiter| {
+                    (progress.is_some() || waiter.progress.is_some())
+                        && waiter
+                            .deadline
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .response
+                            .progress_marker
+                            .as_ref()
+                            .is_some_and(|active| active.correlates_with(marker))
+                }))
             {
                 return Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse);
             }
@@ -16237,11 +16246,9 @@ mod tests {
                 else {
                     panic!("progress is a notification");
                 };
-                let notification = super::decode_final_http_server_notification(
-                    &notification_request,
-                    params,
-                )
-                .expect("exact progress parameters admit independently of correlation");
+                let notification =
+                    super::decode_final_http_server_notification(&notification_request, params)
+                        .expect("exact progress parameters admit independently of correlation");
                 assert_eq!(
                     policy.admit(&notification_request, &notification).is_ok(),
                     accepted,
@@ -16272,9 +16279,9 @@ mod tests {
         use asupersync::runtime::RuntimeBuilder;
 
         use super::CountingWake;
-        use crate::http_executor::{MAX_READY_SSE_BODY_FRAMES_PER_TURN, poll_sse_body_frame};
         #[cfg(feature = "legacy-2024-11-05")]
         use crate::http_executor::{LegacySseEvent, LegacySseParser};
+        use crate::http_executor::{MAX_READY_SSE_BODY_FRAMES_PER_TURN, poll_sse_body_frame};
         use crate::sse::{BoundedSseParser, SseLimits};
 
         const SOURCE: &str =
@@ -16333,7 +16340,10 @@ mod tests {
                 Poll::Ready(Ok(bytes.len()))
             }
 
-            fn poll_flush(self: Pin<&mut Self>, _task_cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _task_cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
                 Poll::Ready(Ok(()))
             }
 
@@ -16507,11 +16517,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 steps.push(payload_chunk());
                 let mut parser = modern_parser();
-                assert_ready_burst_yields(
-                    steps,
-                    |bytes| modern_payload(&mut parser, bytes),
-                    false,
-                );
+                assert_ready_burst_yields(steps, |bytes| modern_payload(&mut parser, bytes), false);
             }
         }
 
@@ -16534,11 +16540,7 @@ mod tests {
                 .collect::<Vec<_>>();
             steps.push(payload_chunk());
             let mut parser = LegacySseParser::default();
-            assert_ready_burst_yields(
-                steps,
-                |bytes| legacy_payload(&mut parser, bytes),
-                false,
-            );
+            assert_ready_burst_yields(steps, |bytes| legacy_payload(&mut parser, bytes), false);
         }
 
         #[cfg(feature = "legacy-2024-11-05")]
@@ -16556,7 +16558,9 @@ mod tests {
 
         #[test]
         fn sse_body_budget_native_pending_resets_the_next_turn_allowance() {
-            let mut steps = (0..3).map(|_| chunk(b": keepalive\n\n")).collect::<Vec<_>>();
+            let mut steps = (0..3)
+                .map(|_| chunk(b": keepalive\n\n"))
+                .collect::<Vec<_>>();
             steps.push(ReadStep::Pending);
             steps.extend((0..MAX_READY_SSE_BODY_FRAMES_PER_TURN).map(|_| chunk(b"\n")));
             steps.push(payload_chunk());
@@ -16600,7 +16604,10 @@ mod tests {
                 }));
                 let mut task_cx = Context::from_waker(Waker::noop());
                 assert!(wait.as_mut().poll(&mut task_cx).is_pending());
-                assert_eq!(reads.load(Ordering::SeqCst), MAX_READY_SSE_BODY_FRAMES_PER_TURN);
+                assert_eq!(
+                    reads.load(Ordering::SeqCst),
+                    MAX_READY_SSE_BODY_FRAMES_PER_TURN
+                );
                 let result = wait.as_mut().poll(&mut task_cx);
                 if malformed {
                     assert!(matches!(result, Poll::Ready(Err(_))), "{result:?}");
@@ -18677,18 +18684,15 @@ mod tests {
         let wire: serde_json::Value =
             serde_json::from_slice(&req.body).expect("decode encoded JSON-RPC request");
         assert_eq!(
-            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
-                ["io.modelcontextprotocol/enterprise-managed-authorization"],
+            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]["io.modelcontextprotocol/enterprise-managed-authorization"],
             serde_json::json!({})
         );
         assert_eq!(
-            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
-                ["io.modelcontextprotocol/tasks"],
+            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]["io.modelcontextprotocol/tasks"],
             serde_json::json!({})
         );
         assert_eq!(
-            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
-                ["com.example/custom"],
+            wire["params"]["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]["com.example/custom"],
             serde_json::json!({"mode": "strict"})
         );
 
@@ -19438,7 +19442,10 @@ mod tests {
                     assert!(client.take_final_cache_ttl_diagnostics().is_empty());
                     let Some((millis, reason)) = expected else {
                         assert!(
-                            matches!(event, Err(ModernHttpFinalCoreListenError::TerminalResult(_))),
+                            matches!(
+                                event,
+                                Err(ModernHttpFinalCoreListenError::TerminalResult(_))
+                            ),
                             "SSE={sse}, {member}"
                         );
                         continue;
@@ -19569,7 +19576,8 @@ mod tests {
                     }
                     continue;
                 }
-                let FinalCoreResult::ResourcesRead { result, diagnostic } = terminal.unwrap() else {
+                let FinalCoreResult::ResourcesRead { result, diagnostic } = terminal.unwrap()
+                else {
                     panic!("expected complete resource after retry");
                 };
                 assert_eq!(result.payload.ttl_ms.as_str(), "0");
@@ -22311,7 +22319,8 @@ mod tests {
                     };
                     base.status = fastmcp_protocol::FinalTaskStatus::Cancelled;
                 } else if case == "invalid-ledger" {
-                    let crate::FinalTask::InputRequired { input_requests, .. } = &mut invalid else {
+                    let crate::FinalTask::InputRequired { input_requests, .. } = &mut invalid
+                    else {
                         unreachable!();
                     };
                     let roots = input_requests["roots-a"].clone();
@@ -22738,7 +22747,10 @@ mod tests {
             envelope.to_string(),
             serde_json::to_string_pretty(&envelope).unwrap(),
         ] {
-            let wire = format!("\u{feff}data: {}\r\n\r\n", payload.replace('\n', "\r\ndata: "));
+            let wire = format!(
+                "\u{feff}data: {}\r\n\r\n",
+                payload.replace('\n', "\r\ndata: ")
+            );
             let request = |maximum| {
                 run_public_http_tasks_response_with_log_level(
                     "tasks/get",
@@ -28926,8 +28938,8 @@ mod tests {
 
         fn peer(
             script: impl FnOnce(&TcpListener, &mut TcpStream, &mpsc::Receiver<()>, Instant)
-                + Send
-                + 'static,
+            + Send
+            + 'static,
         ) -> (String, String, mpsc::SyncSender<()>, thread::JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -28971,21 +28983,35 @@ mod tests {
         }
 
         fn progress(sse: &mut TcpStream, marker: serde_json::Value, value: usize) {
-            message(sse, serde_json::json!({
-                "jsonrpc":"2.0", "method":"notifications/progress",
-                "params":{"progressToken":marker, "progress":value}
-            }));
+            message(
+                sse,
+                serde_json::json!({
+                    "jsonrpc":"2.0", "method":"notifications/progress",
+                    "params":{"progressToken":marker, "progress":value}
+                }),
+            );
         }
 
         fn terminal(sse: &mut TcpStream, id: i64) {
-            message(sse, serde_json::json!({"jsonrpc":"2.0", "id":id, "result":{}}));
+            message(
+                sse,
+                serde_json::json!({"jsonrpc":"2.0", "id":id, "result":{}}),
+            );
         }
 
         fn connection(cx: &Cx, sse: &str, messages: &str) -> ClientHttpConnection {
             runtime_block_on(ClientHttpConnection::connect(
                 cx,
-                plan("http://127.0.0.1:9/mcp", sse, messages, ProtocolPolicy::LegacyOnly),
-                ClientInfo { name: "live-progress".to_owned(), version: "1".to_owned() },
+                plan(
+                    "http://127.0.0.1:9/mcp",
+                    sse,
+                    messages,
+                    ProtocolPolicy::LegacyOnly,
+                ),
+                ClientInfo {
+                    name: "live-progress".to_owned(),
+                    version: "1".to_owned(),
+                },
                 ClientCapabilities::default(),
             ))
             .unwrap()
@@ -28994,7 +29020,10 @@ mod tests {
         async fn drive_until(mut ready: impl FnMut() -> bool) {
             let deadline = Instant::now() + LEGACY_TEST_PEER_BOUND;
             while !ready() {
-                assert!(Instant::now() < deadline, "legacy progress state settles within its bound");
+                assert!(
+                    Instant::now() < deadline,
+                    "legacy progress state settles within its bound"
+                );
                 asupersync::runtime::yield_now().await;
             }
         }
@@ -29008,13 +29037,19 @@ mod tests {
                 assert_eq!(post(listener, stop, deadline)["id"], 92);
                 progress(stream, serde_json::json!("foreign"), 1);
                 progress(stream, serde_json::json!("7"), 1);
-                message(stream, serde_json::json!({
-                    "jsonrpc":"2.0", "method":"notifications/resources/list_changed"
-                }));
-                message(stream, serde_json::json!({
-                    "jsonrpc":"2.0", "method":"notifications/progress",
-                    "params":{"progressToken":"work", "progress":0, "unexpected":true}
-                }));
+                message(
+                    stream,
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "method":"notifications/resources/list_changed"
+                    }),
+                );
+                message(
+                    stream,
+                    serde_json::json!({
+                        "jsonrpc":"2.0", "method":"notifications/progress",
+                        "params":{"progressToken":"work", "progress":0, "unexpected":true}
+                    }),
+                );
                 for value in 1..=96 {
                     progress(stream, serde_json::json!("work"), value);
                     // The terminal result cannot be sent until the caller has
@@ -29033,40 +29068,71 @@ mod tests {
                 wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
                 finish_chunked_sse(stream);
             });
-            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
-                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
-            });
+            let cx = HTTP_TEST_RUNTIME
+                .with(|runtime| runtime.request_cx_with_budget(asupersync::Budget::INFINITE));
             let mut connection = connection(&cx, &sse, &messages);
             runtime_block_on(async {
-                let mut first = connection.start_legacy_request_with_progress(
-                    &cx, "ping", serde_json::json!({"_meta":{"progressToken":"work"}}), RequestId::Number(91),
-                ).await.unwrap();
-                assert!(matches!(connection.start_legacy_request(
-                    &cx, "ping", serde_json::json!({"_meta":{"progressToken":"work"}}), RequestId::Number(99),
-                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
-                let mut sibling = connection.start_legacy_request_with_progress(
-                    &cx, "ping", serde_json::json!({"_meta":{"progressToken":7}}), RequestId::Number(92),
-                ).await.unwrap();
+                let mut first = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        serde_json::json!({"_meta":{"progressToken":"work"}}),
+                        RequestId::Number(91),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    connection
+                        .start_legacy_request(
+                            &cx,
+                            "ping",
+                            serde_json::json!({"_meta":{"progressToken":"work"}}),
+                            RequestId::Number(99),
+                        )
+                        .await,
+                    Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)
+                ));
+                let mut sibling = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        serde_json::json!({"_meta":{"progressToken":7}}),
+                        RequestId::Number(92),
+                    )
+                    .await
+                    .unwrap();
                 let mut seen = 0;
-                let result = first.wait_with_progress(&cx, |notification| {
-                    seen += 1;
-                    assert_eq!(notification.params.as_ref().unwrap()["progress"], seen);
-                    observed.try_send(()).unwrap();
-                }).await.unwrap();
-                assert!(matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(91))));
+                let result = first
+                    .wait_with_progress(&cx, |notification| {
+                        seen += 1;
+                        assert_eq!(notification.params.as_ref().unwrap()["progress"], seen);
+                        observed.try_send(()).unwrap();
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(91)))
+                );
                 assert_eq!(seen, 96);
                 let mut sibling_seen = Vec::new();
-                let result = sibling.wait_with_progress(&cx, |notification| {
-                    sibling_seen.push(notification.params.unwrap()["progress"].clone());
-                }).await.unwrap();
-                assert!(matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(92))));
+                let result = sibling
+                    .wait_with_progress(&cx, |notification| {
+                        sibling_seen.push(notification.params.unwrap()["progress"].clone());
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(92)))
+                );
                 assert_eq!(sibling_seen, vec![serde_json::json!(42)]);
                 let foreign = connection.take_legacy_notification().unwrap();
                 assert_eq!(foreign.params.unwrap()["progressToken"], "foreign");
                 let string_marker = connection.take_legacy_notification().unwrap();
                 assert_eq!(string_marker.params.unwrap()["progressToken"], "7");
-                assert_eq!(connection.take_legacy_notification().unwrap().method,
-                    "notifications/resources/list_changed");
+                assert_eq!(
+                    connection.take_legacy_notification().unwrap().method,
+                    "notifications/resources/list_changed"
+                );
                 assert!(connection.take_legacy_notification().is_none());
             });
             done.send(()).unwrap();
@@ -29082,18 +29148,24 @@ mod tests {
                 assert_eq!(post(listener, stop, deadline)["id"], 92);
                 wait_release.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
                 for value in 1..=96 {
-                    let mut parameters = serde_json::json!({"progressToken":"stalled", "progress":value});
+                    let mut parameters =
+                        serde_json::json!({"progressToken":"stalled", "progress":value});
                     if bytes && value <= 2 {
                         parameters["message"] = serde_json::json!("x".repeat(600 * 1024));
                     }
-                    message(stream, serde_json::json!({
-                        "jsonrpc":"2.0", "method":"notifications/progress", "params":parameters
-                    }));
+                    message(
+                        stream,
+                        serde_json::json!({
+                            "jsonrpc":"2.0", "method":"notifications/progress", "params":parameters
+                        }),
+                    );
                 }
                 terminal(stream, 92);
                 wait_late.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
                 // Rejected duplicate tokens must not have emitted a POST.
-                assert!(matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+                assert!(
+                    matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+                );
                 terminal(stream, 91);
                 assert_eq!(post(listener, stop, deadline)["id"], 95);
                 progress(stream, serde_json::json!("stalled"), 1);
@@ -29101,44 +29173,96 @@ mod tests {
                 wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
                 finish_chunked_sse(stream);
             });
-            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
-                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
-            });
+            let cx = HTTP_TEST_RUNTIME
+                .with(|runtime| runtime.request_cx_with_budget(asupersync::Budget::INFINITE));
             let mut connection = connection(&cx, &sse, &messages);
             runtime_block_on(async {
                 let parameters = serde_json::json!({"_meta":{"progressToken":"stalled"}});
-                let mut first = connection.start_legacy_request_with_progress(
-                    &cx, "ping", parameters.clone(), RequestId::Number(91),
-                ).await.unwrap();
-                let mut sibling = connection.start_legacy_request(
-                    &cx, "ping", serde_json::json!({}), RequestId::Number(92),
-                ).await.unwrap();
+                let mut first = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        parameters.clone(),
+                        RequestId::Number(91),
+                    )
+                    .await
+                    .unwrap();
+                let mut sibling = connection
+                    .start_legacy_request(&cx, "ping", serde_json::json!({}), RequestId::Number(92))
+                    .await
+                    .unwrap();
                 release.send(()).unwrap();
                 // Deliberately do not poll the owner's callback until its
                 // bounded queue has overflowed; the sibling still completes.
                 let sibling_result = sibling.wait(&cx).await.unwrap();
-                assert!(matches!(sibling_result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(92))));
+                assert!(
+                    matches!(sibling_result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(92)))
+                );
                 let mut retained = 0;
-                assert!(matches!(first.wait_with_progress(&cx, |_| retained += 1).await,
-                    Err(ClientHttpConnectionError::LegacyProgressQueueFull { request_id: RequestId::Number(91) })));
+                assert!(matches!(
+                    first.wait_with_progress(&cx, |_| retained += 1).await,
+                    Err(ClientHttpConnectionError::LegacyProgressQueueFull {
+                        request_id: RequestId::Number(91)
+                    })
+                ));
                 assert_eq!(retained, if bytes { 1 } else { 64 });
                 assert!(connection.take_legacy_notification().is_none());
-                assert!(matches!(connection.start_legacy_request(
-                    &cx, "ping", parameters.clone(), RequestId::Number(93),
-                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
-                assert!(matches!(connection.start_legacy_request_with_progress(
-                    &cx, "ping", parameters.clone(), RequestId::Number(94),
-                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
+                assert!(matches!(
+                    connection
+                        .start_legacy_request(
+                            &cx,
+                            "ping",
+                            parameters.clone(),
+                            RequestId::Number(93),
+                        )
+                        .await,
+                    Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)
+                ));
+                assert!(matches!(
+                    connection
+                        .start_legacy_request_with_progress(
+                            &cx,
+                            "ping",
+                            parameters.clone(),
+                            RequestId::Number(94),
+                        )
+                        .await,
+                    Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)
+                ));
                 let receiver = connection.legacy_persistent_receiver().unwrap();
                 assert!(!receiver.state.lock().unwrap().stopped);
                 late.send(()).unwrap();
-                drive_until(|| receiver.state.lock().unwrap().cancelled_response_ids.is_empty()).await;
-                assert!(receiver.state.lock().unwrap().retired_progress_markers.is_empty());
-                let mut reused = connection.start_legacy_request_with_progress(
-                    &cx, "ping", parameters, RequestId::Number(95),
-                ).await.unwrap();
+                drive_until(|| {
+                    receiver
+                        .state
+                        .lock()
+                        .unwrap()
+                        .cancelled_response_ids
+                        .is_empty()
+                })
+                .await;
+                assert!(
+                    receiver
+                        .state
+                        .lock()
+                        .unwrap()
+                        .retired_progress_markers
+                        .is_empty()
+                );
+                let mut reused = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        parameters,
+                        RequestId::Number(95),
+                    )
+                    .await
+                    .unwrap();
                 let mut reused_seen = 0;
-                reused.wait_with_progress(&cx, |_| reused_seen += 1).await.unwrap();
+                reused
+                    .wait_with_progress(&cx, |_| reused_seen += 1)
+                    .await
+                    .unwrap();
                 assert_eq!(reused_seen, 1);
             });
             done.send(()).unwrap();
@@ -29175,26 +29299,35 @@ mod tests {
                 wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
                 finish_chunked_sse(stream);
             });
-            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
-                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
-            });
+            let cx = HTTP_TEST_RUNTIME
+                .with(|runtime| runtime.request_cx_with_budget(asupersync::Budget::INFINITE));
             let mut connection = connection(&cx, &sse, &messages);
             runtime_block_on(async {
                 let parameters = serde_json::json!({"_meta":{"progressToken":"retired"}});
-                let mut first = connection.start_legacy_request_with_progress(
-                    &cx, "ping", parameters.clone(), RequestId::Number(91),
-                ).await.unwrap();
-                let mut sibling = connection.start_legacy_request(
-                    &cx, "ping", serde_json::json!({}), RequestId::Number(92),
-                ).await.unwrap();
+                let mut first = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        parameters.clone(),
+                        RequestId::Number(91),
+                    )
+                    .await
+                    .unwrap();
+                let mut sibling = connection
+                    .start_legacy_request(&cx, "ping", serde_json::json!({}), RequestId::Number(92))
+                    .await
+                    .unwrap();
                 if drop_owner {
                     drop(first);
                 } else {
                     first.cancel(&cx, None).await.unwrap();
                 }
-                assert!(matches!(connection.start_legacy_request(
-                    &cx, "ping", parameters, RequestId::Number(93),
-                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
+                assert!(matches!(
+                    connection
+                        .start_legacy_request(&cx, "ping", parameters, RequestId::Number(93),)
+                        .await,
+                    Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)
+                ));
                 release.send(()).unwrap();
                 assert!(matches!(sibling.wait(&cx).await.unwrap(),
                     JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(92))));
@@ -29231,9 +29364,8 @@ mod tests {
                 wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
                 finish_chunked_sse(stream);
             });
-            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
-                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
-            });
+            let cx = HTTP_TEST_RUNTIME
+                .with(|runtime| runtime.request_cx_with_budget(asupersync::Budget::INFINITE));
             let mut connection = connection(&cx, &sse, &messages);
             runtime_block_on(async {
                 let number = serde_json::json!({"_meta":{"progressToken":42}});
@@ -29255,12 +29387,7 @@ mod tests {
                     Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)
                 ));
                 let mut sibling = connection
-                    .start_legacy_request_with_progress(
-                        &cx,
-                        "ping",
-                        string,
-                        RequestId::Number(92),
-                    )
+                    .start_legacy_request_with_progress(&cx, "ping", string, RequestId::Number(92))
                     .await
                     .unwrap();
                 let mut seen = Vec::new();
@@ -29275,12 +29402,7 @@ mod tests {
                 // A terminal releases the token. Cancellation retains it
                 // until the reader drains that request's late terminal.
                 let mut next = connection
-                    .start_legacy_request_with_progress(
-                        &cx,
-                        "ping",
-                        alias,
-                        RequestId::Number(93),
-                    )
+                    .start_legacy_request_with_progress(&cx, "ping", alias, RequestId::Number(93))
                     .await
                     .unwrap();
                 next.cancel(&cx, None).await.unwrap();
@@ -29339,40 +29461,81 @@ mod tests {
                 wait_done.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
                 finish_chunked_sse(stream);
             });
-            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
-                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
-            });
+            let cx = HTTP_TEST_RUNTIME
+                .with(|runtime| runtime.request_cx_with_budget(asupersync::Budget::INFINITE));
             let mut connection = connection(&cx, &sse, &messages);
             runtime_block_on(async {
                 let parameters = serde_json::json!({"_meta":{"progressToken":"ordinary"}});
-                let first = connection.start_legacy_request(
-                    &cx, "ping", parameters.clone(), RequestId::Number(91),
-                ).await.unwrap();
-                let mut sibling = connection.start_legacy_request(
-                    &cx, "ping", serde_json::json!({}), RequestId::Number(92),
-                ).await.unwrap();
+                let first = connection
+                    .start_legacy_request(&cx, "ping", parameters.clone(), RequestId::Number(91))
+                    .await
+                    .unwrap();
+                let mut sibling = connection
+                    .start_legacy_request(&cx, "ping", serde_json::json!({}), RequestId::Number(92))
+                    .await
+                    .unwrap();
                 drop(first);
                 release.send(()).unwrap();
                 sibling.wait(&cx).await.unwrap();
-                assert_eq!(connection.take_legacy_notification().unwrap().params.unwrap()["progress"], 1);
-                assert!(matches!(connection.start_legacy_request_with_progress(
-                    &cx, "ping", parameters.clone(), RequestId::Number(93),
-                ).await, Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)));
-                let mut alias = connection.start_legacy_request(
-                    &cx, "ping", parameters.clone(), RequestId::Number(94),
-                ).await.unwrap();
+                assert_eq!(
+                    connection
+                        .take_legacy_notification()
+                        .unwrap()
+                        .params
+                        .unwrap()["progress"],
+                    1
+                );
+                assert!(matches!(
+                    connection
+                        .start_legacy_request_with_progress(
+                            &cx,
+                            "ping",
+                            parameters.clone(),
+                            RequestId::Number(93),
+                        )
+                        .await,
+                    Err(ClientHttpConnectionError::LegacyProgressTokenAlreadyInUse)
+                ));
+                let mut alias = connection
+                    .start_legacy_request(&cx, "ping", parameters.clone(), RequestId::Number(94))
+                    .await
+                    .unwrap();
                 alias.wait(&cx).await.unwrap();
-                assert_eq!(connection.take_legacy_notification().unwrap().params.unwrap()["progress"], 2);
+                assert_eq!(
+                    connection
+                        .take_legacy_notification()
+                        .unwrap()
+                        .params
+                        .unwrap()["progress"],
+                    2
+                );
                 late.send(()).unwrap();
                 let receiver = connection.legacy_persistent_receiver().unwrap();
-                drive_until(|| receiver.state.lock().unwrap().cancelled_response_ids.is_empty()).await;
-                let mut captured = connection.start_legacy_request_with_progress(
-                    &cx, "ping", parameters, RequestId::Number(95),
-                ).await.unwrap();
+                drive_until(|| {
+                    receiver
+                        .state
+                        .lock()
+                        .unwrap()
+                        .cancelled_response_ids
+                        .is_empty()
+                })
+                .await;
+                let mut captured = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        parameters,
+                        RequestId::Number(95),
+                    )
+                    .await
+                    .unwrap();
                 let mut seen = Vec::new();
-                captured.wait_with_progress(&cx, |notification| {
-                    seen.push(notification.params.unwrap()["progress"].clone());
-                }).await.unwrap();
+                captured
+                    .wait_with_progress(&cx, |notification| {
+                        seen.push(notification.params.unwrap()["progress"].clone());
+                    })
+                    .await
+                    .unwrap();
                 assert_eq!(seen, vec![serde_json::json!(3)]);
                 assert!(connection.take_legacy_notification().is_none());
             });
@@ -29391,14 +29554,19 @@ mod tests {
                 // Cancellation may already have closed the owned SSE body.
                 finish_chunked_sse_allowing_closed_peer(stream);
             });
-            let cx = HTTP_TEST_RUNTIME.with(|runtime| {
-                runtime.request_cx_with_budget(asupersync::Budget::INFINITE)
-            });
+            let cx = HTTP_TEST_RUNTIME
+                .with(|runtime| runtime.request_cx_with_budget(asupersync::Budget::INFINITE));
             let mut connection = connection(&cx, &sse, &messages);
             runtime_block_on(async {
-                let mut first = connection.start_legacy_request_with_progress(
-                    &cx, "ping", serde_json::json!({"_meta":{"progressToken":"terminal"}}), RequestId::Number(91),
-                ).await.unwrap();
+                let mut first = connection
+                    .start_legacy_request_with_progress(
+                        &cx,
+                        "ping",
+                        serde_json::json!({"_meta":{"progressToken":"terminal"}}),
+                        RequestId::Number(91),
+                    )
+                    .await
+                    .unwrap();
                 drive_until(|| first.receiver.is_ready()).await;
                 let restricted = {
                     let _caller = Cx::set_current(Some(cx.clone()));
@@ -29408,15 +29576,23 @@ mod tests {
                     Cx::current().unwrap()
                 };
                 let mut seen = 0;
-                let result = first.wait_with_progress(&restricted, |_| {
-                    let caller = Cx::current().unwrap();
-                    assert_eq!(caller.task_id(), restricted.task_id());
-                    assert!(!caller.capabilities().io);
-                    seen += 1;
-                    cx.cancel_with(CancelKind::User, Some("cancel from the final progress callback"));
-                }).await.unwrap();
+                let result = first
+                    .wait_with_progress(&restricted, |_| {
+                        let caller = Cx::current().unwrap();
+                        assert_eq!(caller.task_id(), restricted.task_id());
+                        assert!(!caller.capabilities().io);
+                        seen += 1;
+                        cx.cancel_with(
+                            CancelKind::User,
+                            Some("cancel from the final progress callback"),
+                        );
+                    })
+                    .await
+                    .unwrap();
                 assert_eq!(seen, 1);
-                assert!(matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(91))));
+                assert!(
+                    matches!(result, JsonRpcMessage::Response(response) if response.id == Some(RequestId::Number(91)))
+                );
             });
             done.send(()).unwrap();
             server.join().unwrap();
@@ -29569,7 +29745,11 @@ mod tests {
             "generation failure is not caller cancellation"
         );
         signal_legacy_test_peer_stop(&done);
-        assert_eq!(server.join().unwrap(), 1, "no POST reuses a revoked endpoint");
+        assert_eq!(
+            server.join().unwrap(),
+            1,
+            "no POST reuses a revoked endpoint"
+        );
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
@@ -29620,7 +29800,11 @@ mod tests {
             while let Some(mut post) =
                 accept_legacy_test_peer(&listener, &finished, deadline).unwrap()
             {
-                assert!(read_request(&mut post).head.starts_with("POST /legacy-message "));
+                assert!(
+                    read_request(&mut post)
+                        .head
+                        .starts_with("POST /legacy-message ")
+                );
                 posts += 1;
                 write_response(&mut post, 202, "application/json", b"");
             }
@@ -29661,7 +29845,12 @@ mod tests {
                 runtime.block_on(client.send(&cx, &message)),
                 Err(LegacySseHttpClientError::StreamGenerationEnded)
             ));
-            assert!(runtime.block_on(client.next_message(&cx)).unwrap().is_none());
+            assert!(
+                runtime
+                    .block_on(client.next_message(&cx))
+                    .unwrap()
+                    .is_none()
+            );
         } else {
             result.expect("an unexpired generation admits the same notification");
         }
@@ -31681,7 +31870,10 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                 asupersync::runtime::yield_now().await;
                 cx.checkpoint().unwrap();
                 assert_eq!(input.request_state(), Some("next"));
-                Ok(BTreeMap::from([("roots".to_owned(), serde_json::json!({"roots": []}))]))
+                Ok(BTreeMap::from([(
+                    "roots".to_owned(),
+                    serde_json::json!({"roots": []}),
+                )]))
             })
         }
 
@@ -31700,16 +31892,24 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
             for (method, continued, result) in [
                 (TOOLS_CALL, false, serde_json::Value::Null),
                 (TOOLS_CALL, true, serde_json::json!({"content": []})),
-                (RESOURCES_READ, true, serde_json::json!({"contents": [], "ttlMs":0, "cacheScope":"private"})),
+                (
+                    RESOURCES_READ,
+                    true,
+                    serde_json::json!({"contents": [], "ttlMs":0, "cacheScope":"private"}),
+                ),
                 (PROMPTS_GET, true, serde_json::json!({"messages": []})),
             ] {
                 let mut initial = accept_notification_test_peer(&listener);
-                let body: serde_json::Value = serde_json::from_slice(&read_request(&mut initial).body).unwrap();
+                let body: serde_json::Value =
+                    serde_json::from_slice(&read_request(&mut initial).body).unwrap();
                 assert_eq!(body["id"], expected_id);
                 assert_eq!(body["method"], method);
                 assert!(body["params"].get("requestState").is_none());
                 let metadata = &body["params"]["_meta"];
-                assert_eq!(metadata[fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY], "notice");
+                assert_eq!(
+                    metadata[fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY],
+                    "notice"
+                );
                 assert!(
                     metadata[FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
                         .get("io.modelcontextprotocol/tasks")
@@ -31720,11 +31920,17 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                     "result":{"resultType":"input_required","requestState":"next",
                         "inputRequests":{"roots":{"method":"roots/list"}}}
                 });
-                write_response(&mut initial, 200, "application/json", &serde_json::to_vec(&challenge).unwrap());
+                write_response(
+                    &mut initial,
+                    200,
+                    "application/json",
+                    &serde_json::to_vec(&challenge).unwrap(),
+                );
                 expected_id += 1;
                 if continued {
                     let mut retry = accept_notification_test_peer(&listener);
-                    let retry_body: serde_json::Value = serde_json::from_slice(&read_request(&mut retry).body).unwrap();
+                    let retry_body: serde_json::Value =
+                        serde_json::from_slice(&read_request(&mut retry).body).unwrap();
                     assert_eq!(retry_body["id"], expected_id);
                     assert_eq!(retry_body["method"], method);
                     let mut original = body["params"].clone();
@@ -31733,8 +31939,14 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                     assert_eq!(retry_body["params"], original);
                     let mut terminal = result;
                     terminal["resultType"] = serde_json::json!("complete");
-                    let reply = serde_json::json!({"jsonrpc":"2.0","id":expected_id,"result":terminal});
-                    write_response(&mut retry, 200, "application/json", &serde_json::to_vec(&reply).unwrap());
+                    let reply =
+                        serde_json::json!({"jsonrpc":"2.0","id":expected_id,"result":terminal});
+                    write_response(
+                        &mut retry,
+                        200,
+                        "application/json",
+                        &serde_json::to_vec(&reply).unwrap(),
+                    );
                     expected_id += 1;
                 }
             }
@@ -31760,20 +31972,37 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                     official_mcp_apps_negotiation_resolver,
                 )
                 .unwrap();
-                super::HttpConnectionSettings { extensions: Some(Arc::new(runtime)), ..settings }
+                super::HttpConnectionSettings {
+                    extensions: Some(Arc::new(runtime)),
+                    ..settings
+                }
             };
             let mut client = crate::HttpClient::connect_with_settings(
                 &cx,
-                plan(&target, "http://127.0.0.1:9/sse", "http://127.0.0.1:9/messages", ProtocolPolicy::ModernOnly),
-                ClientInfo { name: "async-mrtr".into(), version: "1".into() },
+                plan(
+                    &target,
+                    "http://127.0.0.1:9/sse",
+                    "http://127.0.0.1:9/messages",
+                    ProtocolPolicy::ModernOnly,
+                ),
+                ClientInfo {
+                    name: "async-mrtr".into(),
+                    version: "1".into(),
+                },
                 ClientCapabilities {
-                    roots: Some(fastmcp_protocol::RootsCapability { list_changed: false }),
+                    roots: Some(fastmcp_protocol::RootsCapability {
+                        list_changed: false,
+                    }),
                     ..ClientCapabilities::default()
                 },
                 settings,
                 ReverseRequestHandlers::new(),
-            ).await.unwrap();
-            client.set_log_level_typed(super::LoggingLevel::Notice).unwrap();
+            )
+            .await
+            .unwrap();
+            client
+                .set_log_level_typed(super::LoggingLevel::Notice)
+                .unwrap();
             let limits = SseLimits::new(1024, 8192, 8).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             let stopped = McpRequestCancellation::new();
@@ -31781,7 +32010,13 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
             let seen = Arc::clone(&entered);
             {
                 let mut operation = std::pin::pin!(client.call_tool_with_async_mrtr_retry(
-                    &cx, &stopped, deadline, "tool", serde_json::json!({}), limits, 4096,
+                    &cx,
+                    &stopped,
+                    deadline,
+                    "tool",
+                    serde_json::json!({}),
+                    limits,
+                    4096,
                     move |_, _| {
                         seen.fetch_add(1, Ordering::SeqCst);
                         Box::pin(std::future::pending())
@@ -31789,8 +32024,13 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                 ));
                 std::future::poll_fn(|task| {
                     assert!(operation.as_mut().poll(task).is_pending());
-                    if entered.load(Ordering::SeqCst) == 1 { Poll::Ready(()) } else { Poll::Pending }
-                }).await;
+                    if entered.load(Ordering::SeqCst) == 1 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
                 stopped.cancel();
                 assert!(matches!(operation.await,
                     Err(crate::HttpClientError::Connection(ClientHttpConnectionError::Mrtr(
@@ -31799,15 +32039,53 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                 ));
             }
             let active = McpRequestCancellation::new();
-            assert!(matches!(client.call_tool_with_async_mrtr_retry(
-                &cx, &active, deadline, "tool", serde_json::json!({"count": 1}), limits, 4096, answer,
-            ).await.unwrap(), FinalCoreResult::ToolsCall { .. }));
-            assert!(matches!(client.read_resource_with_async_mrtr_retry(
-                &cx, &active, deadline, "file:///data", limits, 4096, answer,
-            ).await.unwrap(), FinalCoreResult::ResourcesRead { .. }));
-            assert!(matches!(client.get_prompt_with_async_mrtr_retry(
-                &cx, &active, deadline, "prompt", HashMap::from([("name".into(), "here".into())]), limits, 4096, answer,
-            ).await.unwrap(), FinalCoreResult::PromptsGet { .. }));
+            assert!(matches!(
+                client
+                    .call_tool_with_async_mrtr_retry(
+                        &cx,
+                        &active,
+                        deadline,
+                        "tool",
+                        serde_json::json!({"count": 1}),
+                        limits,
+                        4096,
+                        answer,
+                    )
+                    .await
+                    .unwrap(),
+                FinalCoreResult::ToolsCall { .. }
+            ));
+            assert!(matches!(
+                client
+                    .read_resource_with_async_mrtr_retry(
+                        &cx,
+                        &active,
+                        deadline,
+                        "file:///data",
+                        limits,
+                        4096,
+                        answer,
+                    )
+                    .await
+                    .unwrap(),
+                FinalCoreResult::ResourcesRead { .. }
+            ));
+            assert!(matches!(
+                client
+                    .get_prompt_with_async_mrtr_retry(
+                        &cx,
+                        &active,
+                        deadline,
+                        "prompt",
+                        HashMap::from([("name".into(), "here".into())]),
+                        limits,
+                        4096,
+                        answer,
+                    )
+                    .await
+                    .unwrap(),
+                FinalCoreResult::PromptsGet { .. }
+            ));
         });
         peer.join().unwrap();
     }
@@ -32716,7 +32994,6 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
         server.join().expect("cancellation peer joins");
     }
 
-
     #[cfg(feature = "tasks")]
     fn tasks_mrtr_guard_outcome(kind: &str) -> FinalToolCallOutcome {
         match kind {
@@ -32733,15 +33010,13 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                 }))
                 .unwrap(),
             ),
-            "complete" => FinalToolCallOutcome::Complete(
-                fastmcp_protocol::CompleteResult::new(
-                    serde_json::from_value(serde_json::json!({
-                        "content": [{"type": "text", "text": "finished"}]
-                    }))
-                    .unwrap(),
-                    fastmcp_protocol::ResultMeta::empty(),
-                ),
-            ),
+            "complete" => FinalToolCallOutcome::Complete(fastmcp_protocol::CompleteResult::new(
+                serde_json::from_value(serde_json::json!({
+                    "content": [{"type": "text", "text": "finished"}]
+                }))
+                .unwrap(),
+                fastmcp_protocol::ResultMeta::empty(),
+            )),
             "input_required" => FinalToolCallOutcome::InputRequired(
                 fastmcp_protocol::InputRequiredResult::new(
                     None,
@@ -32774,11 +33049,8 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                         "name": "start-work",
                         "_meta": {"receipt-owner": "initial"}
                     });
-                    let result = super::await_tasks_mrtr_until(
-                        &cx,
-                        &cancellation,
-                        deadline,
-                        async {
+                    let result =
+                        super::await_tasks_mrtr_until(&cx, &cancellation, deadline, async {
                             let outcome = tasks_mrtr_guard_outcome(kind);
                             if deadline_stop {
                                 thread::sleep(
@@ -32789,9 +33061,8 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                                 cancellation.cancel();
                             }
                             Ok((outcome, parameters.clone()))
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     if kind == "task" {
                         let (FinalToolCallOutcome::Task(receipt), retained_parameters) =
                             result.unwrap()
@@ -32799,7 +33070,10 @@ data: {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"typ
                             panic!("an admitted durable receipt must survive a late stop");
                         };
                         assert_eq!(receipt.task.base().task_id.as_str(), "durable:opaque/7");
-                        assert_eq!(receipt.additional["x-result"], serde_json::json!({"kept": [1, true]}));
+                        assert_eq!(
+                            receipt.additional["x-result"],
+                            serde_json::json!({"kept": [1, true]})
+                        );
                         assert_eq!(retained_parameters, parameters);
                     } else {
                         let Err(ModernHttpMrtrError::Driver(error)) = result else {

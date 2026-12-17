@@ -129,7 +129,10 @@ impl TaskCancellationTransport for HttpTaskInputTransport<'_> {
         task_id: FinalTaskId,
     ) -> Result<(), Self::Error> {
         checkpoint_task_operation(cx, cancellation)?;
-        self.client_mut().cancel_final_task(cx, task_id).await.map(|_| ())
+        self.client_mut()
+            .cancel_final_task(cx, task_id)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -140,7 +143,9 @@ impl TaskCancellationTransport for MemoryClient {
         cancellation: &McpRequestCancellation,
         task_id: FinalTaskId,
     ) -> McpResult<()> {
-        self.cancel_task_final(cx, cancellation, task_id).await.map(|_| ())
+        self.cancel_task_final(cx, cancellation, task_id)
+            .await
+            .map(|_| ())
     }
 }
 

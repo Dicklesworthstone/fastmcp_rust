@@ -887,7 +887,11 @@ fn interactive_task_calls_refuse_replaced_identity_changed_keys_and_unselected_i
         transports.push("websocket");
     }
     for transport in transports {
-        for mode in ["drive_changed_identity", "drive_changed_key", "drive_unselected"] {
+        for mode in [
+            "drive_changed_identity",
+            "drive_changed_key",
+            "drive_unselected",
+        ] {
             run(transport, "tools/call", mode);
         }
     }

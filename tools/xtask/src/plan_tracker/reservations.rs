@@ -357,7 +357,9 @@ pub fn validate(
 /// Find the first discontinuity in a lease history covering `[from, to]`.
 fn first_history_gap(history: &[Renewal], from: i64, to: i64, observed: i64) -> Option<String> {
     if from > observed || from > to {
-        return Some(format!("claim at {from} is later than the available evidence"));
+        return Some(format!(
+            "claim at {from} is later than the available evidence"
+        ));
     }
     let Some(first) = history.first() else {
         return Some("no lease history covers the claim-to-close interval".to_owned());

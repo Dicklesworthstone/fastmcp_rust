@@ -185,11 +185,13 @@ impl CacheEntry {
     }
 
     fn resource_contents_may_include(&self, digest: Sha256Digest) -> bool {
-        self.resource_dependencies.as_ref().is_none_or(|dependencies| {
-            dependencies
-                .binary_search_by(|candidate| candidate.as_bytes().cmp(digest.as_bytes()))
-                .is_ok()
-        })
+        self.resource_dependencies
+            .as_ref()
+            .is_none_or(|dependencies| {
+                dependencies
+                    .binary_search_by(|candidate| candidate.as_bytes().cmp(digest.as_bytes()))
+                    .is_ok()
+            })
     }
 }
 
@@ -1908,7 +1910,9 @@ impl Middleware for ResponseCachingMiddleware {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 cache.max_item_size.min(
-                    cache.max_size_bytes.saturating_sub(CACHE_ENTRY_METADATA_BYTES),
+                    cache
+                        .max_size_bytes
+                        .saturating_sub(CACHE_ENTRY_METADATA_BYTES),
                 ),
                 cache.max_size_bytes,
             )
@@ -1916,17 +1920,19 @@ impl Middleware for ResponseCachingMiddleware {
         let Some(encoded) = encode_json_bounded(&response, admission_limit) else {
             return Ok(response);
         };
-        let resource_dependencies =
-            if matches!(key.notification_scope, CacheNotificationScope::ResourceRead(_)) {
-                resource_read_dependencies(
-                    &response,
-                    entry_capacity
-                        .saturating_sub(CACHE_ENTRY_METADATA_BYTES)
-                        .saturating_sub(encoded.len()),
-                )
-            } else {
-                None
-            };
+        let resource_dependencies = if matches!(
+            key.notification_scope,
+            CacheNotificationScope::ResourceRead(_)
+        ) {
+            resource_read_dependencies(
+                &response,
+                entry_capacity
+                    .saturating_sub(CACHE_ENTRY_METADATA_BYTES)
+                    .saturating_sub(encoded.len()),
+            )
+        } else {
+            None
+        };
         let mut cache = self
             .cache
             .lock()
@@ -2178,10 +2184,7 @@ mod tests {
         }
     }
 
-    fn resource_read_cache_result(
-        modern: bool,
-        contents: serde_json::Value,
-    ) -> serde_json::Value {
+    fn resource_read_cache_result(modern: bool, contents: serde_json::Value) -> serde_json::Value {
         let mut result = serde_json::json!({"contents": contents});
         if modern {
             result["resultType"] = serde_json::json!("complete");
@@ -2234,8 +2237,7 @@ mod tests {
                             {"uri": "file:///binary", "blob": "eA=="}
                         ]),
                     );
-                    result["example/opaque"] =
-                        serde_json::json!({"uri": "file:///lookalike"});
+                    result["example/opaque"] = serde_json::json!({"uri": "file:///lookalike"});
                     let ctx = McpContext::new(Cx::for_testing(), 1)
                         .with_auth(AuthContext::with_subject(subject));
                     assert!(matches!(
@@ -2256,15 +2258,27 @@ mod tests {
                 .additional
                 .insert("uri".to_owned(), serde_json::json!("file:///embedded"));
             assert!(publisher.publish(malformed).is_err());
-            assert_eq!(cache.stats(), before, "rejected notifications have no effect");
             assert_eq!(
-                publisher.publish(resource_change("file:///lookalike")).unwrap(),
+                cache.stats(),
+                before,
+                "rejected notifications have no effect"
+            );
+            assert_eq!(
+                publisher
+                    .publish(resource_change("file:///lookalike"))
+                    .unwrap(),
                 0
             );
-            assert_eq!(cache.stats(), before, "unknown siblings grant no dependency");
+            assert_eq!(
+                cache.stats(),
+                before,
+                "unknown siblings grant no dependency"
+            );
 
             assert_eq!(
-                publisher.publish(resource_change("file:///embedded")).unwrap(),
+                publisher
+                    .publish(resource_change("file:///embedded"))
+                    .unwrap(),
                 0
             );
             assert_eq!(cache.stats().entries, 2);
@@ -2283,10 +2297,16 @@ mod tests {
                 }
             }
             assert_eq!(
-                publisher.publish(resource_change("file:///binary")).unwrap(),
+                publisher
+                    .publish(resource_change("file:///binary"))
+                    .unwrap(),
                 0
             );
-            assert_eq!(cache.stats().entries, 0, "blob dependencies also invalidate");
+            assert_eq!(
+                cache.stats().entries,
+                0,
+                "blob dependencies also invalidate"
+            );
             assert_eq!(cache.stats().size_bytes, 0);
         }
     }
@@ -2314,7 +2334,9 @@ mod tests {
                 modern,
                 serde_json::json!([{"uri": "file:///embedded", "text": "old"}]),
             );
-            cache.on_response(&old_ctx, &request, result.clone()).unwrap();
+            cache
+                .on_response(&old_ctx, &request, result.clone())
+                .unwrap();
             assert_eq!(
                 cache.stats().entries,
                 0,
@@ -2358,10 +2380,9 @@ mod tests {
             "a contents object with both text and blob cannot prove unrelatedness"
         );
 
-        let base_bytes =
-            serde_json::to_vec(&result).unwrap().len() + CACHE_ENTRY_METADATA_BYTES;
-        let dependency_bytes = std::mem::size_of_val(dependencies.as_ref())
-            + CACHE_RESOURCE_DEPENDENCIES_HEADER_BYTES;
+        let base_bytes = serde_json::to_vec(&result).unwrap().len() + CACHE_ENTRY_METADATA_BYTES;
+        let dependency_bytes =
+            std::mem::size_of_val(dependencies.as_ref()) + CACHE_RESOURCE_DEPENDENCIES_HEADER_BYTES;
         let entry_bytes = base_bytes + dependency_bytes;
         let cache = ResponseCachingMiddleware::new().max_size_bytes(entry_bytes * 2 - 1);
         let first = test_request(
@@ -2424,7 +2445,13 @@ mod tests {
         {
             let inner = bounded.cache.lock().unwrap();
             assert!(
-                inner.entries.values().next().unwrap().resource_dependencies.is_none()
+                inner
+                    .entries
+                    .values()
+                    .next()
+                    .unwrap()
+                    .resource_dependencies
+                    .is_none()
             );
         }
         server
@@ -2696,7 +2723,9 @@ mod tests {
             .on_response(&fill, &request, response.clone())
             .expect("initial fill");
         assert!(matches!(
-            middleware.on_request(&test_context(), &request).expect("hit"),
+            middleware
+                .on_request(&test_context(), &request)
+                .expect("hit"),
             MiddlewareDecision::Respond(_)
         ));
         // A later nested handler can exclude an already-filled response.
@@ -2712,7 +2741,9 @@ mod tests {
             .expect("private delivery");
         assert_eq!(delivered["ttlMs"], 0);
         assert!(matches!(
-            middleware.on_request(&test_context(), &request).expect("retry"),
+            middleware
+                .on_request(&test_context(), &request)
+                .expect("retry"),
             MiddlewareDecision::Continue
         ));
     }
@@ -3313,12 +3344,21 @@ mod tests {
                         .middleware(Arc::clone(&middleware))
                         .build();
                     let notification = match method {
-                        "resources/list" | "resources/templates/list" => ServerNotification::ResourcesListChanged(None),
+                        "resources/list" | "resources/templates/list" => {
+                            ServerNotification::ResourcesListChanged(None)
+                        }
                         "resources/read" => resource_change("file:///generation-test"),
-                        "prompts/list" | "prompts/get" => ServerNotification::PromptsListChanged(None),
+                        "prompts/list" | "prompts/get" => {
+                            ServerNotification::PromptsListChanged(None)
+                        }
                         _ => ServerNotification::ToolsListChanged(None),
                     };
-                    assert_eq!(server.publish_subscription_notification(notification).unwrap(), 0);
+                    assert_eq!(
+                        server
+                            .publish_subscription_notification(notification)
+                            .unwrap(),
+                        0
+                    );
                 }
             }
 
@@ -3921,7 +3961,9 @@ mod tests {
             .unwrap();
         let before = cache.stats();
         assert_eq!(before.entries, 1);
-        let delivered = cache.on_response(&first, &request, failure.clone()).unwrap();
+        let delivered = cache
+            .on_response(&first, &request, failure.clone())
+            .unwrap();
         assert_eq!(delivered, failure);
         assert_eq!(cache.stats(), before);
         assert!(matches!(

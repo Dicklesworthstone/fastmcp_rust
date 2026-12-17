@@ -504,7 +504,11 @@ fn ready_sibling_is_checked_before_a_queued_factory_after_yield() {
             // one ready only after that poll, before consuming its self-wake.
             assert!(wakes.0.swap(0, Ordering::SeqCst) > 0);
             let waker = Waker::from(Arc::clone(&wakes));
-            assert!(run.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+            assert!(
+                run.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
             assert!(wakes.0.load(Ordering::SeqCst) > 0);
             assert_eq!(counts.active.load(Ordering::SeqCst), 1);
             assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
@@ -673,7 +677,9 @@ fn aggregate_entry_limit_protects_the_pending_sibling_before_refill() {
             } else {
                 assert_eq!(
                     finish(run.as_mut(), &wakes).err(),
-                    Some(SamplingRunError::Protocol(SamplingToolLoopError::StructureLimit))
+                    Some(SamplingRunError::Protocol(
+                        SamplingToolLoopError::StructureLimit
+                    ))
                 );
                 assert_eq!(counts.factories.load(Ordering::SeqCst), 2);
                 assert_eq!(counts.drops.load(Ordering::SeqCst), 2);

@@ -813,8 +813,10 @@ enum Commands {
     /// Clean completion or reaching --max-events succeeds. Timeout, cancellation
     /// and failed recovery exit nonzero. Requires Unix for bounded output and
     /// cleanup, including on Ctrl+C or SIGTERM.
-    #[command(after_long_help = "Example\n  fastmcp watch --http-url https://mcp.example/mcp \
-        --tools --resource file:///notes.md --reconnect-attempts 2 --max-events 2 --json")]
+    #[command(
+        after_long_help = "Example\n  fastmcp watch --http-url https://mcp.example/mcp \
+        --tools --resource file:///notes.md --reconnect-attempts 2 --max-events 2 --json"
+    )]
     Watch {
         #[command(flatten)]
         watch: WatchArguments,
@@ -1190,8 +1192,12 @@ struct OperationArguments {
 #[derive(clap::Args)]
 struct CompletionArguments {
     /// Exact prompt name; choose this or --resource-template.
-    #[arg(long, value_name = "NAME", required_unless_present = "resource_template",
-        conflicts_with = "resource_template")]
+    #[arg(
+        long,
+        value_name = "NAME",
+        required_unless_present = "resource_template",
+        conflicts_with = "resource_template"
+    )]
     prompt: Option<String>,
     /// Exact RFC 6570 resource-template URI; it is never fetched independently.
     #[arg(long, value_name = "URI", required_unless_present = "prompt")]
@@ -1682,7 +1688,9 @@ fn main() -> ExitCode {
     };
     let machine_output = cli.command.machine_output();
     #[cfg(not(feature = "tasks"))]
-    if let Commands::Call { wait, accept_task, .. } = &cli.command
+    if let Commands::Call {
+        wait, accept_task, ..
+    } = &cli.command
         && (*wait || *accept_task)
     {
         let flag = if *wait { "--wait" } else { "--accept-task" };
@@ -1887,7 +1895,9 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
                         "OAuth inspection requires an explicit HTTPS --http-url",
                     ));
                 }
-                let url = websocket_url.as_deref().expect("matched WebSocket endpoint");
+                let url = websocket_url
+                    .as_deref()
+                    .expect("matched WebSocket endpoint");
                 validate_websocket_cli_policy(protocol_policy)?;
                 #[cfg(feature = "websocket-experimental")]
                 {
@@ -2015,7 +2025,9 @@ async fn run_cli(cx: &Cx, cli: Cli) -> McpResult<()> {
                 .await
             }
             None if websocket_url.is_some() => {
-                let url = websocket_url.as_deref().expect("matched WebSocket endpoint");
+                let url = websocket_url
+                    .as_deref()
+                    .expect("matched WebSocket endpoint");
                 validate_websocket_cli_policy(protocol_policy)?;
                 #[cfg(feature = "websocket-experimental")]
                 {
@@ -3391,11 +3403,7 @@ fn read_bounded_config(path: &Path, source_name: &str) -> McpResult<String> {
     })
 }
 
-fn parse_config_json(
-    bytes: &[u8],
-    path: &Path,
-    source_name: &str,
-) -> McpResult<serde_json::Value> {
+fn parse_config_json(bytes: &[u8], path: &Path, source_name: &str) -> McpResult<serde_json::Value> {
     use fastmcp_protocol::RawJsonAdmissionError;
 
     if let Err(failure) =
@@ -4533,9 +4541,10 @@ fn parse_json_server_entries(
         if matches!(profile, ListProfile::Native)
             && (config.get("http").is_some() || config.get("transport").is_some())
         {
-            let server = fastmcp_client::mcp_config::ServerConfig::deserialize(config).map_err(
-                |_| invalid_server_entry(path, source_name, name, "schema validation failed"),
-            )?;
+            let server =
+                fastmcp_client::mcp_config::ServerConfig::deserialize(config).map_err(|_| {
+                    invalid_server_entry(path, source_name, name, "schema validation failed")
+                })?;
             let launch = config.get("transport").unwrap_or(config);
             append_native_transports(
                 path,
@@ -4547,7 +4556,11 @@ fn parse_json_server_entries(
             )?;
         } else {
             entries.push(parse_json_server_entry(
-                path, source_name, name, config, target,
+                path,
+                source_name,
+                name,
+                config,
+                target,
             )?);
         }
         Ok(())
@@ -4586,7 +4599,9 @@ fn select_server_registry<'a, T>(
     let native = native.or(alias);
     let project = get("servers");
     let selected = if let Some(target) = client_target {
-        native.or(project).map(|value| (value, ListProfile::Client(target)))
+        native
+            .or(project)
+            .map(|value| (value, ListProfile::Client(target)))
     } else {
         project
             .map(|value| (value, ListProfile::Project))
@@ -4857,15 +4872,14 @@ fn load_discovered_registries(servers: &mut Vec<ServerEntry>) {
             ));
         }
     }
-    let mut load = |path: &Path, source: &str, scope: &str| {
-        match client_registry_servers(path, source) {
+    let mut load =
+        |path: &Path, source: &str, scope: &str| match client_registry_servers(path, source) {
             Ok(entries) => servers.extend(entries),
             Err(error) => write_cli_warning(&format!(
                 "failed to load {scope} config at {}: {error}",
                 sanitize_config_path(path)
             )),
-        }
-    };
+        };
     for file in PROJECT_CONFIG_PATHS {
         load(Path::new(file), &format!("Project ({file})"), "project");
     }
@@ -5316,7 +5330,11 @@ async fn cmd_test(
             skipped_test(name, &format!("server did not advertise {capability}"))
         };
         if !json_output {
-            finish_test_output(print_test_result(&result, verbose), client.close_with_cx(cx)).await?;
+            finish_test_output(
+                print_test_result(&result, verbose),
+                client.close_with_cx(cx),
+            )
+            .await?;
         }
         results.push(result);
     }
@@ -5376,10 +5394,17 @@ const TEST_CATALOGS: [(&str, &str, &str); 4] = [
     ("list_tools", "tools", "tools/list"),
     ("list_resources", "resources", "resources/list"),
     ("list_prompts", "prompts", "prompts/list"),
-    ("list_resource_templates", "resources", "resources/templates/list"),
+    (
+        "list_resource_templates",
+        "resources",
+        "resources/templates/list",
+    ),
 ];
 
-fn catalog_probe_details(method: &'static str, response: fastmcp_client::CoreResult) -> McpResult<String> {
+fn catalog_probe_details(
+    method: &'static str,
+    response: fastmcp_client::CoreResult,
+) -> McpResult<String> {
     let (count, truncated, noun) = match method {
         "tools/list" => {
             let (items, truncated) = inspect_tools_result(response)?;
@@ -7112,7 +7137,9 @@ fn read_http_bearer_credential(
 ) -> McpResult<fastmcp_client::http_auth::BoundBearerCredential> {
     read_bearer_token_file(path, |token| {
         fastmcp_client::http_auth::BoundBearerCredential::bind(resource, token).map_err(|_| {
-            fastmcp_core::McpError::invalid_params("--bearer-token-file contains an invalid bearer token")
+            fastmcp_core::McpError::invalid_params(
+                "--bearer-token-file contains an invalid bearer token",
+            )
         })
     })
 }
@@ -7166,9 +7193,10 @@ fn read_bearer_token_file<T>(
         .strip_suffix("\r\n")
         .or_else(|| token.strip_suffix('\n'))
         .unwrap_or(token);
-    if token.is_empty() || token
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control())
+    if token.is_empty()
+        || token
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return Err(invalid());
     }
@@ -7279,9 +7307,8 @@ fn completion_parameters(completion: &CompletionArguments) -> McpResult<serde_js
             "completion requires one valid prompt or resource template, a bounded argument and value, and an optional bounded context object with string arguments",
         )
     };
-    let valid_name = |name: &str| {
-        !name.is_empty() && name.len() <= 1024 && !name.chars().any(char::is_control)
-    };
+    let valid_name =
+        |name: &str| !name.is_empty() && name.len() <= 1024 && !name.chars().any(char::is_control);
     if !valid_name(&completion.argument) || completion.value.len() > 16 * 1024 {
         return Err(invalid());
     }
@@ -7336,7 +7363,10 @@ fn completion_parameters(completion: &CompletionArguments) -> McpResult<serde_js
         return Err(invalid());
     };
     let mut parameters = request.params.ok_or_else(invalid)?;
-    parameters.as_object_mut().ok_or_else(invalid)?.remove("_meta");
+    parameters
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .remove("_meta");
     Ok(parameters)
 }
 
@@ -7696,7 +7726,11 @@ async fn cmd_operation(
             || connection.resume_result_file.is_some()
             || connection.input_responses_file.is_some())
     {
-        let flag = if mode == CallTaskMode::Wait { "--wait" } else { "--accept-task" };
+        let flag = if mode == CallTaskMode::Wait {
+            "--wait"
+        } else {
+            "--accept-task"
+        };
         return Err(fastmcp_core::McpError::invalid_params(format!(
             "call {flag} requires Tasks support and --protocol-policy modern-only; input capabilities require --interactive-input and saved resume files are unavailable",
         )));
@@ -7725,7 +7759,15 @@ async fn cmd_operation(
     }
     apply_operation_resume(cx, connection, operation.method(), &mut parameters, budget)?;
     let result = if connection.oauth.enabled() {
-        Box::pin(oauth::operation(cx, connection, operation.method(), parameters, budget, mode)).await?
+        Box::pin(oauth::operation(
+            cx,
+            connection,
+            operation.method(),
+            parameters,
+            budget,
+            mode,
+        ))
+        .await?
     } else if let Some(server) = connection.server.as_deref() {
         if connection.bearer_token_file.is_some() {
             return Err(fastmcp_core::McpError::invalid_params(
@@ -7756,13 +7798,7 @@ async fn cmd_operation(
         #[cfg(feature = "websocket-experimental")]
         {
             Box::pin(websocket::operation(
-                cx,
-                url,
-                connection,
-                operation,
-                parameters,
-                budget,
-                mode,
+                cx, url, connection, operation, parameters, budget, mode,
             ))
             .await?
         }
@@ -7846,9 +7882,10 @@ async fn stdio_operation(
         .request_timeout_policy(OperationBudget::request_policy(remaining)?);
     #[cfg(feature = "tasks")]
     let builder = match interaction.as_ref().filter(|_| mode == CallTaskMode::Wait) {
-        Some(interaction) => builder.reverse_request_handlers(interaction.task_input_handlers(
-            &operation_input_capabilities(&connection.input_capability),
-        )),
+        Some(interaction) => builder.reverse_request_handlers(
+            interaction
+                .task_input_handlers(&operation_input_capabilities(&connection.input_capability)),
+        ),
         None => builder,
     };
     let connect = async {
@@ -7870,7 +7907,12 @@ async fn stdio_operation(
             #[cfg(feature = "tasks")]
             if mode != CallTaskMode::Core {
                 return Box::pin(interaction.stdio_task_operation(
-                    cx, &mut client, &cancellation, connection, parameters, mode,
+                    cx,
+                    &mut client,
+                    &cancellation,
+                    connection,
+                    parameters,
+                    mode,
                 ))
                 .await;
             }
@@ -7946,9 +7988,10 @@ async fn http_operation(
         .capabilities(operation_input_capabilities(&connection.input_capability));
     #[cfg(all(unix, feature = "tasks"))]
     let builder = match interaction.as_ref().filter(|_| mode == CallTaskMode::Wait) {
-        Some(interaction) => builder.reverse_request_handlers(interaction.task_input_handlers(
-            &operation_input_capabilities(&connection.input_capability),
-        )),
+        Some(interaction) => builder.reverse_request_handlers(
+            interaction
+                .task_input_handlers(&operation_input_capabilities(&connection.input_capability)),
+        ),
         None => builder,
     };
     let remaining = budget.remaining(cx)?;
@@ -7984,7 +8027,12 @@ async fn http_operation(
         #[cfg(feature = "tasks")]
         if mode != CallTaskMode::Core {
             return Box::pin(interaction.http_task_operation(
-                cx, &mut client, &cancellation, connection, parameters, mode,
+                cx,
+                &mut client,
+                &cancellation,
+                connection,
+                parameters,
+                mode,
             ))
             .await;
         }
@@ -8246,16 +8294,21 @@ fn prepare_task_call_result(
 ) -> McpResult<TaskCallResult> {
     let result = operation_final_tool_result(created);
     if mode == CallTaskMode::Receipt {
-        let fastmcp_protocol::CoreResult::Final(fastmcp_protocol::FinalCoreResult::ToolsCallTask { .. }) = &result else {
+        let fastmcp_protocol::CoreResult::Final(fastmcp_protocol::FinalCoreResult::ToolsCallTask {
+            ..
+        }) = &result
+        else {
             return Ok(TaskCallResult::Core(result));
         };
         // Publish before transport cleanup. This command accepts custody of the
         // receipt but does not adopt a handle, issue a read, or cancel the Task.
-        let output = render_operation_result(&result, OperationOutcome::TaskAccepted, connection.json)?;
+        let output =
+            render_operation_result(&result, OperationOutcome::TaskAccepted, connection.json)?;
         write_operation_task_receipt(&output)?;
         return Ok(TaskCallResult::Published);
     }
-    match prepare_operation_task_wait_with(&result, connection.json, write_operation_task_receipt)? {
+    match prepare_operation_task_wait_with(&result, connection.json, write_operation_task_receipt)?
+    {
         Some(task) => Ok(TaskCallResult::Observe(task)),
         None => Ok(TaskCallResult::Core(result)),
     }
@@ -8577,9 +8630,8 @@ struct WatchControl {
 
 impl WatchControl {
     fn new(budget: OperationBudget) -> McpResult<Self> {
-        let unavailable = |_| {
-            fastmcp_core::McpError::internal_error("could not install watch shutdown handlers")
-        };
+        let unavailable =
+            |_| fastmcp_core::McpError::internal_error("could not install watch shutdown handlers");
         Ok(Self {
             budget,
             interrupt: asupersync::signal::signal(asupersync::signal::SignalKind::interrupt())
@@ -8653,13 +8705,28 @@ fn validate_legacy_watch_capabilities(
     filter: &fastmcp_protocol::SubscriptionFilter,
 ) -> McpResult<()> {
     let tools = filter.tools_list_changed != Some(true)
-        || capabilities.tools.as_ref().is_some_and(|value| value.list_changed);
+        || capabilities
+            .tools
+            .as_ref()
+            .is_some_and(|value| value.list_changed);
     let resources = filter.resources_list_changed != Some(true)
-        || capabilities.resources.as_ref().is_some_and(|value| value.list_changed);
+        || capabilities
+            .resources
+            .as_ref()
+            .is_some_and(|value| value.list_changed);
     let prompts = filter.prompts_list_changed != Some(true)
-        || capabilities.prompts.as_ref().is_some_and(|value| value.list_changed);
-    let updates = filter.resource_subscriptions.as_ref().is_none_or(Vec::is_empty)
-        || capabilities.resources.as_ref().is_some_and(|value| value.subscribe);
+        || capabilities
+            .prompts
+            .as_ref()
+            .is_some_and(|value| value.list_changed);
+    let updates = filter
+        .resource_subscriptions
+        .as_ref()
+        .is_none_or(Vec::is_empty)
+        || capabilities
+            .resources
+            .as_ref()
+            .is_some_and(|value| value.subscribe);
     if !tools || !resources || !prompts || !updates {
         return Err(fastmcp_core::McpError::invalid_params(
             "legacy peer does not advertise every requested watch capability",
@@ -8691,9 +8758,10 @@ fn selected_legacy_watch_notification(
             .and_then(|params| params.get("uri"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|uri| {
-                filter.resource_subscriptions.as_ref().is_some_and(|resources| {
-                    resources.iter().any(|requested| requested == uri)
-                })
+                filter
+                    .resource_subscriptions
+                    .as_ref()
+                    .is_some_and(|resources| resources.iter().any(|requested| requested == uri))
             }),
         _ => false,
     }
@@ -8776,10 +8844,16 @@ impl WatchOutput {
                 })?;
                 let data: &serde_json::value::RawValue =
                     serde_json::from_str(&wire).map_err(|_| {
-                        fastmcp_core::McpError::internal_error("could not encode watch notification")
+                        fastmcp_core::McpError::internal_error(
+                            "could not encode watch notification",
+                        )
                     })?;
                 write_watch_record(
-                    self.json, self.protocol_version, "notification", data, remaining,
+                    self.json,
+                    self.protocol_version,
+                    "notification",
+                    data,
+                    remaining,
                 )?;
                 self.events += 1;
                 watch_remaining(cx, budget)?;
@@ -9052,10 +9126,8 @@ fn write_watch_record<T: Serialize + ?Sized>(
     bytes.push(b'\n');
     STDOUT_STARTED.store(true, std::sync::atomic::Ordering::Release);
     #[cfg(unix)]
-    let written = fastmcp_transport::AsyncStdout::new().write_all_bounded(
-        &bytes,
-        remaining.min(std::time::Duration::from_millis(250)),
-    );
+    let written = fastmcp_transport::AsyncStdout::new()
+        .write_all_bounded(&bytes, remaining.min(std::time::Duration::from_millis(250)));
     #[cfg(not(unix))]
     let written: std::io::Result<()> = {
         let _ = (remaining, bytes);
@@ -9090,7 +9162,15 @@ async fn cmd_watch(cx: &Cx, watch: &WatchArguments) -> McpResult<()> {
     let end = if let Some(server) = watch.server.as_deref() {
         #[cfg(unix)]
         {
-            Box::pin(stdio_watch(cx, watch, server, filter, &mut control, &mut output)).await?
+            Box::pin(stdio_watch(
+                cx,
+                watch,
+                server,
+                filter,
+                &mut control,
+                &mut output,
+            ))
+            .await?
         }
         #[cfg(not(unix))]
         {
@@ -9100,7 +9180,15 @@ async fn cmd_watch(cx: &Cx, watch: &WatchArguments) -> McpResult<()> {
     } else if let Some(url) = watch.websocket_url.as_deref() {
         #[cfg(feature = "websocket-experimental")]
         {
-            Box::pin(websocket::watch(cx, url, watch, filter, &mut control, &mut output)).await?
+            Box::pin(websocket::watch(
+                cx,
+                url,
+                watch,
+                filter,
+                &mut control,
+                &mut output,
+            ))
+            .await?
         }
         #[cfg(not(feature = "websocket-experimental"))]
         {
@@ -9134,12 +9222,19 @@ async fn stdio_watch(
     if watch.restart_attempts > 0 {
         return stdio_watch_supervised(cx, watch, builder, server, filter, control, output).await;
     }
-    let args = watch.server_arg.iter().map(String::as_str).collect::<Vec<_>>();
+    let args = watch
+        .server_arg
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     let mut client = control
         .wait(cx, async {
-            builder.connect_stdio_with_cx(cx, server, &args).await.map_err(|error| {
-                operation_failure(error, "could not establish the watch stdio connection")
-            })
+            builder
+                .connect_stdio_with_cx(cx, server, &args)
+                .await
+                .map_err(|error| {
+                    operation_failure(error, "could not establish the watch stdio connection")
+                })
         })
         .await?;
     let cancellation = fastmcp_core::McpRequestCancellation::new();
@@ -9154,18 +9249,25 @@ async fn stdio_watch(
         }
         control
             .wait(cx, async {
-                client.open_subscriptions_listener_with_cx(cx, &cancellation, filter)
+                client
+                    .open_subscriptions_listener_with_cx(cx, &cancellation, filter)
                     .await
-                    .map_err(|error| operation_failure(error, "could not open the watch subscription"))
+                    .map_err(|error| {
+                        operation_failure(error, "could not open the watch subscription")
+                    })
             })
             .await?;
         loop {
             let event = control
                 .wait(cx, async {
-                    client.next_subscription_event_with_cx(cx, &cancellation)
+                    client
+                        .next_subscription_event_with_cx(cx, &cancellation)
                         .await
                         .map_err(|error| {
-                            operation_failure(error, "watch subscription failed; no reconnection was attempted")
+                            operation_failure(
+                                error,
+                                "watch subscription failed; no reconnection was attempted",
+                            )
                         })
                 })
                 .await?;
@@ -9180,15 +9282,19 @@ async fn stdio_watch(
         // when committing that control fails. Closing has its own bounded
         // settlement and does not start a fresh watch.
         let cancelled = if client.selected_protocol_era() == Some(ProtocolEra::Modern2026) {
-            client.cancel_live_catalog_subscription(cx).map_err(|error| {
-                operation_failure(error, "watch cancellation could not be committed")
-            })
+            client
+                .cancel_live_catalog_subscription(cx)
+                .map_err(|error| {
+                    operation_failure(error, "watch cancellation could not be committed")
+                })
         } else {
             // Exact-2024 subscriptions belong to this connection. Closing it
             // retires every subscription without issuing a modern control.
             Ok(())
         };
-        let closed = client.close_with_cx(cx).await
+        let closed = client
+            .close_with_cx(cx)
+            .await
             .map_err(|error| operation_failure(error, "watch subprocess cleanup failed"));
         cancelled.and(closed)
     })
@@ -9475,7 +9581,9 @@ async fn http_watch(
     let mut client = control
         .wait(cx, async {
             builder.connect_http_client_with_cx(cx).await.map_err(|_| {
-                fastmcp_core::McpError::internal_error("could not establish the watch HTTP connection")
+                fastmcp_core::McpError::internal_error(
+                    "could not establish the watch HTTP connection",
+                )
             })
         })
         .await?;
@@ -9487,13 +9595,19 @@ async fn http_watch(
     )
     .ok_or_else(|| fastmcp_core::McpError::internal_error("invalid watch SSE limits"))?;
     if watch.reconnect_attempts > 0 {
-        return http_watch_recovering(cx, watch, &mut client, filter, limits, control, output).await;
+        return http_watch_recovering(cx, watch, &mut client, filter, limits, control, output)
+            .await;
     }
     let mut listener = control
         .wait(cx, async {
-            client.open_subscriptions_listener(cx, filter, limits).await.map_err(|_| {
-                fastmcp_core::McpError::internal_error("could not open the watch HTTP subscription")
-            })
+            client
+                .open_subscriptions_listener(cx, filter, limits)
+                .await
+                .map_err(|_| {
+                    fastmcp_core::McpError::internal_error(
+                        "could not open the watch HTTP subscription",
+                    )
+                })
         })
         .await?;
     let acquisition = async {
@@ -9531,7 +9645,9 @@ fn http_watch_event(
         Some(ModernHttpSubscriptionListenEvent::Notification(notification)) => {
             Ok(StdioSubscriptionEvent::Notification(notification))
         }
-        Some(ModernHttpSubscriptionListenEvent::Terminal { .. }) => Ok(StdioSubscriptionEvent::Terminal),
+        Some(ModernHttpSubscriptionListenEvent::Terminal { .. }) => {
+            Ok(StdioSubscriptionEvent::Terminal)
+        }
         Some(ModernHttpSubscriptionListenEvent::Cancelled { .. }) => {
             Err(fastmcp_core::McpError::new(
                 fastmcp_core::McpErrorCode::RequestCancelled,
@@ -9609,7 +9725,12 @@ async fn http_watch_recovering(
                     previous_request_id,
                     reconnection_attempt,
                 }) => {
-                    output.observation_gap(cx, budget, &previous_request_id, reconnection_attempt)?;
+                    output.observation_gap(
+                        cx,
+                        budget,
+                        &previous_request_id,
+                        reconnection_attempt,
+                    )?;
                 }
                 Some(HttpSubscriptionWatchEvent::Recovered {
                     previous_request_id,
@@ -9702,7 +9823,9 @@ struct TaskCommandBudget {
 
 #[cfg(feature = "tasks")]
 impl TaskCommandBudget {
-    fn request_policy(remaining: std::time::Duration) -> McpResult<fastmcp_client::RequestTimeoutPolicy> {
+    fn request_policy(
+        remaining: std::time::Duration,
+    ) -> McpResult<fastmcp_client::RequestTimeoutPolicy> {
         if remaining < std::time::Duration::from_millis(1) {
             return Err(fastmcp_core::McpError::internal_error(
                 "less than one millisecond remains for the Task request",
@@ -10135,14 +10258,25 @@ async fn cmd_tasks(cx: &Cx, connection: &TaskConnection, action: &TaskAction) ->
     }
     let output = TaskOutput::new(connection, budget);
     let inputs = match action {
-        TaskAction::Update { input_file: Some(input_file), .. } => Some(read_task_inputs(input_file)?),
+        TaskAction::Update {
+            input_file: Some(input_file),
+            ..
+        } => Some(read_task_inputs(input_file)?),
         _ => None,
     };
     if let Some(url) = &connection.websocket_url {
         #[cfg(feature = "websocket-experimental")]
         return websocket::tasks(
-            cx, url, connection.bearer_token_file.as_deref(), &output, budget, action, task_id, inputs,
-        ).await;
+            cx,
+            url,
+            connection.bearer_token_file.as_deref(),
+            &output,
+            budget,
+            action,
+            task_id,
+            inputs,
+        )
+        .await;
         #[cfg(not(feature = "websocket-experimental"))]
         {
             let _ = url;
@@ -10253,14 +10387,26 @@ fn run_stdio_task(
             )?;
             output.write_event(cx, "update-acknowledged", &result)
         }
-        TaskAction::Watch { max_events, poll, .. } => {
+        TaskAction::Watch {
+            max_events, poll, ..
+        } => {
             if *poll {
-                return task_poll::watch_sync(cx, output, budget, &task_id, task, *max_events, |remaining| {
-                    client.set_request_timeout_policy(TaskCommandBudget::request_policy(remaining)?)?;
-                    Ok(client
-                        .get_task_final_with_cancellation(cx, &cancellation, task_id.clone())?
-                        .task)
-                });
+                return task_poll::watch_sync(
+                    cx,
+                    output,
+                    budget,
+                    &task_id,
+                    task,
+                    *max_events,
+                    |remaining| {
+                        client.set_request_timeout_policy(TaskCommandBudget::request_policy(
+                            remaining,
+                        )?)?;
+                        Ok(client
+                            .get_task_final_with_cancellation(cx, &cancellation, task_id.clone())?
+                            .task)
+                    },
+                );
             }
             let Some(mut clock) = task_poll::start(cx, output, budget, &task_id, &task)? else {
                 return Ok(());
@@ -10336,7 +10482,9 @@ async fn run_yielding_stdio_task(
                 .await?;
             output.write_event(cx, "update-acknowledged", &result)
         }
-        TaskAction::Watch { max_events, poll, .. } => {
+        TaskAction::Watch {
+            max_events, poll, ..
+        } => {
             if *poll {
                 struct StdioPollRead<'a> {
                     cx: &'a Cx,
@@ -10591,9 +10739,9 @@ fn watch_stdio_task(
                             )
                         })?;
                     let remaining = clock.remaining(cx, &latest_task)?;
-                    client.set_request_timeout_policy(
-                        TaskCommandBudget::request_policy(remaining)?,
-                    )?;
+                    client.set_request_timeout_policy(TaskCommandBudget::request_policy(
+                        remaining,
+                    )?)?;
                     client.open_final_task_subscription_listener(filter)?;
                     reconnect_ack_pending = true;
                 }
@@ -10623,7 +10771,11 @@ fn poll_stdio_task_watch(
         None => {}
         Some(StdioTaskSubscriptionEvent::Acknowledged(filter)) => {
             validate_task_watch_acknowledgement(&filter, task_id)?;
-            clock.output(cx, latest_task, output)?.write_event(cx, "watch-acknowledged", &filter)?;
+            clock.output(cx, latest_task, output)?.write_event(
+                cx,
+                "watch-acknowledged",
+                &filter,
+            )?;
             return Ok(TaskWatchStep::Reconcile { reconnect: false });
         }
         Some(StdioTaskSubscriptionEvent::Notification(notification)) => {
@@ -10696,7 +10848,9 @@ async fn run_http_task(
                 .map_err(error)?;
             output.write_event(cx, "update-acknowledged", &result)
         }
-        TaskAction::Watch { max_events, poll, .. } => {
+        TaskAction::Watch {
+            max_events, poll, ..
+        } => {
             if *poll {
                 struct HttpPollRead<'a> {
                     cx: &'a Cx,
@@ -10743,7 +10897,9 @@ async fn run_http_task(
                 )
                 .await;
             }
-            let Some(mut clock) = task_poll::start(cx, output, budget, handle.task_id(), handle.task())? else {
+            let Some(mut clock) =
+                task_poll::start(cx, output, budget, handle.task_id(), handle.task())?
+            else {
                 return Ok(());
             };
             let limits = fastmcp_client::sse::SseLimits::new(1024 * 1024, 2 * 1024 * 1024, 256)
@@ -10752,8 +10908,14 @@ async fn run_http_task(
             let mut filter = fastmcp_protocol::SubscriptionFilter::default();
             fastmcp_protocol::set_task_subscription_ids(&mut filter, vec![task_id.clone()])
                 .map_err(|_| fastmcp_core::McpError::invalid_params("invalid task watch filter"))?;
-            clock.until(cx, handle.task(), client.open_final_task_subscription_listener(cx, filter.clone(), limits))
-                .await?.map_err(error)?;
+            clock
+                .until(
+                    cx,
+                    handle.task(),
+                    client.open_final_task_subscription_listener(cx, filter.clone(), limits),
+                )
+                .await?
+                .map_err(error)?;
             let mut updates = 0;
             let mut reconnects = 0;
             let mut reconnect_ack_pending = false;
@@ -10768,12 +10930,18 @@ async fn run_http_task(
                 use fastmcp_client::http_executor::ModernHttpSubscriptionListenError::EndOfStream;
 
                 let event = clock
-                    .until(cx, &latest_task, client.next_final_task_subscription_event(cx))
+                    .until(
+                        cx,
+                        &latest_task,
+                        client.next_final_task_subscription_event(cx),
+                    )
                     .await?;
                 let event = match event {
                     Ok(event) => event,
                     Err(Connection(SubscriptionsListen(EndOfStream { framing: Some(end) })))
-                        if acknowledged && !end.discarded_partial_line && !end.discarded_pending_event =>
+                        if acknowledged
+                            && !end.discarded_partial_line
+                            && !end.discarded_pending_event =>
                     {
                         fastmcp_client::StdioTaskSubscriptionEvent::Terminal
                     }
@@ -10783,7 +10951,11 @@ async fn run_http_task(
                     fastmcp_client::StdioTaskSubscriptionEvent::Acknowledged(accepted) => {
                         validate_task_watch_acknowledgement(&accepted, &task_id)?;
                         acknowledged = true;
-                        clock.output(cx, &latest_task, output)?.write_event(cx, "watch-acknowledged", &accepted)?;
+                        clock.output(cx, &latest_task, output)?.write_event(
+                            cx,
+                            "watch-acknowledged",
+                            &accepted,
+                        )?;
                         false
                     }
                     fastmcp_client::StdioTaskSubscriptionEvent::Notification(notification) => {
@@ -10809,10 +10981,19 @@ async fn run_http_task(
                 if let Some(delay) =
                     task_poll_delay(last_poll, latest_task.base().poll_interval_ms.as_ref())?
                 {
-                    clock.until(cx, &latest_task, wait_for_task_poll_delay(cx, budget, delay)).await??;
+                    clock
+                        .until(
+                            cx,
+                            &latest_task,
+                            wait_for_task_poll_delay(cx, budget, delay),
+                        )
+                        .await??;
                 }
-                let task = clock.until(cx, &latest_task, handle.poll(cx, &mut client))
-                    .await?.map_err(error)?.clone();
+                let task = clock
+                    .until(cx, &latest_task, handle.poll(cx, &mut client))
+                    .await?
+                    .map_err(error)?
+                    .clone();
                 last_poll = std::time::Instant::now();
                 clock.accept(cx, &latest_task, &task)?;
                 let output = clock.output(cx, &task, output)?;
@@ -10825,7 +11006,12 @@ async fn run_http_task(
                     reconnect_ack_pending = false;
                 }
                 if reconcile_task_snapshot(
-                    cx, &output, &latest_task, &task, &mut updates, *max_events,
+                    cx,
+                    &output,
+                    &latest_task,
+                    &task,
+                    &mut updates,
+                    *max_events,
                 )? {
                     return Ok(());
                 }
@@ -10838,7 +11024,16 @@ async fn run_http_task(
                     }
                     reconnects += 1;
                     acknowledged = false;
-                    clock.until(cx, &latest_task, client.open_final_task_subscription_listener(cx, filter.clone(), limits))
+                    clock
+                        .until(
+                            cx,
+                            &latest_task,
+                            client.open_final_task_subscription_listener(
+                                cx,
+                                filter.clone(),
+                                limits,
+                            ),
+                        )
                         .await?
                         .map_err(error)?;
                     reconnect_ack_pending = true;
@@ -11703,7 +11898,9 @@ async fn inspect_catalog_pages<Legacy: Serialize, Final: Serialize>(
     for page_index in 0..max_pages {
         let result = client.page(cx, method, cursor.as_deref()).await?;
         if let Some(scope) = inspect_catalog_scope(&result)
-            && catalog_scope.replace(scope).is_some_and(|prior| prior != scope)
+            && catalog_scope
+                .replace(scope)
+                .is_some_and(|prior| prior != scope)
         {
             return Err(fastmcp_core::McpError::invalid_request(format!(
                 "inspect received inconsistent cacheScope across pages of {method}"
@@ -13240,7 +13437,8 @@ fn has_valid_install_profile_fields(
         "headers" => is_bounded_string_map(value),
         "auth" => is_bounded_optional_client_object(value),
         _ => {
-            classify_client_server_field(target, field, value) != ClientServerFieldClass::Unsupported
+            classify_client_server_field(target, field, value)
+                != ClientServerFieldClass::Unsupported
         }
     })
 }
@@ -13845,7 +14043,11 @@ impl SecuredParentDirectory {
         // Derive the missing suffix from the walk, never by resolving a
         // second path that might lead to a different existing ancestor.
         let missing = absolute_parent.strip_prefix(&existing.path).map_err(|_| {
-            invalid_bounded_file(destination, context, "parent is outside its verified anchor")
+            invalid_bounded_file(
+                destination,
+                context,
+                "parent is outside its verified anchor",
+            )
         })?;
         if !missing.as_os_str().is_empty() {
             let (current, _) = walk_directory_ancestry(
@@ -15138,7 +15340,11 @@ fn validate_atomic_destination_name(path: &Path, context: &str) -> McpResult<()>
         }
     }
     let Some(name) = path.file_name() else {
-        return Err(invalid_bounded_file(path, context, "destination has no file name"));
+        return Err(invalid_bounded_file(
+            path,
+            context,
+            "destination has no file name",
+        ));
     };
     #[cfg(unix)]
     {
@@ -17263,7 +17469,8 @@ mod portable_install {
         ParentWalk, SecuredParentDirectory, StableStatStamp, apply_install_entry,
         bounded_file_io_error, install_document, prepare_json_config, read_destination_snapshot_at,
         sanitize_config_path, sanitize_peer_text, usable_parent, validate_atomic_destination_name,
-        validate_unix_replacement, walk_directory_ancestry, write_cli_warning, write_install_stdout,
+        validate_unix_replacement, walk_directory_ancestry, write_cli_warning,
+        write_install_stdout,
     };
 
     static SIBLING_NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -17520,7 +17727,10 @@ mod portable_install {
             ))
         };
         parent.sync().map_err(|error| {
-            failure(&format!("parent directory sync failed ({:?})", error.kind()))
+            failure(&format!(
+                "parent directory sync failed ({:?})",
+                error.kind()
+            ))
         })?;
         let retained = if let Some((backup_path, original)) = backup {
             let name = backup_path
@@ -17721,7 +17931,9 @@ mod portable_install {
             0o600
         };
         staged.file.write_all(contents)?;
-        staged.file.set_permissions(fs::Permissions::from_mode(mode))?;
+        staged
+            .file
+            .set_permissions(fs::Permissions::from_mode(mode))?;
         staged.file.sync_all()?;
         let stamp = FileMetadataStamp::from_metadata(&staged.file.metadata()?);
         if stamp.owner != staged.stamp.owner
@@ -18633,9 +18845,8 @@ mod portable_install {
                         fs::write(&path, b"new").unwrap();
                     }
                 };
-                let error =
-                    publish_staged_then(&path, &before, anchor, b"new", || {}, move_parent)
-                        .expect_err("the original publication is no longer at its path");
+                let error = publish_staged_then(&path, &before, anchor, b"new", || {}, move_parent)
+                    .expect_err("the original publication is no longer at its path");
                 assert_eq!(error.code, McpErrorCode::InternalError);
                 assert!(error.message.contains("Published installation config"));
                 assert!(error.message.contains("Durability is uncertain"));
@@ -19194,7 +19405,8 @@ mod tests {
                 attempts,
                 "--protocol-policy",
                 policy,
-            ]) else {
+            ])
+            else {
                 return false;
             };
             watch.filter().is_ok()
@@ -19333,8 +19545,7 @@ mod tests {
                         Poll::Pending
                     }
                 });
-                let mut bounded =
-                    std::pin::pin!(bounded_http_inspect(&caller, 120, operation));
+                let mut bounded = std::pin::pin!(bounded_http_inspect(&caller, 120, operation));
                 let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
                 let waker = Waker::from(Arc::clone(&wake_count));
                 let mut task = Context::from_waker(&waker);
@@ -19575,9 +19786,7 @@ mod tests {
             panic!("parsed call command");
         };
         assert!(validate_operation_input_policy(&connection).is_err());
-        assert!(
-            Cli::try_parse_from(arguments.into_iter().chain(["--interactive-input"])).is_err()
-        );
+        assert!(Cli::try_parse_from(arguments.into_iter().chain(["--interactive-input"])).is_err());
         assert_eq!(
             validate_websocket_cli_policy(CliProtocolPolicy::ModernOnly).is_ok(),
             cfg!(feature = "websocket-experimental"),
@@ -19839,7 +20048,13 @@ mod tests {
                         "prompts/list",
                     ]
                 } else {
-                    &["ping", "tools/list", "resources/list", "prompts/list", "resources/templates/list"]
+                    &[
+                        "ping",
+                        "tools/list",
+                        "resources/list",
+                        "prompts/list",
+                        "resources/templates/list",
+                    ]
                 };
                 // Every early exit names itself and what it read on the
                 // inherited stderr, so a failed run shows which step broke.
@@ -21347,27 +21562,48 @@ IFS= read -r end
         #[test]
         fn test_websocket_commands_accept_bearer_files() {
             let cases: &[&[&str]] = &[
-                &["inspect"], &["test"], &["call", "echo"],
-                &["read", "file:///example"], &["prompt", "greeting"],
-                &["complete", "--prompt", "greeting", "--argument", "name", "--value", "Al"],
+                &["inspect"],
+                &["test"],
+                &["call", "echo"],
+                &["read", "file:///example"],
+                &["prompt", "greeting"],
+                &[
+                    "complete",
+                    "--prompt",
+                    "greeting",
+                    "--argument",
+                    "name",
+                    "--value",
+                    "Al",
+                ],
             ];
             for command in cases {
                 let mut arguments = vec!["fastmcp"];
                 arguments.extend_from_slice(command);
                 arguments.extend_from_slice(&[
-                    "--websocket-url", "wss://example.test/mcp",
-                    "--bearer-token-file", "token.txt",
+                    "--websocket-url",
+                    "wss://example.test/mcp",
+                    "--bearer-token-file",
+                    "token.txt",
                 ]);
                 let parsed = Cli::try_parse_from(arguments).unwrap();
                 let (url, token) = match parsed.command {
-                    Commands::Inspect { websocket_url, bearer_token_file, .. }
-                    | Commands::Test { websocket_url, bearer_token_file, .. } =>
-                        (websocket_url, bearer_token_file),
+                    Commands::Inspect {
+                        websocket_url,
+                        bearer_token_file,
+                        ..
+                    }
+                    | Commands::Test {
+                        websocket_url,
+                        bearer_token_file,
+                        ..
+                    } => (websocket_url, bearer_token_file),
                     Commands::Call { connection, .. }
                     | Commands::Read { connection, .. }
                     | Commands::Prompt { connection, .. }
-                    | Commands::Complete { connection, .. } =>
-                        (connection.websocket_url, connection.bearer_token_file),
+                    | Commands::Complete { connection, .. } => {
+                        (connection.websocket_url, connection.bearer_token_file)
+                    }
                     _ => panic!("unexpected command"),
                 };
                 assert_eq!(url.as_deref(), Some("wss://example.test/mcp"));
@@ -21379,17 +21615,39 @@ IFS= read -r end
         #[test]
         fn test_websocket_tasks_accept_bearer_on_either_side_of_subcommand() {
             for arguments in [
-                vec!["fastmcp", "tasks", "--websocket-url", "wss://example.test/mcp",
-                     "get", "task-id", "--bearer-token-file", "token.txt"],
-                vec!["fastmcp", "tasks", "--bearer-token-file", "token.txt",
-                     "get", "task-id", "--websocket-url", "wss://example.test/mcp"],
+                vec![
+                    "fastmcp",
+                    "tasks",
+                    "--websocket-url",
+                    "wss://example.test/mcp",
+                    "get",
+                    "task-id",
+                    "--bearer-token-file",
+                    "token.txt",
+                ],
+                vec![
+                    "fastmcp",
+                    "tasks",
+                    "--bearer-token-file",
+                    "token.txt",
+                    "get",
+                    "task-id",
+                    "--websocket-url",
+                    "wss://example.test/mcp",
+                ],
             ] {
                 let parsed = Cli::try_parse_from(arguments).unwrap();
                 let Commands::Tasks { connection, .. } = parsed.command else {
                     panic!("Tasks command expected");
                 };
-                assert_eq!(connection.websocket_url.as_deref(), Some("wss://example.test/mcp"));
-                assert_eq!(connection.bearer_token_file.as_deref(), Some(Path::new("token.txt")));
+                assert_eq!(
+                    connection.websocket_url.as_deref(),
+                    Some("wss://example.test/mcp")
+                );
+                assert_eq!(
+                    connection.bearer_token_file.as_deref(),
+                    Some(Path::new("token.txt"))
+                );
             }
         }
 
@@ -21929,7 +22187,9 @@ IFS= read -r end
                 let mut document = json!({"mcpServers":{"server":flat}});
                 assert_eq!(
                     apply(&mut document).unwrap(),
-                    InstallDocumentChange::Updated { entry_existed: true }
+                    InstallDocumentChange::Updated {
+                        entry_existed: true
+                    }
                 );
                 assert_eq!(document, expected);
                 assert_eq!(
@@ -22022,14 +22282,9 @@ IFS= read -r end
 
         #[test]
         fn install_rejects_non_object_siblings_before_merging() {
-            let config = generate_server_config(
-                "selected",
-                "new",
-                &[],
-                None,
-                CliProtocolPolicy::ModernOnly,
-            )
-            .unwrap();
+            let config =
+                generate_server_config("selected", "new", &[], None, CliProtocolPolicy::ModernOnly)
+                    .unwrap();
             let apply = |document: &mut serde_json::Value| {
                 apply_install_entry(
                     document,
@@ -22060,7 +22315,9 @@ IFS= read -r end
             let sibling = valid["mcpServers"]["other"].clone();
             assert_eq!(
                 apply(&mut valid).unwrap(),
-                InstallDocumentChange::Updated { entry_existed: true }
+                InstallDocumentChange::Updated {
+                    entry_existed: true
+                }
             );
             let selected = &valid["mcpServers"]["selected"];
             assert_eq!(selected["command"], "new");
@@ -22076,14 +22333,9 @@ IFS= read -r end
         fn install_checks_sibling_stdio_before_insert_update_or_noop() {
             use serde_json::{Value, json};
 
-            let config = generate_server_config(
-                "selected",
-                "new",
-                &[],
-                None,
-                CliProtocolPolicy::ModernOnly,
-            )
-            .unwrap();
+            let config =
+                generate_server_config("selected", "new", &[], None, CliProtocolPolicy::ModernOnly)
+                    .unwrap();
             let apply = |document: &mut Value| {
                 apply_install_entry(
                     document,
@@ -22114,7 +22366,9 @@ IFS= read -r end
                 let original = insert.clone();
                 assert_eq!(
                     apply(&mut insert).unwrap(),
-                    InstallDocumentChange::Updated { entry_existed: false }
+                    InstallDocumentChange::Updated {
+                        entry_existed: false
+                    }
                 );
                 for name in ["private-name", "remote"] {
                     assert_eq!(insert["mcpServers"][name], original["mcpServers"][name]);
@@ -22157,7 +22411,9 @@ IFS= read -r end
                         let before = document.clone();
                         let error = apply(&mut document).unwrap_err();
                         assert!(
-                            error.message.contains("invalid stdio settings in another server")
+                            error
+                                .message
+                                .contains("invalid stdio settings in another server")
                         );
                         assert!(!error.message.contains("private-"));
                         assert_eq!(document, before);
@@ -22171,14 +22427,9 @@ IFS= read -r end
             use serde_json::{Value, json};
 
             let path = Path::new("client.json");
-            let config = generate_server_config(
-                "selected",
-                "new",
-                &[],
-                None,
-                CliProtocolPolicy::ModernOnly,
-            )
-            .unwrap();
+            let config =
+                generate_server_config("selected", "new", &[], None, CliProtocolPolicy::ModernOnly)
+                    .unwrap();
             for (target, valid, key, bad) in [
                 (
                     InstallTarget::Claude,
@@ -22244,7 +22495,9 @@ IFS= read -r end
                     let original = document.clone();
                     assert_eq!(
                         apply(&mut document).unwrap(),
-                        InstallDocumentChange::Updated { entry_existed: true }
+                        InstallDocumentChange::Updated {
+                            entry_existed: true
+                        }
                     );
                     assert_eq!(document["mcpServers"]["private-peer"], sibling);
                     assert_eq!(
@@ -22280,7 +22533,8 @@ IFS= read -r end
             for index in 0..CLI_OUTPUT_MAX_ITEMS - 2 {
                 registry.insert(format!("b{index}"), serde_json::json!({"command":"echo"}));
             }
-            let parse = |rows: &serde_json::Map<String, serde_json::Value>, entries: &mut Vec<_>| {
+            let parse = |rows: &serde_json::Map<String, serde_json::Value>,
+                         entries: &mut Vec<_>| {
                 let content = serde_json::json!({"mcpServers":rows}).to_string();
                 parse_server_config(&content, Path::new("native.json"), "test", None, entries)
             };
@@ -22481,8 +22735,9 @@ IFS= read -r end
                 assert!(!client_error.message.contains(SECRET));
             }
 
-            let toml_source =
-                format!("[servers.server]\ncommand = \"server\"\ncredential_typo = [\"{SECRET}\"]\n");
+            let toml_source = format!(
+                "[servers.server]\ncommand = \"server\"\ncredential_typo = [\"{SECRET}\"]\n"
+            );
             let mut servers = Vec::new();
             let toml_error = parse_server_config(
                 &toml_source,
@@ -23046,7 +23301,11 @@ IFS= read -r end
                     assert!(!output.contains("private-"));
                     assert!(!format_list_table(peers, true).contains("private-"));
                 }
-                for target in [None, Some(InstallTarget::Claude), Some(InstallTarget::Cursor)] {
+                for target in [
+                    None,
+                    Some(InstallTarget::Claude),
+                    Some(InstallTarget::Cursor),
+                ] {
                     if let Some(client) = target {
                         assert_eq!(
                             has_valid_install_profile_fields(client, flat.as_object().unwrap()),
@@ -24858,13 +25117,7 @@ IFS= read -r end
             use serde_json::{Number, Value};
             use std::collections::BTreeMap;
 
-            let lexeme = || {
-                Value::Number(
-                    "1.20e+4"
-                        .parse::<Number>()
-                        .expect("valid JSON number"),
-                )
-            };
+            let lexeme = || Value::Number("1.20e+4".parse::<Number>().expect("valid JSON number"));
             let fixture = modern_inspect_fixture();
             let mut tool: fastmcp_protocol::FinalTool =
                 serde_json::from_value(fixture["tools"][0].clone()).unwrap();
@@ -26163,7 +26416,11 @@ IFS= read -r end
                 panic!("a 4096-byte Linux directory component cannot be created");
             };
             assert!(error.message.contains("descriptor-relative mkdir failed"));
-            assert!(error.message.contains("directories created and retained: 1"));
+            assert!(
+                error
+                    .message
+                    .contains("directories created and retained: 1")
+            );
             assert_eq!(fs::metadata(&partial).unwrap().mode() & 0o7777, 0o700);
             assert_eq!(fs::read_dir(partial).unwrap().count(), 0);
         }
@@ -26191,7 +26448,10 @@ IFS= read -r end
                         .unwrap();
                 assert_eq!(count, 2);
                 assert_eq!(secured.ancestry.path, parent);
-                assert_eq!(secured.ancestry.identities.len(), parent.components().count());
+                assert_eq!(
+                    secured.ancestry.identities.len(),
+                    parent.components().count()
+                );
                 secured.revalidate(&path, context).unwrap();
                 let first_inode = fs::metadata(&first).unwrap().ino();
                 if replace {
@@ -27858,7 +28118,11 @@ IFS= read -r end
             }
             assert_eq!(rx.try_recv(), Ok(()));
             assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
-            assert!(!take_due_dev_reload(&wake, quiet, now + quiet - Duration::from_nanos(1)));
+            assert!(!take_due_dev_reload(
+                &wake,
+                quiet,
+                now + quiet - Duration::from_nanos(1)
+            ));
             assert!(take_due_dev_reload(&wake, quiet, now + quiet));
             assert!(!take_due_dev_reload(&wake, Duration::ZERO, now + quiet));
         }

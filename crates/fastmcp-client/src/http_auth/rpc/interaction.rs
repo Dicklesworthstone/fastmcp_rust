@@ -1405,7 +1405,9 @@ mod tests {
             continuation_request_selected(
                 &original,
                 &challenge,
-                Some(answers(json!({"one":{"action":"accept","content":content}}))),
+                Some(answers(
+                    json!({"one":{"action":"accept","content":content}}),
+                )),
                 InputSelection::Partial,
             )
         };

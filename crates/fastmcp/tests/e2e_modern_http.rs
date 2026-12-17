@@ -532,9 +532,9 @@ impl ToolHandler for PublicHttpInteractiveTaskTool {
                 let Some(inputs) = resume_inputs else {
                     return self.call_final_outcome(ctx, arguments);
                 };
-                let approval = inputs.elicitation("approval")?.ok_or_else(|| {
-                    McpError::internal_error("Task approval was not preserved")
-                })?;
+                let approval = inputs
+                    .elicitation("approval")?
+                    .ok_or_else(|| McpError::internal_error("Task approval was not preserved"))?;
                 if approval.is_accepted() {
                     PublicHttpTaskTool.call_final_outcome(ctx, arguments)
                 } else {
@@ -7240,7 +7240,9 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
         &cx,
         fresh_after_hide.read_resource(&cx, "info://server"),
     )
-    .expect("the modern stdio upstream must admit a later uncached resource read after hide_catalog");
+    .expect(
+        "the modern stdio upstream must admit a later uncached resource read after hide_catalog",
+    );
     assert!(
         later_resource.contents.iter().any(|content| match content {
             EmbeddedResourceContents::Text { text, .. } => text.contains("echo-server"),
@@ -7284,9 +7286,8 @@ fn e2e_public_http_as_proxy_stdio_forwards_prefixed_echo_case() {
     )
     .expect("a third HTTP client connects after show_catalog");
     let restored_resource =
-        runtime_block_on_bounded(&cx, fresh_after_show.read_resource(&cx, "info://server")).expect(
-            "the resource must remain readable after request-local show_catalog",
-        );
+        runtime_block_on_bounded(&cx, fresh_after_show.read_resource(&cx, "info://server"))
+            .expect("the resource must remain readable after request-local show_catalog");
     assert!(
         restored_resource
             .contents
@@ -7571,17 +7572,18 @@ fn spawn_modern_http_template_proxy_gateway(
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SocketAddr, String>>(1);
     let (server_cx_tx, server_cx_rx) = mpsc::sync_channel::<Cx>(1);
     let (finished_tx, finished_rx) = mpsc::sync_channel::<Result<HttpServerShutdown, String>>(1);
-    let join = Some(thread::spawn(move || {
-        let ready_for_spawn_failure = ready_tx.clone();
-        let finished_for_spawn_failure = finished_tx.clone();
-        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
-            .with_reactor(
-                asupersync::runtime::reactor::create_reactor()
-                    .expect("template proxy gateway HTTP server reactor initializes"),
-            )
-            .build()
-            .expect("template proxy gateway HTTP server installs an owned runtime");
-        let outcome = runtime.block_on(async move {
+    let join =
+        Some(thread::spawn(move || {
+            let ready_for_spawn_failure = ready_tx.clone();
+            let finished_for_spawn_failure = finished_tx.clone();
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .with_reactor(
+                    asupersync::runtime::reactor::create_reactor()
+                        .expect("template proxy gateway HTTP server reactor initializes"),
+                )
+                .build()
+                .expect("template proxy gateway HTTP server installs an owned runtime");
+            let outcome = runtime.block_on(async move {
             let cx =
                 Cx::current().expect("owned gateway runtime installs an ambient server context");
             if server_cx_tx.send(cx.clone()).is_err() {
@@ -7674,11 +7676,11 @@ fn spawn_modern_http_template_proxy_gateway(
                 format!("template proxy gateway HTTP server stopped unexpectedly: {error}")
             })
         });
-        if let Err(message) = &outcome {
-            let _ = ready_for_spawn_failure.send(Err(message.clone()));
-        }
-        let _ = finished_for_spawn_failure.send(outcome);
-    }));
+            if let Err(message) = &outcome {
+                let _ = ready_for_spawn_failure.send(Err(message.clone()));
+            }
+            let _ = finished_for_spawn_failure.send(outcome);
+        }));
 
     let mut startup = HttpServerStartupGuard {
         server_cx: None,
@@ -11197,14 +11199,20 @@ fn e2e_public_http_async_mrtr_facade_preserves_all_terminal_envelopes() {
                 assert_ne!(result["isError"], true);
             }
             PublicHttpAsyncMrtrVerb::Resource => {
-                assert_eq!(result["contents"][0]["uri"], PUBLIC_HTTP_ELICITATION_RESOURCE_URI);
+                assert_eq!(
+                    result["contents"][0]["uri"],
+                    PUBLIC_HTTP_ELICITATION_RESOURCE_URI
+                );
                 assert_eq!(result["contents"][0]["text"], "form-elicit:true");
                 assert_eq!(result["ttlMs"], 7);
                 assert_eq!(result["cacheScope"], "private");
             }
             PublicHttpAsyncMrtrVerb::Prompt => {
                 assert_eq!(result["messages"][0]["content"]["text"], "form-elicit:true");
-                assert_eq!(result["description"], "typed form elicitation prompt result");
+                assert_eq!(
+                    result["description"],
+                    "typed form elicitation prompt result"
+                );
             }
         }
     }
@@ -11212,7 +11220,11 @@ fn e2e_public_http_async_mrtr_facade_preserves_all_terminal_envelopes() {
 
     {
         let requests = requests.lock().expect("request audit is not poisoned");
-        assert_eq!(requests.len(), 6, "each operation sends one initial request and retry");
+        assert_eq!(
+            requests.len(),
+            6,
+            "each operation sends one initial request and retry"
+        );
         for (pair, verb) in requests
             .as_chunks::<2>()
             .0
@@ -11228,7 +11240,10 @@ fn e2e_public_http_async_mrtr_facade_preserves_all_terminal_envelopes() {
             let object = continued.as_object_mut().expect("object parameters");
             assert!(object.remove("requestState").is_some());
             assert_eq!(object.remove("inputResponses"), Some(json!(verb.answer())));
-            assert_eq!(&continued, initial, "continuations retain the complete original request");
+            assert_eq!(
+                &continued, initial,
+                "continuations retain the complete original request"
+            );
             assert_eq!(
                 initial["_meta"][fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY],
                 "notice"
@@ -11271,7 +11286,10 @@ fn e2e_public_http_async_mrtr_facade_pre_cancelled_operations_publish_nothing() 
     }
     assert_eq!(callbacks.load(Ordering::SeqCst), 0);
     assert!(requests.lock().unwrap().is_empty());
-    assert!(cx.checkpoint().is_ok(), "operation cancellation leaves the caller alive");
+    assert!(
+        cx.checkpoint().is_ok(),
+        "operation cancellation leaves the caller alive"
+    );
     server.shutdown();
 }
 
@@ -11291,7 +11309,10 @@ fn e2e_public_http_async_mrtr_facade_rejects_invalid_answers_without_continuatio
     // An input response map cannot rewrite the original request's metadata.
     for (index, verb) in PublicHttpAsyncMrtrVerb::ALL.into_iter().enumerate() {
         let mut answer = verb.answer();
-        answer.insert("_meta".to_owned(), json!({"clientInfo": {"name": "changed"}}));
+        answer.insert(
+            "_meta".to_owned(),
+            json!({"clientInfo": {"name": "changed"}}),
+        );
         let outcome = runtime_block_on_bounded(
             &cx,
             invoke_public_http_async_mrtr(
@@ -11397,9 +11418,16 @@ fn e2e_public_http_async_mrtr_facade_cancels_and_drops_pending_responders() {
         });
         assert_eq!(entered.load(Ordering::SeqCst), 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert!(cx.checkpoint().is_ok(), "the application context remains usable");
+        assert!(
+            cx.checkpoint().is_ok(),
+            "the application context remains usable"
+        );
     }
-    assert_eq!(requests.lock().unwrap().len(), 2, "neither responder publishes a retry");
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        2,
+        "neither responder publishes a retry"
+    );
 
     let cancellation = McpRequestCancellation::new();
     let outcome = runtime_block_on_bounded(
@@ -11467,19 +11495,14 @@ fn e2e_public_http_tasks_mrtr_facade_preserves_the_created_receipt() {
     let callbacks = AtomicUsize::new(0);
     let outcome = runtime_block_on_bounded(
         &cx,
-        invoke_public_http_tasks_mrtr(
-            &mut client,
-            &cx,
-            &cancellation,
-            |callback_cx, input| {
-                callbacks.fetch_add(1, Ordering::SeqCst);
-                public_http_async_mrtr_answer(
-                    callback_cx,
-                    input,
-                    PublicHttpAsyncMrtrVerb::Tool.answer(),
-                )
-            },
-        ),
+        invoke_public_http_tasks_mrtr(&mut client, &cx, &cancellation, |callback_cx, input| {
+            callbacks.fetch_add(1, Ordering::SeqCst);
+            public_http_async_mrtr_answer(
+                callback_cx,
+                input,
+                PublicHttpAsyncMrtrVerb::Tool.answer(),
+            )
+        }),
     )
     .expect("approval can be awaited before the real HTTP server creates a Task");
     let FinalToolCallOutcome::Task(created) = outcome else {
@@ -11494,8 +11517,16 @@ fn e2e_public_http_tasks_mrtr_facade_preserves_the_created_receipt() {
 
     {
         let requests = requests.lock().expect("request audit is not poisoned");
-        assert_eq!(requests.len(), 2, "Task creation does not automatically poll or cancel");
-        assert!(requests.iter().all(|request| request.method == "tools/call"));
+        assert_eq!(
+            requests.len(),
+            2,
+            "Task creation does not automatically poll or cancel"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.method == "tools/call")
+        );
         assert!(requests[0].id.is_some());
         assert_ne!(requests[0].id, requests[1].id);
         let initial = requests[0].params.as_ref().expect("initial parameters");
@@ -11506,15 +11537,21 @@ fn e2e_public_http_tasks_mrtr_facade_preserves_the_created_receipt() {
             object.remove("inputResponses"),
             Some(json!(PublicHttpAsyncMrtrVerb::Tool.answer()))
         );
-        assert_eq!(&continued, initial, "the original request survives the input round");
-        assert_eq!(initial["arguments"]["correlation"], "public-http-tasks-mrtr");
+        assert_eq!(
+            &continued, initial,
+            "the original request survives the input round"
+        );
+        assert_eq!(
+            initial["arguments"]["correlation"],
+            "public-http-tasks-mrtr"
+        );
         assert_eq!(
             initial["_meta"][fastmcp_protocol::FINAL_LOG_LEVEL_META_KEY],
             "notice"
         );
         assert_eq!(
-            initial["_meta"][fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY]
-                ["extensions"][fastmcp_protocol::TASKS_EXTENSION],
+            initial["_meta"][fastmcp_protocol::FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]
+                [fastmcp_protocol::TASKS_EXTENSION],
             json!({})
         );
     }
@@ -11615,7 +11652,11 @@ fn e2e_public_http_tasks_mrtr_facade_retains_input_and_stops_before_creation() {
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         assert!(cx.checkpoint().is_ok());
     }
-    assert_eq!(requests.lock().unwrap().len(), 3, "stopped approvals publish no retry");
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        3,
+        "stopped approvals publish no retry"
+    );
 
     let cancellation = McpRequestCancellation::new();
     let complete = runtime_block_on_bounded(
@@ -11630,7 +11671,10 @@ fn e2e_public_http_tasks_mrtr_facade_retains_input_and_stops_before_creation() {
             1 << 20,
             |input| {
                 assert_live_input_required(input, "approval", "reused Tasks facade");
-                Ok(BTreeMap::from([("approval".to_owned(), json!({"action": "decline"}))]))
+                Ok(BTreeMap::from([(
+                    "approval".to_owned(),
+                    json!({"action": "decline"}),
+                )]))
             },
         ),
     )
@@ -11638,9 +11682,18 @@ fn e2e_public_http_tasks_mrtr_facade_retains_input_and_stops_before_creation() {
     let FinalToolCallOutcome::Complete(complete) = complete else {
         panic!("declining approval completes without creating a Task: {complete:?}");
     };
-    assert_eq!(complete.payload.content, vec![ContentBlock::text("url-elicit:decline")]);
+    assert_eq!(
+        complete.payload.content,
+        vec![ContentBlock::text("url-elicit:decline")]
+    );
     assert_eq!(requests.lock().unwrap().len(), 5);
-    assert!(requests.lock().unwrap().iter().all(|request| request.method == "tools/call"));
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.method == "tools/call")
+    );
     drop(client);
     server.shutdown();
 }
@@ -22388,11 +22441,17 @@ impl PrivateStateProbe {
         if let Some(value) = expected {
             assert!(text == format!("state:{value}"), "wrong retained state");
             let digest = fastmcp_core::sha256_bounded(text.as_bytes(), 64).expect("bounded state");
-            eprintln!("proxy state decision=allow sha256={:02x?}", digest.as_bytes());
+            eprintln!(
+                "proxy state decision=allow sha256={:02x?}",
+                digest.as_bytes()
+            );
         } else {
             let wire = serde_json::to_string(result).expect("serialize refusal");
             assert!(!wire.contains(&self.original) && !wire.contains(&self.replacement));
-            assert!(text == "Proxy route access denied", "unexpected tool refusal");
+            assert!(
+                text == "Proxy route access denied",
+                "unexpected tool refusal"
+            );
             eprintln!("proxy state decision=deny");
         }
     }
@@ -23532,10 +23591,8 @@ fn e2e_public_http_legacy_as_proxy_gateway_on_duplicate_error_keeps_local_prefix
         rejected.contains("Tool already exists"),
         "legacy DuplicateBehavior::Error must diagnose the colliding tool: {rejected}"
     );
-    let gateway = spawn_legacy_as_proxy_http_duplicate_gateway(
-        upstream.address(),
-        DuplicateBehavior::Ignore,
-    );
+    let gateway =
+        spawn_legacy_as_proxy_http_duplicate_gateway(upstream.address(), DuplicateBehavior::Ignore);
     let mut client = connect_legacy_http_client(
         &cx,
         gateway.address(),
@@ -61155,11 +61212,16 @@ mod live_websocket_bind {
             );
             assert_eq!(upstream.handler_call_snapshot().tool, 0);
             let gateway = install(1).await.expect("current generation").build();
-            let bound = gateway.bind_websocket(&cx, "127.0.0.1:0").await.expect("bind");
+            let bound = gateway
+                .bind_websocket(&cx, "127.0.0.1:0")
+                .await
+                .expect("bind");
             let address = bound.local_addr().expect("address");
             let scope = cx.scope();
             let listener = cx
-                .spawn_in(&scope, move |serve_cx| async move { bound.serve(&serve_cx).await })
+                .spawn_in(&scope, move |serve_cx| async move {
+                    bound.serve(&serve_cx).await
+                })
                 .expect("serve");
             for (credential, arguments, expected) in probe.steps(&retirement) {
                 let (response, stream) =

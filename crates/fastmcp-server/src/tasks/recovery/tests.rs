@@ -243,7 +243,9 @@ impl AsyncRecoveryStore {
         self.caller(cx);
         cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
         if *self.fail_step.lock().unwrap() == Some(step) {
-            return Err(McpError::internal_error("injected recovery storage failure"));
+            return Err(McpError::internal_error(
+                "injected recovery storage failure",
+            ));
         }
         let advance = {
             let mut selected = self.advance_clock_at.lock().unwrap();
@@ -544,7 +546,10 @@ impl FinalTaskStore for AsyncRecoveryStore {
             self.enter(ctx.cx(), Step::CancellationIntent).await?;
             ctx.checkpoint()?;
             let requested = self.inner.is_cancellation_requested(task_id)?;
-            if self.pause_snapshot_after_intent.swap(false, Ordering::SeqCst) {
+            if self
+                .pause_snapshot_after_intent
+                .swap(false, Ordering::SeqCst)
+            {
                 self.gate(Step::Read).close();
             }
             Ok(requested)
@@ -561,7 +566,10 @@ impl FinalTaskStore for AsyncRecoveryStore {
             self.enter(cx, Step::CancellationIntent).await?;
             cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
             let requested = self.inner.is_cancellation_requested(task_id)?;
-            if self.pause_snapshot_after_intent.swap(false, Ordering::SeqCst) {
+            if self
+                .pause_snapshot_after_intent
+                .swap(false, Ordering::SeqCst)
+            {
                 self.gate(Step::Read).close();
             }
             Ok(requested)
@@ -739,7 +747,12 @@ impl FinalTaskStore for AsyncRecoveryStore {
         self.caller(cx);
         Box::pin(async move {
             self.enter(cx, Step::Expire).await?;
-            if self.refuse_expiry_for.lock().unwrap().contains(&expected.task().base().task_id) {
+            if self
+                .refuse_expiry_for
+                .lock()
+                .unwrap()
+                .contains(&expected.task().base().task_id)
+            {
                 return Ok(None);
             }
             let committed = self.inner.expire_task_execution_if_current(expected)?;
@@ -770,7 +783,8 @@ impl FinalTaskStore for AsyncRecoveryStore {
                 if self.cancel_after_claim.load(Ordering::SeqCst) {
                     cx.cancel_with(asupersync::types::CancelKind::User, None);
                 }
-                self.settle_claim_receipt(&expected.task().base().task_id).await;
+                self.settle_claim_receipt(&expected.task().base().task_id)
+                    .await;
             }
             Ok(claim)
         })
@@ -796,7 +810,8 @@ impl FinalTaskStore for AsyncRecoveryStore {
                 if self.cancel_after_claim.load(Ordering::SeqCst) {
                     cx.cancel_with(asupersync::types::CancelKind::User, None);
                 }
-                self.settle_claim_receipt(&expected.task().base().task_id).await;
+                self.settle_claim_receipt(&expected.task().base().task_id)
+                    .await;
             }
             Ok(claim)
         })
@@ -952,7 +967,10 @@ impl FinalTaskStore for AsyncRecoveryStore {
             self.caller(cx);
             cx.checkpoint().map_err(|_| McpError::request_cancelled())?;
             let renewed = self.renew_exact_lease(task_id, generation, owner_id, dispatch_fence)?;
-            if self.pause_snapshot_after_renewal.swap(false, Ordering::SeqCst) {
+            if self
+                .pause_snapshot_after_renewal
+                .swap(false, Ordering::SeqCst)
+            {
                 self.gate(Step::Read).close();
             }
             Ok(renewed)
@@ -2852,11 +2870,7 @@ fn task_recovery_async_known_claim_is_restored_on_cancel_drop_and_bad_reread() {
     }
 }
 
-
-fn cancel_recovery_claim(
-    fixture: &Fixture,
-    expected: &FinalTaskSnapshot,
-) -> FinalTaskSnapshot {
+fn cancel_recovery_claim(fixture: &Fixture, expected: &FinalTaskSnapshot) -> FinalTaskSnapshot {
     let cancelled = FinalTask::Cancelled(
         transition_terminal_final_task_base(
             expected.task().base().clone(),
@@ -2881,7 +2895,12 @@ fn cancel_recovery_claim(
 fn task_recovery_async_superseded_claims_do_not_release_obsolete_work() {
     for resumed in [false, true] {
         for signaled in [false, true] {
-            for outcome in ["cancelled", "execution-expired", "retention-expired", "reclaimed"] {
+            for outcome in [
+                "cancelled",
+                "execution-expired",
+                "retention-expired",
+                "reclaimed",
+            ] {
                 run(|caller| async move {
                     let host = Cx::current().unwrap();
                     let limits = if outcome == "execution-expired" {
@@ -2927,13 +2946,28 @@ fn task_recovery_async_superseded_claims_do_not_release_obsolete_work() {
                         }
                         "retention-expired" => {
                             *fixture.store.clock.lock().unwrap() += StdDuration::from_secs(60);
-                            assert!(fixture.store.inner.get_task_snapshot(task_id).unwrap().is_none());
+                            assert!(
+                                fixture
+                                    .store
+                                    .inner
+                                    .get_task_snapshot(task_id)
+                                    .unwrap()
+                                    .is_none()
+                            );
                         }
                         "reclaimed" => {
-                            *fixture.store.clock.lock().unwrap() += IN_MEMORY_FINAL_TASK_HANDOFF_LEASE;
-                            let current = fixture.store.inner.get_task_snapshot(task_id).unwrap().unwrap();
+                            *fixture.store.clock.lock().unwrap() +=
+                                IN_MEMORY_FINAL_TASK_HANDOFF_LEASE;
+                            let current = fixture
+                                .store
+                                .inner
+                                .get_task_snapshot(task_id)
+                                .unwrap()
+                                .unwrap();
                             assert!(current.generation() > expected.generation());
-                            assert!(final_tasks_match_exactly(current.task(), expected.task()).unwrap());
+                            assert!(
+                                final_tasks_match_exactly(current.task(), expected.task()).unwrap()
+                            );
                         }
                         _ => unreachable!(),
                     }
@@ -2948,7 +2982,12 @@ fn task_recovery_async_superseded_claims_do_not_release_obsolete_work() {
                     assert!(fixture.emitted.lock().unwrap().is_empty());
 
                     if outcome == "reclaimed" {
-                        let current = fixture.store.inner.get_task_snapshot(task_id).unwrap().unwrap();
+                        let current = fixture
+                            .store
+                            .inner
+                            .get_task_snapshot(task_id)
+                            .unwrap()
+                            .unwrap();
                         let handoff = recover(
                             &fixture,
                             &caller,
@@ -3003,7 +3042,10 @@ fn task_recovery_async_post_claim_corruption_and_provider_errors_remain_failures
                 })
                 .await;
                 if fault == "read-error" {
-                    fixture.store.fail_recovery_read.store(true, Ordering::SeqCst);
+                    fixture
+                        .store
+                        .fail_recovery_read
+                        .store(true, Ordering::SeqCst);
                 } else {
                     let mut base = expected.task().base().clone();
                     let mut generation = expected.generation();
@@ -3019,7 +3061,9 @@ fn task_recovery_async_post_claim_corruption_and_provider_errors_remain_failures
                             generation += 1;
                             base.ttl_ms = Some(final_task_duration(60_001).unwrap());
                         }
-                        "wrong-task" => base.task_id = FinalTaskId::parse("substituted-task").unwrap(),
+                        "wrong-task" => {
+                            base.task_id = FinalTaskId::parse("substituted-task").unwrap();
+                        }
                         _ => unreachable!(),
                     }
                     *fixture.store.substitute_read.lock().unwrap() = Some(
@@ -3028,7 +3072,10 @@ fn task_recovery_async_post_claim_corruption_and_provider_errors_remain_failures
                     );
                 }
                 fixture.store.receipt.release();
-                assert!(operation.await.is_err(), "storage corruption is not a benign claim race");
+                assert!(
+                    operation.await.is_err(),
+                    "storage corruption is not a benign claim race"
+                );
                 assert_eq!(fixture.store.restored.load(Ordering::SeqCst), 1);
                 fixture.assert_recoverable(&expected, resumed);
                 assert!(fixture.emitted.lock().unwrap().is_empty());
@@ -3110,7 +3157,12 @@ fn task_recovery_async_expiry_stops_on_no_progress_and_repeated_candidates() {
             let task_id = &expected.task().base().task_id;
             *fixture.store.clock.lock().unwrap() += StdDuration::from_secs(5);
             if contended {
-                fixture.store.refuse_expiry_for.lock().unwrap().insert(task_id.clone());
+                fixture
+                    .store
+                    .refuse_expiry_for
+                    .lock()
+                    .unwrap()
+                    .insert(task_id.clone());
             } else {
                 *fixture.store.substitute_expired.lock().unwrap() = Some(expected.clone());
             }
@@ -3119,9 +3171,16 @@ fn task_recovery_async_expiry_stops_on_no_progress_and_repeated_candidates() {
                 .runtime
                 .install_task_service(1, Arc::new(PendingSupervisor::new()))
                 .unwrap();
-            fixture.runtime.expire_pending_execution_with_cx(&caller).await.unwrap();
+            fixture
+                .runtime
+                .expire_pending_execution_with_cx(&caller)
+                .await
+                .unwrap();
             assert_eq!(fixture.store.count(Step::Expire), 1);
-            assert_eq!(fixture.store.count(Step::ExpiredScan), if contended { 1 } else { 2 });
+            assert_eq!(
+                fixture.store.count(Step::ExpiredScan),
+                if contended { 1 } else { 2 }
+            );
             assert!(
                 runner.receiver.try_recv().is_err(),
                 "stale expiry work cannot manufacture a recovery self-wakeup"
@@ -3134,8 +3193,17 @@ fn task_recovery_async_expiry_stops_on_no_progress_and_repeated_candidates() {
             }
             fixture.store.refuse_expiry_for.lock().unwrap().clear();
             *fixture.store.substitute_expired.lock().unwrap() = None;
-            fixture.runtime.expire_pending_execution_with_cx(&caller).await.unwrap();
-            let terminal = fixture.store.inner.get_task_snapshot(task_id).unwrap().unwrap();
+            fixture
+                .runtime
+                .expire_pending_execution_with_cx(&caller)
+                .await
+                .unwrap();
+            let terminal = fixture
+                .store
+                .inner
+                .get_task_snapshot(task_id)
+                .unwrap()
+                .unwrap();
             assert!(matches!(terminal.task(), FinalTask::Failed { .. }));
             assert_eq!(fixture.emitted.lock().unwrap().len(), 1);
             assert!(runner.receiver.try_recv().is_err());
@@ -3148,12 +3216,8 @@ fn task_recovery_async_full_expiry_batch_wakes_once_and_finishes_remaining_work(
     run(|caller| async move {
         let maximum = MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN + 1;
         let mut store = AsyncRecoveryStore::with_limits_and_capacity(
-            FinalTaskExecutionLimits::new(
-                StdDuration::from_secs(5),
-                StdDuration::from_secs(5),
-                3,
-            )
-            .unwrap(),
+            FinalTaskExecutionLimits::new(StdDuration::from_secs(5), StdDuration::from_secs(5), 3)
+                .unwrap(),
             maximum,
         );
         store.inner = store
@@ -3169,12 +3233,29 @@ fn task_recovery_async_full_expiry_batch_wakes_once_and_finishes_remaining_work(
             .runtime
             .install_task_service(1, Arc::new(PendingSupervisor::new()))
             .unwrap();
-        fixture.runtime.expire_pending_execution_with_cx(&caller).await.unwrap();
-        assert_eq!(fixture.store.count(Step::Expire), MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN);
-        assert_eq!(fixture.emitted.lock().unwrap().len(), MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN);
-        assert!(runner.receiver.try_recv().is_ok(), "committed backlog must continue promptly");
+        fixture
+            .runtime
+            .expire_pending_execution_with_cx(&caller)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.store.count(Step::Expire),
+            MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN
+        );
+        assert_eq!(
+            fixture.emitted.lock().unwrap().len(),
+            MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN
+        );
+        assert!(
+            runner.receiver.try_recv().is_ok(),
+            "committed backlog must continue promptly"
+        );
         assert!(runner.receiver.try_recv().is_err());
-        fixture.runtime.expire_pending_execution_with_cx(&caller).await.unwrap();
+        fixture
+            .runtime
+            .expire_pending_execution_with_cx(&caller)
+            .await
+            .unwrap();
         assert_eq!(fixture.store.count(Step::Expire), maximum);
         assert_eq!(fixture.emitted.lock().unwrap().len(), maximum);
         assert!(runner.receiver.try_recv().is_err());
@@ -3187,7 +3268,10 @@ fn task_recovery_async_full_expiry_batch_wakes_once_and_finishes_remaining_work(
                 .unwrap();
             assert!(matches!(terminal.task(), FinalTask::Failed { .. }));
             assert!(terminal.generation() > previous.generation());
-            assert_eq!(terminal.creation_generation(), previous.creation_generation());
+            assert_eq!(
+                terminal.creation_generation(),
+                previous.creation_generation()
+            );
             assert_eq!(terminal.task().base().ttl_ms, previous.task().base().ttl_ms);
         }
         assert_eq!(fixture.store.inner.active_task_count(), 0);
@@ -3199,12 +3283,8 @@ fn task_recovery_async_stalled_expiry_keeps_service_and_siblings_live() {
     run(|caller| async move {
         let host = Cx::current().unwrap();
         let fixture = Fixture::with_store(AsyncRecoveryStore::with_limits(
-            FinalTaskExecutionLimits::new(
-                StdDuration::from_secs(5),
-                StdDuration::from_secs(5),
-                3,
-            )
-            .unwrap(),
+            FinalTaskExecutionLimits::new(StdDuration::from_secs(5), StdDuration::from_secs(5), 3)
+                .unwrap(),
         ));
         let supervisor = Arc::new(PendingSupervisor::new());
         let mut runner = fixture
@@ -3214,13 +3294,21 @@ fn task_recovery_async_stalled_expiry_keeps_service_and_siblings_live() {
             .with_max_concurrent_handoffs(3)
             .unwrap();
         let mut service = Box::pin(runner.run_service(&caller));
-        drive_until(&host, service.as_mut(), || fixture.runtime.is_task_service_ready()).await;
+        drive_until(&host, service.as_mut(), || {
+            fixture.runtime.is_task_service_ready()
+        })
+        .await;
         // This is steady-state contention after a successful startup scan.
         // An unresolved expiry backlog during startup must keep admission shut.
         let expired = fixture.seed("a-contended-expiry", false);
         let task_id = &expired.task().base().task_id;
         *fixture.store.clock.lock().unwrap() += StdDuration::from_secs(5);
-        fixture.store.refuse_expiry_for.lock().unwrap().insert(task_id.clone());
+        fixture
+            .store
+            .refuse_expiry_for
+            .lock()
+            .unwrap()
+            .insert(task_id.clone());
         let first = fixture.seed("b-live-initial", false);
         let second = fixture.seed("c-live-resumed", true);
         fixture.runtime.signal_task_service(task_id.clone());
@@ -3235,7 +3323,10 @@ fn task_recovery_async_stalled_expiry_keeps_service_and_siblings_live() {
             expired_scans < MAX_FINAL_TASK_RECOVERY_HANDOFFS_PER_SCAN,
             "a stale expiry candidate must not consume a full batch or continuously self-wake (expired_scans={expired_scans})"
         );
-        assert!(matches!(fixture.store.inner.get_task(task_id).unwrap(), Some(FinalTask::Working(_))));
+        assert!(matches!(
+            fixture.store.inner.get_task(task_id).unwrap(),
+            Some(FinalTask::Working(_))
+        ));
         let started = supervisor.started.lock().unwrap().clone();
         assert!(started.contains(&first.task().base().task_id));
         assert!(started.contains(&second.task().base().task_id));
@@ -3244,7 +3335,10 @@ fn task_recovery_async_stalled_expiry_keeps_service_and_siblings_live() {
         fixture.store.refuse_expiry_for.lock().unwrap().clear();
         fixture.runtime.signal_task_service(task_id.clone());
         drive_until(&host, service.as_mut(), || {
-            matches!(fixture.store.inner.get_task(task_id).unwrap(), Some(FinalTask::Failed { .. }))
+            matches!(
+                fixture.store.inner.get_task(task_id).unwrap(),
+                Some(FinalTask::Failed { .. })
+            )
         })
         .await;
         assert_eq!(supervisor.active.load(Ordering::SeqCst), 2);
@@ -4238,7 +4332,10 @@ fn task_dispatch_async_rejects_stale_generation_and_duplicate_election() {
                 .unwrap();
             assert!(current.generation() > snapshot.generation());
             assert!(final_task_transition_matches_receipt(&successor, current.task()).unwrap());
-            assert_eq!(current.task().base().created_at, successor.base().created_at);
+            assert_eq!(
+                current.task().base().created_at,
+                successor.base().created_at
+            );
         });
     }
 }
@@ -5299,7 +5396,12 @@ async fn settlement_guard(
         .unwrap();
     assert_handoff(&handoff, snapshot, resumed);
     let mut guard = FinalTaskExecutionGuard::new(&fixture.runtime, owner, &handoff);
-    assert!(guard.elect_with_cx(caller, &AtomicBool::new(false)).await.unwrap());
+    assert!(
+        guard
+            .elect_with_cx(caller, &AtomicBool::new(false))
+            .await
+            .unwrap()
+    );
     handoff.attach_authority(guard.authority().unwrap());
     (guard, handoff)
 }
@@ -5324,7 +5426,8 @@ fn task_dispatch_async_settlement_preserves_the_transition_or_exact_work() {
                 let host = Cx::current().unwrap();
                 let fixture = Fixture::new();
                 let snapshot = fixture.seed("settlement-result", resumed);
-                let (guard, handoff) = settlement_guard(&fixture, &caller, &snapshot, resumed).await;
+                let (guard, handoff) =
+                    settlement_guard(&fixture, &caller, &snapshot, resumed).await;
                 let (step, application_result) = if outcome == "complete" {
                     complete_settlement_work(handoff);
                     (Step::Finish, Ok(()))
@@ -5334,12 +5437,21 @@ fn task_dispatch_async_settlement_preserves_the_transition_or_exact_work() {
                     } else {
                         Ok(())
                     };
-                    (if resumed { Step::RestoreInput } else { Step::RestoreInitial }, result)
+                    (
+                        if resumed {
+                            Step::RestoreInput
+                        } else {
+                            Step::RestoreInitial
+                        },
+                        result,
+                    )
                 };
 
                 fixture.store.gate(step).close();
                 let mut operation = Box::pin(FinalTaskHandoffExecutor::finish_handoff(
-                    &caller, guard, application_result,
+                    &caller,
+                    guard,
+                    application_result,
                 ));
                 drive_until(&host, operation.as_mut(), || {
                     fixture.store.gate(step).waiter.lock().unwrap().is_some()
@@ -5353,7 +5465,12 @@ fn task_dispatch_async_settlement_preserves_the_transition_or_exact_work() {
                 assert_eq!(fixture.store.inner.active_task_count(), 0);
                 if outcome == "complete" {
                     result.unwrap();
-                    let task = fixture.store.inner.get_task(&snapshot.task().base().task_id).unwrap().unwrap();
+                    let task = fixture
+                        .store
+                        .inner
+                        .get_task(&snapshot.task().base().task_id)
+                        .unwrap()
+                        .unwrap();
                     assert!(matches!(task, FinalTask::Completed { .. }));
                     assert!(fixture.store.next_candidate(resumed).is_none());
                     assert_eq!(fixture.emitted.lock().unwrap().len(), 1);
@@ -5361,8 +5478,17 @@ fn task_dispatch_async_settlement_preserves_the_transition_or_exact_work() {
                     assert!(result.is_err());
                     assert_eq!(fixture.store.restored.load(Ordering::SeqCst), 1);
                     fixture.assert_recoverable(&snapshot, resumed);
-                    let work = recover(&fixture, &caller, &snapshot, resumed, true, "replacement-owner")
-                        .await.unwrap().unwrap();
+                    let work = recover(
+                        &fixture,
+                        &caller,
+                        &snapshot,
+                        resumed,
+                        true,
+                        "replacement-owner",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
                     assert_handoff(&work, &snapshot, resumed);
                 }
             });
@@ -5379,14 +5505,28 @@ fn task_dispatch_async_settlement_abandonment_never_repeats_a_storage_mutation()
                     let host = Cx::current().unwrap();
                     let fixture = Fixture::new();
                     let snapshot = fixture.seed("settlement-uncertain", resumed);
-                    let (guard, _handoff) = settlement_guard(&fixture, &caller, &snapshot, resumed).await;
-                    let step = if resumed { Step::RestoreInput } else { Step::RestoreInitial };
-                    let gate = if after_commit { &fixture.store.settlement_receipt } else { fixture.store.gate(step) };
+                    let (guard, _handoff) =
+                        settlement_guard(&fixture, &caller, &snapshot, resumed).await;
+                    let step = if resumed {
+                        Step::RestoreInput
+                    } else {
+                        Step::RestoreInitial
+                    };
+                    let gate = if after_commit {
+                        &fixture.store.settlement_receipt
+                    } else {
+                        fixture.store.gate(step)
+                    };
                     gate.close();
                     let mut operation = Box::pin(FinalTaskHandoffExecutor::finish_handoff(
-                        &caller, guard, Err(McpError::internal_error("interrupted work")),
+                        &caller,
+                        guard,
+                        Err(McpError::internal_error("interrupted work")),
                     ));
-                    drive_until(&host, operation.as_mut(), || gate.waiter.lock().unwrap().is_some()).await;
+                    drive_until(&host, operation.as_mut(), || {
+                        gate.waiter.lock().unwrap().is_some()
+                    })
+                    .await;
                     if cancel {
                         caller.cancel_with(asupersync::types::CancelKind::User, None);
                         assert!(operation.await.is_err());
@@ -5396,10 +5536,14 @@ fn task_dispatch_async_settlement_abandonment_never_repeats_a_storage_mutation()
                     assert_eq!(gate.abandoned.load(Ordering::SeqCst), 1);
                     assert_eq!(fixture.store.count(step), 1);
                     assert_eq!(fixture.store.sync_settlements.load(Ordering::SeqCst), 0);
-                    assert_eq!(fixture.store.restored.load(Ordering::SeqCst), usize::from(after_commit));
+                    assert_eq!(
+                        fixture.store.restored.load(Ordering::SeqCst),
+                        usize::from(after_commit)
+                    );
                     if !after_commit {
                         assert!(fixture.store.next_candidate(resumed).is_none());
-                        let (_, owner, _, _) = elected_lease(&fixture.store, &snapshot.task().base().task_id);
+                        let (_, owner, _, _) =
+                            elected_lease(&fixture.store, &snapshot.task().base().task_id);
                         assert_eq!(owner, "settlement-owner");
                         *fixture.store.clock.lock().unwrap() += IN_MEMORY_FINAL_TASK_HANDOFF_LEASE;
                     }
@@ -5422,20 +5566,36 @@ fn task_dispatch_async_settlement_keeps_committed_success_through_custodian_canc
             complete_settlement_work(handoff);
             fixture.store.gate(Step::Finish).close();
             let mut operation = Box::pin(FinalTaskHandoffExecutor::finish_handoff(
-                &caller, guard, Ok(()),
+                &caller,
+                guard,
+                Ok(()),
             ));
             if cancel_during_finish {
                 drive_until(&host, operation.as_mut(), || {
-                    fixture.store.gate(Step::Finish).waiter.lock().unwrap().is_some()
+                    fixture
+                        .store
+                        .gate(Step::Finish)
+                        .waiter
+                        .lock()
+                        .unwrap()
+                        .is_some()
                 })
                 .await;
             }
             caller.cancel_with(asupersync::types::CancelKind::User, None);
             operation.await.unwrap();
-            assert_eq!(fixture.store.count(Step::Finish), usize::from(cancel_during_finish));
+            assert_eq!(
+                fixture.store.count(Step::Finish),
+                usize::from(cancel_during_finish)
+            );
             assert_eq!(fixture.store.sync_settlements.load(Ordering::SeqCst), 0);
             assert_eq!(fixture.store.inner.active_task_count(), 0);
-            let task = fixture.store.inner.get_task(&snapshot.task().base().task_id).unwrap().unwrap();
+            let task = fixture
+                .store
+                .inner
+                .get_task(&snapshot.task().base().task_id)
+                .unwrap()
+                .unwrap();
             assert!(matches!(task, FinalTask::Completed { .. }));
             assert!(fixture.store.next_candidate(false).is_none());
             assert_eq!(fixture.emitted.lock().unwrap().len(), 1);
@@ -5457,17 +5617,23 @@ fn trusted_async_read_expires_once_and_returns_the_committed_result() {
         let snapshot = fixture.seed("trusted-observation", false);
         let task_id = &snapshot.task().base().task_id;
         fixture.store.forbid_sync.store(true, Ordering::SeqCst);
-        let observed = fixture.runtime.get_task_with_cx(&caller, task_id).await.unwrap();
+        let observed = fixture
+            .runtime
+            .get_task_with_cx(&caller, task_id)
+            .await
+            .unwrap();
         assert!(final_tasks_match_exactly(snapshot.task(), &observed.task).unwrap());
         assert!(fixture.emitted.lock().unwrap().is_empty());
 
         *fixture.store.clock.lock().unwrap() += StdDuration::from_millis(100);
         let received = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&received);
-        let _observer = fixture.runtime.add_owned_notification_emitter(Arc::new(move |_, _| {
-            assert!(!Cx::current().unwrap().capabilities().spawn);
-            count.fetch_add(1, Ordering::SeqCst);
-        }));
+        let _observer = fixture
+            .runtime
+            .add_owned_notification_emitter(Arc::new(move |_, _| {
+                assert!(!Cx::current().unwrap().capabilities().spawn);
+                count.fetch_add(1, Ordering::SeqCst);
+            }));
         let read = {
             // Expiry publication runs on the application caller. It performs
             // bounded store I/O and does not need permission to spawn a service.
@@ -5478,7 +5644,11 @@ fn trusted_async_read_expires_once_and_returns_the_committed_result() {
         let expired = read.await.unwrap();
         assert!(matches!(&expired.task, FinalTask::Failed { .. }));
         assert_eq!(received.load(Ordering::SeqCst), 1);
-        let observed = fixture.runtime.get_task_with_cx(&caller, task_id).await.unwrap();
+        let observed = fixture
+            .runtime
+            .get_task_with_cx(&caller, task_id)
+            .await
+            .unwrap();
         assert!(final_tasks_match_exactly(&expired.task, &observed.task).unwrap());
         assert_eq!(fixture.emitted.lock().unwrap().len(), 1);
         assert_eq!(fixture.store.count(Step::Expire), 2);
@@ -5500,7 +5670,10 @@ fn trusted_async_read_cancels_parked_snapshot_or_expiry_without_storage_progress
             let mut read = Box::pin(fixture.runtime.get_task_with_cx(&caller, task_id));
             drive_until(&host, read.as_mut(), || fixture.store.count(step) == 1).await;
             caller.cancel_with(asupersync::types::CancelKind::User, None);
-            assert_eq!(read.await.unwrap_err().code, McpError::request_cancelled().code);
+            assert_eq!(
+                read.await.unwrap_err().code,
+                McpError::request_cancelled().code
+            );
             assert_eq!(fixture.store.gate(step).abandoned.load(Ordering::SeqCst), 1);
             assert_eq!(fixture.store.sync_calls.load(Ordering::SeqCst), 0);
             assert!(fixture.emitted.lock().unwrap().is_empty());
@@ -5515,16 +5688,26 @@ fn trusted_async_read_rejects_missing_and_substituted_task_ids_before_expiry() {
         let snapshot = fixture.seed("other-task", false);
         let requested = FinalTaskId::parse("trusted-missing-task").unwrap();
         fixture.store.forbid_sync.store(true, Ordering::SeqCst);
-        let missing = fixture.runtime.get_task_with_cx(&caller, &requested).await.unwrap_err();
+        let missing = fixture
+            .runtime
+            .get_task_with_cx(&caller, &requested)
+            .await
+            .unwrap_err();
         assert_eq!(missing.message, "Task not found");
         *fixture.store.substitute_read.lock().unwrap() = Some(snapshot);
-        let wrong = fixture.runtime.get_task_with_cx(&caller, &requested).await.unwrap_err();
-        assert_eq!(wrong.message, "Final task store returned a task under the wrong identifier");
+        let wrong = fixture
+            .runtime
+            .get_task_with_cx(&caller, &requested)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            wrong.message,
+            "Final task store returned a task under the wrong identifier"
+        );
         assert_eq!(fixture.store.count(Step::Expire), 0);
         assert_eq!(fixture.store.sync_calls.load(Ordering::SeqCst), 0);
     });
 }
-
 
 /// These regressions exercise the actual asynchronous entry/maintenance waits.
 /// The outer supervisor's synchronous retirement and Drop paths remain outside
@@ -5557,7 +5740,12 @@ async fn supervision_owner(
     .unwrap();
     let mut guard =
         FinalTaskExecutionGuard::new(&fixture.runtime, &runner.dispatch_owner, &handoff);
-    assert!(guard.elect_with_cx(caller, &AtomicBool::new(false)).await.unwrap());
+    assert!(
+        guard
+            .elect_with_cx(caller, &AtomicBool::new(false))
+            .await
+            .unwrap()
+    );
     let wake = fixture
         .runtime
         .register_task_cancellation_wake(runner.service_id, guard.task_id())
@@ -5587,7 +5775,10 @@ fn assert_supervision_unchanged(fixture: &Fixture, expected: &FinalTaskSnapshot)
         .unwrap()
         .unwrap();
     assert_eq!(current.generation(), expected.generation());
-    assert_eq!(current.creation_generation(), expected.creation_generation());
+    assert_eq!(
+        current.creation_generation(),
+        expected.creation_generation()
+    );
     assert!(final_tasks_match_exactly(current.task(), expected.task()).unwrap());
     assert!(fixture.emitted.lock().unwrap().is_empty());
     assert_eq!(fixture.store.sync_calls.load(Ordering::SeqCst), 0);
@@ -5688,14 +5879,22 @@ fn async_supervision_entry_retains_ready_renewal_during_post_proof() {
         let host = Cx::current().unwrap();
         let fixture = Fixture::new();
         let snapshot = fixture.seed("supervision-renewal-ready", false);
-        let (_runner, guard, wake) =
-            supervision_owner(&fixture, &caller, &snapshot, false).await;
-        fixture.store.pause_snapshot_after_renewal.store(true, Ordering::SeqCst);
+        let (_runner, guard, wake) = supervision_owner(&fixture, &caller, &snapshot, false).await;
+        fixture
+            .store
+            .pause_snapshot_after_renewal
+            .store(true, Ordering::SeqCst);
         fixture.store.forbid_sync.store(true, Ordering::SeqCst);
         let mut pending =
             Box::pin(guard.ensure_live_dispatch_for_application_with_cx(&caller, &wake));
         drive_until(&host, pending.as_mut(), || {
-            fixture.store.gate(Step::Read).waiter.lock().unwrap().is_some()
+            fixture
+                .store
+                .gate(Step::Read)
+                .waiter
+                .lock()
+                .unwrap()
+                .is_some()
         })
         .await;
         assert_eq!(fixture.store.async_renewal_calls.load(Ordering::SeqCst), 1);
@@ -5761,7 +5960,11 @@ fn async_supervision_accepts_current_generation_of_the_same_claim() {
             let mut pending =
                 Box::pin(guard.ensure_live_dispatch_for_application_with_cx(&caller, &wake));
             drive_until(&host, pending.as_mut(), || {
-                fixture.store.authorization_gates[0].waiter.lock().unwrap().is_some()
+                fixture.store.authorization_gates[0]
+                    .waiter
+                    .lock()
+                    .unwrap()
+                    .is_some()
             })
             .await;
             assert!(!guard.execution_revoked.load(Ordering::Acquire));
@@ -5901,8 +6104,7 @@ fn async_supervision_silent_reads_keep_the_original_caller_deadline() {
         let gate = fixture.store.gate(Step::CancellationIntent);
         gate.close();
         fixture.store.forbid_sync.store(true, Ordering::SeqCst);
-        let mut pending =
-            supervision_operation(maintenance, &executor, &caller, &mut guard, &wake);
+        let mut pending = supervision_operation(maintenance, &executor, &caller, &mut guard, &wake);
         let first = runtime.block_on(std::future::poll_fn(|poll| {
             Poll::Ready(pending.as_mut().poll(poll))
         }));
@@ -5939,7 +6141,12 @@ fn async_supervision_silent_reads_keep_the_original_caller_deadline() {
 }
 
 fn commit_supervision_cancellation(fixture: &Fixture, task_id: &FinalTaskId) -> FinalTaskSnapshot {
-    let expected = fixture.store.inner.get_task_snapshot(task_id).unwrap().unwrap();
+    let expected = fixture
+        .store
+        .inner
+        .get_task_snapshot(task_id)
+        .unwrap()
+        .unwrap();
     let cancelled = FinalTask::Cancelled(
         transition_final_task_base(
             expected.task().base().clone(),
@@ -5959,7 +6166,9 @@ fn commit_supervision_cancellation(fixture: &Fixture, task_id: &FinalTaskId) -> 
         .unwrap()
         .unwrap();
     assert!(matches!(retained.task(), FinalTask::Working(_)));
-    fixture.runtime.signal_task_service_cancellation(task_id.clone());
+    fixture
+        .runtime
+        .signal_task_service_cancellation(task_id.clone());
     retained
 }
 
@@ -5987,9 +6196,18 @@ fn async_supervision_cancellation_drops_pending_renewal_before_return() {
             assert_eq!(error.code, McpError::request_cancelled().code);
             assert_eq!(fixture.store.async_renewal_calls.load(Ordering::SeqCst), 1);
             assert_eq!(fixture.store.renewals.load(Ordering::SeqCst), 0);
-            assert_eq!(fixture.store.renewal_gate.abandoned.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fixture.store.renewal_gate.abandoned.load(Ordering::SeqCst),
+                1
+            );
             assert_supervision_unchanged(&fixture, &retained);
-            assert!(fixture.store.inner.is_cancellation_requested(&task_id).unwrap());
+            assert!(
+                fixture
+                    .store
+                    .inner
+                    .is_cancellation_requested(&task_id)
+                    .unwrap()
+            );
             fixture.store.forbid_sync.store(false, Ordering::SeqCst);
             drop(guard);
             assert!(matches!(
@@ -6010,21 +6228,39 @@ fn async_supervision_post_renewal_cancellation_rechecks_consumed_intent() {
             let task_id = snapshot.task().base().task_id.clone();
             let (_runner, guard, wake) =
                 supervision_owner(&fixture, &caller, &snapshot, resumed).await;
-            fixture.store.pause_snapshot_after_renewal.store(true, Ordering::SeqCst);
+            fixture
+                .store
+                .pause_snapshot_after_renewal
+                .store(true, Ordering::SeqCst);
             fixture.store.forbid_sync.store(true, Ordering::SeqCst);
             let mut pending =
                 Box::pin(guard.ensure_live_dispatch_for_application_with_cx(&caller, &wake));
             drive_until(&host, pending.as_mut(), || {
-                fixture.store.gate(Step::Read).waiter.lock().unwrap().is_some()
+                fixture
+                    .store
+                    .gate(Step::Read)
+                    .waiter
+                    .lock()
+                    .unwrap()
+                    .is_some()
             })
             .await;
             assert_eq!(fixture.store.renewals.load(Ordering::SeqCst), 1);
             let intent_reads = fixture.store.count(Step::CancellationIntent);
-            fixture.store.pause_snapshot_after_intent.store(true, Ordering::SeqCst);
+            fixture
+                .store
+                .pause_snapshot_after_intent
+                .store(true, Ordering::SeqCst);
             fixture.store.gate(Step::Read).release();
             drive_until(&host, pending.as_mut(), || {
                 fixture.store.count(Step::CancellationIntent) > intent_reads
-                    && fixture.store.gate(Step::Read).waiter.lock().unwrap().is_some()
+                    && fixture
+                        .store
+                        .gate(Step::Read)
+                        .waiter
+                        .lock()
+                        .unwrap()
+                        .is_some()
             })
             .await;
             // The pending proof has already read false intent. Cancellation

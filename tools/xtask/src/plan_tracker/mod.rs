@@ -132,7 +132,16 @@ impl CheckRun {
 fn load_sources(
     root: &Path,
     ledger: &mut EffectLedger,
-) -> Result<(ResolvedSources, Report, Vec<SourceReceipt>, TraceTable, String), Diagnostic> {
+) -> Result<
+    (
+        ResolvedSources,
+        Report,
+        Vec<SourceReceipt>,
+        TraceTable,
+        String,
+    ),
+    Diagnostic,
+> {
     let registry_path = root.join(SOURCES_PATH);
     let registry_text = fs::read_to_string(&registry_path).map_err(|error| {
         Diagnostic::new(
@@ -179,7 +188,8 @@ fn load_sources(
 /// test-only path.
 pub fn run_all(root: &Path) -> Result<CheckRun, Diagnostic> {
     let mut ledger = EffectLedger::new();
-    let (resolved, mut report, mut receipts, table, table_digest) = load_sources(root, &mut ledger)?;
+    let (resolved, mut report, mut receipts, table, table_digest) =
+        load_sources(root, &mut ledger)?;
     let tree_digest = source_tree_digest(&receipts);
 
     // A binding that failed to resolve has already been reported. Continuing

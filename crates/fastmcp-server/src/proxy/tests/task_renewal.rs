@@ -620,7 +620,11 @@ fn proxy_task_renewal_authoritative_shortening_past_now_refuses_control_and_rele
                 Arc::new(Revocations::default()),
             );
             let handle = create(&server, &cx, TOOL).await;
-            age_relay_task_mappings(&route.relay, std::slice::from_ref(&handle), Duration::from_secs(55));
+            age_relay_task_mappings(
+                &route.relay,
+                std::slice::from_ref(&handle),
+                Duration::from_secs(55),
+            );
             queue(&route, 50_000);
             let reply = dispatch(&server, &cx, control.method(), control.parameters(&handle)).await;
             assert_refused(&reply, McpErrorCode::InvalidParams);
@@ -658,7 +662,11 @@ fn proxy_task_renewal_get_revocation_during_read_prevents_state_changes_cleanup_
                     Arc::clone(&revocations),
                 );
                 let handle = create(&server, &cx, TOOL).await;
-                age_relay_task_mappings(&route.relay, std::slice::from_ref(&handle), Duration::from_secs(55));
+                age_relay_task_mappings(
+                    &route.relay,
+                    std::slice::from_ref(&handle),
+                    Duration::from_secs(55),
+                );
                 let before = checkpoint(&route, &handle);
                 route
                     .replies
@@ -709,7 +717,11 @@ fn proxy_task_renewal_requested_action_is_rechecked_after_the_get() {
                 Arc::clone(&revocations),
             );
             let handle = create(&server, &cx, TOOL).await;
-            age_relay_task_mappings(&route.relay, std::slice::from_ref(&handle), Duration::from_secs(55));
+            age_relay_task_mappings(
+                &route.relay,
+                std::slice::from_ref(&handle),
+                Duration::from_secs(55),
+            );
             let ceiling = checkpoint(&route, &handle).2;
             route
                 .replies

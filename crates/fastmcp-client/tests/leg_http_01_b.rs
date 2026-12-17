@@ -845,7 +845,8 @@ impl Peer {
                     Step::HoldPost(prefix) => {
                         let mut post = accept_bounded(&listener);
                         let (head, body) = read_request(&mut post);
-                        log.posts.push((head.lines().next().unwrap().to_owned(), body));
+                        log.posts
+                            .push((head.lines().next().unwrap().to_owned(), body));
                         log.heads.push(head);
                         post.write_all(prefix).expect("write partial POST reply");
                         post.flush().expect("flush partial reply");
@@ -875,11 +876,16 @@ impl Peer {
                         let mut byte = [0_u8; 1];
                         let closed = match stream.read(&mut byte) {
                             Ok(0) => true,
-                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => true,
+                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                                true
+                            }
                             _ => false,
                         };
                         log.held_closed_by_client = Some(closed);
-                        assert!(closed, "the previous generation must close before the next step");
+                        assert!(
+                            closed,
+                            "the previous generation must close before the next step"
+                        );
                     }
                     Step::AssertNoActiveCallbacks(active) => {
                         assert_eq!(
@@ -1164,9 +1170,15 @@ fn reconnect_session_steps(message: &str, id: i64, name: &str) -> Vec<Step> {
             events: vec![endpoint_event(message)],
             end: false,
         },
-        Step::Post { status: 202, extra_headers: &[] },
+        Step::Post {
+            status: 202,
+            extra_headers: &[],
+        },
         Step::Write(reconnect_initialization(id, "2024-11-05", name)),
-        Step::Post { status: 202, extra_headers: &[] },
+        Step::Post {
+            status: 202,
+            extra_headers: &[],
+        },
         Step::Write(ready_marker()),
     ]
 }
@@ -1180,15 +1192,15 @@ fn ready_legacy_http_reconnect_refreshes_session_preserves_callbacks_and_never_r
     for policy in [ProtocolPolicy::Auto, ProtocolPolicy::LegacyOnly] {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let callback_calls = Arc::clone(&calls);
-        let handlers = fastmcp_client::ReverseRequestHandlers::new().with_roots_list(
-            move |_, _, _| {
+        let handlers =
+            fastmcp_client::ReverseRequestHandlers::new().with_roots_list(move |_, _, _| {
                 callback_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async { Ok(fastmcp_protocol::ListRootsResult::new(Vec::new())) })
-            },
-        );
-        let peer = Peer::serve(|message| {
-            let mut steps = ready_peer_steps(&format!("{message}?session=first"), policy);
-            steps.extend([
+            });
+        let peer =
+            Peer::serve(|message| {
+                let mut steps = ready_peer_steps(&format!("{message}?session=first"), policy);
+                steps.extend([
                 Step::Post { status: 202, extra_headers: &[] },
                 Step::Write(message_event(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)),
                 // This committed tools/call deliberately receives no response.
@@ -1211,8 +1223,8 @@ fn ready_legacy_http_reconnect_refreshes_session_preserves_callbacks_and_never_r
                 Step::Write(message_event(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#)),
                 Step::AssertHeldClosed,
             ]);
-            steps
-        });
+                steps
+            });
         runtime_block_on(async {
             let cx = Cx::current().expect("the test owns the caller runtime");
             let mut client =
@@ -1232,11 +1244,16 @@ fn ready_legacy_http_reconnect_refreshes_session_preserves_callbacks_and_never_r
             let identity = client.client_info().clone();
             let capabilities = client.client_capabilities().clone();
 
-            bounded_ready(client.reconnect_legacy_with_cx(&cx)).await.unwrap();
+            bounded_ready(client.reconnect_legacy_with_cx(&cx))
+                .await
+                .unwrap();
             assert_eq!(client.connection().protocol_plan().policy(), policy);
             assert_eq!(client.connection().protocol_version(), Some("2024-11-05"));
             assert_eq!(client.server_info().unwrap().name, "reconnected-peer");
-            assert_eq!(client.instructions(), Some("instructions from the new session"));
+            assert_eq!(
+                client.instructions(),
+                Some("instructions from the new session")
+            );
             assert_eq!(
                 serde_json::to_value(client.client_info()).unwrap(),
                 serde_json::to_value(&identity).unwrap()
@@ -1246,8 +1263,8 @@ fn ready_legacy_http_reconnect_refreshes_session_preserves_callbacks_and_never_r
                 serde_json::to_value(&capabilities).unwrap()
             );
             assert_eq!(
-                serde_json::to_value(client.legacy_server_capabilities().unwrap()).unwrap()
-                    ["tools"]["listChanged"],
+                serde_json::to_value(client.legacy_server_capabilities().unwrap()).unwrap()["tools"]
+                    ["listChanged"],
                 true
             );
             assert!(matches!(
@@ -1269,22 +1286,43 @@ fn ready_legacy_http_reconnect_refreshes_session_preserves_callbacks_and_never_r
         });
         let log = peer.finish();
         assert_eq!(log.gets(), 2);
-        let messages: Vec<serde_json::Value> = log.posts.iter().map(|(_, body)| {
-            serde_json::from_str(body).unwrap()
-        }).collect();
-        let initialize: Vec<_> = messages.iter().filter(|body| body["method"] == "initialize").collect();
+        let messages: Vec<serde_json::Value> = log
+            .posts
+            .iter()
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect();
+        let initialize: Vec<_> = messages
+            .iter()
+            .filter(|body| body["method"] == "initialize")
+            .collect();
         assert_eq!(initialize.len(), 2);
         assert_eq!(initialize[0]["id"], 1);
         assert_eq!(initialize[1]["id"], 3);
         assert_eq!(initialize[0]["params"], initialize[1]["params"]);
-        assert_eq!(messages.iter().filter(|body| body["method"] == "tools/call").count(), 1);
-        assert!(log.posts.iter().filter(|(_, body)| body.contains("side_effect_once"))
-            .all(|(line, _)| line.contains("?session=first")));
-        assert!(messages.iter().any(|body| body["id"] == "reconnect-roots" && body["result"]["roots"] == serde_json::json!([])));
-        assert!(log.posts.iter().filter(|(_, body)| {
-            let message: serde_json::Value = serde_json::from_str(body).unwrap();
-            message["id"] == 3 || message["id"] == 4 || message["id"] == "reconnect-roots"
-        }).all(|(line, _)| line.contains("?session=second")));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|body| body["method"] == "tools/call")
+                .count(),
+            1
+        );
+        assert!(
+            log.posts
+                .iter()
+                .filter(|(_, body)| body.contains("side_effect_once"))
+                .all(|(line, _)| line.contains("?session=first"))
+        );
+        assert!(messages.iter().any(|body| body["id"] == "reconnect-roots"
+            && body["result"]["roots"] == serde_json::json!([])));
+        assert!(
+            log.posts
+                .iter()
+                .filter(|(_, body)| {
+                    let message: serde_json::Value = serde_json::from_str(body).unwrap();
+                    message["id"] == 3 || message["id"] == 4 || message["id"] == "reconnect-roots"
+                })
+                .all(|(line, _)| line.contains("?session=second"))
+        );
         log.assert_legacy_hygiene_for("ready reconnect with retained callbacks", policy);
     }
 }
@@ -1304,14 +1342,24 @@ fn assert_ready_reconnect_refusal_then_recovery(endpoint_mismatch: bool) {
         });
         if !endpoint_mismatch {
             steps.extend([
-                Step::Post { status: 202, extra_headers: &[] },
+                Step::Post {
+                    status: 202,
+                    extra_headers: &[],
+                },
                 Step::Write(reconnect_initialization(2, "2025-11-25", "refused-peer")),
             ]);
         }
         steps.push(Step::AssertHeldClosed);
-        steps.extend(reconnect_session_steps(&format!("{message}?session=recovered"), 3, "recovered"));
+        steps.extend(reconnect_session_steps(
+            &format!("{message}?session=recovered"),
+            3,
+            "recovered",
+        ));
         steps.extend([
-            Step::Post { status: 202, extra_headers: &[] },
+            Step::Post {
+                status: 202,
+                extra_headers: &[],
+            },
             Step::Write(message_event(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#)),
             Step::AssertHeldClosed,
         ]);
@@ -1320,17 +1368,22 @@ fn assert_ready_reconnect_refusal_then_recovery(endpoint_mismatch: bool) {
     runtime_block_on(async {
         let cx = Cx::current().unwrap();
         let mut client = reconnect_test_client(
-            &cx, &peer, ProtocolPolicy::Auto, reconnect_test_timeout(),
+            &cx,
+            &peer,
+            ProtocolPolicy::Auto,
+            reconnect_test_timeout(),
             fastmcp_client::ReverseRequestHandlers::new(),
-        ).await;
+        )
+        .await;
         let old_receiver = client.connection().legacy_persistent_receiver().unwrap();
         let error = client.reconnect_legacy_with_cx(&cx).await.unwrap_err();
         if endpoint_mismatch {
-            assert!(matches!(error, fastmcp_client::HttpClientError::Connection(
-                ClientHttpConnectionError::Legacy(
+            assert!(matches!(
+                error,
+                fastmcp_client::HttpClientError::Connection(ClientHttpConnectionError::Legacy(
                     LegacySseHttpClientError::AdvertisedMessagePostTargetMismatch { .. }
-                )
-            )));
+                ))
+            ));
         } else {
             assert!(matches!(error,
                 fastmcp_client::HttpClientError::LegacyInitializationUnsupportedProtocolVersion { actual }
@@ -1342,13 +1395,16 @@ fn assert_ready_reconnect_refusal_then_recovery(endpoint_mismatch: bool) {
         assert!(client.instructions().is_none());
         assert_eq!(client.connection().protocol_version(), None);
         assert!(matches!(
-            old_receiver.start_request(&cx, "ping", serde_json::json!({}), RequestId::Number(93)).await,
+            old_receiver
+                .start_request(&cx, "ping", serde_json::json!({}), RequestId::Number(93))
+                .await,
             Err(ClientHttpConnectionError::LegacyPersistentReceiverStopped)
         ));
         assert!(matches!(
-            client.connection_mut().start_legacy_request(
-                &cx, "ping", serde_json::json!({}), RequestId::Number(94)
-            ).await,
+            client
+                .connection_mut()
+                .start_legacy_request(&cx, "ping", serde_json::json!({}), RequestId::Number(94))
+                .await,
             Err(ClientHttpConnectionError::LegacyPersistentReceiverStopped)
         ));
         client.reconnect_legacy_with_cx(&cx).await.unwrap();
@@ -1361,15 +1417,26 @@ fn assert_ready_reconnect_refusal_then_recovery(endpoint_mismatch: bool) {
     });
     let log = peer.finish();
     assert_eq!(log.gets(), 3);
-    let initialization_ids: Vec<_> = log.posts.iter().filter_map(|(_, body)| {
-        let message: serde_json::Value = serde_json::from_str(body).unwrap();
-        (message["method"] == "initialize").then(|| message["id"].clone())
-    }).collect();
-    assert_eq!(initialization_ids, if endpoint_mismatch {
-        vec![serde_json::json!(1), serde_json::json!(3)]
-    } else {
-        vec![serde_json::json!(1), serde_json::json!(2), serde_json::json!(3)]
-    });
+    let initialization_ids: Vec<_> = log
+        .posts
+        .iter()
+        .filter_map(|(_, body)| {
+            let message: serde_json::Value = serde_json::from_str(body).unwrap();
+            (message["method"] == "initialize").then(|| message["id"].clone())
+        })
+        .collect();
+    assert_eq!(
+        initialization_ids,
+        if endpoint_mismatch {
+            vec![serde_json::json!(1), serde_json::json!(3)]
+        } else {
+            vec![
+                serde_json::json!(1),
+                serde_json::json!(2),
+                serde_json::json!(3),
+            ]
+        }
+    );
     assert_eq!(log.posts.len(), if endpoint_mismatch { 5 } else { 6 });
     log.assert_legacy_hygiene("refused ready reconnect followed by a fresh attempt");
 }
@@ -1396,9 +1463,16 @@ fn ready_legacy_http_reconnect_recovers_after_peer_ends_sse() {
             Step::AssertHeldClosed,
             Step::Signal(ended),
         ]);
-        steps.extend(reconnect_session_steps(&format!("{message}?session=after-eof"), 2, "after-eof"));
+        steps.extend(reconnect_session_steps(
+            &format!("{message}?session=after-eof"),
+            2,
+            "after-eof",
+        ));
         steps.extend([
-            Step::Post { status: 202, extra_headers: &[] },
+            Step::Post {
+                status: 202,
+                extra_headers: &[],
+            },
             Step::Write(message_event(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)),
             Step::AssertHeldClosed,
         ]);
@@ -1407,15 +1481,20 @@ fn ready_legacy_http_reconnect_recovers_after_peer_ends_sse() {
     runtime_block_on(async {
         let cx = Cx::current().unwrap();
         let mut client = reconnect_test_client(
-            &cx, &peer, ProtocolPolicy::Auto, reconnect_test_timeout(),
+            &cx,
+            &peer,
+            ProtocolPolicy::Auto,
+            reconnect_test_timeout(),
             fastmcp_client::ReverseRequestHandlers::new(),
-        ).await;
+        )
+        .await;
         end.send(()).unwrap();
         bounded_ready(poll_fn(|_| match ended_receiver.try_recv() {
             Ok(()) => Poll::Ready(()),
             Err(mpsc::TryRecvError::Empty) => Poll::Pending,
             Err(error) => panic!("peer EOF signal failed: {error}"),
-        })).await;
+        }))
+        .await;
         client.reconnect_legacy_with_cx(&cx).await.unwrap();
         assert_eq!(client.server_info().unwrap().name, "after-eof");
         await_reconnect_ready_marker(&mut client).await;
@@ -1434,7 +1513,10 @@ fn ready_legacy_http_reconnect_precancelled_call_preserves_ready_session() {
     let peer = Peer::serve(|message| {
         let mut steps = ready_peer_steps(message, ProtocolPolicy::Auto);
         steps.extend([
-            Step::Post { status: 202, extra_headers: &[] },
+            Step::Post {
+                status: 202,
+                extra_headers: &[],
+            },
             Step::Write(message_event(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)),
             Step::AssertHeldClosed,
         ]);
@@ -1443,9 +1525,13 @@ fn ready_legacy_http_reconnect_precancelled_call_preserves_ready_session() {
     runtime_block_on(async {
         let cx = Cx::current().unwrap();
         let mut client = reconnect_test_client(
-            &cx, &peer, ProtocolPolicy::Auto, reconnect_test_timeout(),
+            &cx,
+            &peer,
+            ProtocolPolicy::Auto,
+            reconnect_test_timeout(),
             fastmcp_client::ReverseRequestHandlers::new(),
-        ).await;
+        )
+        .await;
         let cancelled = Cx::for_request();
         cancelled.cancel_with(CancelKind::User, Some("cancel before reconnect admission"));
         assert!(matches!(
@@ -1481,9 +1567,13 @@ fn ready_legacy_http_reconnect_cancellation_closes_pending_get_and_retires_old_s
     runtime_block_on(async {
         let cx = Cx::current().unwrap();
         let mut client = reconnect_test_client(
-            &cx, &peer, ProtocolPolicy::Auto, reconnect_test_timeout(),
+            &cx,
+            &peer,
+            ProtocolPolicy::Auto,
+            reconnect_test_timeout(),
             fastmcp_client::ReverseRequestHandlers::new(),
-        ).await;
+        )
+        .await;
         let controller = cx.clone();
         let cancel = thread::spawn(move || {
             received.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -1509,20 +1599,31 @@ fn ready_legacy_http_reconnect_cancellation_closes_pending_get_and_retires_old_s
 fn ready_legacy_http_reconnect_bounds_get_headers_with_one_absolute_timeout() {
     let peer = Peer::serve(|message| {
         let mut steps = ready_peer_steps(message, ProtocolPolicy::Auto);
-        steps.extend([Step::AssertHeldClosed, Step::HoldGet, Step::AssertHeldClosed]);
+        steps.extend([
+            Step::AssertHeldClosed,
+            Step::HoldGet,
+            Step::AssertHeldClosed,
+        ]);
         steps
     });
     runtime_block_on(async {
         let cx = Cx::current().unwrap();
-        let timeout = RequestTimeoutPolicy::new(Duration::from_secs(1), Duration::from_secs(2)).unwrap();
+        let timeout =
+            RequestTimeoutPolicy::new(Duration::from_secs(1), Duration::from_secs(2)).unwrap();
         let mut client = reconnect_test_client(
-            &cx, &peer, ProtocolPolicy::Auto, timeout,
+            &cx,
+            &peer,
+            ProtocolPolicy::Auto,
+            timeout,
             fastmcp_client::ReverseRequestHandlers::new(),
-        ).await;
+        )
+        .await;
         let started = Instant::now();
         let error = client.reconnect_legacy_with_cx(&cx).await.unwrap_err();
-        assert!(matches!(error, fastmcp_client::HttpClientError::CoreResult(error)
-            if error.message == "Legacy HTTP reconnect absolute timeout exceeded"));
+        assert!(
+            matches!(error, fastmcp_client::HttpClientError::CoreResult(error)
+            if error.message == "Legacy HTTP reconnect absolute timeout exceeded")
+        );
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(client.connection().protocol_version(), None);
         assert!(client.server_info().is_none());
@@ -1543,24 +1644,35 @@ fn ready_legacy_http_reconnect_counts_failed_attempts_and_stops_before_extra_get
     let admitted = runtime_block_on(async {
         let cx = Cx::current().unwrap();
         let mut client = reconnect_test_client(
-            &cx, &peer, ProtocolPolicy::Auto, reconnect_test_timeout(),
+            &cx,
+            &peer,
+            ProtocolPolicy::Auto,
+            reconnect_test_timeout(),
             fastmcp_client::ReverseRequestHandlers::new(),
-        ).await;
+        )
+        .await;
         let mut admitted = 0_u32;
         loop {
             match client.reconnect_legacy_with_cx(&cx).await {
                 Err(fastmcp_client::HttpClientError::Connection(
-                    ClientHttpConnectionError::Legacy(LegacySseHttpClientError::SseGetRejected { status: 503 }),
+                    ClientHttpConnectionError::Legacy(LegacySseHttpClientError::SseGetRejected {
+                        status: 503,
+                    }),
                 )) => admitted += 1,
                 Err(fastmcp_client::HttpClientError::Connection(
-                    ClientHttpConnectionError::Legacy(LegacySseHttpClientError::ReconnectLimitExceeded { maximum_attempts }),
+                    ClientHttpConnectionError::Legacy(
+                        LegacySseHttpClientError::ReconnectLimitExceeded { maximum_attempts },
+                    ),
                 )) => {
                     assert_eq!(admitted, maximum_attempts);
                     break;
                 }
                 other => panic!("unexpected bounded reconnect outcome: {other:?}"),
             }
-            assert!(admitted < 64, "ready reconnect must have a finite attempt bound");
+            assert!(
+                admitted < 64,
+                "ready reconnect must have a finite attempt bound"
+            );
         }
         assert!(admitted > 0);
         assert!(client.server_info().is_none());
@@ -1583,8 +1695,8 @@ fn ready_legacy_http_reconnect_drop_during_initialize_retains_callback_cleanup_f
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handler_active = Arc::clone(&active);
     let (entered, entered_receiver) = mpsc::channel();
-    let handlers = fastmcp_client::ReverseRequestHandlers::new().with_roots_list(
-        move |callback_cx, _, _| {
+    let handlers =
+        fastmcp_client::ReverseRequestHandlers::new().with_roots_list(move |callback_cx, _, _| {
             let active = Arc::clone(&handler_active);
             let entered = entered.clone();
             Box::pin(async move {
@@ -1594,8 +1706,7 @@ fn ready_legacy_http_reconnect_drop_during_initialize_retains_callback_cleanup_f
                 callback_cx.cancelled().await;
                 Err(fastmcp_core::McpError::request_cancelled())
             })
-        },
-    );
+        });
     let peer = Peer::serve(|message| {
         let mut steps = ready_peer_steps(message, ProtocolPolicy::Auto);
         steps.extend([
@@ -1605,7 +1716,10 @@ fn ready_legacy_http_reconnect_drop_during_initialize_retains_callback_cleanup_f
                 events: vec![endpoint_event(&format!("{message}?session=abandoned"))],
                 end: false,
             },
-            Step::Post { status: 202, extra_headers: &[] },
+            Step::Post {
+                status: 202,
+                extra_headers: &[],
+            },
             Step::Write(message_event(
                 r#"{"jsonrpc":"2.0","id":"abandoned-roots","method":"roots/list","params":{}}"#,
             )),
@@ -1616,11 +1730,20 @@ fn ready_legacy_http_reconnect_drop_during_initialize_retains_callback_cleanup_f
                 end: false,
             },
             Step::AssertNoActiveCallbacks(Arc::clone(&active)),
-            Step::Post { status: 202, extra_headers: &[] },
+            Step::Post {
+                status: 202,
+                extra_headers: &[],
+            },
             Step::Write(reconnect_initialization(3, "2024-11-05", "after-drop")),
-            Step::Post { status: 202, extra_headers: &[] },
+            Step::Post {
+                status: 202,
+                extra_headers: &[],
+            },
             Step::Write(ready_marker()),
-            Step::Post { status: 202, extra_headers: &[] },
+            Step::Post {
+                status: 202,
+                extra_headers: &[],
+            },
             Step::Write(message_event(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#)),
             Step::AssertHeldClosed,
         ]);
@@ -1629,8 +1752,13 @@ fn ready_legacy_http_reconnect_drop_during_initialize_retains_callback_cleanup_f
     runtime_block_on(async {
         let cx = Cx::current().unwrap();
         let mut client = reconnect_test_client(
-            &cx, &peer, ProtocolPolicy::Auto, reconnect_test_timeout(), handlers,
-        ).await;
+            &cx,
+            &peer,
+            ProtocolPolicy::Auto,
+            reconnect_test_timeout(),
+            handlers,
+        )
+        .await;
         {
             let mut reconnect = Box::pin(client.reconnect_legacy_with_cx(&cx));
             bounded_ready(poll_fn(|task| {
@@ -1642,7 +1770,8 @@ fn ready_legacy_http_reconnect_drop_during_initialize_retains_callback_cleanup_f
                     Err(mpsc::TryRecvError::Empty) => Poll::Pending,
                     Err(error) => panic!("callback admission signal failed: {error}"),
                 }
-            })).await;
+            }))
+            .await;
             assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 1);
             drop(reconnect);
         }
@@ -1658,9 +1787,25 @@ fn ready_legacy_http_reconnect_drop_during_initialize_retains_callback_cleanup_f
     });
     let log = peer.finish();
     assert_eq!(log.gets(), 3);
-    let methods: Vec<serde_json::Value> = log.posts.iter().map(|(_, body)| serde_json::from_str(body).unwrap()).collect();
-    assert_eq!(methods.iter().filter(|body| body["method"] == "initialize").count(), 3);
-    assert_eq!(methods.iter().filter(|body| body["method"] == "notifications/initialized").count(), 2);
+    let methods: Vec<serde_json::Value> = log
+        .posts
+        .iter()
+        .map(|(_, body)| serde_json::from_str(body).unwrap())
+        .collect();
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|body| body["method"] == "initialize")
+            .count(),
+        3
+    );
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|body| body["method"] == "notifications/initialized")
+            .count(),
+        2
+    );
     assert!(!methods.iter().any(|body| body["id"] == "abandoned-roots"));
     assert_eq!(methods.last().unwrap()["id"], 4);
     log.assert_legacy_hygiene("abandoned initialize retains callback cleanup");
@@ -1684,7 +1829,10 @@ fn ready_legacy_http_reconnect_refuses_modern_connection_without_another_request
             ))
         ));
         assert_eq!(client.connection().protocol_version(), Some("2026-07-28"));
-        assert_eq!(client.connection().protocol_plan().policy(), ProtocolPolicy::Auto);
+        assert_eq!(
+            client.connection().protocol_plan().policy(),
+            ProtocolPolicy::Auto
+        );
     });
     let log = peer.finish();
     assert_eq!(log.modern_probes(), 1);
@@ -1941,7 +2089,9 @@ fn legacy_sse_reconnect_absolute_lifetime_includes_response_headers() {
     runtime_block_on(Box::pin(async {
         let cx = Cx::current().unwrap();
         let mut client = open_legacy(&cx, &peer).await.unwrap();
-        client.set_stream_lifetime(Duration::from_millis(250)).unwrap();
+        client
+            .set_stream_lifetime(Duration::from_millis(250))
+            .unwrap();
         assert!(matches!(
             client.reconnect(&cx).await,
             Err(LegacySseHttpClientError::SseStreamLifetimeExpired)
@@ -2009,8 +2159,10 @@ fn legacy_direct_post_lifetime_covers_stalled_head_and_body() {
             .await;
             assert!(matches!(
                 (idle, outcome),
-                (false, Err(LegacySseHttpClientError::SseStreamLifetimeExpired))
-                    | (true, Err(LegacySseHttpClientError::SseIdleLifetimeExceeded))
+                (
+                    false,
+                    Err(LegacySseHttpClientError::SseStreamLifetimeExpired)
+                ) | (true, Err(LegacySseHttpClientError::SseIdleLifetimeExceeded))
             ));
             assert!(matches!(
                 client.send(&cx, &ping(3)).await,
@@ -3951,9 +4103,7 @@ fn legacy_sse_preserves_completion_source_without_changing_other_frames() {
                 extra_headers: &[],
                 events: vec![
                     endpoint_event(target),
-                    message_event(&format!(
-                        r#"{{"jsonrpc":"2.0","id":7,"result":{SOURCE}}}"#
-                    )),
+                    message_event(&format!(r#"{{"jsonrpc":"2.0","id":7,"result":{SOURCE}}}"#)),
                     message_event(NULL),
                     message_event(ERROR),
                     message_event(REQUEST),
@@ -3983,8 +4133,7 @@ fn legacy_sse_preserves_completion_source_without_changing_other_frames() {
             serde_json::json!(3);
         assert!(response.retained_result_source().is_none());
         assert_eq!(
-            serde_json::to_value(&response).expect("encode changed result")["result"]["_meta"]
-                ["z-last"],
+            serde_json::to_value(&response).expect("encode changed result")["result"]["_meta"]["z-last"],
             serde_json::json!(3),
             "editing the public result must not serialize the old source"
         );
@@ -4015,7 +4164,13 @@ fn legacy_sse_preserves_completion_source_without_changing_other_frames() {
                 serde_json::from_str::<serde_json::Value>(expected).expect("fixture JSON")
             );
         }
-        assert!(legacy.next_message(&cx).await.expect("stream EOF").is_none());
+        assert!(
+            legacy
+                .next_message(&cx)
+                .await
+                .expect("stream EOF")
+                .is_none()
+        );
     });
     let log = peer.finish();
     assert!(log.posts.is_empty());

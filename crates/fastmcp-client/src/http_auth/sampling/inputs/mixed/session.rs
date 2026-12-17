@@ -15,9 +15,9 @@ use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::{CoreRequest, InputRequiredResult, RequestId};
 
 use super::{
-    CoreInputError, CoreInputHost, CoreInputLimits, HostBounds, ManagedInputReply, SamplingRunError,
-    check, deadline, encoded_size, exact_json_to_serde, member_bytes, resolve_selection,
-    validate_initial, within,
+    CoreInputError, CoreInputHost, CoreInputLimits, HostBounds, ManagedInputReply,
+    SamplingRunError, check, deadline, encoded_size, exact_json_to_serde, member_bytes,
+    resolve_selection, validate_initial, within,
 };
 
 /// Non-secret cumulative usage. Input selections and model/tool invocations

@@ -13,7 +13,10 @@ fn run(mode: &str) {
         "fastmcp-cli-oauth-{}-{}-{}",
         std::process::id(),
         NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
     ));
     std::fs::create_dir(&directory).unwrap();
     let harness = directory.join("oauth_peer.py");
@@ -28,8 +31,12 @@ fn run(mode: &str) {
         .expect("Python OAuth/PTY peer must run");
     std::fs::write(directory.join("harness.stdout"), &output.stdout).unwrap();
     std::fs::write(directory.join("harness.stderr"), &output.stderr).unwrap();
-    assert!(output.status.success(), "OAuth {mode} observations at {}: {}",
-        directory.display(), String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "OAuth {mode} observations at {}: {}",
+        directory.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let observed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(observed["mode"], mode);
     assert_eq!(observed["verified"], true);

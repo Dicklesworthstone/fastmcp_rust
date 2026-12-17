@@ -1,6 +1,7 @@
 //! Public Task creation admission and service-generation recovery.
 //! The store is deliberately process-local; these tests claim no crash durability.
 #![cfg(feature = "tasks")]
+#![recursion_limit = "256"]
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

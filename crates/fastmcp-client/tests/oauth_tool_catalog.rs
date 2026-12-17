@@ -182,7 +182,12 @@ fn run(case: Case) {
                 peer.call(100, 2).await;
                 first_done_rx.recv(&cx).await.unwrap();
                 if case != Case::Cancel {
-                    chunk(&mut stream, r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#, false).await;
+                    chunk(
+                        &mut stream,
+                        r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":10}}}"#,
+                        false,
+                    )
+                    .await;
                     peer.catalog(12, 10, case == Case::MalformedReplacement).await;
                     if case == Case::Replace {
                         peer.call(101, 10).await;
@@ -250,15 +255,16 @@ fn tool_watch_replaces_contracts_and_refuses_stale_calls() {
 
 #[test]
 fn tool_watch_invalid_replacement_refuses_all_handles() {
-    isolated(
-        "tool_watch_invalid_replacement_refuses_all_handles",
-        || run(Case::MalformedReplacement),
-    );
+    isolated("tool_watch_invalid_replacement_refuses_all_handles", || {
+        run(Case::MalformedReplacement);
+    });
 }
 
 #[test]
 fn tool_watch_cancellation_keeps_login_usable() {
-    isolated("tool_watch_cancellation_keeps_login_usable", || run(Case::Cancel));
+    isolated("tool_watch_cancellation_keeps_login_usable", || {
+        run(Case::Cancel);
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -515,38 +521,50 @@ fn run_recovery(case: RecoveryCase) {
 
 #[test]
 fn tool_watch_recovery_replaces_handles_only_after_fresh_ack_and_schema() {
-    isolated("tool_watch_recovery_replaces_handles_only_after_fresh_ack_and_schema",
-        || run_recovery(RecoveryCase::Replace));
+    isolated(
+        "tool_watch_recovery_replaces_handles_only_after_fresh_ack_and_schema",
+        || run_recovery(RecoveryCase::Replace),
+    );
 }
 
 #[test]
 fn tool_watch_recovery_invalid_schema_keeps_all_old_handles_revoked() {
-    isolated("tool_watch_recovery_invalid_schema_keeps_all_old_handles_revoked",
-        || run_recovery(RecoveryCase::InvalidSchema));
+    isolated(
+        "tool_watch_recovery_invalid_schema_keeps_all_old_handles_revoked",
+        || run_recovery(RecoveryCase::InvalidSchema),
+    );
 }
 
 #[test]
 fn tool_watch_recovery_refused_ack_never_collects_a_replacement() {
-    isolated("tool_watch_recovery_refused_ack_never_collects_a_replacement",
-        || run_recovery(RecoveryCase::RefusedAcknowledgment));
+    isolated(
+        "tool_watch_recovery_refused_ack_never_collects_a_replacement",
+        || run_recovery(RecoveryCase::RefusedAcknowledgment),
+    );
 }
 
 #[test]
 fn tool_watch_recovery_stop_at_gap_never_reconnects() {
-    isolated("tool_watch_recovery_stop_at_gap_never_reconnects",
-        || run_recovery(RecoveryCase::StopAtGap));
-}
-
-#[test]
-fn tool_watch_recovery_cancel_and_drop_backoff_keep_login_usable() {
-    isolated("tool_watch_recovery_cancel_and_drop_backoff_keep_login_usable", || {
-        run_recovery(RecoveryCase::CancelBackoff);
-        run_recovery(RecoveryCase::DropBackoff);
+    isolated("tool_watch_recovery_stop_at_gap_never_reconnects", || {
+        run_recovery(RecoveryCase::StopAtGap);
     });
 }
 
 #[test]
+fn tool_watch_recovery_cancel_and_drop_backoff_keep_login_usable() {
+    isolated(
+        "tool_watch_recovery_cancel_and_drop_backoff_keep_login_usable",
+        || {
+            run_recovery(RecoveryCase::CancelBackoff);
+            run_recovery(RecoveryCase::DropBackoff);
+        },
+    );
+}
+
+#[test]
 fn tool_watch_recovery_cannot_reset_the_reconnect_budget_after_a_snapshot() {
-    isolated("tool_watch_recovery_cannot_reset_the_reconnect_budget_after_a_snapshot",
-        || run_recovery(RecoveryCase::ReconnectLimit));
+    isolated(
+        "tool_watch_recovery_cannot_reset_the_reconnect_budget_after_a_snapshot",
+        || run_recovery(RecoveryCase::ReconnectLimit),
+    );
 }

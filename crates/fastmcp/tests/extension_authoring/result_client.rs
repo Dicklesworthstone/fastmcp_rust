@@ -481,78 +481,83 @@ fn typed_extension_memory_client_multiplexes_requests_and_notifications() {
     runtime.block_on(async move {
         let cx = Cx::current().unwrap();
         assert!(cx.blocking_pool_handle().is_none());
-        asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
-            let server = modern::ServerBuilder::new("typed-memory-client", "1.0")
-                .extension(duplex_registration(calls, Arc::clone(&observations)))
-                .unwrap()
-                .try_build()
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(10),
+            async {
+                let server = modern::ServerBuilder::new("typed-memory-client", "1.0")
+                    .extension(duplex_registration(calls, Arc::clone(&observations)))
+                    .unwrap()
+                    .try_build()
+                    .unwrap();
+                let (transport, peer) = create_memory_transport_pair_with_capacity(1);
+                let mut serving = cx
+                    .spawn(
+                        move |server_cx| async move { server.serve_memory(&server_cx, peer).await },
+                    )
+                    .unwrap();
+                let (id, descriptors, discovery) = client_configuration_with_notifications(true);
+                // Memory Tasks is an explicit client policy, independent of this
+                // generic extension's descriptor, settings, and result authority.
+                #[cfg(feature = "tasks")]
+                let discovery = {
+                    let mut discovery = discovery;
+                    discovery
+                        .extensions
+                        .remove(&ExtensionId::parse("io.modelcontextprotocol/tasks").unwrap());
+                    discovery
+                };
+                let builder = modern::MemoryClient::builder(ClientInfo {
+                    name: "typed-memory-consumer".to_owned(),
+                    version: "1.0".to_owned(),
+                })
+                .extension_registry(descriptors, discovery, || accept_settings)
                 .unwrap();
-            let (transport, peer) = create_memory_transport_pair_with_capacity(1);
-            let mut serving = cx
-                .spawn(move |server_cx| async move { server.serve_memory(&server_cx, peer).await })
-                .unwrap();
-            let (id, descriptors, discovery) = client_configuration_with_notifications(true);
-            // Memory Tasks is an explicit client policy, independent of this
-            // generic extension's descriptor, settings, and result authority.
-            #[cfg(feature = "tasks")]
-            let discovery = {
-                let mut discovery = discovery;
-                discovery
-                    .extensions
-                    .remove(&ExtensionId::parse("io.modelcontextprotocol/tasks").unwrap());
-                discovery
-            };
-            let builder = modern::MemoryClient::builder(ClientInfo {
-                name: "typed-memory-consumer".to_owned(),
-                version: "1.0".to_owned(),
-            })
-            .extension_registry(descriptors, discovery, || accept_settings)
-            .unwrap();
-            #[cfg(feature = "tasks")]
-            let builder = builder.with_tasks();
-            let mut client = builder.connect(&cx, transport).await.unwrap();
-            #[cfg(feature = "tasks")]
-            assert!(client.tasks_active());
-            let cancellation = McpRequestCancellation::new();
-            client
-                .notify_final_extension(
-                    &cx,
-                    &cancellation,
-                    &id,
-                    NOTIFICATION,
-                    json!({"value": 7, "hold": false}),
-                )
-                .await
-                .unwrap();
-            let mut extension = client
-                .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 7}))
-                .await
-                .unwrap();
-            assert_eq!(extension.request_id(), &RequestId::Number(2));
-            let mut core = client
-                .execute_core(&cx, &cancellation, "tools/list", json!({}))
-                .await
-                .unwrap();
-            assert_eq!(core.request_id(), &RequestId::Number(3));
+                #[cfg(feature = "tasks")]
+                let builder = builder.with_tasks();
+                let mut client = builder.connect(&cx, transport).await.unwrap();
+                #[cfg(feature = "tasks")]
+                assert!(client.tasks_active());
+                let cancellation = McpRequestCancellation::new();
+                client
+                    .notify_final_extension(
+                        &cx,
+                        &cancellation,
+                        &id,
+                        NOTIFICATION,
+                        json!({"value": 7, "hold": false}),
+                    )
+                    .await
+                    .unwrap();
+                let mut extension = client
+                    .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 7}))
+                    .await
+                    .unwrap();
+                assert_eq!(extension.request_id(), &RequestId::Number(2));
+                let mut core = client
+                    .execute_core(&cx, &cancellation, "tools/list", json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(core.request_id(), &RequestId::Number(3));
 
-            // These stale request fields cannot replace the fresh notification
-            // proof emitted from this client's immutable local configuration.
-            client
-                .notify_final_extension(
-                    &cx,
-                    &cancellation,
-                    &id,
-                    NOTIFICATION,
-                    json!({"value": 11, "hold": false, "_meta": {
-                        "io.modelcontextprotocol/protocolVersion": "2025-11-25",
-                        "io.modelcontextprotocol/clientCapabilities": {
-                            "extensions": {(EXTENSION): {"version": 2}}
-                        }
-                    }}),
-                )
-                .await
-                .unwrap();
-            client
+                // These stale request fields cannot replace the fresh notification
+                // proof emitted from this client's immutable local configuration.
+                client
+                    .notify_final_extension(
+                        &cx,
+                        &cancellation,
+                        &id,
+                        NOTIFICATION,
+                        json!({"value": 11, "hold": false, "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                            "io.modelcontextprotocol/clientCapabilities": {
+                                "extensions": {(EXTENSION): {"version": 2}}
+                            }
+                        }}),
+                    )
+                    .await
+                    .unwrap();
+                client
                 .notify_final_extension(
                     &cx,
                     &cancellation,
@@ -562,73 +567,88 @@ fn typed_extension_memory_client_multiplexes_requests_and_notifications() {
                 )
                 .await
                 .expect_err("a caller cannot override the configured notification proof");
-            for value in [json!("wrong-type"), json!(13)] {
-                client
-                    .notify_final_extension(
-                        &cx,
-                        &cancellation,
-                        &id,
-                        NOTIFICATION,
-                        json!({"value": value, "hold": false}),
-                    )
+                for value in [json!("wrong-type"), json!(13)] {
+                    client
+                        .notify_final_extension(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            NOTIFICATION,
+                            json!({"value": value, "hold": false}),
+                        )
+                        .await
+                        .expect("publication succeeds; stream notifications have no response");
+                }
+                let Some(MemoryRequestEvent::Result(result)) = client
+                    .next_event(&cx, &cancellation, &mut core)
                     .await
-                    .expect("publication succeeds; stream notifications have no response");
-            }
-            let Some(MemoryRequestEvent::Result(result)) = client
-                .next_event(&cx, &cancellation, &mut core)
-                .await
-                .unwrap()
-            else {
-                panic!("the core sibling retains its own terminal result");
-            };
-            assert!(matches!(
-                *result,
-                CoreResult::Final(FinalCoreResult::ToolsList { .. })
-            ));
-            let Some(MemoryExtensionEvent::Result(result)) = client
-                .next_extension_event(&cx, &cancellation, &mut extension)
-                .await
-                .unwrap()
-            else {
-                panic!("the extension retains its own terminal result");
-            };
-            assert_eq!(result, json!({"value": 21}));
-            assert_eq!(
-                serde_json::from_str::<fastmcp_rust::JsonValue>(
-                    extension.raw_result_source().unwrap()
-                )
-                .unwrap(),
-                result,
-            );
-            assert!(
-                client
+                    .unwrap()
+                else {
+                    panic!("the core sibling retains its own terminal result");
+                };
+                assert!(matches!(
+                    *result,
+                    CoreResult::Final(FinalCoreResult::ToolsList { .. })
+                ));
+                let Some(MemoryExtensionEvent::Result(result)) = client
                     .next_extension_event(&cx, &cancellation, &mut extension)
                     .await
                     .unwrap()
-                    .is_none()
-            );
-            client
-                .request_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": "bad"}))
-                .await
-                .expect_err("the typed producer rejects invalid payloads without executing them");
-            assert_eq!(
-                client
-                    .request_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 5}))
-                    .await
+                else {
+                    panic!("the extension retains its own terminal result");
+                };
+                assert_eq!(result, json!({"value": 21}));
+                assert_eq!(
+                    serde_json::from_str::<fastmcp_rust::JsonValue>(
+                        extension.raw_result_source().unwrap()
+                    )
                     .unwrap(),
-                json!({"value": 15}),
-                "a rejected sibling does not poison the connection",
-            );
-            while observations.completed.load(Ordering::SeqCst) < 2
-                || observations.authorized.load(Ordering::SeqCst) < 3
-            {
-                asupersync::runtime::yield_now().await;
-            }
-            assert!(client.take_server_notifications().is_empty());
-            client.close(&cx).unwrap();
-            serving.join(&cx).await.unwrap().unwrap();
-            assert!(cx.checkpoint().is_ok());
-        })
+                    result,
+                );
+                assert!(
+                    client
+                        .next_extension_event(&cx, &cancellation, &mut extension)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                client
+                    .request_final_extension(
+                        &cx,
+                        &cancellation,
+                        &id,
+                        METHOD,
+                        json!({"value": "bad"}),
+                    )
+                    .await
+                    .expect_err(
+                        "the typed producer rejects invalid payloads without executing them",
+                    );
+                assert_eq!(
+                    client
+                        .request_final_extension(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            METHOD,
+                            json!({"value": 5})
+                        )
+                        .await
+                        .unwrap(),
+                    json!({"value": 15}),
+                    "a rejected sibling does not poison the connection",
+                );
+                while observations.completed.load(Ordering::SeqCst) < 2
+                    || observations.authorized.load(Ordering::SeqCst) < 3
+                {
+                    asupersync::runtime::yield_now().await;
+                }
+                assert!(client.take_server_notifications().is_empty());
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+                assert!(cx.checkpoint().is_ok());
+            },
+        ))
         .await
         .expect("capacity-one memory client and server complete on their caller runtime");
     });

@@ -4221,7 +4221,10 @@ impl PreparedAuthorizationCodeExchange {
     }
 
     pub(crate) fn requests_openid(&self) -> bool {
-        self.authorization.scopes.iter().any(|scope| scope == "openid")
+        self.authorization
+            .scopes
+            .iter()
+            .any(|scope| scope == "openid")
     }
 }
 
@@ -4928,7 +4931,11 @@ impl OAuthServer {
         )?;
         validate_optional_authorization_resource(request.resource.as_deref())?;
         let canonical_scopes = canonicalize_request_scopes(&request.scopes)?;
-        validate_optional_authorization_value(nonce, 1_024, "OIDC nonce is outside admitted bounds")?;
+        validate_optional_authorization_value(
+            nonce,
+            1_024,
+            "OIDC nonce is outside admitted bounds",
+        )?;
         if nonce.is_some() && !canonical_scopes.iter().any(|scope| scope == "openid") {
             return Err(OAuthError::InvalidRequest(
                 "OIDC nonce requires the openid scope".to_string(),
@@ -5735,8 +5742,12 @@ impl OAuthServer {
         let (mut state, now) = self.state_for_mutation()?;
         checkpoint()?;
         self.validate_authorization_code_commit(&state, &prepared, now)?;
-        let remaining = prepared.tokens.access_metadata.expires_at
-            .saturating_duration_since(now).as_secs();
+        let remaining = prepared
+            .tokens
+            .access_metadata
+            .expires_at
+            .saturating_duration_since(now)
+            .as_secs();
         if remaining == 0 {
             return Err(invalid_grant_error());
         }
@@ -6775,7 +6786,10 @@ fn commit_prepared_authorization_code(
     state: &mut OAuthServerState,
     prepared: PreparedAuthorizationCodeExchange,
 ) -> Result<TokenResponse, OAuthError> {
-    state.authorization_codes.remove(&prepared.code_digest).ok_or_else(invalid_grant_error)?;
+    state
+        .authorization_codes
+        .remove(&prepared.code_digest)
+        .ok_or_else(invalid_grant_error)?;
     let (response, access, refresh) = prepared.tokens.into_response_and_records();
     state.access_tokens.insert(access.0, access.1);
     state.refresh_tokens.insert(refresh.0, refresh.1);
@@ -6808,9 +6822,11 @@ fn validate_authentication_time(authenticated_at: i64) -> Result<(), OAuthError>
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
-        .ok_or_else(|| OAuthError::TemporarilyUnavailable(
-            "authentication time authority is unavailable".to_string(),
-        ))?;
+        .ok_or_else(|| {
+            OAuthError::TemporarilyUnavailable(
+                "authentication time authority is unavailable".to_string(),
+            )
+        })?;
     if authenticated_at < 0 || authenticated_at > now {
         return Err(OAuthError::InvalidRequest(
             "authentication time is outside admitted bounds".to_string(),

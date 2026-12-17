@@ -634,7 +634,10 @@ fn evaluate_profiles(fixture: &Fixture) -> b_eval::BRun {
     assert_eq!(fixture.read(PLAN_PATH), plan);
     assert_eq!(fixture.read(BEADS_EXPORT_PATH), export);
     assert!(run.ledger.is_read_only());
-    assert_eq!(run.manifest.beads_blob_sha1, git_blob_hex(export.as_bytes()));
+    assert_eq!(
+        run.manifest.beads_blob_sha1,
+        git_blob_hex(export.as_bytes())
+    );
     run
 }
 
@@ -670,7 +673,11 @@ fn profile_role_omission_refused() {
     let run = evaluate_profiles(&fixture);
     assert_profile_refused(&run, "bd-authx-04-B", "AUTHX-04", "B");
     assert_eq!(run.report.diagnostics().len(), 1);
-    assert!(run.report.render().contains("expected={\"profile-enterprise-auth\"} observed={}"));
+    assert!(
+        run.report
+            .render()
+            .contains("expected={\"profile-enterprise-auth\"} observed={}")
+    );
     assert_eq!(run.projection.profiles["profile-enterprise-auth"].len(), 3);
 }
 

@@ -472,7 +472,11 @@ pub fn jsonc_source_for_path(
     let vscode_json = path.file_name() == Some(std::ffi::OsStr::new("mcp.json"))
         && path.parent().and_then(std::path::Path::file_name)
             == Some(std::ffi::OsStr::new(".vscode"));
-    if vscode_json || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jsonc")) {
+    if vscode_json
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonc"))
+    {
         return normalize_jsonc(content).map(Some);
     }
     Ok(None)
@@ -603,7 +607,7 @@ mod tests {
 
         let mut tagged = named;
         tagged["policy"] = serde_json::json!({"ModernOnly":null});
-        let positional = serde_json::json!(["ModernOnly",url,null,null,"c","s","t",1,1,0]);
+        let positional = serde_json::json!(["ModernOnly", url, null, null, "c", "s", "t", 1, 1, 0]);
         for invalid in [positional, tagged] {
             let source = registry(&invalid);
             assert!(serde_json::from_value::<HttpEndpointConfig>(invalid).is_err());
@@ -764,7 +768,11 @@ args = ["", "private-argument\u0000suffix"]"#;
         ] {
             let entry = serde_json::json!({"command": "workspace-server", "env": {(key): value}});
             let error = serde_json::from_value::<ServerConfig>(entry.clone()).unwrap_err();
-            assert!(error.to_string().contains("Invalid stdio environment entry"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("Invalid stdio environment entry")
+            );
             assert!(!error.to_string().contains("private-"));
             for registry in registries {
                 let wire = serde_json::json!({(registry): {"workspace": entry}}).to_string();

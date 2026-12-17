@@ -1266,7 +1266,12 @@ mod tests {
     #[test]
     fn list_counts_require_a_complete_method_segment() {
         let stats = ServerStats::new();
-        for name in ["tools/list", "resources/templates/list", "roots/list", "list"] {
+        for name in [
+            "tools/list",
+            "resources/templates/list",
+            "roots/list",
+            "list",
+        ] {
             stats.record_request(name, Duration::ZERO, true);
         }
         stats.record_cancelled("prompts/list", Duration::ZERO);

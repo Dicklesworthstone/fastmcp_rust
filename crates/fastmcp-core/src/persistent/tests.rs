@@ -1946,7 +1946,12 @@ fn stale_revision_read_returns_conflict_without_quarantine() {
             .unwrap();
         let second = f
             .store
-            .replace(&cx, &first, plaintext(b"replaced protected value"), Time::MAX)
+            .replace(
+                &cx,
+                &first,
+                plaintext(b"replaced protected value"),
+                Time::MAX,
+            )
             .await
             .unwrap();
         refused(

@@ -385,14 +385,30 @@ impl ResultMeta {
     }
 
     /// Attaches final common metadata without synthesizing it when absent.
+    ///
+    /// Preserves a server-generated `io.modelcontextprotocol/serverInfo` entry
+    /// already present on `self` when `metadata` does not explicitly supply one.
     #[must_use]
     pub fn with_metadata(mut self, metadata: OpenMetadata) -> Self {
-        let object = metadata.entries().clone().into_iter().collect();
+        let mut entries = metadata.entries().clone();
+        if !entries.contains_key("io.modelcontextprotocol/serverInfo")
+            && let Some(server_info) = self
+                .meta
+                .as_ref()
+                .and_then(|existing| existing.entries().get("io.modelcontextprotocol/serverInfo"))
+        {
+            entries.insert(
+                "io.modelcontextprotocol/serverInfo".to_owned(),
+                server_info.clone(),
+            );
+        }
+        let merged = OpenMetadata::try_from_entries(entries).unwrap_or(metadata);
+        let object = merged.entries().clone().into_iter().collect();
         let exact = exact_json_from_serde_unchecked(&serde_json::Value::Object(object));
         let ExactJsonValue::Object(exact_meta) = exact else {
             unreachable!("metadata always encodes as an object");
         };
-        self.meta = Some(metadata);
+        self.meta = Some(merged);
         self.exact_meta = Some(exact_meta);
         self
     }
@@ -1113,8 +1129,7 @@ impl CacheTtl {
             return (0, String::new());
         }
         // A JsonInteger is bounded to 4096 bytes and |exponent| <= 10000.
-        let width = i32::try_from(digits.len()).expect("bounded mantissa")
-            + exponent
+        let width = i32::try_from(digits.len()).expect("bounded mantissa") + exponent
             - i32::try_from(fraction.len()).expect("bounded fraction");
         (
             usize::try_from(width).expect("nonzero integer has positive width"),
@@ -2731,7 +2746,11 @@ mod tests {
             ("1.20e+3", "1200", "1.20e+3"),
             ("1210", "1.201e+3", "1.201e+3"),
             ("0.001e+5", "99", "99"),
-            ("18446744073709551617", "18446744073709551616", "18446744073709551616"),
+            (
+                "18446744073709551617",
+                "18446744073709551616",
+                "18446744073709551616",
+            ),
             ("1000000000000000000001", "1e21", "1e21"),
             ("1.00001e+9999", "1e10000", "1.00001e+9999"),
         ] {
@@ -3476,5 +3495,39 @@ mod tests {
                 }]
             }))
         );
+    }
+
+    #[test]
+    fn server_generated_with_metadata_preserves_server_info_and_open_entries() {
+        let server_info = Implementation::try_new("preserved-server", "2.0.0").unwrap();
+        let open = OpenMetadata::try_from_entries([(
+            "example.test/source".to_owned(),
+            serde_json::json!({"approved": true}),
+        )])
+        .unwrap();
+        let meta = ResultMeta::server_generated(server_info.clone()).with_metadata(open);
+        assert_eq!(meta.final_server_info().unwrap(), Some(server_info));
+        assert!(meta.metadata().get("example.test/source").is_some());
+        assert!(
+            meta.metadata()
+                .get("io.modelcontextprotocol/serverInfo")
+                .is_some()
+        );
+
+        let override_info = Implementation::try_new("explicit-server", "3.0.0").unwrap();
+        let explicit = OpenMetadata::try_from_entries([
+            (
+                "io.modelcontextprotocol/serverInfo".to_owned(),
+                serde_json::to_value(&override_info).unwrap(),
+            ),
+            ("example.test/extra".to_owned(), serde_json::json!("kept")),
+        ])
+        .unwrap();
+        let overridden = ResultMeta::server_generated(
+            Implementation::try_new("ignored-server", "1.0.0").unwrap(),
+        )
+        .with_metadata(explicit);
+        assert_eq!(overridden.final_server_info().unwrap(), Some(override_info));
+        assert!(overridden.metadata().get("example.test/extra").is_some());
     }
 }

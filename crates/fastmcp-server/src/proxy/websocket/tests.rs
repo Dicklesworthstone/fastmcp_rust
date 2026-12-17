@@ -270,8 +270,7 @@ fn websocket_proxy_catalog_events_unlock_a_core_response_waiting_for_downstream_
             .await
             .unwrap()
         };
-        let ProxyCatalogListenerEvent::Notification(notification) = delivered
-        else {
+        let ProxyCatalogListenerEvent::Notification(notification) = delivered else {
             panic!("the queued catalog event must reach the downstream listener");
         };
         assert_eq!(notification.method(), "notifications/tools/list_changed");

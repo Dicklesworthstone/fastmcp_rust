@@ -3006,8 +3006,8 @@ where
         if now >= deadline {
             return Err(GuardedHttpFetchError::DeadlineExceeded);
         }
-        let remaining_attempts = u32::try_from(count - index)
-            .map_err(|_| GuardedHttpFetchError::ResolutionTooMany)?;
+        let remaining_attempts =
+            u32::try_from(count - index).map_err(|_| GuardedHttpFetchError::ResolutionTooMany)?;
         let remaining = Duration::from_nanos(deadline.duration_since(now));
         let attempt_deadline = now + remaining / remaining_attempts;
         let result = time::timeout_at(attempt_deadline, connect(address)).await;
@@ -5034,7 +5034,10 @@ impl StreamableHttpResponseStream {
         };
         let queued = self.pop_matching(|queued| {
             queued.request_key.as_deref() == request_key.as_ref()
-                && matches!(&queued.message, StreamableHttpRequestResponseMessage::Response(_))
+                && matches!(
+                    &queued.message,
+                    StreamableHttpRequestResponseMessage::Response(_)
+                )
         })?;
         drop(states);
         Ok(queued.map(|queued| match queued.message {
@@ -5121,11 +5124,7 @@ impl StreamableHttpResponseStream {
         if !self.admissions_open.load(Ordering::Acquire)
             && self.active_admissions.load(Ordering::SeqCst) == 0
         {
-            match try_pop_streamable_request_response(
-                &self.mailbox,
-                &self.pending_count,
-                key,
-            )? {
+            match try_pop_streamable_request_response(&self.mailbox, &self.pending_count, key)? {
                 Some(response) => Ok(Some(response)),
                 None => Err(TransportError::Closed),
             }
@@ -5466,7 +5465,11 @@ struct StreamableHttpRequestCancellationState {
 
 impl StreamableHttpRequestCancellation {
     fn bind_response_id(&self, response: &mut JsonRpcResponse) -> Result<(), TransportError> {
-        let key = response.id.as_ref().map(streamable_request_key).transpose()?;
+        let key = response
+            .id
+            .as_ref()
+            .map(streamable_request_key)
+            .transpose()?;
         if key.as_ref() != Some(self.state.key.as_ref()) {
             return Err(TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -5606,7 +5609,8 @@ impl StreamableHttpRequestResponseStream {
             // Reusing the same ID must not let this old owner discard a new
             // owner's output between registry removal and mailbox cleanup.
             // Registration already takes these locks in this same order.
-            self.responses.discard_request_messages(&self.cancellation.state.key);
+            self.responses
+                .discard_request_messages(&self.cancellation.state.key);
             drop(request_states);
         }
     }
@@ -5659,7 +5663,9 @@ impl StreamableHttpRequestResponseStream {
             return Err(TransportError::Cancelled);
         }
 
-        let message = self.responses.pop_request_message(&self.cancellation.state.key)?;
+        let message = self
+            .responses
+            .pop_request_message(&self.cancellation.state.key)?;
         if message.as_ref().is_some_and(|queued| queued.terminal) {
             self.finish();
         }
@@ -5698,7 +5704,9 @@ impl StreamableHttpRequestResponseStream {
             return Err(TransportError::Cancelled);
         }
 
-        let response = self.responses.pop_request_response(&self.cancellation.state.key)?;
+        let response = self
+            .responses
+            .pop_request_response(&self.cancellation.state.key)?;
         if response.is_some() {
             self.finish();
         }
@@ -6619,7 +6627,12 @@ impl Transport for StreamableHttpTransport {
             JsonRpcMessage::Response(response) => {
                 self.enqueue_message(
                     cx,
-                    response.id.as_ref().map(streamable_request_key).transpose()?.map(Arc::new),
+                    response
+                        .id
+                        .as_ref()
+                        .map(streamable_request_key)
+                        .transpose()?
+                        .map(Arc::new),
                     StreamableHttpRequestResponseMessage::Response(response.clone()),
                     None,
                 )?;
@@ -10464,17 +10477,13 @@ X/aCEJ5+hA==
             let refused = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             let mut attempted = Vec::new();
             let deadline = time::wall_now() + Duration::from_secs(10);
-            let (mut stream, selected) = guarded_connect_addresses(
-                &cx,
-                vec![refused, live],
-                deadline,
-                |address| {
+            let (mut stream, selected) =
+                guarded_connect_addresses(&cx, vec![refused, live], deadline, |address| {
                     attempted.push(address);
                     NativeTcpStream::connect(address)
-                },
-            )
-            .await
-            .expect("second admitted socket connects");
+                })
+                .await
+                .expect("second admitted socket connects");
             assert_eq!(selected, live);
             assert_eq!(attempted, vec![refused, live]);
 
@@ -10512,17 +10521,13 @@ X/aCEJ5+hA==
             ];
             let mut attempted = Vec::new();
             let deadline = time::wall_now() + Duration::from_secs(10);
-            let (mut stream, selected) = guarded_connect_addresses(
-                &cx,
-                addresses.clone(),
-                deadline,
-                |address| {
+            let (mut stream, selected) =
+                guarded_connect_addresses(&cx, addresses.clone(), deadline, |address| {
                     attempted.push(address);
                     NativeTcpStream::connect(address)
-                },
-            )
-            .await
-            .expect("first socket connects");
+                })
+                .await
+                .expect("first socket connects");
             assert_eq!(selected, addresses[0]);
             assert_eq!(attempted, vec![addresses[0]]);
             let (peer, _) = time::timeout_at(deadline, first.accept())
@@ -10599,16 +10604,12 @@ X/aCEJ5+hA==
             ];
             let cx = Cx::for_testing();
             let mut attempts = 0;
-            let expired = guarded_connect_addresses(
-                &cx,
-                addresses.clone(),
-                time::wall_now(),
-                |_| {
+            let expired =
+                guarded_connect_addresses(&cx, addresses.clone(), time::wall_now(), |_| {
                     attempts += 1;
                     std::future::ready(Ok(()))
-                },
-            )
-            .await;
+                })
+                .await;
             assert_eq!(expired, Err(GuardedHttpFetchError::DeadlineExceeded));
             assert_eq!(attempts, 0);
 
@@ -12848,7 +12849,9 @@ Content-Length: {}\r\n\
             Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
         ));
         let old_sender = body.sender();
-        old_sender.send_response(&cx, result(alias.clone())).unwrap();
+        old_sender
+            .send_response(&cx, result(alias.clone()))
+            .unwrap();
         assert!(matches!(
             responses.pop_response(Some(&RequestId::Number(1))),
             Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
@@ -12856,12 +12859,23 @@ Content-Length: {}\r\n\
         assert_eq!(body.pop_response().unwrap().unwrap().id, Some(wire_id));
         assert!(sibling.pop_response().unwrap().is_none());
         let replacement = responses.for_request(alias.clone()).unwrap();
-        assert!(old_sender.send_response(&cx, result(alias.clone())).is_err());
+        assert!(
+            old_sender
+                .send_response(&cx, result(alias.clone()))
+                .is_err()
+        );
         transport
-            .send_response_for_request(&cx, &replacement.cancellation(), result(RequestId::Number(1)))
+            .send_response_for_request(
+                &cx,
+                &replacement.cancellation(),
+                result(RequestId::Number(1)),
+            )
             .unwrap();
         assert_eq!(replacement.pop_response().unwrap().unwrap().id, Some(alias));
-        sibling.sender().send_response(&cx, result(string_id.clone())).unwrap();
+        sibling
+            .sender()
+            .send_response(&cx, result(string_id.clone()))
+            .unwrap();
         assert_eq!(sibling.pop_response().unwrap().unwrap().id, Some(string_id));
         assert_eq!(responses.pending_responses(), 0);
     }
@@ -12873,16 +12887,29 @@ Content-Length: {}\r\n\
         let cx = Cx::for_testing();
         let original = RequestId::Integer("170e-1".into());
         let alias = RequestId::Number(17);
-        transport.send(
-            &cx,
-            &JsonRpcMessage::Response(JsonRpcResponse::success(original.clone(), serde_json::json!({}))),
-        ).unwrap();
+        transport
+            .send(
+                &cx,
+                &JsonRpcMessage::Response(JsonRpcResponse::success(
+                    original.clone(),
+                    serde_json::json!({}),
+                )),
+            )
+            .unwrap();
         assert!(matches!(
             responses.for_request(alias.clone()),
             Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
         ));
-        assert!(responses.pop_response(Some(&RequestId::String("17".into()))).unwrap().is_none());
-        assert_eq!(responses.pop_response(Some(&alias)).unwrap().unwrap().id, Some(original));
+        assert!(
+            responses
+                .pop_response(Some(&RequestId::String("17".into())))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            responses.pop_response(Some(&alias)).unwrap().unwrap().id,
+            Some(original)
+        );
         let body = responses.for_request(alias).unwrap();
         assert!(body.pop_response().unwrap().is_none());
     }
@@ -16332,7 +16359,8 @@ Content-Length: {}\r\n\
             .recv_event(&cx)
             .expect("endpoint event is available before live messages");
 
-        let wrong_direction = JsonRpcMessage::Request(JsonRpcRequest::new("tools/list", None, 84_i64));
+        let wrong_direction =
+            JsonRpcMessage::Request(JsonRpcRequest::new("tools/list", None, 84_i64));
         assert!(matches!(
             session.publish_legacy_message(&wrong_direction),
             Err(DualEraHttpEndpointError::Transport(TransportError::Io(error)))

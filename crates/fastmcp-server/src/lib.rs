@@ -169,8 +169,7 @@ pub use proxy::{
     ProxyCatalogCacheHint, ProxyClient, ProxyFinalCatalog, ProxyHttpUpstreamConfig,
     ProxyLegacyPeerNotifications, ProxyMemoryClient, ProxyPromptCatalog, ProxyResourceCatalog,
     ProxyResourceTemplateCatalog, ProxyToolCatalog, ProxyTypedCatalog, ProxyUpstreamAdapter,
-    ProxyUpstreamBinding,
-    ProxyUpstreamBindingRegistry,
+    ProxyUpstreamBinding, ProxyUpstreamBindingRegistry,
 };
 #[cfg(feature = "proxy")]
 use proxy::{ProxyCatalogListener, ProxyCatalogListenerEvent, ProxyCatalogRelay};
@@ -211,16 +210,15 @@ use session::{
 #[cfg(feature = "tasks")]
 pub use tasks::{
     ApplicationTaskSupervisor, AuthorizedTaskServiceRunner, DEFAULT_IN_MEMORY_FINAL_TASKS,
+    FileFinalTaskStore, FileFinalTaskStoreConfig, FileTaskReauthorizationPage,
     FinalTaskAcceptedInput, FinalTaskAcceptedInputClaim, FinalTaskAccessMetadata,
-    FinalTaskApplicationControlAdmission, FinalTaskRequestControlAdmission,
-    FinalTaskCreationAdmission, FinalTaskExecutionBudget, FinalTaskExecutionLimits,
-    FinalTaskInitialWork, FinalTaskInitialWorkClaim, FinalTaskNotificationEmitter,
-    FinalTaskOperation, FinalTaskRetirementAdmission, FinalTaskRetentionAdmission,
-    FinalTaskRetentionAuthority,
-    FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
+    FinalTaskApplicationControlAdmission, FinalTaskCreationAdmission, FinalTaskExecutionBudget,
+    FinalTaskExecutionLimits, FinalTaskInitialWork, FinalTaskInitialWorkClaim,
+    FinalTaskNotificationEmitter, FinalTaskOperation, FinalTaskRequestControlAdmission,
+    FinalTaskRetentionAdmission, FinalTaskRetentionAuthority, FinalTaskRetentionDeadline,
+    FinalTaskRetirementAdmission, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskSnapshot,
     FinalTaskStore, FinalTaskStoreFuture, FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff,
-    FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, FileFinalTaskStore,
-    FileFinalTaskStoreConfig, FileTaskReauthorizationPage, InMemoryFinalTaskStore,
+    FinalTaskWorkDescriptor, FinalTaskWorkerAdmission, InMemoryFinalTaskStore,
     MAX_IN_MEMORY_FINAL_TASK_INPUT_KEY_BYTES, MAX_IN_MEMORY_FINAL_TASK_INPUT_KEYS,
     TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer, TaskOperatorHandle,
     TaskRetentionAdministrator, TaskRetentionAuditPage, TaskRetentionAuthorization,
@@ -14615,28 +14613,37 @@ fn authorize_oauth_http_request(
         // evidence that this bounded code-flow adapter does not provide.
         // Never silently treat max_age=0 or prompt=login as satisfied.
         if admission.parameters().iter().any(|parameter| {
-            matches!(parameter.name(),
-                "max_age" | "prompt" | "claims" | "acr_values" | "id_token_hint"
-                    | "request" | "request_uri"
-            ) || (matches!(parameter.name(), "nonce" | "response_mode") && parameter.value_len() == 0)
+            matches!(
+                parameter.name(),
+                "max_age"
+                    | "prompt"
+                    | "claims"
+                    | "acr_values"
+                    | "id_token_hint"
+                    | "request"
+                    | "request_uri"
+            ) || (matches!(parameter.name(), "nonce" | "response_mode")
+                && parameter.value_len() == 0)
         }) {
             return Err(OAuthError::InvalidRequest(
-                "OIDC authorization parameters are outside the supported code-flow profile".to_string(),
+                "OIDC authorization parameters are outside the supported code-flow profile"
+                    .to_string(),
             ));
         }
-        let nonce = admission.take_defined_value(OAuthParameterName::Nonce)
+        let nonce = admission
+            .take_defined_value(OAuthParameterName::Nonce)
             .map(|value| zeroize::Zeroizing::new(value.into_string()));
-        if admission.take_defined_value(OAuthParameterName::ResponseMode)
+        if admission
+            .take_defined_value(OAuthParameterName::ResponseMode)
             .is_some_and(|value| value.into_string() != "query")
         {
             return Err(OAuthError::InvalidRequest(
                 "OIDC supports only the query response mode".to_string(),
             ));
         }
-        return oidc.provider().authorize(
-            authorization,
-            nonce.as_ref().map(|value| value.as_str()),
-        );
+        return oidc
+            .provider()
+            .authorize(authorization, nonce.as_ref().map(|value| value.as_str()));
     }
     #[cfg(not(feature = "builtin-auth-server"))]
     let _ = admission;
@@ -15083,7 +15090,9 @@ fn native_oidc_exchange_deadline(cx: &Cx) -> asupersync::Time {
         u64::try_from(fastmcp_protocol::jose::MAX_EXTERNAL_RS256_SIGNING_DEADLINE.as_nanos())
             .unwrap_or(u64::MAX),
     );
-    cx.budget().deadline.map_or(limit, |caller| caller.min(limit))
+    cx.budget()
+        .deadline
+        .map_or(limit, |caller| caller.min(limit))
 }
 
 #[cfg(feature = "builtin-auth-server")]
@@ -15094,7 +15103,9 @@ fn native_oidc_checkpoint(
 ) -> Result<(), OAuthError> {
     oidc::oidc_exchange_checkpoint(cx, expires)?;
     if shutdown.is_requested() {
-        return Err(OAuthError::TemporarilyUnavailable("OIDC transport stopped".to_string()));
+        return Err(OAuthError::TemporarilyUnavailable(
+            "OIDC transport stopped".to_string(),
+        ));
     }
     Ok(())
 }
@@ -15137,7 +15148,9 @@ fn prepare_oauth_h1_dispatch(
     }
     #[cfg(not(feature = "builtin-auth-server"))]
     let _ = (cx, original_cx, listener_shutdown);
-    OAuthH1Dispatch::Ready(dispatch_oauth_h1_request(routes, request, raw_path, raw_query))
+    OAuthH1Dispatch::Ready(dispatch_oauth_h1_request(
+        routes, request, raw_path, raw_query,
+    ))
 }
 
 #[cfg(feature = "builtin-auth-server")]
@@ -15163,19 +15176,22 @@ fn prepare_oidc_code_h1_dispatch(
     if let Err(response) = oauth_form_content_type(request) {
         return OAuthH1Dispatch::Ready(oauth_http_no_store(response));
     }
-    let mut admission = match OAuthParameterAdmission::admit(
-        OAuthParameterEndpoint::TokenForm, &request.body,
-    ) {
-        Ok(admission) => admission,
-        Err(_) => return OAuthH1Dispatch::Ready(oauth_http_invalid_request()),
-    };
+    let mut admission =
+        match OAuthParameterAdmission::admit(OAuthParameterEndpoint::TokenForm, &request.body) {
+            Ok(admission) => admission,
+            Err(_) => return OAuthH1Dispatch::Ready(oauth_http_invalid_request()),
+        };
     #[cfg(feature = "oauth-client-credentials")]
     if oauth_http_has_client_assertion(&admission) {
         let assertion = match oauth_http_private_key_jwt(&mut admission, authorization_header) {
             Ok(assertion) => assertion,
             Err(response) => return OAuthH1Dispatch::Ready(response),
         };
-        return OAuthH1Dispatch::Ready(oauth_http_private_key_jwt_token(routes, &mut admission, &assertion));
+        return OAuthH1Dispatch::Ready(oauth_http_private_key_jwt_token(
+            routes,
+            &mut admission,
+            &assertion,
+        ));
     }
     let (client_id, client_secret, method) =
         match oauth_http_client_credentials(&mut admission, authorization_header) {
@@ -15183,7 +15199,10 @@ fn prepare_oidc_code_h1_dispatch(
             Err(response) => return OAuthH1Dispatch::Ready(response),
         };
     let token = match oauth_token_request(
-        &mut admission, client_id, client_secret, method,
+        &mut admission,
+        client_id,
+        client_secret,
+        method,
         routes.server().development_client_credentials_enabled(),
     ) {
         Ok(token) => token,
@@ -15197,11 +15216,10 @@ fn prepare_oidc_code_h1_dispatch(
                     native_oidc_checkpoint(original_cx, listener_shutdown, expires)?;
                     native_oidc_checkpoint(cx, listener_shutdown, expires)
                 };
-                let signing = match oidc.provider().prepare_authorization_code_id_token_checked(
-                    cx,
-                    &prepared,
-                    checkpoint,
-                ) {
+                let signing = match oidc
+                    .provider()
+                    .prepare_authorization_code_id_token_checked(cx, &prepared, checkpoint)
+                {
                     Ok(signing) => signing,
                     Err(error) => return OAuthH1Dispatch::Ready(native_oidc_error(error)),
                 };
@@ -15260,11 +15278,17 @@ async fn complete_native_oidc_code_exchange(
     listener_shutdown: &HttpListenerShutdown,
     pending: PendingOidcCodeResponse,
 ) -> Result<oidc::OidcCodeTokenResponse, oidc::OidcError> {
-    let PendingOidcCodeResponse { provider, prepared, signing, expires } = pending;
+    let PendingOidcCodeResponse {
+        provider,
+        prepared,
+        signing,
+        expires,
+    } = pending;
     native_oidc_checkpoint(cx, listener_shutdown, expires)?;
-    let deadline = fastmcp_protocol::jose::ExternalRs256SigningDeadline::new(
-        Duration::from_nanos(expires.duration_since(cx.now())),
-    ).map_err(|_| OAuthError::TemporarilyUnavailable("OIDC signing deadline expired".to_string()))?;
+    let deadline = fastmcp_protocol::jose::ExternalRs256SigningDeadline::new(Duration::from_nanos(
+        expires.duration_since(cx.now()),
+    ))
+    .map_err(|_| OAuthError::TemporarilyUnavailable("OIDC signing deadline expired".to_string()))?;
     // This phase owns only immutable signing inputs and the external async
     // signer. Claims and activation-store callbacks have no path onto it.
     let signed = {
@@ -15273,7 +15297,8 @@ async fn complete_native_oidc_code_exchange(
         loop {
             native_oidc_checkpoint(cx, listener_shutdown, expires)?;
             let now = cx.now();
-            let wait = HTTP_ACCEPT_CANCEL_POLL.min(Duration::from_nanos(expires.duration_since(now)));
+            let wait =
+                HTTP_ACCEPT_CANCEL_POLL.min(Duration::from_nanos(expires.duration_since(now)));
             if let Ok(result) = asupersync::time::timeout(now, wait, signing.as_mut()).await {
                 break result?;
             }
@@ -15286,23 +15311,31 @@ async fn complete_native_oidc_code_exchange(
     let scope = cx.scope_with_budget(cx.budget().with_deadline(expires));
     let original_cx = cx.clone();
     let shutdown = listener_shutdown.clone();
-    let mut finalize = cx.spawn_blocking_drained_in(&scope, move |worker_cx| {
-        let _permit = permit;
-        let _lane = fastmcp_core::runtime::enter_blocking_lane();
-        fastmcp_core::runtime::with_caller_context(&worker_cx, || {
-            let checkpoint = || {
-                native_oidc_checkpoint(&original_cx, &shutdown, expires)?;
-                native_oidc_checkpoint(&worker_cx, &shutdown, expires)
-            };
-            provider.finalize_authorization_code_exchange(&worker_cx, prepared, signed, checkpoint)
+    let mut finalize = cx
+        .spawn_blocking_drained_in(&scope, move |worker_cx| {
+            let _permit = permit;
+            let _lane = fastmcp_core::runtime::enter_blocking_lane();
+            fastmcp_core::runtime::with_caller_context(&worker_cx, || {
+                let checkpoint = || {
+                    native_oidc_checkpoint(&original_cx, &shutdown, expires)?;
+                    native_oidc_checkpoint(&worker_cx, &shutdown, expires)
+                };
+                provider
+                    .finalize_authorization_code_exchange(&worker_cx, prepared, signed, checkpoint)
+            })
         })
-    }).map_err(|_| OAuthError::TemporarilyUnavailable("OIDC finalization worker is unavailable".to_string()))?;
+        .map_err(|_| {
+            OAuthError::TemporarilyUnavailable(
+                "OIDC finalization worker is unavailable".to_string(),
+            )
+        })?;
     loop {
         if let Err(error) = native_oidc_checkpoint(cx, listener_shutdown, expires) {
             let reason = if cx.now() >= expires {
                 asupersync::CancelReason::deadline()
             } else {
-                cx.cancel_reason().unwrap_or_else(asupersync::CancelReason::shutdown)
+                cx.cancel_reason()
+                    .unwrap_or_else(asupersync::CancelReason::shutdown)
             };
             finalize.abort_with_reason(reason);
             // Keep the permit, candidates and callback captures owned until
@@ -15314,9 +15347,9 @@ async fn complete_native_oidc_code_exchange(
         let wait = HTTP_ACCEPT_CANCEL_POLL.min(Duration::from_nanos(expires.duration_since(now)));
         if let Ok(joined) = asupersync::time::timeout(now, wait, finalize.join()).await {
             native_oidc_checkpoint(cx, listener_shutdown, expires)?;
-            return joined.map_err(|_| OAuthError::TemporarilyUnavailable(
-                "OIDC finalization worker failed".to_string(),
-            ))?;
+            return joined.map_err(|_| {
+                OAuthError::TemporarilyUnavailable("OIDC finalization worker failed".to_string())
+            })?;
         }
     }
 }
@@ -15601,9 +15634,9 @@ where
             None
         }
     };
-    let dispatch_scope = cx.scope_with_budget(route_deadline.map_or(cx.budget(), |deadline| {
-        cx.budget().with_deadline(deadline)
-    }));
+    let dispatch_scope = cx.scope_with_budget(
+        route_deadline.map_or(cx.budget(), |deadline| cx.budget().with_deadline(deadline)),
+    );
     let Some(dispatch_permit) = try_reserve_blocking_dispatch() else {
         let _ = send_h1_response(
             cx,
@@ -15643,10 +15676,11 @@ where
     }) {
         Ok(mut dispatch) => {
             let joined = loop {
-                let expired = route_deadline.is_some_and(|deadline| cx.now() >= deadline) || cx
-                    .budget()
-                    .deadline
-                    .is_some_and(|deadline| cx.now() >= deadline);
+                let expired = route_deadline.is_some_and(|deadline| cx.now() >= deadline)
+                    || cx
+                        .budget()
+                        .deadline
+                        .is_some_and(|deadline| cx.now() >= deadline);
                 if listener_shutdown.is_requested() || cx.checkpoint().is_err() || expired {
                     // Local listener/connection cancellation is not automatically
                     // inherited by the separately admitted blocking child. Close
@@ -19559,11 +19593,9 @@ impl Server {
                 )
                 .await
                 .map(|_| ()),
-            Err(error) => {
-                Err(self
-                    .apply_middleware_error(&entered_middleware, context, &notification, error)
-                    .await)
-            }
+            Err(error) => Err(self
+                .apply_middleware_error(&entered_middleware, context, &notification, error)
+                .await),
         };
         result?;
         Self::enforce_request_context(context)?;
@@ -20517,50 +20549,52 @@ impl Server {
         }
         .await;
         let result = match result {
-            Ok(value) => async {
-                let metadata_seal = if entered_middleware.is_empty() {
-                    // No response callback can change protected metadata.
-                    // Keep typed validation and liveness below, without
-                    // decoding the entire result twice to compare its seal.
-                    Ok(None)
-                } else {
-                    final_core_middleware_metadata_seal(
+            Ok(value) => {
+                async {
+                    let metadata_seal = if entered_middleware.is_empty() {
+                        // No response callback can change protected metadata.
+                        // Keep typed validation and liveness below, without
+                        // decoding the entire result twice to compare its seal.
+                        Ok(None)
+                    } else {
+                        final_core_middleware_metadata_seal(
+                            final_core_request.as_ref(),
+                            &request,
+                            &value,
+                        )
+                    };
+                    let metadata_seal = metadata_seal?;
+                    let value = self
+                        .apply_middleware_response_with_liveness(
+                            &entered_middleware,
+                            &request_ctx,
+                            &request,
+                            value,
+                            true,
+                            final_core_request.as_ref(),
+                        )
+                        .await?;
+                    let value = validate_final_core_middleware_response(
+                        final_core_request.as_ref(),
+                        &request,
+                        value,
+                    )?;
+                    validate_final_core_middleware_metadata_seal(
+                        metadata_seal.as_ref(),
                         final_core_request.as_ref(),
                         &request,
                         &value,
-                    )
-                };
-                let metadata_seal = metadata_seal?;
-                let value = self
-                    .apply_middleware_response_with_liveness(
-                        &entered_middleware,
-                        &request_ctx,
-                        &request,
-                        value,
-                        true,
-                        final_core_request.as_ref(),
-                    )
-                    .await?;
-                let value = validate_final_core_middleware_response(
-                    final_core_request.as_ref(),
-                    &request,
-                    value,
-                )?;
-                validate_final_core_middleware_metadata_seal(
-                    metadata_seal.as_ref(),
-                    final_core_request.as_ref(),
-                    &request,
-                    &value,
-                )?;
-                self.validate_extension_middleware_response(
-                    extension_admission.as_ref(),
-                    &admission_request,
-                    &value,
-                    retained_extension_response.as_ref(),
-                )?;
-                Ok(value)
+                    )?;
+                    self.validate_extension_middleware_response(
+                        extension_admission.as_ref(),
+                        &admission_request,
+                        &value,
+                        retained_extension_response.as_ref(),
+                    )?;
+                    Ok(value)
+                }
+                .await
             }
-            .await,
             Err(error) => Err(error),
         };
         let result = match result {
@@ -20856,12 +20890,9 @@ impl Server {
                 break;
             }
             entered_middleware.push(middleware.as_ref());
-            let decision = middleware::asynchronous::request(
-                middleware.as_ref(),
-                &request_ctx,
-                &request,
-            )
-            .await;
+            let decision =
+                middleware::asynchronous::request(middleware.as_ref(), &request_ctx, &request)
+                    .await;
             match decision {
                 Ok(MiddlewareDecision::Continue) => {}
                 Ok(MiddlewareDecision::Respond(value)) => {
@@ -20999,50 +21030,52 @@ impl Server {
                 final_subscription_completion_result(value, request.id.as_ref())
             });
         let result = match result {
-            Ok(value) => async {
-                let metadata_seal = if entered_middleware.is_empty() {
-                    // No response callback can change protected metadata.
-                    // Keep typed validation and liveness below, without
-                    // decoding the entire result twice to compare its seal.
-                    Ok(None)
-                } else {
-                    final_core_middleware_metadata_seal(
+            Ok(value) => {
+                async {
+                    let metadata_seal = if entered_middleware.is_empty() {
+                        // No response callback can change protected metadata.
+                        // Keep typed validation and liveness below, without
+                        // decoding the entire result twice to compare its seal.
+                        Ok(None)
+                    } else {
+                        final_core_middleware_metadata_seal(
+                            final_core_request.as_ref(),
+                            &request,
+                            &value,
+                        )
+                    };
+                    let metadata_seal = metadata_seal?;
+                    let value = self
+                        .apply_middleware_response_with_liveness(
+                            &entered_middleware,
+                            &request_ctx,
+                            &request,
+                            value,
+                            !raw_graceful_completion,
+                            final_core_request.as_ref(),
+                        )
+                        .await?;
+                    let value = validate_final_core_middleware_response(
+                        final_core_request.as_ref(),
+                        &request,
+                        value,
+                    )?;
+                    validate_final_core_middleware_metadata_seal(
+                        metadata_seal.as_ref(),
                         final_core_request.as_ref(),
                         &request,
                         &value,
-                    )
-                };
-                let metadata_seal = metadata_seal?;
-                let value = self
-                    .apply_middleware_response_with_liveness(
-                        &entered_middleware,
-                        &request_ctx,
+                    )?;
+                    self.validate_extension_middleware_response(
+                        extension_admission.as_ref(),
                         &request,
-                        value,
-                        !raw_graceful_completion,
-                        final_core_request.as_ref(),
-                    )
-                    .await?;
-                let value = validate_final_core_middleware_response(
-                    final_core_request.as_ref(),
-                    &request,
-                    value,
-                )?;
-                validate_final_core_middleware_metadata_seal(
-                    metadata_seal.as_ref(),
-                    final_core_request.as_ref(),
-                    &request,
-                    &value,
-                )?;
-                self.validate_extension_middleware_response(
-                    extension_admission.as_ref(),
-                    &request,
-                    &value,
-                    retained_extension_response.as_ref(),
-                )?;
-                Ok(value)
+                        &value,
+                        retained_extension_response.as_ref(),
+                    )?;
+                    Ok(value)
+                }
+                .await
             }
-            .await,
             Err(error) => Err(error),
         };
         let result = match result {
@@ -21245,11 +21278,9 @@ impl Server {
                 .map_err(|_| McpError::invalid_params("invalid Tasks subscription filter"))?
                 .unwrap_or_default()
             {
-                let metadata = runtime.admit_task_for_request_async(
-                    request_ctx,
-                    &task_id,
-                    TaskAccessAction::Listen,
-                ).await?;
+                let metadata = runtime
+                    .admit_task_for_request_async(request_ctx, &task_id, TaskAccessAction::Listen)
+                    .await?;
                 admitted_tasks.insert(task_id, metadata);
             }
             let admitted_tasks = Arc::new(admitted_tasks);
@@ -21264,34 +21295,37 @@ impl Server {
                 // asynchronously immediately before its actual write.
                 notification_sender
             } else {
-            let runtime = runtime.clone();
-            let task_context = request_ctx.clone();
-            let task_cancellation = request_cancellation.clone();
-            let guarded: NotificationSender = Arc::new(move |notification| {
-                if notification.method == fastmcp_protocol::TASK_STATUS_NOTIFICATION {
-                    let event = serde_json::to_value(&notification).ok().and_then(|wire| {
-                        serde_json::from_value::<FinalTaskStatusNotification>(wire).ok()
-                    });
-                    let Some(event) = event else {
-                        return;
-                    };
-                    let Some(admitted) = admitted_tasks.get(&event.params.task.base().task_id)
-                    else {
-                        return;
-                    };
-                    match runtime.notification_matches_task_access(&task_context, admitted, &event)
-                    {
-                        Ok(true) => {}
-                        Ok(false) => return,
-                        Err(_) => {
-                            task_cancellation.cancel();
+                let runtime = runtime.clone();
+                let task_context = request_ctx.clone();
+                let task_cancellation = request_cancellation.clone();
+                let guarded: NotificationSender = Arc::new(move |notification| {
+                    if notification.method == fastmcp_protocol::TASK_STATUS_NOTIFICATION {
+                        let event = serde_json::to_value(&notification).ok().and_then(|wire| {
+                            serde_json::from_value::<FinalTaskStatusNotification>(wire).ok()
+                        });
+                        let Some(event) = event else {
                             return;
+                        };
+                        let Some(admitted) = admitted_tasks.get(&event.params.task.base().task_id)
+                        else {
+                            return;
+                        };
+                        match runtime.notification_matches_task_access(
+                            &task_context,
+                            admitted,
+                            &event,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => return,
+                            Err(_) => {
+                                task_cancellation.cancel();
+                                return;
+                            }
                         }
                     }
-                }
-                notification_sender(notification);
-            });
-            guarded
+                    notification_sender(notification);
+                });
+                guarded
             }
         } else {
             notification_sender
@@ -21353,7 +21387,9 @@ impl Server {
                         )
                         .await?,
                 );
-                let listener = relay_listener.as_mut().expect("retained the Tasks listener");
+                let listener = relay_listener
+                    .as_mut()
+                    .expect("retained the Tasks listener");
                 if let Some(delivery) = terminal_delivery.as_ref()
                     && listener.native_cleanup().is_some()
                 {
@@ -21439,17 +21475,17 @@ impl Server {
 
             #[cfg(all(feature = "proxy", feature = "tasks"))]
             {
-                mixed_relay_listener =
-                    match (catalog_relay_listener.take(), relay_listener.take()) {
-                        (Some(catalog), Some(tasks)) => {
-                            Some(proxy::ProxyMixedSubscriptionListener::new(catalog, tasks))
-                        }
-                        (catalog, tasks) => {
-                            catalog_relay_listener = catalog;
-                            relay_listener = tasks;
-                            None
-                        }
-                    };
+                mixed_relay_listener = match (catalog_relay_listener.take(), relay_listener.take())
+                {
+                    (Some(catalog), Some(tasks)) => {
+                        Some(proxy::ProxyMixedSubscriptionListener::new(catalog, tasks))
+                    }
+                    (catalog, tasks) => {
+                        catalog_relay_listener = catalog;
+                        relay_listener = tasks;
+                        None
+                    }
+                };
             }
 
             #[cfg(feature = "tasks")]
@@ -21484,7 +21520,10 @@ impl Server {
                     ));
                 }
                 for metadata in admitted.values() {
-                    if !runtime.task_access_is_current_async(request_ctx, metadata).await {
+                    if !runtime
+                        .task_access_is_current_async(request_ctx, metadata)
+                        .await
+                    {
                         return Err(McpError::invalid_params("Task not found"));
                     }
                 }
@@ -24639,7 +24678,9 @@ impl Server {
                             response,
                             true,
                             #[cfg(feature = "console")]
-                            worker_renderer.as_ref().map(|renderer| (renderer, start_time)),
+                            worker_renderer
+                                .as_ref()
+                                .map(|renderer| (renderer, start_time)),
                         )
                     });
                     if let Some(id) = request_id.as_ref() {
@@ -27274,9 +27315,11 @@ impl Server {
                 (true, Some(&discovery_ceiling))
             }
             Some(CoreRequest::Final(FinalCoreRequest::ResourcesRead(_))) => {
-                let ceiling = (response.get("resultType").and_then(serde_json::Value::as_str)
+                let ceiling = (response
+                    .get("resultType")
+                    .and_then(serde_json::Value::as_str)
                     != Some("input_required"))
-                    .then(|| self.router.final_cache_hint_policy().1);
+                .then(|| self.router.final_cache_hint_policy().1);
                 (true, ceiling)
             }
             Some(CoreRequest::Final(
@@ -27305,14 +27348,9 @@ impl Server {
             None
         };
         for m in stack.iter().rev() {
-            let next = middleware::asynchronous::response(
-                *m,
-                ctx,
-                request,
-                response,
-                enforce_liveness,
-            )
-            .await?;
+            let next =
+                middleware::asynchronous::response(*m, ctx, request, response, enforce_liveness)
+                    .await?;
             if protect_cache {
                 ttl = check_private_cache_step(&request.method, &next, ttl.as_ref())?;
             }
@@ -27374,13 +27412,17 @@ impl Server {
                 Err(error) => {
                     terminal_cancellation |= error.code == McpErrorCode::RequestCancelled;
                     (
-                        Err(self.apply_middleware_error(stack, ctx, request, error).await),
+                        Err(self
+                            .apply_middleware_error(stack, ctx, request, error)
+                            .await),
                         true,
                     )
                 }
             },
             Err(error) => (
-                Err(self.apply_middleware_error(stack, ctx, request, error).await),
+                Err(self
+                    .apply_middleware_error(stack, ctx, request, error)
+                    .await),
                 true,
             ),
         };
@@ -27442,7 +27484,9 @@ impl Server {
         error: McpError,
     ) -> McpError {
         let terminal_cancellation = error.code == McpErrorCode::RequestCancelled;
-        let mapped = self.apply_global_middleware_error(ctx, request, error).await;
+        let mapped = self
+            .apply_global_middleware_error(ctx, request, error)
+            .await;
         if terminal_cancellation
             || Self::request_context_error(ctx).is_some()
             || request_cancellation.is_cancel_requested()
@@ -31506,7 +31550,13 @@ mod lib_unit_tests {
                     let mut peer = connect(&cx, address).await?;
                     if legacy {
                         #[cfg(feature = "legacy-2024-11-05")]
-                        initialize(&mut peer, &cx, LEGACY_PROTOCOL_VERSION, serde_json::json!({})).await?;
+                        initialize(
+                            &mut peer,
+                            &cx,
+                            LEGACY_PROTOCOL_VERSION,
+                            serde_json::json!({}),
+                        )
+                        .await?;
                     } else {
                         send(&mut peer, &cx, modern_discovery_request(1)).await?;
                         if response(&mut peer, &cx, 1).await?.error.is_some() {
@@ -31904,9 +31954,7 @@ mod lib_unit_tests {
                     )
                     .await?;
                     if response(&mut peer, &cx, 2).await?.error.is_some() {
-                        return Err(
-                            "negotiated WebSocket peer could not list tools".to_owned()
-                        );
+                        return Err("negotiated WebSocket peer could not list tools".to_owned());
                     }
                     send(&mut peer, &cx, modern_discovery_request(3)).await?;
                     if response(&mut peer, &cx, 3).await?.error.is_none() {
@@ -31926,7 +31974,13 @@ mod lib_unit_tests {
                     // An observed peer protocol refusal is not a listener
                     // failure and must not affect a fresh connection.
                     let mut fresh = connect(&cx, address).await?;
-                    initialize(&mut fresh, &cx, LEGACY_PROTOCOL_VERSION, serde_json::json!({})).await?;
+                    initialize(
+                        &mut fresh,
+                        &cx,
+                        LEGACY_PROTOCOL_VERSION,
+                        serde_json::json!({}),
+                    )
+                    .await?;
                     fresh.close(&cx).await.map_err(|error| error.to_string())?;
                     drop(fresh);
                     serving.abort();
@@ -33234,8 +33288,7 @@ mod lib_unit_tests {
     #[test]
     fn live_http_sse_keepalive_parser_preserves_strict_framing_and_message_counts() {
         fn framed(chunks: &[&[u8]]) -> Vec<u8> {
-            let mut response =
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
             for chunk in chunks {
                 response.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
                 response.extend_from_slice(chunk);
@@ -33245,25 +33298,20 @@ mod lib_unit_tests {
             response
         }
 
-        let message = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
+        let message =
+            b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
         let bare = live_http_chunked_sse_messages(&framed(&[message])).unwrap();
-        let with_comments = live_http_chunked_sse_messages(&framed(&[
-            b": keepalive\n\n",
-            message,
-            b":\n",
-        ]))
-        .unwrap();
+        let with_comments =
+            live_http_chunked_sse_messages(&framed(&[b": keepalive\n\n", message, b":\n"]))
+                .unwrap();
         assert_eq!(
             serde_json::to_value(&with_comments).unwrap(),
             serde_json::to_value(&bare).unwrap(),
         );
         assert_eq!(with_comments.len(), 1);
-        let repeated = live_http_chunked_sse_messages(&framed(&[
-            message,
-            b": keepalive\n\n",
-            message,
-        ]))
-        .unwrap();
+        let repeated =
+            live_http_chunked_sse_messages(&framed(&[message, b": keepalive\n\n", message]))
+                .unwrap();
         assert_eq!(repeated.len(), 2, "comments cannot hide a second RPC frame");
 
         for invalid in [
@@ -33277,8 +33325,7 @@ mod lib_unit_tests {
         let mut trailing = framed(&[message]);
         trailing.extend_from_slice(b"D\r\n: keepalive\n\n\r\n");
         assert!(live_http_chunked_sse_messages(&trailing).is_err());
-        let malformed_size =
-            b"HTTP/1.1 200 OK\r\n\r\nE\r\n: keepalive\n\n\r\n0\r\n\r\n";
+        let malformed_size = b"HTTP/1.1 200 OK\r\n\r\nE\r\n: keepalive\n\n\r\n0\r\n\r\n";
         assert!(live_http_chunked_sse_messages(malformed_size).is_err());
     }
 
@@ -35591,7 +35638,10 @@ mod lib_unit_tests {
         }
 
         for (method, ceiling) in [
-            ("resources/read", crate::handler::DEFAULT_FINAL_RESOURCE_TTL_MS),
+            (
+                "resources/read",
+                crate::handler::DEFAULT_FINAL_RESOURCE_TTL_MS,
+            ),
             (SERVER_DISCOVER_METHOD, DISCOVERY_CACHE_TTL_MS),
         ] {
             for owned in [false, true] {
@@ -35612,7 +35662,9 @@ mod lib_unit_tests {
                             .build(),
                     );
                     let inbound = InboundRequestContext::new(
-                        Cx::for_testing(), 1, InboundRequestTransport::Memory,
+                        Cx::for_testing(),
+                        1,
+                        InboundRequestTransport::Memory,
                     );
                     let mut params = serde_json::json!({
                         "_meta": {
@@ -35626,12 +35678,21 @@ mod lib_unit_tests {
                     let request = JsonRpcRequest::new(method, Some(params), 1_i64);
                     let response = if owned {
                         block_on(Arc::clone(&server).dispatch_with_protocol_policy_owned(
-                            ProtocolPolicy::ModernOnly, &inbound, request, None, None, None, None,
-                            McpRequestCancellation::new(), None, Arc::new(|_| {}),
+                            ProtocolPolicy::ModernOnly,
+                            &inbound,
+                            request,
+                            None,
+                            None,
+                            None,
+                            None,
+                            McpRequestCancellation::new(),
+                            None,
+                            Arc::new(|_| {}),
                         ))
                     } else {
                         block_on(server.dispatch_stateless(&inbound, &request))
-                    }.expect("the request has a response");
+                    }
+                    .expect("the request has a response");
                     assert_eq!(observed.load(Ordering::SeqCst), usize::from(allowed));
                     if allowed {
                         let value = response.result.unwrap();
@@ -35703,7 +35764,12 @@ mod lib_unit_tests {
             }
         }
 
-        for change in [None, Some(Change::Personalize), Some(Change::Publish), Some(Change::Extend)] {
+        for change in [
+            None,
+            Some(Change::Personalize),
+            Some(Change::Publish),
+            Some(Change::Extend),
+        ] {
             for cache_hit in [false, true] {
                 if change.is_none() && cache_hit {
                     continue;
@@ -35712,32 +35778,55 @@ mod lib_unit_tests {
                 let mut server = match change {
                     None => builder,
                     Some(change) => builder.middleware(CatalogMiddleware { cache_hit, change }),
-                }.build();
-                Arc::get_mut(&mut server.router).unwrap().set_final_cache_hint_policy(
-                    CacheTtl::milliseconds(10),
-                    CacheTtl::milliseconds(10),
-                    fastmcp_protocol::CacheScope::Public,
-                );
+                }
+                .build();
+                Arc::get_mut(&mut server.router)
+                    .unwrap()
+                    .set_final_cache_hint_policy(
+                        CacheTtl::milliseconds(10),
+                        CacheTtl::milliseconds(10),
+                        fastmcp_protocol::CacheScope::Public,
+                    );
                 let server = Arc::new(server);
-                for method in ["tools/list", "resources/list", "resources/templates/list", "prompts/list"] {
+                for method in [
+                    "tools/list",
+                    "resources/list",
+                    "resources/templates/list",
+                    "prompts/list",
+                ] {
                     for owned in [false, true] {
                         let inbound = InboundRequestContext::new(
-                            Cx::for_testing(), 11, InboundRequestTransport::Memory,
+                            Cx::for_testing(),
+                            11,
+                            InboundRequestTransport::Memory,
                         );
-                        let request = JsonRpcRequest::new(method, Some(serde_json::json!({
-                            "_meta": {
-                                MODERN_PROTOCOL_VERSION_METADATA_KEY: MODERN_PROTOCOL_VERSION,
-                                FINAL_CLIENT_CAPABILITIES_META_KEY: {},
-                            },
-                        })), 11_i64);
+                        let request = JsonRpcRequest::new(
+                            method,
+                            Some(serde_json::json!({
+                                "_meta": {
+                                    MODERN_PROTOCOL_VERSION_METADATA_KEY: MODERN_PROTOCOL_VERSION,
+                                    FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                                },
+                            })),
+                            11_i64,
+                        );
                         let response = if owned {
                             block_on(Arc::clone(&server).dispatch_with_protocol_policy_owned(
-                                ProtocolPolicy::ModernOnly, &inbound, request, None, None, None, None,
-                                McpRequestCancellation::new(), None, Arc::new(|_| {}),
+                                ProtocolPolicy::ModernOnly,
+                                &inbound,
+                                request,
+                                None,
+                                None,
+                                None,
+                                None,
+                                McpRequestCancellation::new(),
+                                None,
+                                Arc::new(|_| {}),
                             ))
                         } else {
                             block_on(server.dispatch_stateless(&inbound, &request))
-                        }.expect("catalog request has a response");
+                        }
+                        .expect("catalog request has a response");
                         match change {
                             None => {
                                 let result = response.result.unwrap();
@@ -35770,9 +35859,15 @@ mod lib_unit_tests {
         let mut value = serde_json::json!({"ttlMs": 5, "cacheScope": "private"});
         assert!(check_private_cache_step(SERVER_DISCOVER_METHOD, &value, Some(&ceiling)).is_ok());
         assert!(check_private_cache_step("resources/read", &value, Some(&ceiling)).is_err());
-        for invalid in [serde_json::Value::Null, serde_json::json!(false), serde_json::json!("task")] {
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(false),
+            serde_json::json!("task"),
+        ] {
             value["resultType"] = invalid;
-            assert!(check_private_cache_step(SERVER_DISCOVER_METHOD, &value, Some(&ceiling)).is_err());
+            assert!(
+                check_private_cache_step(SERVER_DISCOVER_METHOD, &value, Some(&ceiling)).is_err()
+            );
         }
     }
 
@@ -35781,8 +35876,18 @@ mod lib_unit_tests {
         let challenge = serde_json::json!({
             "resultType": "input_required", "ttlMs": 100, "cacheScope": "public",
         });
-        assert_eq!(check_private_cache_step("resources/read", &challenge, None).unwrap(), None);
-        assert!(check_private_cache_step("resources/read", &challenge, Some(&CacheTtl::milliseconds(1))).is_err());
+        assert_eq!(
+            check_private_cache_step("resources/read", &challenge, None).unwrap(),
+            None
+        );
+        assert!(
+            check_private_cache_step(
+                "resources/read",
+                &challenge,
+                Some(&CacheTtl::milliseconds(1))
+            )
+            .is_err()
+        );
         let complete = serde_json::json!({
             "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
         });
@@ -58499,9 +58604,10 @@ mod lib_unit_tests {
         let bound = Server::new("subscription-keepalive", "1")
             .protocol_policy(ProtocolPolicy::ModernOnly)
             .unwrap()
-            .http_config(HttpServerConfig::new().subscription_keepalive_interval(
-                enabled.then_some(Duration::from_millis(40)),
-            ))
+            .http_config(
+                HttpServerConfig::new()
+                    .subscription_keepalive_interval(enabled.then_some(Duration::from_millis(40))),
+            )
             .build()
             .bind_http(cx, "127.0.0.1:0")
             .await
@@ -58516,7 +58622,8 @@ mod lib_unit_tests {
             struct Stop(Cx);
             impl Drop for Stop {
                 fn drop(&mut self) {
-                    self.0.cancel_with(CancelKind::User, Some("keepalive peer settled"));
+                    self.0
+                        .cancel_with(CancelKind::User, Some("keepalive peer settled"));
                 }
             }
             fn line(peer: &mut std::net::TcpStream, ending: &[u8]) -> Vec<u8> {
@@ -58532,8 +58639,10 @@ mod lib_unit_tests {
             fn chunk(peer: &mut std::net::TcpStream) -> Vec<u8> {
                 let size = line(peer, b"\r\n");
                 let size = usize::from_str_radix(
-                    std::str::from_utf8(&size[..size.len() - 2]).unwrap(), 16,
-                ).unwrap();
+                    std::str::from_utf8(&size[..size.len() - 2]).unwrap(),
+                    16,
+                )
+                .unwrap();
                 assert!(size <= 8192);
                 let mut bytes = vec![0_u8; size + 2];
                 std::io::Read::read_exact(peer, &mut bytes).unwrap();
@@ -58545,16 +58654,25 @@ mod lib_unit_tests {
                 let frame = std::str::from_utf8(bytes).unwrap();
                 assert!(frame.starts_with("event: message\n"));
                 assert!(frame.ends_with("\n\n"));
-                assert!(!frame.lines().any(|line| line.starts_with("id:") || line.starts_with("retry:")));
-                let data = frame.lines().filter_map(|line| line.strip_prefix("data: "))
+                assert!(
+                    !frame
+                        .lines()
+                        .any(|line| line.starts_with("id:") || line.starts_with("retry:"))
+                );
+                let data = frame
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
                     .collect::<Vec<_>>();
                 assert_eq!(data.len(), 1);
-                Codec::new().decode_complete_message(data[0].as_bytes()).unwrap()
+                Codec::new()
+                    .decode_complete_message(data[0].as_bytes())
+                    .unwrap()
             }
             let _stop = Stop(owner.clone());
             let mut peer = std::net::TcpStream::connect(address).unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            peer.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             let body = serde_json::to_vec(&JsonRpcRequest::new(
                 SUBSCRIPTIONS_LISTEN,
                 Some(serde_json::json!({
@@ -58565,12 +58683,21 @@ mod lib_unit_tests {
                     },
                 })),
                 947_i64,
-            )).unwrap();
-            std::io::Write::write_all(&mut peer, &live_http_post("/mcp", &body, &[
-                ("Accept", "text/event-stream"),
-                ("MCP-Protocol-Version", MODERN_PROTOCOL_VERSION),
-                ("Mcp-Method", SUBSCRIPTIONS_LISTEN),
-            ])).unwrap();
+            ))
+            .unwrap();
+            std::io::Write::write_all(
+                &mut peer,
+                &live_http_post(
+                    "/mcp",
+                    &body,
+                    &[
+                        ("Accept", "text/event-stream"),
+                        ("MCP-Protocol-Version", MODERN_PROTOCOL_VERSION),
+                        ("Mcp-Method", SUBSCRIPTIONS_LISTEN),
+                    ],
+                ),
+            )
+            .unwrap();
             peer.shutdown(std::net::Shutdown::Write).unwrap();
             let head = line(&mut peer, b"\r\n\r\n");
             assert!(head.starts_with(b"HTTP/1.1 200"));
@@ -58589,7 +58716,10 @@ mod lib_unit_tests {
                     || client_limiter.active.load(Ordering::Acquire) != 0
                     || client_registry.admission.lock().unwrap().total != 0
                 {
-                    assert!(Instant::now() < deadline, "quiet departed peer retained capacity");
+                    assert!(
+                        Instant::now() < deadline,
+                        "quiet departed peer retained capacity"
+                    );
                     thread::sleep(Duration::from_millis(2));
                 }
                 assert!(owner.checkpoint().is_ok());
@@ -58601,10 +58731,14 @@ mod lib_unit_tests {
                     assert_eq!(chunk(&mut peer), b": keepalive\n\n");
                 }
             } else {
-                peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                peer.set_read_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
                 let mut byte = [0_u8; 1];
                 let error = std::io::Read::read(&mut peer, &mut byte).unwrap_err();
-                assert!(matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ));
                 peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             }
             assert_eq!(client_registry.inner.lock().unwrap().entries.len(), 1);
@@ -58618,7 +58752,10 @@ mod lib_unit_tests {
                     assert_eq!(std::io::Read::read(&mut peer, &mut byte).unwrap(), 0);
                     return;
                 }
-                assert!(!terminal_seen, "no heartbeat or data may follow the terminal");
+                assert!(
+                    !terminal_seen,
+                    "no heartbeat or data may follow the terminal"
+                );
                 if bytes == b": keepalive\n\n" {
                     assert!(enabled);
                     continue;
@@ -58629,7 +58766,9 @@ mod lib_unit_tests {
             panic!("keepalive stream did not finish its terminal framing");
         });
         let serving = bound.serve(cx).await.map_err(|error| error.to_string())?;
-        controller.join().map_err(|_| "keepalive peer panicked".to_owned())?;
+        controller
+            .join()
+            .map_err(|_| "keepalive peer panicked".to_owned())?;
         require_quiescent_http_shutdown(serving, "subscription keepalive").await?;
         assert_eq!(limiter.active.load(Ordering::Acquire), 0);
         assert_eq!(registry.admission.lock().unwrap().total, 0);
@@ -61609,9 +61748,16 @@ mod lib_unit_tests {
     #[test]
     fn http_sse_keepalive_requires_acknowledgement_and_keeps_distinct_idle_semantics() {
         let config = HttpServerConfig::new();
-        assert_eq!(config.subscription_keepalive_interval, Some(Duration::from_secs(15)));
+        assert_eq!(
+            config.subscription_keepalive_interval,
+            Some(Duration::from_secs(15))
+        );
         let mut subscription = HttpSseKeepalive::new(&config, true, asupersync::Time::ZERO);
-        assert!(subscription.due_chunk(asupersync::Time::from_secs(60)).is_none());
+        assert!(
+            subscription
+                .due_chunk(asupersync::Time::from_secs(60))
+                .is_none()
+        );
         let acknowledgement = SseEvent::message(
             serde_json::to_string(&JsonRpcRequest::notification(
                 "notifications/subscriptions/acknowledged",
@@ -61623,7 +61769,11 @@ mod lib_unit_tests {
             .unwrap(),
         );
         subscription.event_written(&acknowledgement, asupersync::Time::from_secs(60));
-        assert!(subscription.due_chunk(asupersync::Time::from_secs(74)).is_none());
+        assert!(
+            subscription
+                .due_chunk(asupersync::Time::from_secs(74))
+                .is_none()
+        );
         assert_eq!(
             subscription.due_chunk(asupersync::Time::from_secs(75)),
             Some(b"D\r\n: keepalive\n\n\r\n".as_slice()),
@@ -61632,13 +61782,25 @@ mod lib_unit_tests {
             &SseEvent::message("an application event was flushed"),
             asupersync::Time::from_secs(75),
         );
-        assert!(subscription.due_chunk(asupersync::Time::from_secs(89)).is_none());
-        assert!(subscription.due_chunk(asupersync::Time::from_secs(90)).is_some());
+        assert!(
+            subscription
+                .due_chunk(asupersync::Time::from_secs(89))
+                .is_none()
+        );
+        assert!(
+            subscription
+                .due_chunk(asupersync::Time::from_secs(90))
+                .is_some()
+        );
 
         let disabled = config.subscription_keepalive_interval(None);
         let mut subscription = HttpSseKeepalive::new(&disabled, true, asupersync::Time::ZERO);
         subscription.event_written(&acknowledgement, asupersync::Time::ZERO);
-        assert!(subscription.due_chunk(asupersync::Time::from_secs(60)).is_none());
+        assert!(
+            subscription
+                .due_chunk(asupersync::Time::from_secs(60))
+                .is_none()
+        );
         let ordinary = HttpSseKeepalive::new(&disabled, false, asupersync::Time::ZERO);
         assert!(ordinary.due_chunk(asupersync::Time::from_secs(1)).is_none());
         assert_eq!(
@@ -61658,10 +61820,12 @@ mod lib_unit_tests {
                 let fixture = request_notification_admission_fixture(&cx, None, None);
                 let cancellation = fixture.admission.request_cancellation.clone();
                 let revoked = McpRequestCancellation::new();
-                assert!(fixture.context.set_auth(
-                    fastmcp_core::AuthContext::with_subject("keepalive-owner")
-                        .with_verification_cancellation(revoked.clone()),
-                ));
+                assert!(
+                    fixture.context.set_auth(
+                        fastmcp_core::AuthContext::with_subject("keepalive-owner")
+                            .with_verification_cancellation(revoked.clone()),
+                    )
+                );
                 let polls = AtomicUsize::new(0);
                 let written = Mutex::new(Vec::new());
                 let operation = std::future::poll_fn(|_| {
@@ -61691,25 +61855,50 @@ mod lib_unit_tests {
                 }
                 match boundary {
                     0 => {}
-                    1 => { cancellation.cancel_by_peer(); }
-                    2 => { assert!(fixture.delivery.mark_cancellation_enqueued()); }
-                    3 => { shutdown.request(); }
-                    _ => { revoked.cancel(); }
+                    1 => {
+                        cancellation.cancel_by_peer();
+                    }
+                    2 => {
+                        assert!(fixture.delivery.mark_cancellation_enqueued());
+                    }
+                    3 => {
+                        shutdown.request();
+                    }
+                    _ => {
+                        revoked.cancel();
+                    }
                 }
                 if boundary == 0 {
                     if !partial {
                         assert!(write.as_mut().poll(&mut task).is_pending());
                     }
-                    assert_eq!(write.as_mut().poll(&mut task), std::task::Poll::Ready(Ok(true)));
-                    assert_eq!(written.lock().unwrap().as_slice(), b"D\r\n: keepalive\n\n\r\n");
+                    assert_eq!(
+                        write.as_mut().poll(&mut task),
+                        std::task::Poll::Ready(Ok(true))
+                    );
+                    assert_eq!(
+                        written.lock().unwrap().as_slice(),
+                        b"D\r\n: keepalive\n\n\r\n"
+                    );
                     assert_eq!(polls.load(Ordering::Acquire), 2);
                 } else {
-                    let expected = if partial || boundary == 4 { Err(()) } else { Ok(false) };
-                    assert_eq!(write.as_mut().poll(&mut task), std::task::Poll::Ready(expected));
+                    let expected = if partial || boundary == 4 {
+                        Err(())
+                    } else {
+                        Ok(false)
+                    };
+                    assert_eq!(
+                        write.as_mut().poll(&mut task),
+                        std::task::Poll::Ready(expected)
+                    );
                     assert_eq!(polls.load(Ordering::Acquire), usize::from(partial));
                     assert_eq!(
                         written.lock().unwrap().as_slice(),
-                        if partial { b"D\r\n: keep".as_slice() } else { b"".as_slice() },
+                        if partial {
+                            b"D\r\n: keep".as_slice()
+                        } else {
+                            b"".as_slice()
+                        },
                         "revoked output cannot append either a comment suffix or a terminal",
                     );
                 }
@@ -61731,18 +61920,28 @@ mod lib_unit_tests {
                     *fixture.admission.election.phase.lock().unwrap() =
                         FinalSubscriptionPhase::Opening;
                 }
-                1 => { drop(fixture.scope.take()); }
+                1 => {
+                    drop(fixture.scope.take());
+                }
                 _ => {
-                    assert!(fixture.context.set_auth(
-                        fastmcp_core::AuthContext::with_subject("expired-keepalive")
-                            .with_verification_valid_until(Instant::now()),
-                    ));
+                    assert!(
+                        fixture.context.set_auth(
+                            fastmcp_core::AuthContext::with_subject("expired-keepalive")
+                                .with_verification_valid_until(Instant::now()),
+                        )
+                    );
                 }
             }
             let polls = AtomicUsize::new(0);
             let mut write = std::pin::pin!(guard_http_sse_keepalive(
-                &cx, &shutdown, &cancellation, &fixture.delivery,
-                async { polls.fetch_add(1, Ordering::AcqRel); Ok(()) },
+                &cx,
+                &shutdown,
+                &cancellation,
+                &fixture.delivery,
+                async {
+                    polls.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                },
             ));
             let mut task = std::task::Context::from_waker(std::task::Waker::noop());
             assert_eq!(
@@ -67027,8 +67226,8 @@ mod lib_unit_tests {
                 "_meta": {
                     MODERN_PROTOCOL_VERSION_METADATA_KEY: version,
                     FINAL_CLIENT_CAPABILITIES_META_KEY: {},
+                    "password": "private-canary",
                 },
-                "password": "private-canary",
             })),
             905,
         ));
@@ -67167,7 +67366,9 @@ mod lib_unit_tests {
             requests.send(&cx, &request).unwrap();
         }
         requests.close(&cx).unwrap();
-        server.run_transport_returning_with_cx(&cx, endpoint).unwrap();
+        server
+            .run_transport_returning_with_cx(&cx, endpoint)
+            .unwrap();
 
         let mut sent = 0;
         let mut responses = Vec::new();
@@ -68804,7 +69005,10 @@ mod lib_unit_tests {
         for fail in [false, true] {
             let stats = ServerStats::new();
             let failure = Arc::new(AtomicBool::new(false));
-            let output = Arc::new(UnsplitOutput::new(Arc::clone(&failure), Some(stats.clone())));
+            let output = Arc::new(UnsplitOutput::new(
+                Arc::clone(&failure),
+                Some(stats.clone()),
+            ));
             let first = modern_discovery_request(1);
             let second = modern_discovery_request(2);
             let cx = Cx::for_testing();
@@ -74598,7 +74802,10 @@ mod lib_unit_tests {
 
         let assert_frames = |bursts: usize| {
             let frames = frames.lock().unwrap();
-            assert_eq!(frames.len(), 1 + bursts * MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN);
+            assert_eq!(
+                frames.len(),
+                1 + bursts * MAX_FINAL_SUBSCRIPTION_EVENTS_PER_TURN
+            );
             assert_eq!(frames[0].method, "notifications/subscriptions/acknowledged");
             for (index, frame) in frames.iter().skip(1).enumerate() {
                 assert_eq!(frame.method, "notifications/tools/list_changed");
@@ -74626,12 +74833,19 @@ mod lib_unit_tests {
             let queue = target.lease().election.opening_events.lock().unwrap();
             assert!(queue.events.is_empty());
             assert_eq!(
-                (queue.retained_events, queue.retained_bytes, queue.admitted_in_turn),
+                (
+                    queue.retained_events,
+                    queue.retained_bytes,
+                    queue.admitted_in_turn
+                ),
                 (0, 0, 0)
             );
         }
         if !over_limit {
-            assert_eq!(server.publish_subscription_notification(event(0)).unwrap(), 1);
+            assert_eq!(
+                server.publish_subscription_notification(event(0)).unwrap(),
+                1
+            );
             assert_frames(2);
         }
         assert_eq!(
@@ -74647,7 +74861,13 @@ mod lib_unit_tests {
             FinalSubscriptionPhase::Active
         );
         assert_eq!(
-            server.final_subscriptions.inner.lock().unwrap().entries.len(),
+            server
+                .final_subscriptions
+                .inner
+                .lock()
+                .unwrap()
+                .entries
+                .len(),
             1 + usize::from(!over_limit)
         );
         {
@@ -74657,7 +74877,10 @@ mod lib_unit_tests {
             assert_eq!(admission.total, 1 + usize::from(target.is_some()));
         }
         drop(target);
-        assert_eq!(server.final_subscriptions.admission.lock().unwrap().total, 1);
+        assert_eq!(
+            server.final_subscriptions.admission.lock().unwrap().total,
+            1
+        );
         drop(sibling);
         let admission = server.final_subscriptions.admission.lock().unwrap();
         assert_eq!(admission.total, 0);

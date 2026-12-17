@@ -131,92 +131,104 @@ fn typed_request_notifications_reach_only_their_live_memory_execution() {
         .unwrap();
     runtime.block_on(async move {
         let cx = Cx::current().unwrap();
-        asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
-            let server = modern::ServerBuilder::new("request-notice-producer", "1")
-                .extension(producer(calls))
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(10),
+            async {
+                let server = modern::ServerBuilder::new("request-notice-producer", "1")
+                    .extension(producer(calls))
+                    .unwrap()
+                    .try_build()
+                    .unwrap();
+                let (transport, peer) = create_memory_transport_pair_with_capacity(1);
+                let mut serving = cx
+                    .spawn(
+                        move |server_cx| async move { server.serve_memory(&server_cx, peer).await },
+                    )
+                    .unwrap();
+                let (id, registry, discovery) = consumer();
+                let mut client = modern::MemoryClient::builder(ClientInfo {
+                    name: "request-notice-consumer".into(),
+                    version: "1".into(),
+                })
+                .extension_registry(registry, discovery, || compatible)
                 .unwrap()
-                .try_build()
-                .unwrap();
-            let (transport, peer) = create_memory_transport_pair_with_capacity(1);
-            let mut serving = cx
-                .spawn(move |server_cx| async move { server.serve_memory(&server_cx, peer).await })
-                .unwrap();
-            let (id, registry, discovery) = consumer();
-            let mut client = modern::MemoryClient::builder(ClientInfo {
-                name: "request-notice-consumer".into(),
-                version: "1".into(),
-            })
-            .extension_registry(registry, discovery, || compatible)
-            .unwrap()
-            .connect(&cx, transport)
-            .await
-            .unwrap();
-            let cancellation = McpRequestCancellation::new();
-            let mut first = client
-                .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 7}))
+                .connect(&cx, transport)
                 .await
                 .unwrap();
-            let mut second = client
-                .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 9}))
-                .await
-                .unwrap();
-            for (execution, value) in [(&mut second, 27), (&mut first, 21)] {
-                let expected_id = execution.request_id().clone();
-                let Some(MemoryExtensionEvent::Notification(notification)) = client
-                    .next_extension_event(&cx, &cancellation, execution)
+                let cancellation = McpRequestCancellation::new();
+                let mut first = client
+                    .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 7}))
                     .await
-                    .unwrap()
-                else {
-                    panic!("the typed notification precedes its own result");
-                };
-                assert_eq!(notification.method, EVENT);
-                assert!(notification.id.is_none());
-                let params = notification.params.unwrap();
-                assert_eq!(params["value"], value);
-                assert_eq!(
-                    params["_meta"][OWNER],
-                    serde_json::to_value(expected_id).unwrap()
-                );
-                let Some(MemoryExtensionEvent::Result(result)) = client
-                    .next_extension_event(&cx, &cancellation, execution)
+                    .unwrap();
+                let mut second = client
+                    .execute_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 9}))
                     .await
-                    .unwrap()
-                else {
-                    panic!("each owner retains its final response");
-                };
-                assert_eq!(result, json!({"value": value}));
-                assert!(
-                    client
+                    .unwrap();
+                for (execution, value) in [(&mut second, 27), (&mut first, 21)] {
+                    let expected_id = execution.request_id().clone();
+                    let Some(MemoryExtensionEvent::Notification(notification)) = client
                         .next_extension_event(&cx, &cancellation, execution)
                         .await
                         .unwrap()
-                        .is_none()
+                    else {
+                        panic!("the typed notification precedes its own result");
+                    };
+                    assert_eq!(notification.method, EVENT);
+                    assert!(notification.id.is_none());
+                    let params = notification.params.unwrap();
+                    assert_eq!(params["value"], value);
+                    assert_eq!(
+                        params["_meta"][OWNER],
+                        serde_json::to_value(expected_id).unwrap()
+                    );
+                    let Some(MemoryExtensionEvent::Result(result)) = client
+                        .next_extension_event(&cx, &cancellation, execution)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("each owner retains its final response");
+                    };
+                    assert_eq!(result, json!({"value": value}));
+                    assert!(
+                        client
+                            .next_extension_event(&cx, &cancellation, execution)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                for value in [10, 11, 12] {
+                    client
+                        .request_final_extension(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            METHOD,
+                            json!({"value": value}),
+                        )
+                        .await
+                        .expect_err("invalid typed payload cannot publish a notification");
+                    assert!(client.take_server_notifications().is_empty());
+                }
+                assert_eq!(
+                    client
+                        .request_final_extension(
+                            &cx,
+                            &cancellation,
+                            &id,
+                            METHOD,
+                            json!({"value": 5}),
+                        )
+                        .await
+                        .unwrap(),
+                    json!({"value": 15})
                 );
-            }
-            for value in [10, 11, 12] {
-                client
-                    .request_final_extension(
-                        &cx,
-                        &cancellation,
-                        &id,
-                        METHOD,
-                        json!({"value": value}),
-                    )
-                    .await
-                    .expect_err("invalid typed payload cannot publish a notification");
                 assert!(client.take_server_notifications().is_empty());
-            }
-            assert_eq!(
-                client
-                    .request_final_extension(&cx, &cancellation, &id, METHOD, json!({"value": 5}),)
-                    .await
-                    .unwrap(),
-                json!({"value": 15})
-            );
-            assert!(client.take_server_notifications().is_empty());
-            client.close(&cx).unwrap();
-            serving.join(&cx).await.unwrap().unwrap();
-        })
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+            },
+        ))
         .await
         .expect("bounded typed notification exchange and cleanup");
     });
@@ -700,99 +712,108 @@ fn typed_http_endpoint_elects_after_admission_and_owns_the_pending_producer() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
-            let registration = builder()
-                .typed_request_notification::<ScaleResponse>(EVENT, "request-scaled-v1", OWNER)
-                .unwrap()
-                .typed_request(
-                    METHOD,
-                    "scale-params-v1",
-                    "scale-result-v1",
-                    PendingProducer(Arc::clone(&refused)),
-                )
-                .unwrap()
-                .build()
-                .unwrap();
-            // The endpoint adapter is an advanced lower-crate API; native
-            // producer/client coverage above uses only the pinned facade.
-            let server = fastmcp_server::ServerBuilder::new("owned-notice-endpoint", "1")
-                .protocol_policy(fastmcp_rust::ProtocolPolicy::ModernOnly)
-                .unwrap()
-                .middleware(HttpNoticeAdmission)
-                .extension(registration)
-                .unwrap()
-                .try_build()
-                .unwrap();
-            #[cfg(feature = "legacy-2024-11-05")]
-            let endpoint = server.into_http_endpoint("http://127.0.0.1").unwrap();
-            #[cfg(not(feature = "legacy-2024-11-05"))]
-            let endpoint = server.into_http_endpoint().unwrap();
-            let mut session = endpoint.open_session(&cx).unwrap();
-            let wire_request = |id, value, accept: &str| {
-                HttpRequest::new(HttpMethod::Post, "/mcp")
-                    .with_header("content-type", "application/json")
-                    .with_header("accept", accept)
-                    .with_header("mcp-protocol-version", "2026-07-28")
-                    .with_header("mcp-method", METHOD)
-                    .with_body(
-                        serde_json::to_vec(&request(id, Some(json!({"version": 1})), json!(value)))
-                            .unwrap(),
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(10),
+            async {
+                let registration = builder()
+                    .typed_request_notification::<ScaleResponse>(EVENT, "request-scaled-v1", OWNER)
+                    .unwrap()
+                    .typed_request(
+                        METHOD,
+                        "scale-params-v1",
+                        "scale-result-v1",
+                        PendingProducer(Arc::clone(&refused)),
                     )
-            };
-            let response = session
-                .handle_async(&cx, wire_request(1, 7, "application/json"))
-                .await
-                .unwrap();
-            let ServerHttpEndpointResponse::Immediate(response) = response else {
-                panic!("a declared notification producer requires an SSE-capable Accept");
-            };
-            assert_eq!(response.status, HttpStatus::NOT_ACCEPTABLE);
-            let response = session
-                .handle_async(
-                    &cx,
-                    wire_request(2, 13, "application/json, text/event-stream"),
-                )
-                .await
-                .unwrap();
-            let ServerHttpEndpointResponse::Immediate(response) = response else {
-                panic!("canonical pre-handler refusal must not commit SSE 200");
-            };
-            assert_eq!(response.status, HttpStatus::BAD_REQUEST);
-            let response: JsonRpcResponse = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(response.error.unwrap().code.as_i32(), Some(-32021));
-            assert_eq!(refused.load(Ordering::SeqCst), 0);
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                // The endpoint adapter is an advanced lower-crate API; native
+                // producer/client coverage above uses only the pinned facade.
+                let server = fastmcp_server::ServerBuilder::new("owned-notice-endpoint", "1")
+                    .protocol_policy(fastmcp_rust::ProtocolPolicy::ModernOnly)
+                    .unwrap()
+                    .middleware(HttpNoticeAdmission)
+                    .extension(registration)
+                    .unwrap()
+                    .try_build()
+                    .unwrap();
+                #[cfg(feature = "legacy-2024-11-05")]
+                let endpoint = server.into_http_endpoint("http://127.0.0.1").unwrap();
+                #[cfg(not(feature = "legacy-2024-11-05"))]
+                let endpoint = server.into_http_endpoint().unwrap();
+                let mut session = endpoint.open_session(&cx).unwrap();
+                let wire_request = |id, value, accept: &str| {
+                    HttpRequest::new(HttpMethod::Post, "/mcp")
+                        .with_header("content-type", "application/json")
+                        .with_header("accept", accept)
+                        .with_header("mcp-protocol-version", "2026-07-28")
+                        .with_header("mcp-method", METHOD)
+                        .with_body(
+                            serde_json::to_vec(&request(
+                                id,
+                                Some(json!({"version": 1})),
+                                json!(value),
+                            ))
+                            .unwrap(),
+                        )
+                };
+                let response = session
+                    .handle_async(&cx, wire_request(1, 7, "application/json"))
+                    .await
+                    .unwrap();
+                let ServerHttpEndpointResponse::Immediate(response) = response else {
+                    panic!("a declared notification producer requires an SSE-capable Accept");
+                };
+                assert_eq!(response.status, HttpStatus::NOT_ACCEPTABLE);
+                let response = session
+                    .handle_async(
+                        &cx,
+                        wire_request(2, 13, "application/json, text/event-stream"),
+                    )
+                    .await
+                    .unwrap();
+                let ServerHttpEndpointResponse::Immediate(response) = response else {
+                    panic!("canonical pre-handler refusal must not commit SSE 200");
+                };
+                assert_eq!(response.status, HttpStatus::BAD_REQUEST);
+                let response: JsonRpcResponse = serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(response.error.unwrap().code.as_i32(), Some(-32021));
+                assert_eq!(refused.load(Ordering::SeqCst), 0);
 
-            let response = session
-                .handle_async(
-                    &cx,
-                    wire_request(3, 7, "application/json, text/event-stream"),
-                )
-                .await
-                .unwrap();
-            let ServerHttpEndpointResponse::ModernSse(body) = response else {
-                panic!("the admitted pending producer owns its streaming response");
-            };
-            let event = loop {
-                if let Some(event) = body.pop_event().unwrap() {
-                    break event;
+                let response = session
+                    .handle_async(
+                        &cx,
+                        wire_request(3, 7, "application/json, text/event-stream"),
+                    )
+                    .await
+                    .unwrap();
+                let ServerHttpEndpointResponse::ModernSse(body) = response else {
+                    panic!("the admitted pending producer owns its streaming response");
+                };
+                let event = loop {
+                    if let Some(event) = body.pop_event().unwrap() {
+                        break event;
+                    }
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                };
+                let JsonRpcMessage::Request(notification) =
+                    serde_json::from_str(&event.data).unwrap()
+                else {
+                    panic!("the pending producer publishes before returning a result");
+                };
+                assert_eq!(notification.method, EVENT);
+                assert_eq!(notification.params, Some(json!({"value": 21})));
+                assert!(!body.is_finished());
+                drop(body);
+                while refused.load(Ordering::SeqCst) == 0 {
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
                 }
-                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
-            };
-            let JsonRpcMessage::Request(notification) = serde_json::from_str(&event.data).unwrap()
-            else {
-                panic!("the pending producer publishes before returning a result");
-            };
-            assert_eq!(notification.method, EVENT);
-            assert_eq!(notification.params, Some(json!({"value": 21})));
-            assert!(!body.is_finished());
-            drop(body);
-            while refused.load(Ordering::SeqCst) == 0 {
-                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
-            }
-            assert_eq!(refused.load(Ordering::SeqCst), 1);
-            session.close(&cx).await;
-            assert!(cx.checkpoint().is_ok());
-        }))
+                assert_eq!(refused.load(Ordering::SeqCst), 1);
+                session.close(&cx).await;
+                assert!(cx.checkpoint().is_ok());
+            },
+        ))
         .await
         .expect("endpoint admission and owned body cancellation stay bounded");
     });

@@ -57,9 +57,8 @@ pub enum ManagedTaskWatchOutcome {
     StreamEnded(FinalGetTaskResult),
 }
 
-type Observer<'a> = &'a mut (
-    dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send
-);
+type Observer<'a> =
+    &'a mut (dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send);
 
 pub(in super::super::super) struct WatchRequest<'a> {
     task_id: FinalTaskId,
@@ -121,7 +120,9 @@ impl<'a> WatchRequest<'a> {
         match task {
             FinalTask::Working(_) => false,
             FinalTask::InputRequired { .. } => self.observer.is_none(),
-            FinalTask::Completed { .. } | FinalTask::Failed { .. } | FinalTask::Cancelled(_) => true,
+            FinalTask::Completed { .. } | FinalTask::Failed { .. } | FinalTask::Cancelled(_) => {
+                true
+            }
         }
     }
 
@@ -213,10 +214,16 @@ impl<'a> WatchRequest<'a> {
     ) -> Result<TaskResult, HttpClientError> {
         let first = Box::pin(self.snapshot(cx, cancellation, client, request_id)).await?;
         let mut observation = ManagedTaskObservation::new(cx, &self.task_id, first)?;
-        if self.publish(
-            cx, cancellation, boundary, &observation,
-            ManagedTaskWatchEvent::Snapshot(&observation.latest.task),
-        ).await? {
+        if self
+            .publish(
+                cx,
+                cancellation,
+                boundary,
+                &observation,
+                ManagedTaskWatchEvent::Snapshot(&observation.latest.task),
+            )
+            .await?
+        {
             return Ok(TaskResult::ObservedWatch(Box::new(
                 ManagedTaskWatchOutcome::ObserverStopped(observation.latest),
             )));
@@ -270,10 +277,16 @@ impl<'a> WatchRequest<'a> {
                 {
                     require_watched_task(accepted_filter, &self.task_id)?;
                     acknowledged = true;
-                    if self.publish(
-                        cx, cancellation, boundary, &observation,
-                        ManagedTaskWatchEvent::Acknowledged(accepted_filter),
-                    ).await? {
+                    if self
+                        .publish(
+                            cx,
+                            cancellation,
+                            boundary,
+                            &observation,
+                            ManagedTaskWatchEvent::Acknowledged(accepted_filter),
+                        )
+                        .await?
+                    {
                         listener.cancel();
                         return Ok(TaskResult::ObservedWatch(Box::new(
                             ManagedTaskWatchOutcome::ObserverStopped(observation.latest),
@@ -308,10 +321,16 @@ impl<'a> WatchRequest<'a> {
                 )
                 .await??;
             observation.accept(cx, current)?;
-            if self.publish(
-                cx, cancellation, boundary, &observation,
-                ManagedTaskWatchEvent::Snapshot(&observation.latest.task),
-            ).await? {
+            if self
+                .publish(
+                    cx,
+                    cancellation,
+                    boundary,
+                    &observation,
+                    ManagedTaskWatchEvent::Snapshot(&observation.latest.task),
+                )
+                .await?
+            {
                 listener.cancel();
                 return Ok(TaskResult::ObservedWatch(Box::new(
                     ManagedTaskWatchOutcome::ObserverStopped(observation.latest),
@@ -380,8 +399,8 @@ impl ManagedHttpClient {
         max_notifications: usize,
         max_payload_bytes: usize,
         observer: &mut (
-            dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send
-        ),
+                 dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send
+             ),
     ) -> Result<ManagedTaskWatchOutcome, ManagedHttpClientError> {
         self.observe_task_final_with_cancellation(
             cx,
@@ -404,8 +423,8 @@ impl ManagedHttpClient {
         max_notifications: usize,
         max_payload_bytes: usize,
         observer: &mut (
-            dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send
-        ),
+                 dyn for<'event> FnMut(ManagedTaskWatchEvent<'event>) -> ControlFlow<()> + Send
+             ),
     ) -> Result<ManagedTaskWatchOutcome, ManagedHttpClientError> {
         self.admit_tasks(cx, cancellation)?;
         let request = WatchRequest::with_observer(
@@ -522,9 +541,15 @@ mod tests {
     #[test]
     fn incremental_observation_has_an_explicit_larger_notification_ceiling() {
         let mut observer = |_: ManagedTaskWatchEvent<'_>| ControlFlow::Continue(());
-        assert!(WatchRequest::with_observer(
-            id(), MAX_OBSERVED_NOTIFICATIONS, MAX_PAYLOAD_BYTES, Some(&mut observer),
-        ).is_ok());
+        assert!(
+            WatchRequest::with_observer(
+                id(),
+                MAX_OBSERVED_NOTIFICATIONS,
+                MAX_PAYLOAD_BYTES,
+                Some(&mut observer),
+            )
+            .is_ok()
+        );
         for (count, bytes) in [
             (0, 1),
             (1, 0),

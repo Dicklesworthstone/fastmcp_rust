@@ -164,7 +164,11 @@ impl<'a> ListenRequest<'a> {
         observer: Observer<'a>,
     ) -> Result<Self, ManagedHttpClientError> {
         let budget = admit_budget(&filter, max_notifications, max_payload_bytes)?;
-        Ok(Self { filter, budget, observer })
+        Ok(Self {
+            filter,
+            budget,
+            observer,
+        })
     }
 
     pub(super) async fn dispatch(
@@ -233,9 +237,9 @@ impl<'a> ListenRequest<'a> {
 fn recovery_error(error: HttpSubscriptionRecoveryError) -> HttpClientError {
     match error {
         HttpSubscriptionRecoveryError::Http(error) => error,
-        HttpSubscriptionRecoveryError::Stream(error) => HttpClientError::Connection(
-            ClientHttpConnectionError::SubscriptionsListen(error),
-        ),
+        HttpSubscriptionRecoveryError::Stream(error) => {
+            HttpClientError::Connection(ClientHttpConnectionError::SubscriptionsListen(error))
+        }
         HttpSubscriptionRecoveryError::CallerCancelled
         | HttpSubscriptionRecoveryError::DeadlineExpired => {
             HttpClientError::CoreResult(McpError::request_cancelled())
@@ -245,7 +249,10 @@ fn recovery_error(error: HttpSubscriptionRecoveryError) -> HttpClientError {
 }
 
 impl EventBudget {
-    fn admit_recovery(&mut self, event: &HttpSubscriptionWatchEvent) -> Result<(), HttpClientError> {
+    fn admit_recovery(
+        &mut self,
+        event: &HttpSubscriptionWatchEvent,
+    ) -> Result<(), HttpClientError> {
         match event {
             HttpSubscriptionWatchEvent::Stream { event, .. } => self.admit(event),
             HttpSubscriptionWatchEvent::ObservationGap {
@@ -284,7 +291,13 @@ impl<'a> RecoveryRequest<'a> {
         let deadline = Instant::now()
             .checked_add(policy.timeout())
             .ok_or(ManagedHttpClientError::InvalidPolicy)?;
-        Ok(Self { filter, policy, deadline, budget, observer })
+        Ok(Self {
+            filter,
+            policy,
+            deadline,
+            budget,
+            observer,
+        })
     }
 
     pub(super) fn deadline(&self) -> Instant {
@@ -321,13 +334,17 @@ impl<'a> RecoveryRequest<'a> {
                     event: ModernHttpSubscriptionListenEvent::Terminal { result, .. },
                     ..
                 } => {
-                    return Ok(Some(Box::new(ModernHttpSubscriptionTermination::Complete(result))));
+                    return Ok(Some(Box::new(ModernHttpSubscriptionTermination::Complete(
+                        result,
+                    ))));
                 }
                 HttpSubscriptionWatchEvent::Stream {
                     event: ModernHttpSubscriptionListenEvent::Cancelled { params, .. },
                     ..
                 } => {
-                    return Ok(Some(Box::new(ModernHttpSubscriptionTermination::Cancelled(params))));
+                    return Ok(Some(Box::new(
+                        ModernHttpSubscriptionTermination::Cancelled(params),
+                    )));
                 }
                 _ => {}
             }
@@ -416,7 +433,11 @@ impl ManagedHttpClient {
         }
         self.session.check(cx, cancellation)?;
         let request = RecoveryRequest::new(
-            filter, policy, max_notifications, max_payload_bytes, observer,
+            filter,
+            policy,
+            max_notifications,
+            max_payload_bytes,
+            observer,
         )?;
         match self
             .perform_any(cx, cancellation, Call::CoreListenRecovery(request))
@@ -556,7 +577,11 @@ mod tests {
         let mut observer = |_: &HttpSubscriptionWatchEvent| ControlFlow::Continue(());
         assert!(
             RecoveryRequest::new(
-                SubscriptionFilter::default(), policy, 10_017, MAX_PAYLOAD_BYTES, &mut observer,
+                SubscriptionFilter::default(),
+                policy,
+                10_017,
+                MAX_PAYLOAD_BYTES,
+                &mut observer,
             )
             .is_ok()
         );
@@ -568,7 +593,11 @@ mod tests {
         ] {
             assert!(matches!(
                 RecoveryRequest::new(
-                    SubscriptionFilter::default(), policy, count, bytes, &mut observer,
+                    SubscriptionFilter::default(),
+                    policy,
+                    count,
+                    bytes,
+                    &mut observer,
                 ),
                 Err(ManagedHttpClientError::InvalidPolicy)
             ));
@@ -639,7 +668,10 @@ mod tests {
             reconnection_attempt: 1,
             accepted_filter: filter,
         };
-        let mut budget = EventBudget { notifications: 3, bytes: 4096 };
+        let mut budget = EventBudget {
+            notifications: 3,
+            bytes: 4096,
+        };
         assert!(budget.admit_recovery(&event).is_err());
         assert_eq!(budget.notifications, 3);
         assert_eq!(budget.bytes, 4096);

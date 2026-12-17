@@ -392,9 +392,9 @@ impl BoundBearerCredential {
     fn is_reflected_by_value(value: &serde_json::Value, token: &str) -> bool {
         match value {
             serde_json::Value::String(text) => text.contains(token),
-            serde_json::Value::Array(values) => {
-                values.iter().any(|value| Self::is_reflected_by_value(value, token))
-            }
+            serde_json::Value::Array(values) => values
+                .iter()
+                .any(|value| Self::is_reflected_by_value(value, token)),
             serde_json::Value::Object(values) => values.iter().any(|(key, value)| {
                 key.contains(token) || Self::is_reflected_by_value(value, token)
             }),

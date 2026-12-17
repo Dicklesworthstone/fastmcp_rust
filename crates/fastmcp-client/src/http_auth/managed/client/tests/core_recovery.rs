@@ -3,12 +3,8 @@
 use super::*;
 use std::ops::ControlFlow;
 
-use crate::{
-    HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatchEvent,
-};
-use crate::http_executor::{
-    ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionTermination,
-};
+use crate::http_executor::{ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionTermination};
+use crate::{HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatchEvent};
 use fastmcp_protocol::{RequestId, SubscriptionFilter};
 
 const PAYLOAD_BYTES: usize = 64 * 1024;
@@ -80,10 +76,12 @@ fn terminal(id: &Value, cancelled: bool) -> String {
 fn label(event: &HttpSubscriptionWatchEvent) -> &'static str {
     match event {
         HttpSubscriptionWatchEvent::Stream {
-            event: ModernHttpSubscriptionListenEvent::Acknowledged { .. }, ..
+            event: ModernHttpSubscriptionListenEvent::Acknowledged { .. },
+            ..
         } => "ack",
         HttpSubscriptionWatchEvent::Stream {
-            event: ModernHttpSubscriptionListenEvent::Notification(_), ..
+            event: ModernHttpSubscriptionListenEvent::Notification(_),
+            ..
         } => "notification",
         HttpSubscriptionWatchEvent::ObservationGap { .. } => "gap",
         HttpSubscriptionWatchEvent::Recovered { .. } => "recovered",
@@ -92,8 +90,7 @@ fn label(event: &HttpSubscriptionWatchEvent) -> &'static str {
 }
 
 async fn listen(peer: &Peer) -> (TlsStream, Value) {
-    let (stream, request, headers) =
-        peer.mcp_request("subscriptions/listen", "access-one").await;
+    let (stream, request, headers) = peer.mcp_request("subscriptions/listen", "access-one").await;
     assert!(!headers.contains_key("last-event-id"));
     (stream, request)
 }
@@ -104,7 +101,11 @@ async fn finite(stream: &mut TlsStream, events: &str) {
 
 async fn gap(peer: &Peer) -> Value {
     let (mut stream, request) = listen(peer).await;
-    finite(&mut stream, &ack(&request["id"], json!({"toolsListChanged":true}))).await;
+    finite(
+        &mut stream,
+        &ack(&request["id"], json!({"toolsListChanged":true})),
+    )
+    .await;
     request
 }
 
@@ -116,7 +117,9 @@ fn recovering_core_events_keep_one_grant_fresh_ids_and_invalidate_the_finished_c
             let peer = Peer::new().await;
             let session = peer.login(&cx).await;
             let mut client = ManagedHttpClient::new(
-                session.clone(), peer.client_builder(), Duration::from_secs(30),
+                session.clone(),
+                peer.client_builder(),
+                Duration::from_secs(30),
             )
             .unwrap();
             warmup(&cx, &peer, &mut client).await;
@@ -138,7 +141,8 @@ fn recovering_core_events_keep_one_grant_fresh_ids_and_invalidate_the_finished_c
                         first_id = Some(request_id.clone());
                     }
                     HttpSubscriptionWatchEvent::ObservationGap {
-                        previous_request_id, reconnection_attempt,
+                        previous_request_id,
+                        reconnection_attempt,
                     } => {
                         assert_eq!(Some(previous_request_id), first_id.as_ref());
                         assert_eq!(*reconnection_attempt, 1);
@@ -147,7 +151,10 @@ fn recovering_core_events_keep_one_grant_fresh_ids_and_invalidate_the_finished_c
                         }
                     }
                     HttpSubscriptionWatchEvent::Recovered {
-                        previous_request_id, request_id, reconnection_attempt, accepted_filter,
+                        previous_request_id,
+                        request_id,
+                        reconnection_attempt,
+                        accepted_filter,
                     } => {
                         assert_eq!(Some(previous_request_id), first_id.as_ref());
                         assert_ne!(request_id, previous_request_id);
@@ -161,7 +168,12 @@ fn recovering_core_events_keep_one_grant_fresh_ids_and_invalidate_the_finished_c
             };
             let (result, ()) = Box::pin(pair(
                 assert_send(client.listen_core_events_recovering(
-                    &cx, requested, policy(2), 16, PAYLOAD_BYTES, &mut observer,
+                    &cx,
+                    requested,
+                    policy(2),
+                    16,
+                    PAYLOAD_BYTES,
+                    &mut observer,
                 )),
                 async {
                     let (mut stream, first) = listen(&peer).await;
@@ -177,7 +189,10 @@ fn recovering_core_events_keep_one_grant_fresh_ids_and_invalidate_the_finished_c
                     .await;
                     let (mut stream, second) = listen(&peer).await;
                     assert_ne!(second["id"], first["id"]);
-                    assert_eq!(second["params"]["notifications"], first["params"]["notifications"]);
+                    assert_eq!(
+                        second["params"]["notifications"],
+                        first["params"]["notifications"]
+                    );
                     finite(
                         &mut stream,
                         &(ack(&second["id"], json!({"toolsListChanged":true}))
@@ -188,13 +203,23 @@ fn recovering_core_events_keep_one_grant_fresh_ids_and_invalidate_the_finished_c
                 },
             ))
             .await;
-            assert!(matches!(result, Ok(Some(ModernHttpSubscriptionTermination::Complete(_)))));
-            assert_eq!(seen, ["ack", "notification", "gap", "recovered", "notification"]);
+            assert!(matches!(
+                result,
+                Ok(Some(ModernHttpSubscriptionTermination::Complete(_)))
+            ));
+            assert_eq!(
+                seen,
+                ["ack", "notification", "gap", "recovered", "notification"]
+            );
             assert_eq!(client.cached_credential_generation(), None);
             peer.no_more(&cx).await;
             // Even successful observation retires its native client/cursors.
             // A due renewal is performed by this new explicit operation only.
-            let token = if renew_after_gap { "access-two" } else { "access-one" };
+            let token = if renew_after_gap {
+                "access-two"
+            } else {
+                "access-one"
+            };
             let (listed, ()) = pair(client.list_tools(&cx, None), async {
                 if renew_after_gap {
                     peer.token("refresh_token", true).await;
@@ -222,7 +247,9 @@ fn gap_observer_stop_cancellation_logout_revocation_or_panic_never_opens_a_repla
             let session = peer.login(&cx).await;
             let credential = session.credential(&cx).await.unwrap().credential().clone();
             let mut client = ManagedHttpClient::new(
-                session.clone(), peer.client_builder(), Duration::from_secs(30),
+                session.clone(),
+                peer.client_builder(),
+                Duration::from_secs(30),
             )
             .unwrap();
             warmup(&cx, &peer, &mut client).await;
@@ -233,7 +260,9 @@ fn gap_observer_stop_cancellation_logout_revocation_or_panic_never_opens_a_repla
                 if matches!(event, HttpSubscriptionWatchEvent::ObservationGap { .. }) {
                     match cause {
                         0 => {}
-                        1 => { cancellation.cancel(); }
+                        1 => {
+                            cancellation.cancel();
+                        }
                         2 => session.close(),
                         3 => credential.revoke(),
                         _ => panic!("private gap observer panic"),
@@ -245,7 +274,13 @@ fn gap_observer_stop_cancellation_logout_revocation_or_panic_never_opens_a_repla
             };
             let (result, _) = Box::pin(pair(
                 client.listen_core_events_recovering_with_cancellation(
-                    &cx, &cancellation, filter(), policy(2), 16, PAYLOAD_BYTES, &mut observer,
+                    &cx,
+                    &cancellation,
+                    filter(),
+                    policy(2),
+                    16,
+                    PAYLOAD_BYTES,
+                    &mut observer,
                 ),
                 gap(&peer),
             ))
@@ -256,7 +291,12 @@ fn gap_observer_stop_cancellation_logout_revocation_or_panic_never_opens_a_repla
                 | (1, Err(ManagedHttpClientError::Session(OAuthSessionError::Cancelled)))
                 | (2, Err(ManagedHttpClientError::Session(OAuthSessionError::Closed)))
                 | (3, Err(ManagedHttpClientError::Session(OAuthSessionError::LoginRequired)))
-                | (4, Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InternalError) })) => {}
+                | (
+                    4,
+                    Err(ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InternalError),
+                    }),
+                ) => {}
                 _ => panic!("wrong managed gap-observer stop reason"),
             }
             assert_eq!(seen, ["ack", "gap"]);
@@ -278,7 +318,9 @@ fn recovery_never_repeats_authorization_malformed_partial_or_uncorrelated_respon
             let peer = Peer::new().await;
             let session = peer.login(&cx).await;
             let mut client = ManagedHttpClient::new(
-                session.clone(), peer.client_builder(), Duration::from_secs(30),
+                session.clone(),
+                peer.client_builder(),
+                Duration::from_secs(30),
             )
             .unwrap();
             let mut seen = Vec::new();
@@ -288,7 +330,12 @@ fn recovery_never_repeats_authorization_malformed_partial_or_uncorrelated_respon
             };
             let (result, ()) = Box::pin(pair(
                 client.listen_core_events_recovering(
-                    &cx, filter(), policy(4), 32, PAYLOAD_BYTES, &mut observer,
+                    &cx,
+                    filter(),
+                    policy(4),
+                    32,
+                    PAYLOAD_BYTES,
+                    &mut observer,
                 ),
                 async {
                     peer.discovery("access-one").await;
@@ -297,7 +344,8 @@ fn recovery_never_repeats_authorization_malformed_partial_or_uncorrelated_respon
                     assert_ne!(second["id"], first["id"]);
                     if cause <= 1 {
                         reply(
-                            &mut stream, if cause == 0 { 401 } else { 403 },
+                            &mut stream,
+                            if cause == 0 { 401 } else { 403 },
                             json!({"error":"private authorization rejection"}),
                         )
                         .await;
@@ -341,10 +389,9 @@ fn recovery_returns_correlated_peer_terminals_without_observing_or_reconnecting_
                 let cx = Cx::current().unwrap();
                 let peer = Peer::new().await;
                 let session = peer.login(&cx).await;
-                let mut client = ManagedHttpClient::new(
-                    session, peer.client_builder(), Duration::from_secs(30),
-                )
-                .unwrap();
+                let mut client =
+                    ManagedHttpClient::new(session, peer.client_builder(), Duration::from_secs(30))
+                        .unwrap();
                 let mut seen = Vec::new();
                 let mut observer = |event: &HttpSubscriptionWatchEvent| {
                     seen.push(label(event));
@@ -352,12 +399,19 @@ fn recovery_returns_correlated_peer_terminals_without_observing_or_reconnecting_
                 };
                 let (result, ()) = Box::pin(pair(
                     client.listen_core_events_recovering(
-                        &cx, filter(), policy(2), 16, PAYLOAD_BYTES, &mut observer,
+                        &cx,
+                        filter(),
+                        policy(2),
+                        16,
+                        PAYLOAD_BYTES,
+                        &mut observer,
                     ),
                     async {
                         peer.discovery("access-one").await;
                         let (mut stream, request) = listen(&peer).await;
-                        let terminal_id = if foreign { json!("foreign-subscription") } else {
+                        let terminal_id = if foreign {
+                            json!("foreign-subscription")
+                        } else {
                             request["id"].clone()
                         };
                         finite(
@@ -375,8 +429,13 @@ fn recovery_returns_correlated_peer_terminals_without_observing_or_reconnecting_
                 } else {
                     assert!(matches!(
                         (cancelled, result),
-                        (false, Ok(Some(ModernHttpSubscriptionTermination::Complete(_))))
-                            | (true, Ok(Some(ModernHttpSubscriptionTermination::Cancelled(_))))
+                        (
+                            false,
+                            Ok(Some(ModernHttpSubscriptionTermination::Complete(_)))
+                        ) | (
+                            true,
+                            Ok(Some(ModernHttpSubscriptionTermination::Cancelled(_)))
+                        )
                     ));
                 }
                 assert_eq!(seen, ["ack"]);
@@ -394,10 +453,9 @@ fn recovery_notification_budget_is_shared_by_initial_ack_gap_and_recovered_ack()
             let cx = Cx::current().unwrap();
             let peer = Peer::new().await;
             let session = peer.login(&cx).await;
-            let mut client = ManagedHttpClient::new(
-                session, peer.client_builder(), Duration::from_secs(30),
-            )
-            .unwrap();
+            let mut client =
+                ManagedHttpClient::new(session, peer.client_builder(), Duration::from_secs(30))
+                    .unwrap();
             let mut seen = Vec::new();
             let mut observer = |event: &HttpSubscriptionWatchEvent| {
                 seen.push(label(event));
@@ -405,7 +463,12 @@ fn recovery_notification_budget_is_shared_by_initial_ack_gap_and_recovered_ack()
             };
             let (result, ()) = Box::pin(pair(
                 client.listen_core_events_recovering(
-                    &cx, filter(), policy(2), maximum, PAYLOAD_BYTES, &mut observer,
+                    &cx,
+                    filter(),
+                    policy(2),
+                    maximum,
+                    PAYLOAD_BYTES,
+                    &mut observer,
                 ),
                 async {
                     peer.discovery("access-one").await;
@@ -423,12 +486,18 @@ fn recovery_notification_budget_is_shared_by_initial_ack_gap_and_recovered_ack()
             assert_eq!(result.is_ok(), maximum == 3);
             assert_eq!(
                 seen,
-                if maximum == 3 { vec!["ack", "gap", "recovered"] } else { vec!["ack", "gap"] }
+                if maximum == 3 {
+                    vec!["ack", "gap", "recovered"]
+                } else {
+                    vec!["ack", "gap"]
+                }
             );
             if maximum == 2 {
                 assert!(matches!(
                     result,
-                    Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InvalidRequest) })
+                    Err(ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InvalidRequest)
+                    })
                 ));
             }
             assert_eq!(client.cached_credential_generation(), None);
@@ -445,10 +514,9 @@ fn recovery_byte_budget_admits_the_exact_ack_payload_before_callback_delivery() 
             let cx = Cx::current().unwrap();
             let peer = Peer::new().await;
             let session = peer.login(&cx).await;
-            let mut client = ManagedHttpClient::new(
-                session, peer.client_builder(), Duration::from_secs(30),
-            )
-            .unwrap();
+            let mut client =
+                ManagedHttpClient::new(session, peer.client_builder(), Duration::from_secs(30))
+                    .unwrap();
             let mut seen = Vec::new();
             let mut observer = |event: &HttpSubscriptionWatchEvent| {
                 seen.push(label(event));
@@ -456,7 +524,12 @@ fn recovery_byte_budget_admits_the_exact_ack_payload_before_callback_delivery() 
             };
             let (result, ()) = Box::pin(pair(
                 client.listen_core_events_recovering(
-                    &cx, filter(), policy(2), 16, available, &mut observer,
+                    &cx,
+                    filter(),
+                    policy(2),
+                    16,
+                    available,
+                    &mut observer,
                 ),
                 async {
                     peer.discovery("access-one").await;
@@ -470,7 +543,9 @@ fn recovery_byte_budget_admits_the_exact_ack_payload_before_callback_delivery() 
             } else {
                 assert!(matches!(
                     result,
-                    Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InvalidRequest) })
+                    Err(ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InvalidRequest)
+                    })
                 ));
                 assert!(seen.is_empty());
             }
@@ -487,20 +562,28 @@ fn recovered_acknowledgements_cannot_refund_the_original_reconnection_limit() {
             let cx = Cx::current().unwrap();
             let peer = Peer::new().await;
             let session = peer.login(&cx).await;
-            let mut client = ManagedHttpClient::new(
-                session, peer.client_builder(), Duration::from_secs(30),
-            )
-            .unwrap();
+            let mut client =
+                ManagedHttpClient::new(session, peer.client_builder(), Duration::from_secs(30))
+                    .unwrap();
             let mut attempts = Vec::new();
             let mut observer = |event: &HttpSubscriptionWatchEvent| {
-                if let HttpSubscriptionWatchEvent::ObservationGap { reconnection_attempt, .. } = event {
+                if let HttpSubscriptionWatchEvent::ObservationGap {
+                    reconnection_attempt,
+                    ..
+                } = event
+                {
                     attempts.push(*reconnection_attempt);
                 }
                 ControlFlow::Continue(())
             };
             let (result, ()) = Box::pin(pair(
                 client.listen_core_events_recovering(
-                    &cx, filter(), policy(permitted), 16, PAYLOAD_BYTES, &mut observer,
+                    &cx,
+                    filter(),
+                    policy(permitted),
+                    16,
+                    PAYLOAD_BYTES,
+                    &mut observer,
                 ),
                 async {
                     peer.discovery("access-one").await;
@@ -539,7 +622,9 @@ fn recovering_policy_deadline_includes_silent_acquisition_stream_and_backoff() {
             let peer = Peer::new().await;
             let session = peer.login(&cx).await;
             let mut client = ManagedHttpClient::new(
-                session.clone(), peer.client_builder(), Duration::from_secs(30),
+                session.clone(),
+                peer.client_builder(),
+                Duration::from_secs(30),
             )
             .unwrap();
             warmup(&cx, &peer, &mut client).await;
@@ -552,11 +637,14 @@ fn recovering_policy_deadline_includes_silent_acquisition_stream_and_backoff() {
                 seen.push(label(event));
                 ControlFlow::Continue(())
             };
-            let delay = if stage == 2 { Duration::from_secs(5) } else { Duration::from_millis(1) };
-            let recovery = HttpSubscriptionRecoveryPolicy::new(
-                2, Duration::from_secs(2), delay, delay,
-            )
-            .unwrap();
+            let delay = if stage == 2 {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(1)
+            };
+            let recovery =
+                HttpSubscriptionRecoveryPolicy::new(2, Duration::from_secs(2), delay, delay)
+                    .unwrap();
             let started = Instant::now();
             let (result, held) = Box::pin(pair(
                 client.listen_core_events_recovering_with_cancellation(
@@ -597,20 +685,23 @@ fn recovering_policy_deadline_includes_silent_acquisition_stream_and_backoff() {
             .await;
             drop(held);
             if stage == 3 {
-                assert!(matches!(result, Ok(Some(ModernHttpSubscriptionTermination::Complete(_)))));
+                assert!(matches!(
+                    result,
+                    Ok(Some(ModernHttpSubscriptionTermination::Complete(_)))
+                ));
             } else {
                 assert!(matches!(
                     result,
-                    Err(
-                        ManagedHttpClientError::Session(OAuthSessionError::TimedOut)
-                            | ManagedHttpClientError::Request {
-                                code: Some(McpErrorCode::RequestCancelled)
-                            }
-                    )
+                    Err(ManagedHttpClientError::Session(OAuthSessionError::TimedOut)
+                        | ManagedHttpClientError::Request {
+                            code: Some(McpErrorCode::RequestCancelled)
+                        })
                 ));
                 assert!(started.elapsed() >= Duration::from_secs(1));
-                assert!(started.elapsed() < Duration::from_secs(10),
-                    "the 2s recovery policy must not reset to the 30s client operation budget");
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "the 2s recovery policy must not reset to the 30s client operation budget"
+                );
             }
             assert_eq!(
                 seen,

@@ -226,17 +226,18 @@ fn foreign_clock_and_cancellation_do_not_replace_the_managed_owner() {
         let _ambient = Cx::set_current(Some(held(&foreign, TIME)));
         let deadline = deadline_after(&cx, Duration::from_secs(10)).unwrap();
         assert_eq!(deadline.as_nanos(), 17_000_000_000);
-        let mut wait = std::pin::pin!(
-            session.await_active(&cx, &cancellation, deadline, None, async {
-                let active = Cx::current().unwrap();
-                assert_eq!(row(&active), TIME);
-                assert_eq!(active.now(), cx.now());
-                assert_ne!(active.now(), foreign.now());
-                assert_eq!(active.budget().deadline, cx.budget().deadline);
-                assert!(active.checkpoint().is_ok());
-                Ok(42)
-            })
-        );
+        let mut wait =
+            std::pin::pin!(
+                session.await_active(&cx, &cancellation, deadline, None, async {
+                    let active = Cx::current().unwrap();
+                    assert_eq!(row(&active), TIME);
+                    assert_eq!(active.now(), cx.now());
+                    assert_ne!(active.now(), foreign.now());
+                    assert_eq!(active.budget().deadline, cx.budget().deadline);
+                    assert!(active.checkpoint().is_ok());
+                    Ok(42)
+                })
+            );
         assert!(matches!(
             wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Ok(42))

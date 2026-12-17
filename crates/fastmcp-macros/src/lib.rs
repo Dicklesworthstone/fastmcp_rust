@@ -6208,7 +6208,10 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Parse parameters (skip first if it's &McpContext)
     let mut params: Vec<(&Ident, &Type)> = Vec::new();
     let mut call_param_names: Vec<Ident> = Vec::new();
-    let mrtr_binding = format_ident!("__fastmcp_resource_resume_inputs", span = Span::mixed_site());
+    let mrtr_binding = format_ident!(
+        "__fastmcp_resource_resume_inputs",
+        span = Span::mixed_site()
+    );
     let mut mrtr_resume_param: Option<(&Ident, &Type)> = None;
     let mut expects_context = false;
 
@@ -6308,7 +6311,8 @@ pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
             let name_str = unraw_schema_name(name);
             // A template variable named `uri` must not replace the full routed
             // URI used by result conversion; `uri_params` and `ctx` are owners.
-            let binding = format_ident!("__fastmcp_resource_arg_{index}", span = Span::mixed_site());
+            let binding =
+                format_ident!("__fastmcp_resource_arg_{index}", span = Span::mixed_site());
             if let Some(inner_ty) = option_inner_type(ty) {
                 if is_string_type(inner_ty) {
                     quote! {
@@ -7910,10 +7914,10 @@ fn generate_fields_schema(
 
                 // Generate schema for this field's type
                 let field_type = &field.ty;
-                let statically_optional =
-                    (is_option_type(field_type) && !field_attrs.custom_deserializer)
-                        || field_attrs.default
-                        || serde_attrs.default;
+                let statically_optional = (is_option_type(field_type)
+                    && !field_attrs.custom_deserializer)
+                    || field_attrs.default
+                    || serde_attrs.default;
                 // Keep the existing compile-time boundary for arbitrary skip
                 // predicates: generic/aliased conditional skips still need an
                 // explicit default or an authored schema.

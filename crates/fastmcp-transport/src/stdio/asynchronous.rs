@@ -797,7 +797,10 @@ impl<R: AsyncRead + Unpin> AsyncStdioRecvHalf<R> {
     /// request whose identifier or progress token might match an older frame.
     #[must_use]
     pub fn can_recv_without_io(&self) -> bool {
-        self.is_closed() || self.state.can_recv_without_io(self.codec.max_message_size())
+        self.is_closed()
+            || self
+                .state
+                .can_recv_without_io(self.codec.max_message_size())
     }
 
     /// Reports whether ingress or the shared connection is closed.
@@ -1223,7 +1226,10 @@ mod tests {
             }
             if !complete {
                 feed.push(b"\n");
-                assert!(!reader.can_recv_without_io(), "the LF is still in the source");
+                assert!(
+                    !reader.can_recv_without_io(),
+                    "the LF is still in the source"
+                );
             }
             let second = ready(reader.recv_with_source_async(&cx)).unwrap();
             assert_eq!(second.source(), reply);
@@ -1300,8 +1306,7 @@ mod tests {
         let mut blank = vec![b' '; READ_CHUNK_SIZE * 4];
         blank.push(b'\n');
         feed.push(&blank);
-        let mut transport =
-            AsyncStdioTransport::from_io(FeedReader(feed), Vec::<u8>::new());
+        let mut transport = AsyncStdioTransport::from_io(FeedReader(feed), Vec::<u8>::new());
         let cx = Cx::for_testing();
         {
             let mut receive = pin!(transport.recv_async(&cx));
@@ -1324,7 +1329,9 @@ mod tests {
         let cx = Cx::for_testing();
         for expected in [first.as_slice(), &large, first] {
             assert_eq!(
-                ready(transport.recv_with_source_async(&cx)).unwrap().source(),
+                ready(transport.recv_with_source_async(&cx))
+                    .unwrap()
+                    .source(),
                 expected
             );
         }

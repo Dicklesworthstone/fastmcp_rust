@@ -25,10 +25,10 @@ use fastmcp_protocol::{
 };
 
 use super::{
-    HostBounds, RunUsage, SamplingContentBlock, SamplingHost, SamplingHostError, SamplingHostFuture,
-    SamplingRunError, SamplingRunLimits, SamplingToolLoop, charge_reserved_bytes, check, deadline,
-    encoded_size, minimum_tokens, model_tokens, parallel::ParallelSamplingTools, run_counted,
-    within,
+    HostBounds, RunUsage, SamplingContentBlock, SamplingHost, SamplingHostError,
+    SamplingHostFuture, SamplingRunError, SamplingRunLimits, SamplingToolLoop,
+    charge_reserved_bytes, check, deadline, encoded_size, minimum_tokens, model_tokens,
+    parallel::ParallelSamplingTools, run_counted, within,
 };
 use crate::http_auth::rpc::interaction::{
     ManagedInputReply, ManagedInteractionError, admit_embedded_input,
@@ -415,8 +415,7 @@ impl<'a, H: SamplingHost + ?Sized> BatchHost<'a, H> {
         limits.max_requested_tokens = self.tokens;
         let before_bytes = *usage.result_bytes;
         let before_tokens = *usage.requested_tokens;
-        let result =
-            run_counted(cx, cancellation, self.bounds, request, limits, self, usage).await;
+        let result = run_counted(cx, cancellation, self.bounds, request, limits, self, usage).await;
         self.result_bytes -= *usage.result_bytes - before_bytes;
         self.tokens -= *usage.requested_tokens - before_tokens;
         if matches!(result, Err(SamplingRunError::ToolResultByteLimit)) {

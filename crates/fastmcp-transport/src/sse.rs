@@ -2296,13 +2296,19 @@ mod tests {
         ));
         let mut server =
             SseServerTransport::new(PartialWriteThenFail::default(), [post].into_iter(), "/mcp");
-        assert!(matches!(server.send(&cx, &reply), Err(TransportError::Io(_))));
+        assert!(matches!(
+            server.send(&cx, &reply),
+            Err(TransportError::Io(_))
+        ));
         let (mut recv, mut send) = server.into_split();
         let prefix = send.writer.inner().bytes.clone();
         assert!(!prefix.is_empty());
         assert!(matches!(recv.recv(&cx), Err(TransportError::Closed)));
         assert_eq!(recv.request_source.len(), 1);
-        assert!(matches!(send.send(&cx, &reply), Err(TransportError::Closed)));
+        assert!(matches!(
+            send.send(&cx, &reply),
+            Err(TransportError::Closed)
+        ));
         assert_eq!(send.writer.inner().bytes, prefix);
     }
 
@@ -2326,8 +2332,10 @@ mod tests {
         let unknown = JsonRpcMessage::Request(JsonRpcRequest::new("server/discover", None, 4_i64));
         let extension = JsonRpcMessage::Request(JsonRpcRequest::new("vendor/example", None, 5_i64));
         let missing_id = JsonRpcMessage::Request(JsonRpcRequest::notification("ping", None));
-        let invalid = |result| matches!(result, Err(TransportError::Io(error))
-            if error.kind() == std::io::ErrorKind::InvalidInput);
+        let invalid = |result| {
+            matches!(result, Err(TransportError::Io(error))
+            if error.kind() == std::io::ErrorKind::InvalidInput)
+        };
 
         {
             let mut server = LegacySseServerTransport::new(
@@ -2340,20 +2348,29 @@ mod tests {
             }
             server.send(&cx, &roots).expect("server owns roots/list");
             server.send(&cx, &ping).expect("server may ping the client");
-            server.send(&cx, &extension).expect("caller-owned extension");
+            server
+                .send(&cx, &extension)
+                .expect("caller-owned extension");
         }
 
-        let mut client = LegacySseClientTransport::new(std::io::Cursor::new(wire), Posts::default());
-        assert!(matches!(client.recv(&cx), Ok(JsonRpcMessage::Request(r)) if r.method == "roots/list"));
+        let mut client =
+            LegacySseClientTransport::new(std::io::Cursor::new(wire), Posts::default());
+        assert!(
+            matches!(client.recv(&cx), Ok(JsonRpcMessage::Request(r)) if r.method == "roots/list")
+        );
         assert!(matches!(client.recv(&cx), Ok(JsonRpcMessage::Request(r)) if r.method == "ping"));
-        assert!(matches!(client.recv(&cx), Ok(JsonRpcMessage::Request(r)) if r.method == "vendor/example"));
+        assert!(
+            matches!(client.recv(&cx), Ok(JsonRpcMessage::Request(r)) if r.method == "vendor/example")
+        );
         for message in [&roots, &unknown, &missing_id] {
             assert!(invalid(client.send(&cx, message)));
         }
         assert!(client.post_sink.0.is_empty());
         client.send(&cx, &tools).expect("client owns tools/list");
         client.send(&cx, &ping).expect("client may ping the server");
-        client.send(&cx, &extension).expect("caller-owned extension");
+        client
+            .send(&cx, &extension)
+            .expect("caller-owned extension");
         assert_eq!(client.post_sink.0.len(), 3);
     }
 
@@ -2645,7 +2662,10 @@ data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":3}\n\n";
                             ));
                             assert_eq!(reader.last_event_id(), Some("old"));
                             assert_eq!(reader.retry_interval(), Some(5));
-                            assert!(matches!(reader.read_event(&cx), Err(TransportError::Closed)));
+                            assert!(matches!(
+                                reader.read_event(&cx),
+                                Err(TransportError::Closed)
+                            ));
                         } else {
                             let event = reader.read_event(&cx).unwrap().unwrap();
                             assert_eq!(event.data, "ok");
@@ -2677,7 +2697,10 @@ data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":3}\n\n";
                     reader.read_event(&cx),
                     Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
                 ));
-                assert!(matches!(reader.read_event(&cx), Err(TransportError::Closed)));
+                assert!(matches!(
+                    reader.read_event(&cx),
+                    Err(TransportError::Closed)
+                ));
             }
         }
     }

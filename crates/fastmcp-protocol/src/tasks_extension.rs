@@ -70,8 +70,8 @@ impl<'de> Deserialize<'de> for WireValue {
             }
         }
 
-        let wire =
-            deserializer.deserialize_newtype_struct(SERDE_JSON_RAW_VALUE_TOKEN, WireValueVisitor)?;
+        let wire = deserializer
+            .deserialize_newtype_struct(SERDE_JSON_RAW_VALUE_TOKEN, WireValueVisitor)?;
         // Standalone Task decoders have no enclosing JSON-RPC admission.
         // Check once, before any map can collapse names or a completed
         // result can retain ambiguous source for exact replay.
@@ -631,8 +631,8 @@ pub struct FinalTaskCallToolResult {
 
 impl FinalTaskCallToolResult {
     fn decode_exact_wire(wire: &str) -> Result<Self, TaskWireError> {
-        let raw = RawValue::from_string(wire.to_owned())
-            .map_err(|_| TaskWireError::Invalid("result"))?;
+        let raw =
+            RawValue::from_string(wire.to_owned()).map_err(|_| TaskWireError::Invalid("result"))?;
         let value =
             serde_json::from_str(raw.get()).map_err(|_| TaskWireError::Invalid("result"))?;
         Self::decode_exact_wire_with_value(raw, value)
@@ -675,14 +675,15 @@ impl FinalTaskCallToolResult {
         let additional: BTreeMap<String, Value> = members.into_iter().collect();
         // A local compatibility diagnostic is never part of emitted protocol
         // wire bytes, so do not retain exact peer source when it is present.
-        let exact_wire = (!additional.contains_key(TASK_MISSING_RESULT_TYPE_DIAGNOSTIC)).then(|| {
-            Arc::new(ExactTaskCallToolResultWire {
-                raw,
-                baseline_result: result.clone(),
-                baseline_meta: meta.clone(),
-                baseline_additional: additional.clone(),
-            })
-        });
+        let exact_wire =
+            (!additional.contains_key(TASK_MISSING_RESULT_TYPE_DIAGNOSTIC)).then(|| {
+                Arc::new(ExactTaskCallToolResultWire {
+                    raw,
+                    baseline_result: result.clone(),
+                    baseline_meta: meta.clone(),
+                    baseline_additional: additional.clone(),
+                })
+            });
         Ok(Self {
             result,
             meta,
@@ -1366,9 +1367,7 @@ where
     responses.serialize(serializer)
 }
 
-fn deserialize_task_input_responses<'de, D>(
-    deserializer: D,
-) -> Result<TaskInputResponses, D::Error>
+fn deserialize_task_input_responses<'de, D>(deserializer: D) -> Result<TaskInputResponses, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1538,8 +1537,7 @@ impl Serialize for CreateTaskResult {
             members.serialize_entry("_meta", meta)?;
         }
         for (key, value) in &self.additional {
-            if matches!(key.as_str(), "resultType" | "_meta")
-                || TASK_FIELDS.contains(&key.as_str())
+            if matches!(key.as_str(), "resultType" | "_meta") || TASK_FIELDS.contains(&key.as_str())
             {
                 return Err(serde::ser::Error::custom(
                     "task create additional member collides",
@@ -1721,8 +1719,7 @@ impl Serialize for CompleteTaskResult {
             if key == TASK_MISSING_RESULT_TYPE_DIAGNOSTIC {
                 continue;
             }
-            if matches!(key.as_str(), "resultType" | "_meta")
-                || TASK_FIELDS.contains(&key.as_str())
+            if matches!(key.as_str(), "resultType" | "_meta") || TASK_FIELDS.contains(&key.as_str())
             {
                 return Err(serde::ser::Error::custom(
                     "task complete additional member collides",
@@ -1826,7 +1823,11 @@ impl<'de> Deserialize<'de> for TaskStatusNotificationParams {
             Some(Value::Object(entries)) => Some(
                 OpenMetadata::try_from_notification_entries(entries).map_err(D::Error::custom)?,
             ),
-            Some(_) => return Err(D::Error::custom("task notification _meta must be an object")),
+            Some(_) => {
+                return Err(D::Error::custom(
+                    "task notification _meta must be an object",
+                ));
+            }
         };
         let (task, additional) = decode_enveloped_task(&wire, members).map_err(D::Error::custom)?;
         Ok(Self {
@@ -2413,7 +2414,8 @@ mod tests {
                 "nonfinite" => params.temperature = Some(f64::INFINITY),
                 _ => {
                     let FinalSamplingMessageContent::Block(SamplingContentBlock::ToolUse {
-                        additional, ..
+                        additional,
+                        ..
                     }) = &mut params.messages[0].content
                     else {
                         panic!("expected a historical call");
@@ -2614,7 +2616,7 @@ mod tests {
                 params["inputResponses"] = json!({});
             }
             let named = json!({"jsonrpc":"2.0","id":7,"method":method,"params":params});
-            let positional = json!(["2.0",7,method,params]);
+            let positional = json!(["2.0", 7, method, params]);
             let decode = |value| match method {
                 TASK_GET => TaskMethodRequest::decode(value).map(|request| request.id),
                 TASK_CANCEL => TaskMethodRequest::decode_cancel(value).map(|request| request.id),
@@ -2660,11 +2662,17 @@ mod tests {
             wire["params"]["inputResponses"][format!("old-{index}")] = json!({"roots":[]});
         }
         let valid = TaskMethodRequest::decode_update(wire.clone(), &ledger).unwrap();
-        assert_eq!(valid.params.input_responses.len(), MAX_TASK_INPUT_MAP_ENTRIES);
+        assert_eq!(
+            valid.params.input_responses.len(),
+            MAX_TASK_INPUT_MAP_ENTRIES
+        );
         assert_eq!(serde_json::to_value(&valid).unwrap(), wire);
         let mut too_many = valid.clone();
         let answer = valid.params.input_responses["roots"].clone();
-        too_many.params.input_responses.insert("extra".into(), answer);
+        too_many
+            .params
+            .input_responses
+            .insert("extra".into(), answer);
         assert!(serde_json::to_string(&too_many).is_err());
         assert!(serde_json::to_value(&too_many.params).is_err());
         let mut invalid = wire.clone();
@@ -2672,7 +2680,10 @@ mod tests {
         assert!(serde_json::from_value::<UpdateTaskParams>(invalid["params"].clone()).is_err());
         assert!(TaskMethodRequest::decode_update(invalid, &ledger).is_err());
         assert_eq!(ledger, before);
-        assert_eq!(TaskMethodRequest::decode_update(wire, &ledger).unwrap(), valid);
+        assert_eq!(
+            TaskMethodRequest::decode_update(wire, &ledger).unwrap(),
+            valid
+        );
     }
 
     #[test]
@@ -3016,9 +3027,8 @@ mod tests {
                 serde_json::from_str::<CreateTaskResult>(&create).is_ok(),
                 allowed
             );
-            let notice = format!(
-                r#"{{"jsonrpc":"2.0","method":"notifications/tasks","params":{source}}}"#
-            );
+            let notice =
+                format!(r#"{{"jsonrpc":"2.0","method":"notifications/tasks","params":{source}}}"#);
             assert_eq!(
                 serde_json::from_slice::<TaskStatusNotification>(notice.as_bytes()).is_ok(),
                 allowed
@@ -3048,7 +3058,10 @@ mod tests {
         let mut many = before;
         let mut inputs = Map::new();
         for index in 0..MAX_TASK_INPUT_MAP_ENTRIES {
-            inputs.insert(index.to_string(), serde_json::json!({"method":"roots/list"}));
+            inputs.insert(
+                index.to_string(),
+                serde_json::json!({"method":"roots/list"}),
+            );
         }
         many["inputRequests"] = Value::Object(inputs);
         check(&many.to_string(), true);
@@ -3238,7 +3251,9 @@ mod tests {
         wire["_meta"] = json!({"com.example/key":null});
         let mut event: TaskStatusNotificationParams = serde_json::from_value(wire.clone()).unwrap();
         // A notification has no result discriminator. This remains inert.
-        event.additional.insert("resultType".into(), json!("future"));
+        event
+            .additional
+            .insert("resultType".into(), json!("future"));
         wire["resultType"] = json!("future");
         assert_eq!(serde_json::to_value(&event).unwrap(), wire);
         wire["resultType"] = json!("task");

@@ -82,7 +82,8 @@ impl McpAppsCatalogBinding {
         ]
         .iter()
         .any(|value| value.is_empty() || value.len() > MAX_APPS_CATALOG_CURSOR_BYTES)
-            || fastmcp_protocol::common_types::AbsoluteUri::parse(self.resource_uri.clone()).is_err()
+            || fastmcp_protocol::common_types::AbsoluteUri::parse(self.resource_uri.clone())
+                .is_err()
         {
             return Err(invalid_view_result());
         }
@@ -6947,7 +6948,10 @@ exec sleep 10
                         assert_eq!(request["method"], method);
                         assert_ne!(request["id"], "same-view-id");
                     }
-                    let replay = client.request_final_core(&cx, method, params).await.unwrap();
+                    let replay = client
+                        .request_final_core(&cx, method, params)
+                        .await
+                        .unwrap();
                     crate::cache::assert_replay_preserves_everything_but_aged_ttl(
                         &native.encode().unwrap(),
                         &replay.encode().unwrap(),
@@ -12971,11 +12975,14 @@ exec sleep 10
             }
             wire_policy_checkpoint(cx, cancellation)?;
             self.events.lock().unwrap().push(json!({"completed": true}));
-            let mut answer: McpAppsSamplingResult = serde_json::from_value(self.response.clone())
-                .map_err(|_| McpAppsHostError::Bridge(McpAppsBridgeError::InvalidParams))?;
+            let mut answer: McpAppsSamplingResult =
+                serde_json::from_value(self.response.clone())
+                    .map_err(|_| McpAppsHostError::Bridge(McpAppsBridgeError::InvalidParams))?;
             if let Some(key) = self.extension
                 && let fastmcp_protocol::FinalSamplingMessageContent::Block(
-                    fastmcp_protocol::common_types::SamplingContentBlock::Text { additional, .. },
+                    fastmcp_protocol::common_types::SamplingContentBlock::Text {
+                        additional, ..
+                    },
                 ) = &mut answer.content
             {
                 additional.insert(key.to_owned(), json!("host-local-marker"));
@@ -13235,7 +13242,10 @@ exec sleep 10
                     assert_eq!(events.lock().unwrap().len(), 2);
                 } else {
                     assert_eq!(response["id"], "edited");
-                    assert_eq!(response["result"]["content"]["text"], "A host-reviewed answer");
+                    assert_eq!(
+                        response["result"]["content"]["text"],
+                        "A host-reviewed answer"
+                    );
                     assert_eq!(response["result"]["content"][key], "host-local-marker");
                     assert_eq!(events.lock().unwrap().len(), 4);
                 }

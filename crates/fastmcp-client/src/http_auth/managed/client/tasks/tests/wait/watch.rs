@@ -528,13 +528,19 @@ fn watch_requires_live_retention_before_publishing_an_actionable_first_snapshot(
                 ))
                 .await;
                 if expired {
-                    assert!(matches!(result, Err(ManagedHttpClientError::Request {
-                        code: Some(McpErrorCode::InvalidRequest)
-                    })));
+                    assert!(matches!(
+                        result,
+                        Err(ManagedHttpClientError::Request {
+                            code: Some(McpErrorCode::InvalidRequest)
+                        })
+                    ));
                 } else {
                     assert_state(result.unwrap(), status);
                 }
-                assert_eq!(client.cached_credential_generation(), (!expired).then_some(1));
+                assert_eq!(
+                    client.cached_credential_generation(),
+                    (!expired).then_some(1)
+                );
                 peer.no_more(&cx).await;
             });
         }
@@ -580,11 +586,17 @@ fn watch_reconciliation_requires_the_original_creation_and_live_replacement_rete
                 // still-live TTL are accepted, rather than comparing wire text.
                 assert_state(result.unwrap(), "completed");
             } else {
-                assert!(matches!(result, Err(ManagedHttpClientError::Request {
-                    code: Some(McpErrorCode::InvalidRequest)
-                })));
+                assert!(matches!(
+                    result,
+                    Err(ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InvalidRequest)
+                    })
+                ));
             }
-            assert_eq!(client.cached_credential_generation(), (invalid == 0).then_some(1));
+            assert_eq!(
+                client.cached_credential_generation(),
+                (invalid == 0).then_some(1)
+            );
             peer.no_more(&cx).await;
         });
     }
@@ -612,9 +624,12 @@ fn watch_rejects_a_notification_from_another_creation_before_reconciliation() {
                     }
                     params["_meta"] = json!({SUB_ID:listen});
                     stream
-                        .write_all(frame(&json!({
-                            "jsonrpc":"2.0", "method":"notifications/tasks", "params":params
-                        })).as_bytes())
+                        .write_all(
+                            frame(&json!({
+                                "jsonrpc":"2.0", "method":"notifications/tasks", "params":params
+                            }))
+                            .as_bytes(),
+                        )
                         .await
                         .unwrap();
                     if !changed_creation {
@@ -625,13 +640,19 @@ fn watch_rejects_a_notification_from_another_creation_before_reconciliation() {
             ))
             .await;
             if changed_creation {
-                assert!(matches!(result, Err(ManagedHttpClientError::Request {
-                    code: Some(McpErrorCode::InvalidRequest)
-                })));
+                assert!(matches!(
+                    result,
+                    Err(ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InvalidRequest)
+                    })
+                ));
             } else {
                 assert_state(result.unwrap(), "completed");
             }
-            assert_eq!(client.cached_credential_generation(), (!changed_creation).then_some(1));
+            assert_eq!(
+                client.cached_credential_generation(),
+                (!changed_creation).then_some(1)
+            );
             peer.no_more(&cx).await;
         });
     }
@@ -653,7 +674,8 @@ fn watch_retention_expiry_releases_quiet_ingress_and_pending_reconciliation() {
                     async {
                         peer.discovery("access-one", true).await;
                         let value = finite_task("working", "complete", Duration::from_secs(2));
-                        peer.rpc("tasks/get", "access-one", value.clone(), false).await;
+                        peer.rpc("tasks/get", "access-one", value.clone(), false)
+                            .await;
                         let (mut stream, _) = open(&peer, true).await;
                         if during_get {
                             let (mut pending, _) = peer.request("tasks/get", "access-one").await;
@@ -667,9 +689,12 @@ fn watch_retention_expiry_releases_quiet_ingress_and_pending_reconciliation() {
             )
             .await
             .expect("Task retention must interrupt silent I/O before the managed deadline");
-            assert!(matches!(result, Err(ManagedHttpClientError::Request {
-                code: Some(McpErrorCode::InvalidRequest)
-            })));
+            assert!(matches!(
+                result,
+                Err(ManagedHttpClientError::Request {
+                    code: Some(McpErrorCode::InvalidRequest)
+                })
+            ));
             assert_eq!(client.cached_credential_generation(), None);
             assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
             assert!(!cx.is_cancel_requested());
@@ -700,7 +725,10 @@ fn observation_streams_authoritative_states_through_input_required_to_terminal()
             observed.push(match event {
                 ManagedTaskWatchEvent::Snapshot(task) => observed_status(task),
                 ManagedTaskWatchEvent::Acknowledged(filter) => {
-                    assert_eq!(serde_json::to_value(filter).unwrap(), json!({"taskIds":["task-1"]}));
+                    assert_eq!(
+                        serde_json::to_value(filter).unwrap(),
+                        json!({"taskIds":["task-1"]})
+                    );
                     "ack"
                 }
             });
@@ -732,7 +760,17 @@ fn observation_streams_authoritative_states_through_input_required_to_terminal()
             panic!("only a terminal Task may complete the observation");
         };
         assert_state(result, "completed");
-        assert_eq!(observed, ["working", "ack", "working", "input_required", "working", "completed"]);
+        assert_eq!(
+            observed,
+            [
+                "working",
+                "ack",
+                "working",
+                "input_required",
+                "working",
+                "completed"
+            ]
+        );
         assert_eq!(client.cached_credential_generation(), Some(1));
         peer.no_more(&cx).await;
     });
@@ -748,9 +786,16 @@ fn observation_first_terminal_and_local_stop_require_live_retention_before_callb
             let mut client = peer.client(session).with_tasks();
             let mut callbacks = 0;
             let mut observer = |event: ManagedTaskWatchEvent<'_>| {
-                assert!(matches!(event, ManagedTaskWatchEvent::Snapshot(FinalTask::Completed { .. })));
+                assert!(matches!(
+                    event,
+                    ManagedTaskWatchEvent::Snapshot(FinalTask::Completed { .. })
+                ));
                 callbacks += 1;
-                if disposition == 1 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+                if disposition == 1 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
             };
             let (result, ()) = Box::pin(pair(
                 client.observe_task_final(&cx, id(), 1, PAYLOAD_BYTES, &mut observer),
@@ -770,12 +815,20 @@ fn observation_first_terminal_and_local_stop_require_live_retention_before_callb
                     assert_state(snapshot, "completed");
                     assert_eq!(callbacks, 1);
                 }
-                (2, Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InvalidRequest) })) => {
+                (
+                    2,
+                    Err(ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InvalidRequest),
+                    }),
+                ) => {
                     assert_eq!(callbacks, 0);
                 }
                 _ => panic!("wrong initial observation disposition"),
             }
-            assert_eq!(client.cached_credential_generation(), (disposition != 2).then_some(1));
+            assert_eq!(
+                client.cached_credential_generation(),
+                (disposition != 2).then_some(1)
+            );
             peer.no_more(&cx).await;
         });
     }
@@ -868,10 +921,16 @@ fn observation_only_exposes_admitted_reconciliation_not_identity_expiry_or_http_
                 assert!(matches!(result, Ok(ManagedTaskWatchOutcome::Terminal(_))));
                 assert_eq!(observed, ["working", "ack", "completed"]);
             } else {
-                assert!(result.is_err(), "a failed read is never a clean reconnect disposition");
+                assert!(
+                    result.is_err(),
+                    "a failed read is never a clean reconnect disposition"
+                );
                 assert_eq!(observed, ["working", "ack"]);
             }
-            assert_eq!(client.cached_credential_generation(), (invalid == 0).then_some(1));
+            assert_eq!(
+                client.cached_credential_generation(),
+                (invalid == 0).then_some(1)
+            );
             peer.no_more(&cx).await;
         });
     }
@@ -914,7 +973,9 @@ fn observation_clean_stream_end_is_distinct_from_peer_cancellation_or_truncated_
                             stream.write_all(cancelled.as_bytes()).await.unwrap();
                             released(&mut stream).await;
                         }
-                        _ => { let _ = stream.shutdown().await; }
+                        _ => {
+                            let _ = stream.shutdown().await;
+                        }
                     }
                 },
             ))
@@ -929,7 +990,10 @@ fn observation_clean_stream_end_is_distinct_from_peer_cancellation_or_truncated_
                 assert!(result.is_err());
                 assert_eq!(snapshots, 2);
             }
-            assert_eq!(client.cached_credential_generation(), (ending == 0).then_some(1));
+            assert_eq!(
+                client.cached_credential_generation(),
+                (ending == 0).then_some(1)
+            );
             peer.no_more(&cx).await;
         });
     }
@@ -951,7 +1015,9 @@ fn observation_ack_callback_cannot_turn_revocation_or_panic_into_a_successful_st
                 if matches!(event, ManagedTaskWatchEvent::Acknowledged(_)) {
                     match cause {
                         0 => {}
-                        1 => { cancellation.cancel(); }
+                        1 => {
+                            cancellation.cancel();
+                        }
                         2 => session.close(),
                         3 => token.credential().revoke(),
                         _ => panic!("private observer panic payload"),
@@ -963,7 +1029,12 @@ fn observation_ack_callback_cannot_turn_revocation_or_panic_into_a_successful_st
             };
             let (result, ()) = Box::pin(pair(
                 client.observe_task_final_with_cancellation(
-                    &cx, &cancellation, id(), 1, PAYLOAD_BYTES, &mut observer,
+                    &cx,
+                    &cancellation,
+                    id(),
+                    1,
+                    PAYLOAD_BYTES,
+                    &mut observer,
                 ),
                 async {
                     peer.discovery("access-one", true).await;
@@ -980,10 +1051,18 @@ fn observation_ack_callback_cannot_turn_revocation_or_panic_into_a_successful_st
                 | (1, Err(ManagedHttpClientError::Session(OAuthSessionError::Cancelled)))
                 | (2, Err(ManagedHttpClientError::Session(OAuthSessionError::Closed)))
                 | (3, Err(ManagedHttpClientError::Session(OAuthSessionError::LoginRequired)))
-                | (4, Err(ManagedHttpClientError::Request { code: Some(McpErrorCode::InternalError) })) => {}
+                | (
+                    4,
+                    Err(ManagedHttpClientError::Request {
+                        code: Some(McpErrorCode::InternalError),
+                    }),
+                ) => {}
                 _ => panic!("wrong callback authority disposition"),
             }
-            assert_eq!(client.cached_credential_generation(), (cause == 0).then_some(1));
+            assert_eq!(
+                client.cached_credential_generation(),
+                (cause == 0).then_some(1)
+            );
             assert!(!cx.is_cancel_requested());
             if cause == 0 || cause == 4 {
                 assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());

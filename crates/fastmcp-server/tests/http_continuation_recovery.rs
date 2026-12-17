@@ -284,11 +284,13 @@ impl Peer {
             )
             .unwrap(),
         );
-        let mut builder = configure(Server::new("native-recovery", "1")
-            .protocol_policy(ProtocolPolicy::ModernOnly)
-            .unwrap()
-            .auth_provider(provider)
-            .tool(probe.clone()));
+        let mut builder = configure(
+            Server::new("native-recovery", "1")
+                .protocol_policy(ProtocolPolicy::ModernOnly)
+                .unwrap()
+                .auth_provider(provider)
+                .tool(probe.clone()),
+        );
         if journal_enabled {
             builder = builder.middleware(journal.clone());
         }

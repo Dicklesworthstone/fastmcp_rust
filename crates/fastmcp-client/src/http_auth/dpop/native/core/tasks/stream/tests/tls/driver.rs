@@ -978,8 +978,8 @@ fn public_waiter_withholds_provisional_snapshots_and_retires_failed_streams() {
                     } else {
                         waiting.await
                     };
-                    let error = result
-                        .expect_err("refused stream cannot publish its provisional snapshot");
+                    let error =
+                        result.expect_err("refused stream cannot publish its provisional snapshot");
                     match failure {
                         WaitFailure::Decline => assert!(matches!(
                             error,

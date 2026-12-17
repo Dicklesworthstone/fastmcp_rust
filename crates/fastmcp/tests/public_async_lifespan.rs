@@ -177,10 +177,9 @@ mod mounted {
     use std::sync::Mutex;
 
     use fastmcp_rust::{
-        BoxFuture, Content, DuplicateBehavior, FinalToolOutcome, JsonValue, McpContext,
-        McpOutcome, McpRequestCancellation, McpResult, Outcome, Prompt, PromptHandler,
-        PromptMessage, Resource, ResourceContent, ResourceHandler, Role, Tool,
-        ToolExecutionMode, ToolHandler, json,
+        BoxFuture, Content, DuplicateBehavior, FinalToolOutcome, JsonValue, McpContext, McpOutcome,
+        McpRequestCancellation, McpResult, Outcome, Prompt, PromptHandler, PromptMessage, Resource,
+        ResourceContent, ResourceHandler, Role, Tool, ToolExecutionMode, ToolHandler, json,
     };
 
     struct Component {

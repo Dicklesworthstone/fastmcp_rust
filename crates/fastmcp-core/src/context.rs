@@ -1263,7 +1263,9 @@ impl<'de> serde::Deserialize<'de> for ToolCallResult {
     {
         let serde_json::Value::Object(mut object) = serde_json::Value::deserialize(deserializer)?
         else {
-            return Err(serde::de::Error::custom("tool call result must be an object"));
+            return Err(serde::de::Error::custom(
+                "tool call result must be an object",
+            ));
         };
         let content_value = object
             .remove("content")
@@ -2589,7 +2591,9 @@ impl McpContext {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let previous = current.ceiling.and_then(|budget| budget.deadline);
-            let next = current.ceiling.map_or(ceiling, |budget| budget.meet(ceiling));
+            let next = current
+                .ceiling
+                .map_or(ceiling, |budget| budget.meet(ceiling));
             current.ceiling = Some(next);
             previous != next.deadline
         };
@@ -3105,9 +3109,10 @@ impl McpContext {
             loop {
                 let elapsed = {
                     let observed_deadline = self.budget().deadline;
-                    let mut changed = std::pin::pin!(self.deadline_changed.wait_until(|| {
-                        self.budget().deadline != observed_deadline
-                    }));
+                    let mut changed = std::pin::pin!(
+                        self.deadline_changed
+                            .wait_until(|| { self.budget().deadline != observed_deadline })
+                    );
                     let mut timer = None;
                     std::future::poll_fn(|poll| {
                         // The predicate recheck closes the race between reading

@@ -186,10 +186,31 @@ fn peer(
     (format!("ws://{address}/mcp"), task)
 }
 
-fn run(endpoint: &str, uri: &str, policy: &str, timeout: u64, json_output: bool, extra_uri: bool) -> Output {
+fn run(
+    endpoint: &str,
+    uri: &str,
+    policy: &str,
+    timeout: u64,
+    json_output: bool,
+    extra_uri: bool,
+) -> Output {
     let mut command = Command::new(get_binary_path());
-    command.args(["watch", "--tools", "--resource", uri, "--websocket-url", endpoint])
-        .args(["--protocol-policy", policy, "--max-events", "2", "--timeout"])
+    command
+        .args([
+            "watch",
+            "--tools",
+            "--resource",
+            uri,
+            "--websocket-url",
+            endpoint,
+        ])
+        .args([
+            "--protocol-policy",
+            policy,
+            "--max-events",
+            "2",
+            "--timeout",
+        ])
         .arg(timeout.to_string())
         .env("FASTMCP_CHECK_FOR_UPDATES", "0");
     if json_output {
@@ -203,7 +224,11 @@ fn run(endpoint: &str, uri: &str, policy: &str, timeout: u64, json_output: bool,
 
 #[test]
 fn legacy_websocket_watch_streams_idle_events_and_closes() {
-    for (policy, json_output) in [("legacy-only", true), ("auto", true), ("legacy-only", false)] {
+    for (policy, json_output) in [
+        ("legacy-only", true),
+        ("auto", true),
+        ("legacy-only", false),
+    ] {
         let uri = "test://catalog/watch?view=%2F";
         let (endpoint, task) = peer(Mode::Events, policy == "auto", uri.to_owned());
         let output = run(&endpoint, uri, policy, 5, json_output, false);
@@ -212,15 +237,27 @@ fn legacy_websocket_watch_streams_idle_events_and_closes() {
         assert!(!stdout.contains("unselected-watch-secret"));
         assert!(!stdout.contains("-foreign"));
         if json_output {
-            let records: Vec<Value> = stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let records: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
             assert_eq!(records.len(), 4);
             assert_eq!(records[0]["event"], "ready");
             assert_eq!(records[0]["data"]["source"], "local");
-            assert_eq!(records[1]["data"]["method"], "notifications/tools/list_changed");
+            assert_eq!(
+                records[1]["data"]["method"],
+                "notifications/tools/list_changed"
+            );
             assert_eq!(records[2]["data"]["params"]["uri"], uri);
-            assert_eq!(records[2]["data"]["params"]["_meta"]["legacyWatchCanary"], "selected-legacy");
+            assert_eq!(
+                records[2]["data"]["params"]["_meta"]["legacyWatchCanary"],
+                "selected-legacy"
+            );
             assert_eq!(records[3]["event"], "ended");
-            assert_eq!(records[3]["data"], json!({"reason": "max_events", "events": 2}));
+            assert_eq!(
+                records[3]["data"],
+                json!({"reason": "max_events", "events": 2})
+            );
             for record in records {
                 assert_eq!(record["schema"], "fastmcp.cli.watch/v1");
                 assert_eq!(record["protocolVersion"], "2024-11-05");
@@ -234,7 +271,12 @@ fn legacy_websocket_watch_streams_idle_events_and_closes() {
         if policy == "auto" {
             expected.extend(["server/discover", "probe-close"]);
         }
-        expected.extend(["initialize", "notifications/initialized", "resources/subscribe", "close"]);
+        expected.extend([
+            "initialize",
+            "notifications/initialized",
+            "resources/subscribe",
+            "close",
+        ]);
         assert_eq!(task.join().unwrap(), expected);
     }
 }
@@ -250,17 +292,30 @@ fn legacy_websocket_watch_refuses_unsupported_or_unadmitted_observation() {
         let uri = "test://catalog/watch";
         let (endpoint, task) = peer(mode, false, uri.to_owned());
         let output = run(
-            &endpoint, uri, "legacy-only", 1, true,
+            &endpoint,
+            uri,
+            "legacy-only",
+            1,
+            true,
             matches!(mode, Mode::MissingCapability),
         );
-        assert!(!output.status.success(), "{mode:?} must not fabricate successful observation");
+        assert!(
+            !output.status.success(),
+            "{mode:?} must not fabricate successful observation"
+        );
         let stdout = stdout_str(&output);
-        let records: Vec<Value> = stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let records: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         assert!(records.iter().all(|record| record["event"] == "ready"));
         assert!(!stdout.contains("unselected-watch-secret"));
         assert!(!stderr_str(&output).contains("unselected-watch-secret"));
         if matches!(mode, Mode::MissingCapability | Mode::InvalidAcknowledgement) {
-            assert!(records.is_empty(), "{mode:?} must fail before local readiness");
+            assert!(
+                records.is_empty(),
+                "{mode:?} must fail before local readiness"
+            );
         }
         if matches!(mode, Mode::Silent) {
             assert_eq!(records.len(), 1);

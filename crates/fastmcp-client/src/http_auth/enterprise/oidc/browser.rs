@@ -81,14 +81,19 @@ impl OidcBrowserReceiptKey {
         if generation == 0 || retain_until <= SystemTime::UNIX_EPOCH {
             return Err(OidcBrowserError::InvalidConfiguration);
         }
-        let keys = AdmittedRsaJwks::from_json(jwks)
-            .map_err(|_| OidcBrowserError::InvalidConfiguration)?;
+        let keys =
+            AdmittedRsaJwks::from_json(jwks).map_err(|_| OidcBrowserError::InvalidConfiguration)?;
         if keys.len() != 1 {
             return Err(OidcBrowserError::InvalidConfiguration);
         }
-        let document_digest = digest(jwks, MAX_JWKS_BYTES)
-            .map_err(|_| OidcBrowserError::InvalidConfiguration)?;
-        Ok(Self { generation, keys, document_digest, retain_until })
+        let document_digest =
+            digest(jwks, MAX_JWKS_BYTES).map_err(|_| OidcBrowserError::InvalidConfiguration)?;
+        Ok(Self {
+            generation,
+            keys,
+            document_digest,
+            retain_until,
+        })
     }
 }
 
@@ -115,24 +120,33 @@ impl OidcBrowserLaunchReceiptVerifier {
             || id.len() > MAX_VERIFIER_ID_BYTES
             || !id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
             || provider_generation == 0
-            || previous.as_ref().is_some_and(|key| key.generation >= active.generation)
+            || previous
+                .as_ref()
+                .is_some_and(|key| key.generation >= active.generation)
         {
             return Err(OidcBrowserError::InvalidConfiguration);
         }
-        Ok(Self { id: id.to_owned(), provider_generation, active, previous })
+        Ok(Self {
+            id: id.to_owned(),
+            provider_generation,
+            active,
+            previous,
+        })
     }
 
-    fn key(&self, binding: &OidcBrowserFlowBinding) -> Result<&OidcBrowserReceiptKey, OidcBrowserError> {
+    fn key(
+        &self,
+        binding: &OidcBrowserFlowBinding,
+    ) -> Result<&OidcBrowserReceiptKey, OidcBrowserError> {
         let key = if self.active.generation == binding.key_generation {
             &self.active
         } else {
-            self.previous.as_ref()
+            self.previous
+                .as_ref()
                 .filter(|key| key.generation == binding.key_generation)
                 .ok_or(OidcBrowserError::KeyUnavailable)?
         };
-        if key.document_digest != binding.key_digest
-            || key.retain_until < binding.retain_until
-        {
+        if key.document_digest != binding.key_digest || key.retain_until < binding.retain_until {
             return Err(OidcBrowserError::KeyUnavailable);
         }
         Ok(key)
@@ -161,9 +175,7 @@ impl OidcBrowserConfiguration {
         adapter_generation: u64,
         verifier: Arc<OidcBrowserLaunchReceiptVerifier>,
     ) -> Result<Self, OidcBrowserError> {
-        if artifact_digest == [0; 32]
-            || configuration_digest == [0; 32]
-            || adapter_generation == 0
+        if artifact_digest == [0; 32] || configuration_digest == [0; 32] || adapter_generation == 0
         {
             return Err(OidcBrowserError::InvalidConfiguration);
         }
@@ -211,9 +223,11 @@ impl OidcBrowserConfiguration {
         expires_at: SystemTime,
     ) -> Result<(), OidcBrowserError> {
         validate_session(binding.session.as_str())?;
-        let lifetime = expires_at.duration_since(created_at)
+        let lifetime = expires_at
+            .duration_since(created_at)
             .map_err(|_| OidcBrowserError::InvalidLifetime)?;
-        let minimum_retention = created_at.checked_add(MAX_FLOW_LIFETIME)
+        let minimum_retention = created_at
+            .checked_add(MAX_FLOW_LIFETIME)
             .ok_or(OidcBrowserError::InvalidLifetime)?;
         if lifetime.is_zero()
             || lifetime > MAX_FLOW_LIFETIME
@@ -261,7 +275,9 @@ impl OidcBrowserConfiguration {
     ) -> Result<[u8; 32], OidcBrowserError> {
         let key = self.verifier.key(binding)?;
         let compact = receipt.compact.as_str();
-        let header_segment = compact.split('.').next()
+        let header_segment = compact
+            .split('.')
+            .next()
             .ok_or(OidcBrowserError::InvalidReceipt)?;
         // Bound the decoded header allocation before invoking the base64 codec.
         if header_segment.is_empty()
@@ -269,29 +285,38 @@ impl OidcBrowserConfiguration {
         {
             return Err(OidcBrowserError::InvalidReceipt);
         }
-        let header_bytes = URL_SAFE_NO_PAD.decode(header_segment)
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header_segment)
             .map_err(|_| OidcBrowserError::InvalidReceipt)?;
         if header_bytes.len() > MAX_RECEIPT_HEADER_BYTES
             || URL_SAFE_NO_PAD.encode(&header_bytes) != header_segment
         {
             return Err(OidcBrowserError::InvalidReceipt);
         }
-        admit_security_document(SecurityDocumentKind::CompactJwsProtectedHeader, &header_bytes)
-            .map_err(|_| OidcBrowserError::InvalidReceipt)?;
-        let header: Value = serde_json::from_slice(&header_bytes)
-            .map_err(|_| OidcBrowserError::InvalidReceipt)?;
+        admit_security_document(
+            SecurityDocumentKind::CompactJwsProtectedHeader,
+            &header_bytes,
+        )
+        .map_err(|_| OidcBrowserError::InvalidReceipt)?;
+        let header: Value =
+            serde_json::from_slice(&header_bytes).map_err(|_| OidcBrowserError::InvalidReceipt)?;
         let header = header.as_object().ok_or(OidcBrowserError::InvalidReceipt)?;
         if header.len() != 3
             || header.get("alg").and_then(Value::as_str) != Some("RS256")
             || header.get("typ").and_then(Value::as_str) != Some(RECEIPT_TYPE)
-            || header.get("kid").and_then(Value::as_str)
+            || header
+                .get("kid")
+                .and_then(Value::as_str)
                 .is_none_or(|kid| !key.keys.contains_kid(kid))
         {
             return Err(OidcBrowserError::InvalidReceipt);
         }
         let verified = verify_compact_jws_rs256(compact, &key.keys)
             .map_err(|_| OidcBrowserError::InvalidReceipt)?;
-        let claims = verified.claims().as_object().ok_or(OidcBrowserError::InvalidReceipt)?;
+        let claims = verified
+            .claims()
+            .as_object()
+            .ok_or(OidcBrowserError::InvalidReceipt)?;
         if claims.len() != 3
             || claims.get("version").and_then(Value::as_u64) != Some(1)
             || claims.get("dispatch").and_then(Value::as_str) != Some("launched")
@@ -303,8 +328,7 @@ impl OidcBrowserConfiguration {
         {
             return Err(OidcBrowserError::BindingMismatch);
         }
-        digest(compact.as_bytes(), MAX_RECEIPT_BYTES)
-            .map_err(|_| OidcBrowserError::InvalidReceipt)
+        digest(compact.as_bytes(), MAX_RECEIPT_BYTES).map_err(|_| OidcBrowserError::InvalidReceipt)
     }
 }
 
@@ -322,7 +346,9 @@ impl OidcBrowserLaunchReceipt {
         {
             return Err(OidcBrowserError::InvalidReceipt);
         }
-        Ok(Self { compact: SecretString::from_string(compact.to_owned()) })
+        Ok(Self {
+            compact: SecretString::from_string(compact.to_owned()),
+        })
     }
 }
 
@@ -372,49 +398,97 @@ impl<'a> OidcBrowserAuthorizationLaunch<'a> {
         deadline: Time,
     ) -> Result<Self, OidcBrowserError> {
         let facts = OidcBrowserRequestBinding {
-            capability, policy_binding, deadline,
+            capability,
+            policy_binding,
+            deadline,
             url_digest: pending.url_digest,
             target_digest: pending.target_digest,
             created_at: pending.created_at,
             expires_at: pending.expires_at,
         };
         let request_digest = configuration.request_digest(
-            flow, pending.configuration.authorization_endpoint.as_str(), &facts,
+            flow,
+            pending.configuration.authorization_endpoint.as_str(),
+            &facts,
         )?;
         Ok(Self {
-            pending, configuration, flow, capability, policy_binding, deadline, request_digest,
+            pending,
+            configuration,
+            flow,
+            capability,
+            policy_binding,
+            deadline,
+            request_digest,
         })
     }
 
-    pub const fn method(&self) -> &'static str { "GET" }
+    pub const fn method(&self) -> &'static str {
+        "GET"
+    }
     pub fn authorization_endpoint(&self) -> &str {
         self.pending.configuration.authorization_endpoint.as_str()
     }
     /// Contains state and nonce. The adapter must not log these sealed bytes.
-    pub fn authorization_url(&self) -> &str { self.pending.authorization_url() }
-    pub fn request_target(&self) -> &str { self.pending.request_target() }
-    pub fn authorization_url_digest(&self) -> &[u8; 32] { &self.pending.url_digest }
-    pub fn request_target_digest(&self) -> &[u8; 32] { &self.pending.target_digest }
-    pub const fn request_digest(&self) -> [u8; 32] { self.request_digest }
-    pub const fn capability(&self) -> PersistentBlobRevision { self.capability }
-    pub fn browser_session_reference(&self) -> &str { self.flow.session.as_str() }
-    pub const fn deadline(&self) -> Time { self.deadline }
-    pub fn expires_at(&self) -> SystemTime { self.pending.expires_at }
-    pub fn issuer(&self) -> &str { self.pending.configuration.profile.idp_issuer() }
-    pub fn client_id(&self) -> &str { self.pending.configuration.profile.idp_client_id() }
-    pub fn redirect_uri(&self) -> &str { &self.pending.configuration.redirect_uri }
-    pub const fn policy_binding_digest(&self) -> &[u8; 32] { &self.policy_binding }
-    pub fn adapter_artifact_digest(&self) -> &[u8; 32] { &self.configuration.artifact_digest }
+    pub fn authorization_url(&self) -> &str {
+        self.pending.authorization_url()
+    }
+    pub fn request_target(&self) -> &str {
+        self.pending.request_target()
+    }
+    pub fn authorization_url_digest(&self) -> &[u8; 32] {
+        &self.pending.url_digest
+    }
+    pub fn request_target_digest(&self) -> &[u8; 32] {
+        &self.pending.target_digest
+    }
+    pub const fn request_digest(&self) -> [u8; 32] {
+        self.request_digest
+    }
+    pub const fn capability(&self) -> PersistentBlobRevision {
+        self.capability
+    }
+    pub fn browser_session_reference(&self) -> &str {
+        self.flow.session.as_str()
+    }
+    pub const fn deadline(&self) -> Time {
+        self.deadline
+    }
+    pub fn expires_at(&self) -> SystemTime {
+        self.pending.expires_at
+    }
+    pub fn issuer(&self) -> &str {
+        self.pending.configuration.profile.idp_issuer()
+    }
+    pub fn client_id(&self) -> &str {
+        self.pending.configuration.profile.idp_client_id()
+    }
+    pub fn redirect_uri(&self) -> &str {
+        &self.pending.configuration.redirect_uri
+    }
+    pub const fn policy_binding_digest(&self) -> &[u8; 32] {
+        &self.policy_binding
+    }
+    pub fn adapter_artifact_digest(&self) -> &[u8; 32] {
+        &self.configuration.artifact_digest
+    }
     pub fn adapter_configuration_digest(&self) -> &[u8; 32] {
         &self.configuration.configuration_digest
     }
-    pub fn adapter_generation(&self) -> u64 { self.configuration.adapter_generation }
-    pub fn receipt_verifier_id(&self) -> &str { &self.configuration.verifier.id }
+    pub fn adapter_generation(&self) -> u64 {
+        self.configuration.adapter_generation
+    }
+    pub fn receipt_verifier_id(&self) -> &str {
+        &self.configuration.verifier.id
+    }
     pub fn receipt_provider_generation(&self) -> u64 {
         self.configuration.verifier.provider_generation
     }
-    pub fn receipt_key_generation(&self) -> u64 { self.flow.key_generation }
-    pub fn receipt_key_digest(&self) -> &[u8; 32] { &self.flow.key_digest }
+    pub fn receipt_key_generation(&self) -> u64 {
+        self.flow.key_generation
+    }
+    pub fn receipt_key_digest(&self) -> &[u8; 32] {
+        &self.flow.key_digest
+    }
 }
 
 pub(super) struct OidcBrowserFlowBinding {
@@ -464,7 +538,8 @@ fn append_text(bytes: &mut Vec<u8>, text: &str) -> Result<(), OidcBrowserError> 
 }
 
 fn append_time(bytes: &mut Vec<u8>, time: SystemTime) -> Result<(), OidcBrowserError> {
-    let duration: Duration = time.duration_since(SystemTime::UNIX_EPOCH)
+    let duration: Duration = time
+        .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| OidcBrowserError::InvalidLifetime)?;
     bytes.extend_from_slice(&duration.as_secs().to_be_bytes());
     bytes.extend_from_slice(&duration.subsec_nanos().to_be_bytes());

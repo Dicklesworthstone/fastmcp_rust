@@ -1232,7 +1232,8 @@ mod tests {
         {
             let futures: Vec<BoxFuture<'_, McpResult<i32>>> =
                 vec![Box::pin(std::future::pending())];
-            let mut future = std::pin::pin!(quorum_timeout(&cx, 1, Duration::from_secs(60), futures));
+            let mut future =
+                std::pin::pin!(quorum_timeout(&cx, 1, Duration::from_secs(60), futures));
             assert!(future.as_mut().poll(&mut task_cx).is_pending());
             assert_eq!(counter.wakes.load(Ordering::Relaxed), 0);
         }

@@ -350,11 +350,8 @@ fn live_tool_numeric_marker_uses_exact_post_echo_and_typed_caller_identity() {
                     let sent = &request["params"]["_meta"]["progressToken"];
                     assert_eq!(sent.to_string(), "4.2e+1");
                     let mut event = progress(1);
-                    event["params"]["progressToken"] = if exact_echo {
-                        sent.clone()
-                    } else {
-                        json!(42)
-                    };
+                    event["params"]["progressToken"] =
+                        if exact_echo { sent.clone() } else { json!(42) };
                     frames(&mut stream, &[event, terminal(&request, 0)]).await;
                 },
             ))
@@ -678,7 +675,12 @@ fn live_tool_log_notifications_require_opt_in_and_respect_configured_floor() {
     for (configured, expected_wire, sent_level, succeeds) in [
         (None, None, "info", false),
         (Some(LoggingLevel::Warning), Some("warning"), "info", false),
-        (Some(LoggingLevel::Warning), Some("warning"), "warning", true),
+        (
+            Some(LoggingLevel::Warning),
+            Some("warning"),
+            "warning",
+            true,
+        ),
     ] {
         run(async {
             let cx = Cx::current().unwrap();

@@ -139,7 +139,10 @@ impl BeadRow {
     fn matches_owner(&self, package: &str, role: &str) -> bool {
         if package == "FND-01"
             && role == "I"
-            && self.labels.iter().any(|label| label == "criteria-superseded")
+            && self
+                .labels
+                .iter()
+                .any(|label| label == "criteria-superseded")
             && self.owning_package().is_none()
         {
             return true;
@@ -150,7 +153,10 @@ impl BeadRow {
             ADMITTED_LABEL_ALIASES
                 .iter()
                 .find(|(id, _)| *id == package)
-                .map_or_else(|| canonical_label(package), |(_, alias)| (*alias).to_owned())
+                .map_or_else(
+                    || canonical_label(package),
+                    |(_, alias)| (*alias).to_owned(),
+                )
         };
         self.labels
             .iter()
@@ -229,7 +235,10 @@ pub fn parse_export(text: &str, subject: &str) -> Result<Projection, Diagnostic>
                 Code::SchemaInvalid,
                 subject,
                 "id",
-                format!("line {}: empty, whitespace-containing or duplicate issue ID", number + 1),
+                format!(
+                    "line {}: empty, whitespace-containing or duplicate issue ID",
+                    number + 1
+                ),
             ));
         }
         projection.row_count += 1;

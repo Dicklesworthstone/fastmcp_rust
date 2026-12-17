@@ -69,10 +69,10 @@ impl PreparedProxyMemoryTaskRequest {
                 let request =
                     CoreRequest::decode(ProtocolEra::Modern2026, "tools/call", Some(&parameters))
                         .map_err(|error| {
-                            McpError::invalid_params(format!(
-                                "Invalid native proxy Tasks call: {error}"
-                            ))
-                        })?;
+                        McpError::invalid_params(format!(
+                            "Invalid native proxy Tasks call: {error}"
+                        ))
+                    })?;
                 let result = Box::new(MemoryCoreRequest {
                     backend,
                     allow_tasks: true,
@@ -83,9 +83,9 @@ impl PreparedProxyMemoryTaskRequest {
                     CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) => {
                         FinalToolCallOutcome::Complete(result)
                     }
-                    CoreResult::Final(FinalCoreResult::ToolsCallInputRequired { result, .. }) => {
-                        FinalToolCallOutcome::InputRequired(result)
-                    }
+                    CoreResult::Final(FinalCoreResult::ToolsCallInputRequired {
+                        result, ..
+                    }) => FinalToolCallOutcome::InputRequired(result),
                     CoreResult::Final(FinalCoreResult::ToolsCallTask { result }) => {
                         FinalToolCallOutcome::Task(result)
                     }
@@ -107,48 +107,53 @@ impl PreparedProxyMemoryTaskRequest {
             let _ = turn.client.take_server_notifications();
             let cancellation = McpRequestCancellation::new();
             let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
-            let outcome = Box::pin(drive_native_request(ctx, &cancellation, &backend.stop, async {
-                match operation {
-                    ProxyFinalTaskOperation::Get { task_id } => turn
-                        .client
-                        .get_task_final_with_metadata(
-                            ctx.cx(),
-                            &cancellation,
-                            task_id,
-                            metadata,
-                            &mut forward_log,
-                        )
-                        .await
-                        .map(ProxyFinalTaskResponse::Get),
-                    ProxyFinalTaskOperation::Update {
-                        task,
-                        input_responses,
-                    } => turn
-                        .client
-                        .update_task_final_with_metadata(
-                            ctx.cx(),
-                            &cancellation,
-                            &task,
+            let outcome = Box::pin(drive_native_request(
+                ctx,
+                &cancellation,
+                &backend.stop,
+                async {
+                    match operation {
+                        ProxyFinalTaskOperation::Get { task_id } => turn
+                            .client
+                            .get_task_final_with_metadata(
+                                ctx.cx(),
+                                &cancellation,
+                                task_id,
+                                metadata,
+                                &mut forward_log,
+                            )
+                            .await
+                            .map(ProxyFinalTaskResponse::Get),
+                        ProxyFinalTaskOperation::Update {
+                            task,
                             input_responses,
-                            metadata,
-                            &mut forward_log,
-                        )
-                        .await
-                        .map(ProxyFinalTaskResponse::Update),
-                    ProxyFinalTaskOperation::Cancel { task_id } => turn
-                        .client
-                        .cancel_task_final_with_metadata(
-                            ctx.cx(),
-                            &cancellation,
-                            task_id,
-                            metadata,
-                            &mut forward_log,
-                        )
-                        .await
-                        .map(ProxyFinalTaskResponse::Cancel),
-                    ProxyFinalTaskOperation::CallTool { .. } => unreachable!("handled above"),
-                }
-            }))
+                        } => turn
+                            .client
+                            .update_task_final_with_metadata(
+                                ctx.cx(),
+                                &cancellation,
+                                &task,
+                                input_responses,
+                                metadata,
+                                &mut forward_log,
+                            )
+                            .await
+                            .map(ProxyFinalTaskResponse::Update),
+                        ProxyFinalTaskOperation::Cancel { task_id } => turn
+                            .client
+                            .cancel_task_final_with_metadata(
+                                ctx.cx(),
+                                &cancellation,
+                                task_id,
+                                metadata,
+                                &mut forward_log,
+                            )
+                            .await
+                            .map(ProxyFinalTaskResponse::Cancel),
+                        ProxyFinalTaskOperation::CallTool { .. } => unreachable!("handled above"),
+                    }
+                },
+            ))
             .await;
             let _ = turn.client.take_server_notifications();
             let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;

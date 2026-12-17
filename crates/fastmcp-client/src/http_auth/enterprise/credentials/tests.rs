@@ -675,7 +675,10 @@ impl CredentialStoreFixture {
         completion: impl FnOnce() + Send + 'static,
     ) {
         let mut next = self.blobs.next_read_completion.lock().unwrap();
-        assert!(next.is_none(), "previous read completion has not been consumed");
+        assert!(
+            next.is_none(),
+            "previous read completion has not been consumed"
+        );
         *next = Some(Box::new(completion));
     }
 
@@ -696,11 +699,15 @@ impl CredentialStoreFixture {
     }
 
     pub(in crate::http_auth::enterprise) fn lose_next_commit_response(&self) {
-        self.blobs.lose_commit_response.store(true, Ordering::Release);
+        self.blobs
+            .lose_commit_response
+            .store(true, Ordering::Release);
     }
 
     pub(in crate::http_auth::enterprise) fn corrupt_next_read_receipt(&self) {
-        self.blobs.corrupt_read_receipt.store(true, Ordering::Release);
+        self.blobs
+            .corrupt_read_receipt
+            .store(true, Ordering::Release);
     }
 
     pub(in crate::http_auth::enterprise) fn current_revision(

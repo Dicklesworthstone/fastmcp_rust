@@ -890,9 +890,7 @@ mod acknowledged_input_custody {
             )))
         }
 
-        fn input_context(
-            &self,
-        ) -> McpResult<(crate::ReverseRequestHandlers, serde_json::Value)> {
+        fn input_context(&self) -> McpResult<(crate::ReverseRequestHandlers, serde_json::Value)> {
             Ok((self.handlers.clone(), json!({"roots": {}})))
         }
 
@@ -945,15 +943,12 @@ mod acknowledged_input_custody {
             let observed = Arc::clone(&calls);
             let owners = Arc::new(Mutex::new(Vec::new()));
             let retained = Arc::clone(&owners);
-            let handlers = crate::ReverseRequestHandlers::new().with_modern_roots_list(
-                move |_, owner, _| {
+            let handlers =
+                crate::ReverseRequestHandlers::new().with_modern_roots_list(move |_, owner, _| {
                     observed.fetch_add(1, Ordering::SeqCst);
                     retained.lock().unwrap().push(owner);
-                    Box::pin(async {
-                        Ok(crate::FinalEmbeddedRootsListResult { roots: vec![] })
-                    })
-                },
-            );
+                    Box::pin(async { Ok(crate::FinalEmbeddedRootsListResult { roots: vec![] }) })
+                });
             let mut transport = UpdateBoundary {
                 handlers,
                 acknowledged,
@@ -961,12 +956,8 @@ mod acknowledged_input_custody {
                 updates: 0,
             };
             let policy = FinalTaskDrivePolicy::new(
-                FinalTaskWaitPolicy::new(
-                    Duration::from_secs(2),
-                    4,
-                    Duration::from_millis(1),
-                )
-                .unwrap(),
+                FinalTaskWaitPolicy::new(Duration::from_secs(2), 4, Duration::from_millis(1))
+                    .unwrap(),
                 2,
                 4,
                 4096,

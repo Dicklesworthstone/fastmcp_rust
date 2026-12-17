@@ -430,7 +430,10 @@ impl ManagedHttpClient {
                                 server_catalogs.map(|(binding, allow_prompts)| {
                                     let discovered =
                                         client.server_discovery().is_some_and(|discovery| {
-                                            discovery.capabilities().entries().contains_key("prompts")
+                                            discovery
+                                                .capabilities()
+                                                .entries()
+                                                .contains_key("prompts")
                                         });
                                     (binding, allow_prompts && discovered)
                                 });

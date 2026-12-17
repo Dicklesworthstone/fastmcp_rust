@@ -516,7 +516,8 @@ impl SamplingToolLoop {
         expected_id: &str,
         result: &SamplingContentBlock,
     ) -> Result<(), SamplingToolLoopError> {
-        self.pending_tool_result_batch()?.accept(expected_id, result)
+        self.pending_tool_result_batch()?
+            .accept(expected_id, result)
     }
 
     /// Appends one user message consisting solely of results for the entire
@@ -685,8 +686,8 @@ impl FinalEmbeddedCreateMessageParams {
         let schemas = admit_tool_catalog(self).map_err(|_| invalid)?;
         // Dispatchers set their own execution limits. Each historical call
         // necessarily occupies at least one entry in the admitted document.
-        let used_ids = admit_history(self, &schemas, MAX_RAW_JSON_CONTAINER_ENTRIES)
-            .map_err(|_| invalid)?;
+        let used_ids =
+            admit_history(self, &schemas, MAX_RAW_JSON_CONTAINER_ENTRIES).map_err(|_| invalid)?;
         let inputs = if choice(self) == Some(FinalToolChoiceMode::None) {
             BTreeMap::new()
         } else {
@@ -695,7 +696,10 @@ impl FinalEmbeddedCreateMessageParams {
                 .map(|(name, schema)| (name, schema.input))
                 .collect()
         };
-        Ok(SamplingToolOffer(Arc::new(OfferedTools { inputs, used_ids })))
+        Ok(SamplingToolOffer(Arc::new(OfferedTools {
+            inputs,
+            used_ids,
+        })))
     }
 }
 
@@ -893,9 +897,7 @@ fn required_result_floor(
     const SINGLE_BYTE_IDS: usize = 128 - 32 - 2; // Exclude controls, quote and backslash.
     let used_single_byte_ids = used_ids
         .iter()
-        .filter(|id| {
-            matches!(id.as_bytes(), [b' '..=0x7f]) && !matches!(id.as_str(), "\"" | "\\")
-        })
+        .filter(|id| matches!(id.as_bytes(), [b' '..=0x7f]) && !matches!(id.as_str(), "\"" | "\\"))
         .count();
     let id_bytes = 3 + usize::from(used_single_byte_ids == SINGLE_BYTE_IDS);
     // Allow the smallest possible assistant call with an empty input, one
@@ -939,7 +941,10 @@ fn result_budget(
     let capacity = ceiling
         .checked_sub(usage.bytes + result_framing(count))
         .ok_or(SamplingToolLoopError::ByteLimit)?;
-    let assistant = next.messages.last().ok_or(SamplingToolLoopError::WrongPhase)?;
+    let assistant = next
+        .messages
+        .last()
+        .ok_or(SamplingToolLoopError::WrongPhase)?;
     let mut free = RawJsonUsage {
         bytes: capacity,
         entries: MAX_RAW_JSON_CONTAINER_ENTRIES
@@ -953,8 +958,7 @@ fn result_budget(
             let schema = schemas
                 .get(name)
                 .ok_or(SamplingToolLoopError::UnknownTool)?;
-            let minimum =
-                minimum_result_bytes(bounded_wire(id, ceiling)?, schema.output.is_some());
+            let minimum = minimum_result_bytes(bounded_wire(id, ceiling)?, schema.output.is_some());
             free.bytes = free
                 .bytes
                 .checked_sub(minimum)
@@ -1138,7 +1142,10 @@ mod tests {
             run.accept_response(generated),
             Err(SamplingToolLoopError::InvalidResponse)
         );
-        assert_eq!(serde_json::to_value(run.request().unwrap()).unwrap(), before);
+        assert_eq!(
+            serde_json::to_value(run.request().unwrap()).unwrap(),
+            before
+        );
         assert_eq!(run.round_count(), 0);
         run.accept_response(response(call("a"))).unwrap();
         let valid: SamplingContentBlock = serde_json::from_value(json!({
@@ -1262,7 +1269,9 @@ mod tests {
             answer.validate_for_input_responses(&changed),
             Err(FinalInputResponseCorrelationError::InvalidSamplingContent)
         );
-        answer.validate_for_input_responses(&issued.clone()).unwrap();
+        answer
+            .validate_for_input_responses(&issued.clone())
+            .unwrap();
 
         params.tools.as_mut().unwrap()[0].output_schema =
             Some(json!({"type":"object","required":"city"}));
@@ -1282,7 +1291,8 @@ mod tests {
         let with_extra = |key: &str, value| {
             let mut reply = response(json!({"type":"text","text":"ok"}));
             if let FinalSamplingMessageContent::Block(SamplingContentBlock::Text {
-                additional, ..
+                additional,
+                ..
             }) = &mut reply.content
             {
                 additional.insert(key.to_owned(), value);
@@ -1642,7 +1652,10 @@ mod tests {
                 run.submit_tool_results(vec![serde_json::from_value(result.clone()).unwrap()])
                     .unwrap();
                 expected["metadata"] = initial["metadata"].clone();
-                assert_eq!(serde_json::to_value(run.request().unwrap()).unwrap(), expected);
+                assert_eq!(
+                    serde_json::to_value(run.request().unwrap()).unwrap(),
+                    expected
+                );
             } else {
                 assert_eq!(required.unwrap_err(), SamplingToolLoopError::StructureLimit);
                 let mut auto = initial.clone();
@@ -1748,7 +1761,10 @@ mod tests {
                 run.accept_response(response(use_tool.clone())).unwrap();
                 run.submit_tool_results(vec![serde_json::from_value(result.clone()).unwrap()])
                     .unwrap();
-                assert_eq!(serde_json::to_value(run.request().unwrap()).unwrap(), expected);
+                assert_eq!(
+                    serde_json::to_value(run.request().unwrap()).unwrap(),
+                    expected
+                );
             }
         }
     }
@@ -1800,7 +1816,10 @@ mod tests {
                         batch.accept(ids[0], &results[0]).unwrap();
                     }
                     run.submit_tool_results(results.to_vec()).unwrap();
-                    assert_eq!(serde_json::to_vec(run.request().unwrap()).unwrap(), successor);
+                    assert_eq!(
+                        serde_json::to_vec(run.request().unwrap()).unwrap(),
+                        successor
+                    );
                 } else {
                     assert_eq!(step, Err(SamplingToolLoopError::ByteLimit));
                     assert_eq!(
@@ -1882,7 +1901,10 @@ mod tests {
         error.as_object_mut().unwrap().remove("structuredContent");
         run.submit_tool_results(vec![serde_json::from_value(error).unwrap()])
             .unwrap();
-        run.request().unwrap().validate_for_input_requests().unwrap();
+        run.request()
+            .unwrap()
+            .validate_for_input_requests()
+            .unwrap();
     }
 
     #[test]
@@ -1932,7 +1954,10 @@ mod tests {
             ("/messages/1/content/0/toolUseId", json!("foreign")),
             ("/messages/1/content/0/structuredContent", json!("7")),
             ("/messages/1/content/1", results[0].clone()),
-            ("/messages/1/content/1", json!({"type":"text","text":"later"})),
+            (
+                "/messages/1/content/1",
+                json!({"type":"text","text":"later"}),
+            ),
             ("/messages/1/content", json!([results[0]])),
         ] {
             let mut invalid = wire.clone();

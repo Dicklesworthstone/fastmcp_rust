@@ -311,10 +311,9 @@ fn active_aggregate_prerequisites_resolve() {
 
 #[test]
 fn retired_aggregate_prerequisite_refused() {
-    for (package, retired, expected) in [
-        (GATE, RETIRED_GATE, GATE_DRAFT),
-        (CI, RETIRED_CI, CI_DRAFT),
-    ] {
+    for (package, retired, expected) in
+        [(GATE, RETIRED_GATE, GATE_DRAFT), (CI, RETIRED_CI, CI_DRAFT)]
+    {
         let (fixture, mut rows) = aggregate_fixture("retired");
         let issue = format!("{package}-A");
         let row = rows.iter_mut().find(|r| r["id"] == issue).unwrap();
@@ -346,9 +345,12 @@ fn aggregate_reports_profile_and_instruction_drift_together() {
     let (b, joined) = run_aggregate(&fixture, &rows);
     assert!(!b.passed() && !joined.passed());
     for field in ["description.prerequisites", "profiles"] {
-        assert!(b.report.diagnostics().iter().any(|error| {
-            error.field == field && error.subject == issue
-        }));
+        assert!(
+            b.report
+                .diagnostics()
+                .iter()
+                .any(|error| { error.field == field && error.subject == issue })
+        );
     }
 }
 
@@ -378,7 +380,11 @@ fn ambiguous_issue_ids_cannot_satisfy_roles() {
     let parent = rows[0]["id"].clone();
     for invalid in [parent, serde_json::json!(""), serde_json::json!("  ")] {
         rows[1]["id"] = invalid;
-        let body = rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let body = rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
         fs::write(&export, &body).unwrap();
         let error = b_eval::run(&fixture.root, &reservation_inputs()).unwrap_err();
         assert_eq!(error.code, Code::SchemaInvalid);
@@ -423,13 +429,15 @@ fn joined_receipts_require_identical_subjects_and_exact_results() {
     let (other_a, other_b) = slices(&other);
     assert_ne!(b.plan_blob_sha1, other_b.plan_blob_sha1);
     let other_input = ManifestInput::from_b(&other_b);
-    assert!(integration::join(
-        &ManifestInput::from_a(&other_a),
-        &other_input,
-        &other_a,
-        &other_b,
-    )
-    .passed());
+    assert!(
+        integration::join(
+            &ManifestInput::from_a(&other_a),
+            &other_input,
+            &other_a,
+            &other_b,
+        )
+        .passed()
+    );
     let mixed = integration::join(&original_a, &other_input, &a, &other_b);
     assert!(!mixed.passed());
     assert_eq!(mixed.subcase("FND-02-I-03").unwrap().outcome, Outcome::Fail);
@@ -449,17 +457,25 @@ fn checker_binary_requires_the_claimed_issue_and_a_joined_plan() {
     let lease = fixture.root.join("lease.toml");
     let declaration = fixture.root.join("claim.toml");
     let run = |mode: &str, issue: &str, declared: &str, claim: Option<u64>, extra: &[&str]| {
-        fs::write(&declaration, format!(
-            "schema = '{DECLARATION_SCHEMA}'\nproject_key = '/repo'\nagent_name = 'Agent'\n\
+        fs::write(
+            &declaration,
+            format!(
+                "schema = '{DECLARATION_SCHEMA}'\nproject_key = '/repo'\nagent_name = 'Agent'\n\
              issue_id = '{declared}'\npaths = ['tools/xtask/src/main.rs']\n"
-        )).unwrap();
+            ),
+        )
+        .unwrap();
         let until = now + 7200;
-        fs::write(&lease, format!(
-            "schema = '{SNAPSHOT_SCHEMA}'\nproject_key = '/repo'\nagent_name = 'Agent'\n\
+        fs::write(
+            &lease,
+            format!(
+                "schema = '{SNAPSHOT_SCHEMA}'\nproject_key = '/repo'\nagent_name = 'Agent'\n\
              generated_at = {now}\n[[lease]]\nlease_id = 'L1'\npath = 'tools/xtask/src/main.rs'\n\
              exclusive = true\nissue_id = '{declared}'\nexpires_at = {until}\n\
              history = [{{ at = {now}, until = {until} }}]\n"
-        )).unwrap();
+            ),
+        )
+        .unwrap();
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fastmcp-xtask"));
         command
             .current_dir(&fixture.root)
@@ -530,10 +546,15 @@ fn checker_binary_requires_the_claimed_issue_and_a_joined_plan() {
     fs::write(fixture.root.join(PLAN_PATH), format!("{FIXTURE_PLAN}\n")).unwrap();
     let mixed = run("all", "", "bd-a", Some(now), &[]);
     assert!(!mixed.status.success());
-    assert!(String::from_utf8_lossy(&mixed.stdout)
-        .contains("FND-02-I-03 all-mode-joined-projection Fail"));
+    assert!(
+        String::from_utf8_lossy(&mixed.stdout)
+            .contains("FND-02-I-03 all-mode-joined-projection Fail")
+    );
     assert!(String::from_utf8_lossy(&mixed.stderr).contains("plan_blob_sha1"));
-    assert_eq!(fs::read(fixture.root.join(BEADS_EXPORT_PATH)).unwrap(), export);
+    assert_eq!(
+        fs::read(fixture.root.join(BEADS_EXPORT_PATH)).unwrap(),
+        export
+    );
 }
 
 // ----------------------------------------------------------------- positive

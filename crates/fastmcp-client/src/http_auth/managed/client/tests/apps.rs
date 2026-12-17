@@ -52,11 +52,7 @@ fn catalog_binding() -> McpAppsCatalogBinding {
     }
 }
 
-const CATALOG_METHODS: [&str; 3] = [
-    "resources/list",
-    "resources/templates/list",
-    "prompts/list",
-];
+const CATALOG_METHODS: [&str; 3] = ["resources/list", "resources/templates/list", "prompts/list"];
 
 fn apps_catalog_page(method: &str, cursor: Option<&str>) -> Value {
     let (key, mut entry) = match method {
@@ -436,7 +432,9 @@ fn managed_apps_configured_catalogs_paginate_under_original_grant_and_sandbox() 
             .await;
             assert_eq!(
                 result.unwrap(),
-                ManagedMcpAppsOutcome::TurnLimit { processed_turns: 17 }
+                ManagedMcpAppsOutcome::TurnLimit {
+                    processed_turns: 17
+                }
             );
             assert_eq!(client.cached_credential_generation(), None);
             peer.no_more(&cx).await;
@@ -540,8 +538,7 @@ fn managed_apps_catalog_cursors_cannot_enter_a_new_view_with_identical_binding()
         let peer = Peer::new().await;
         let session = peer.login(&cx).await;
         let mut client =
-            ManagedHttpClient::new(session, apps_builder(&peer), Duration::from_secs(30))
-                .unwrap();
+            ManagedHttpClient::new(session, apps_builder(&peer), Duration::from_secs(30)).unwrap();
         let options = |turns| {
             ManagedMcpAppsOptions::new(ManagedMcpAppsLimits::new(turns).unwrap())
                 .with_server_catalogs(catalog_binding(), true)
@@ -560,7 +557,10 @@ fn managed_apps_catalog_cursors_cannot_enter_a_new_view_with_identical_binding()
                 async {
                     initialize_view(&cx, &mut view).await;
                     let response = catalog_request(&cx, &mut view, "resources/list", None).await;
-                    response["result"]["nextCursor"].as_str().unwrap().to_owned()
+                    response["result"]["nextCursor"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
                 },
             ),
             async {
@@ -737,16 +737,16 @@ fn managed_apps_pending_catalog_cancellation_and_revocation_withhold_the_page() 
             if revoke {
                 assert!(matches!(
                     result,
-                    Err(ManagedMcpAppsError::Managed(ManagedHttpClientError::Session(
-                        OAuthSessionError::LoginRequired
-                    )))
+                    Err(ManagedMcpAppsError::Managed(
+                        ManagedHttpClientError::Session(OAuthSessionError::LoginRequired)
+                    ))
                 ));
             } else {
                 assert!(matches!(
                     result,
-                    Err(ManagedMcpAppsError::Managed(ManagedHttpClientError::Session(
-                        OAuthSessionError::Cancelled
-                    )))
+                    Err(ManagedMcpAppsError::Managed(
+                        ManagedHttpClientError::Session(OAuthSessionError::Cancelled)
+                    ))
                 ));
             }
             assert_eq!(client.cached_credential_generation(), None);

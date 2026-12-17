@@ -414,8 +414,7 @@ fn managed_discovery_renews_its_grant_and_withholds_cancelled_or_revoked_cache()
         let (renewed, ()) = pair(client.server_discovery(&cx), async {
             peer.token("refresh_token", true).await;
             let mut changed = discovery();
-            changed["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] =
-                json!("renewed-peer");
+            changed["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] = json!("renewed-peer");
             peer.mcp("server/discover", "access-two", changed).await;
         })
         .await;
@@ -425,8 +424,12 @@ fn managed_discovery_renews_its_grant_and_withholds_cancelled_or_revoked_cache()
         let cancellation = McpRequestCancellation::new();
         cancellation.cancel();
         assert!(matches!(
-            client.server_discovery_with_cancellation(&cx, &cancellation).await,
-            Err(ManagedHttpClientError::Session(OAuthSessionError::Cancelled))
+            client
+                .server_discovery_with_cancellation(&cx, &cancellation)
+                .await,
+            Err(ManagedHttpClientError::Session(
+                OAuthSessionError::Cancelled
+            ))
         ));
         assert_eq!(client.cached_credential_generation(), None);
         let (again, ()) = pair(client.server_discovery(&cx), peer.discovery("access-two")).await;
@@ -1971,7 +1974,10 @@ fn managed_extension_frame_budget_matches_json_and_multiline_sse() {
                     assert_eq!(result.unwrap().raw_result_source(), SOURCE);
                     assert_eq!(client.cached_credential_generation(), Some(1));
                 } else {
-                    assert!(matches!(result, Err(ManagedHttpClientError::Request { code: None })));
+                    assert!(matches!(
+                        result,
+                        Err(ManagedHttpClientError::Request { code: None })
+                    ));
                     assert_eq!(client.cached_credential_generation(), None);
                 }
                 assert_eq!(observed.load(Ordering::SeqCst), 0);
@@ -2644,8 +2650,8 @@ fn managed_extensions_notifications_use_fresh_proof_and_do_not_allocate_request_
     });
 }
 
-mod mrtr;
 mod core_recovery;
+mod mrtr;
 
 #[cfg(feature = "apps")]
 mod apps;

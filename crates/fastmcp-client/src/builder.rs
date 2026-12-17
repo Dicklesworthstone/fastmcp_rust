@@ -1221,7 +1221,8 @@ impl ClientBuilder {
         args: &[&str],
         cx: &Cx,
     ) -> McpResult<Client> {
-        let (_retry_policy, retry_deadline) = self.validated_connection_retry_plan(command, args)?;
+        let (_retry_policy, retry_deadline) =
+            self.validated_connection_retry_plan(command, args)?;
         if cx.checkpoint().is_err() {
             return Err(McpError::request_cancelled());
         }
@@ -2849,8 +2850,7 @@ exec sleep 5
     fn public_stdio_modern_only_never_falls_back_for_non_modern_errors() {
         for code in ["-32602", "1", "2147483648"] {
             let script = auto_legacy_lifecycle_script(code);
-            for (path, result) in
-                connect_on_both_initializers(ProtocolPolicy::ModernOnly, &script)
+            for (path, result) in connect_on_both_initializers(ProtocolPolicy::ModernOnly, &script)
             {
                 let error = match result {
                     Ok(mut client) => {
@@ -5196,7 +5196,9 @@ exit 73
             let builder = ClientBuilder::new().inherit_env(false).env(key, value);
             let command = "workspace-server";
             [
-                builder.clone().connect_stdio_once_with_cx(command, &[], &cx),
+                builder
+                    .clone()
+                    .connect_stdio_once_with_cx(command, &[], &cx),
                 block_on(builder.connect_stdio_with_cx(&cx, command, &[])),
             ]
             .map(|result| result.err().expect("no connection is admitted"))
@@ -5565,7 +5567,9 @@ exit 73
         client
             .ping()
             .expect("the Auto-selected legacy client remains usable");
-        client.close().expect("invalid-params fallback client cleanup");
+        client
+            .close()
+            .expect("invalid-params fallback client cleanup");
         assert_eq!(builder.selected_protocol_plan(), &state_before_connect);
     }
 

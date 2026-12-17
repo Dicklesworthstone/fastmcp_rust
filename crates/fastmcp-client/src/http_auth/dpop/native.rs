@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
-use asupersync::http::h1::{ClientError, HttpClient, HttpError, Method, RedirectPolicy, RetryPolicy};
+use asupersync::http::h1::{
+    ClientError, HttpClient, HttpError, Method, RedirectPolicy, RetryPolicy,
+};
 use asupersync::time::Sleep;
 use asupersync::tls::{Certificate, RootCertStore};
 use asupersync::types::Time;
@@ -354,10 +356,7 @@ trait BodyFrameError {
 
 impl BodyFrameError for HttpError {
     fn to_dpop_http_error(&self) -> DpopHttpError {
-        if matches!(
-            self,
-            Self::BodyTooLarge | Self::BodyTooLargeDetailed { .. }
-        ) {
+        if matches!(self, Self::BodyTooLarge | Self::BodyTooLargeDetailed { .. }) {
             DpopHttpError::BodyTooLarge
         } else {
             DpopHttpError::TransportFailed

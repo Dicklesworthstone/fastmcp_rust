@@ -275,7 +275,9 @@ fn model_tokens(request: &FinalEmbeddedCreateMessageParams) -> Result<u64, Sampl
         .max_tokens
         .as_u32()
         .map(u64::from)
-        .ok_or(SamplingRunError::Protocol(SamplingToolLoopError::TokenLimit))
+        .ok_or(SamplingRunError::Protocol(
+            SamplingToolLoopError::TokenLimit,
+        ))
 }
 
 fn minimum_tokens(per_call: u64, required: Option<usize>) -> u64 {
@@ -458,11 +460,12 @@ impl<'a> ToolResultBudget<'a> {
             .minimums
             .get(index)
             .ok_or(SamplingToolLoopError::WrongPhase)?;
-        *self.bytes += charge_reserved_bytes(&mut self.remaining, minimum, result)
-            .map_err(|error| match error {
+        *self.bytes += charge_reserved_bytes(&mut self.remaining, minimum, result).map_err(
+            |error| match error {
                 SamplingRunError::ToolResultByteLimit => self.overflow,
                 other => other,
-            })?;
+            },
+        )?;
         self.admission.accept(id, result)?;
         Ok(())
     }
@@ -538,7 +541,11 @@ fn deadline(
     timeout: Duration,
 ) -> Result<Time, SamplingRunError> {
     with_caller(cx, || {
-        check(cx, cancellation, HostBounds::new(Time::from_nanos(u64::MAX)))?;
+        check(
+            cx,
+            cancellation,
+            HostBounds::new(Time::from_nanos(u64::MAX)),
+        )?;
         require_timer(cx)?;
         let nanos =
             u64::try_from(timeout.as_nanos()).map_err(|_| SamplingRunError::InvalidLimits)?;

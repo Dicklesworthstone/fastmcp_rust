@@ -1180,7 +1180,8 @@ impl<T> std::fmt::Debug for SharedExecutorState<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // A single request handle must not print its siblings' results,
         // uncorrelated replies, or the connection's transport.
-        f.debug_struct("SharedExecutorState").finish_non_exhaustive()
+        f.debug_struct("SharedExecutorState")
+            .finish_non_exhaustive()
     }
 }
 
@@ -1371,13 +1372,16 @@ impl ResultSource {
         match self {
             Self::Frame(source) => Ok(source),
             Self::Supplied(source) => {
-                let invalid = || {
-                    McpError::invalid_request("Peer final result source is not valid JSON")
-                };
+                let invalid =
+                    || McpError::invalid_request("Peer final result source is not valid JSON");
                 // Check decoded names before a Value can discard duplicates
                 // or turn a private serde marker into a scalar.
-                admit_raw_json_for_value(source.as_bytes(), source.len(), RawJsonTopLevel::AnyValue)
-                    .map_err(|_| invalid())?;
+                admit_raw_json_for_value(
+                    source.as_bytes(),
+                    source.len(),
+                    RawJsonTopLevel::AnyValue,
+                )
+                .map_err(|_| invalid())?;
                 let admitted: Value = serde_json::from_str(&source).map_err(|_| invalid())?;
                 if result != &admitted {
                     return Err(McpError::invalid_request(
@@ -2938,13 +2942,7 @@ where
         request: Request,
         timeout_policy: SubscriptionTimeoutPolicy,
     ) -> McpResult<RequestExecution<T>> {
-        self.execute_subscription_with_retained_lifetime(
-            cx,
-            request,
-            timeout_policy,
-            None,
-            None,
-        )
+        self.execute_subscription_with_retained_lifetime(cx, request, timeout_policy, None, None)
     }
 
     /// Re-establishes a listener without renewing its original authority.
@@ -3176,7 +3174,9 @@ where
             })?;
         let absolute_deadline = timeout_policy
             .retained_absolute_deadline()
-            .map_or(absolute_deadline, |retained| absolute_deadline.min(retained));
+            .map_or(absolute_deadline, |retained| {
+                absolute_deadline.min(retained)
+            });
         let owner_dropped = OwnerDropped::new();
         #[cfg(unix)]
         let subscription_lifetime = (send_committed
@@ -3612,15 +3612,17 @@ where
             }
             if request.is_notification() {
                 #[cfg(feature = "tasks")]
-                if self.route_task_subscription_acknowledgement_locked(state, request, received_at)?
-                    || self.route_task_subscription_notification_locked(
-                        cx,
-                        state,
-                        request,
-                        frame.map(ReceivedTransportFrame::source),
-                        received_at,
-                    )?
-                {
+                if self.route_task_subscription_acknowledgement_locked(
+                    state,
+                    request,
+                    received_at,
+                )? || self.route_task_subscription_notification_locked(
+                    cx,
+                    state,
+                    request,
+                    frame.map(ReceivedTransportFrame::source),
+                    received_at,
+                )? {
                     return Ok(());
                 }
                 if self.route_stream_notification_locked(
@@ -3784,7 +3786,14 @@ where
     pub(super) fn try_take_received_response(
         &self,
         execution: &mut RequestExecution<T>,
-    ) -> McpResult<Option<(JsonRpcResponse, Option<String>, Vec<JsonRpcRequest>, Instant)>> {
+    ) -> McpResult<
+        Option<(
+            JsonRpcResponse,
+            Option<String>,
+            Vec<JsonRpcRequest>,
+            Instant,
+        )>,
+    > {
         execution.ensure_owner(&self.state)?;
         let Some((outcome, stream)) = execution.take_terminal_outcome()? else {
             return Ok(None);
@@ -9377,7 +9386,10 @@ mod tests {
                 assert_eq!(serde_json::to_vec(&retained[0]).unwrap().len(), half);
                 "Client uncorrelated-response queue is full"
             };
-            assert_eq!(executor.wait(&cx, &mut owner).unwrap_err().message, expected);
+            assert_eq!(
+                executor.wait(&cx, &mut owner).unwrap_err().message,
+                expected
+            );
             assert!(executor.pending_records().is_empty());
             assert!(executor.terminal_error().is_some());
         }
@@ -9738,7 +9750,10 @@ mod tests {
 
         let event = first.pop_stream_notification().unwrap();
         assert_eq!(event.params.as_ref().unwrap()["progress"], 1);
-        assert_eq!(retained(), MAX_REQUEST_STREAM_BYTES - MAX_PEER_QUEUE_BYTES / 2);
+        assert_eq!(
+            retained(),
+            MAX_REQUEST_STREAM_BYTES - MAX_PEER_QUEUE_BYTES / 2
+        );
         drop(event);
         executor.cancel(&cx, &mut first).unwrap();
         assert_eq!(retained(), MAX_PEER_QUEUE_BYTES);
@@ -9852,7 +9867,10 @@ mod tests {
         let error = executor
             .reserve_sequential_progress(&cx, &params, &cx, None, Some(Instant::now()))
             .unwrap_err();
-        assert_eq!(error.data, Some(serde_json::json!({"timeoutSource":"absolute"})));
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({"timeoutSource":"absolute"}))
+        );
         let owner = executor
             .reserve_sequential_progress(&cx, &params, &cx, None, None)
             .unwrap()
@@ -9989,7 +10007,10 @@ mod tests {
             } else {
                 let error = outcome.unwrap_err();
                 assert_eq!(error.code, McpErrorCode::RequestCancelled);
-                assert_eq!(error.data, Some(serde_json::json!({"timeoutSource":"idle"})));
+                assert_eq!(
+                    error.data,
+                    Some(serde_json::json!({"timeoutSource":"idle"}))
+                );
             }
         }
     }
@@ -10388,8 +10409,9 @@ mod tests {
 
         fn take_queued(peer: &mut MemoryTransport, cx: &Cx) -> JsonRpcMessage {
             let mut receive = pin!(peer.recv_async(cx));
-            let std::task::Poll::Ready(Ok(message)) =
-                receive.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            let std::task::Poll::Ready(Ok(message)) = receive
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
             else {
                 panic!("a committed frame must be immediately available");
             };
@@ -10444,7 +10466,8 @@ mod tests {
             for id in [2, 3] {
                 assert_request(take_queued(&mut peer, &cx), request(id));
             }
-            peer.send(&cx, &JsonRpcMessage::Response(complete(3))).unwrap();
+            peer.send(&cx, &JsonRpcMessage::Response(complete(3)))
+                .unwrap();
             assert_eq!(executor.wait(&cx, &mut live).unwrap(), complete(3));
             assert_cancellation(&mut peer, &cx, 1);
             assert_cancellation(&mut peer, &cx, 2);
@@ -10526,11 +10549,13 @@ mod tests {
             assert_request(take_queued(&mut peer, &cx), request(3));
             assert_memory_empty(&mut peer, &cx);
             for id in [2, 1] {
-                peer.send(&cx, &JsonRpcMessage::Response(complete(id))).unwrap();
+                peer.send(&cx, &JsonRpcMessage::Response(complete(id)))
+                    .unwrap();
             }
             assert_eq!(executor.wait(&cx, &mut first).unwrap(), complete(1));
             assert_eq!(executor.wait(&cx, &mut second).unwrap(), complete(2));
-            peer.send(&cx, &JsonRpcMessage::Response(complete(3))).unwrap();
+            peer.send(&cx, &JsonRpcMessage::Response(complete(3)))
+                .unwrap();
             assert_eq!(executor.wait(&cx, &mut third).unwrap(), complete(3));
         }
 
@@ -10637,9 +10662,7 @@ mod tests {
         #[test]
         fn caller_owned_codec_refusals_allow_corrected_application_and_reverse_results() {
             let cx = Cx::for_testing();
-            let (transport, mut peer) = MemoryTransportBuilder::new()
-                .max_message_size(256)
-                .build();
+            let (transport, mut peer) = MemoryTransportBuilder::new().max_message_size(256).build();
             let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Legacy2024);
             let _sibling = executor.execute(&cx, request(1)).unwrap();
             assert_request(take_queued(&mut peer, &cx), request(1));
@@ -10822,7 +10845,8 @@ mod tests {
             );
             executor.poll_timeouts_at(&caller, Instant::now()).unwrap();
             assert_memory_empty(&mut peer, &live);
-            peer.send(&live, &JsonRpcMessage::Response(complete(2))).unwrap();
+            peer.send(&live, &JsonRpcMessage::Response(complete(2)))
+                .unwrap();
             assert_eq!(executor.wait(&live, &mut sibling).unwrap(), complete(2));
             assert_cancellation(&mut peer, &live, 1);
             assert_eq!(executor.take_cancellation_events().len(), 1);
@@ -10988,7 +11012,8 @@ mod tests {
                 peer.send(&cx, &legacy_reverse_request(700)).unwrap();
                 executor.drive(&cx).unwrap();
                 assert_request(take_queued(&mut peer, &cx), request(1));
-                peer.send(&cx, &JsonRpcMessage::Response(complete(1))).unwrap();
+                peer.send(&cx, &JsonRpcMessage::Response(complete(1)))
+                    .unwrap();
                 let caller =
                     Cx::for_testing_with_budget(asupersync::Budget::new().with_poll_quota(quota));
                 let result = executor.drive(&caller);
@@ -11092,7 +11117,9 @@ mod tests {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 if let Some(limit) = observation.block_at {
-                    let count = limit.saturating_sub(observation.bytes.len()).min(bytes.len());
+                    let count = limit
+                        .saturating_sub(observation.bytes.len())
+                        .min(bytes.len());
                     if count == 0 {
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
@@ -12703,7 +12730,9 @@ mod tests {
                     .unwrap();
             };
             route(82, bad);
-            let error = executor.wait_with_raw_result(&cx, &mut rejected).unwrap_err();
+            let error = executor
+                .wait_with_raw_result(&cx, &mut rejected)
+                .unwrap_err();
             assert_eq!(error.code, McpErrorCode::InvalidRequest);
             assert_eq!(error.message, "Peer final result source is not valid JSON");
             assert!(
@@ -14992,15 +15021,11 @@ mod tests {
     fn subscription_restoration_preserves_original_absolute_deadline_and_terminal() {
         let caller = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
-        let policy = SubscriptionTimeoutPolicy::new(
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-        )
-        .unwrap();
-        let original = RequestExecutor::with_protocol_era(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let policy =
+            SubscriptionTimeoutPolicy::new(Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let original =
+            RequestExecutor::with_protocol_era(ScriptedTransport::new([]), ProtocolEra::Modern2026);
         let first = original
             .execute_subscription_with_retained_lifetime(
                 &caller,
@@ -15011,10 +15036,8 @@ mod tests {
             )
             .unwrap();
         let lifetime = first.subscription_lifetime().unwrap();
-        let replacement = RequestExecutor::with_protocol_era(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let replacement =
+            RequestExecutor::with_protocol_era(ScriptedTransport::new([]), ProtocolEra::Modern2026);
         let mut restored = replacement
             .execute_subscription_with_retained_lifetime(
                 &lifetime.caller,
@@ -15034,11 +15057,13 @@ mod tests {
         {
             let mut state = replacement.state.borrow_mut();
             let pending = state.pending.values_mut().next().unwrap();
-            assert!(RequestExecutor::<ScriptedTransport>::record_subscription_activity_at(
-                pending,
-                lifetime.absolute_deadline - Duration::from_nanos(1),
-            )
-            .unwrap());
+            assert!(
+                RequestExecutor::<ScriptedTransport>::record_subscription_activity_at(
+                    pending,
+                    lifetime.absolute_deadline - Duration::from_nanos(1),
+                )
+                .unwrap()
+            );
         }
         replacement
             .poll_timeouts_at(
@@ -15051,13 +15076,19 @@ mod tests {
             .poll_timeouts_at(&caller, lifetime.absolute_deadline)
             .unwrap();
         replacement
-            .poll_timeouts_at(&caller, lifetime.absolute_deadline + Duration::from_nanos(1))
+            .poll_timeouts_at(
+                &caller,
+                lifetime.absolute_deadline + Duration::from_nanos(1),
+            )
             .unwrap();
         let events = replacement.take_cancellation_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].reason, ExecutionTerminalReason::AbsoluteTimeout);
         assert_eq!(
-            replacement.try_take_response(&mut restored).unwrap_err().data,
+            replacement
+                .try_take_response(&mut restored)
+                .unwrap_err()
+                .data,
             Some(serde_json::json!({"timeoutSource": "absolute"}))
         );
         assert!(replacement.pending_records().is_empty());
@@ -15069,10 +15100,8 @@ mod tests {
     fn subscription_restoration_refuses_expired_lifetime_without_sending() {
         let caller = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
-        let executor = RequestExecutor::with_protocol_era(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let executor =
+            RequestExecutor::with_protocol_era(ScriptedTransport::new([]), ProtocolEra::Modern2026);
         let before = executor.pending_records();
         let error = executor
             .execute_subscription_with_retained_lifetime(
@@ -15083,7 +15112,10 @@ mod tests {
                 Some(Instant::now()),
             )
             .unwrap_err();
-        assert_eq!(error.data, Some(serde_json::json!({"timeoutSource": "absolute"})));
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({"timeoutSource": "absolute"}))
+        );
         assert_eq!(executor.pending_records(), before);
         assert!(executor.state.borrow().transport.sent.is_empty());
         assert_eq!(executor.state.borrow().next_generation, 0);
@@ -15102,14 +15134,11 @@ mod tests {
             .with_timer_driver(TimerDriverHandle::with_virtual_clock(Arc::clone(&clock)))
             .build()
             .unwrap();
-        let originating = runtime.request_cx_with_budget(
-            Budget::INFINITE.with_deadline(Time::from_nanos(10_000_000)),
-        );
+        let originating = runtime
+            .request_cx_with_budget(Budget::INFINITE.with_deadline(Time::from_nanos(10_000_000)));
         let fresh = Cx::for_testing();
-        let original = RequestExecutor::with_protocol_era(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let original =
+            RequestExecutor::with_protocol_era(ScriptedTransport::new([]), ProtocolEra::Modern2026);
         let cancellation = McpRequestCancellation::new();
         let first = original
             .execute_subscription_with_retained_lifetime(
@@ -15121,10 +15150,8 @@ mod tests {
             )
             .unwrap();
         let lifetime = first.subscription_lifetime().unwrap();
-        let replacement = RequestExecutor::with_protocol_era(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let replacement =
+            RequestExecutor::with_protocol_era(ScriptedTransport::new([]), ProtocolEra::Modern2026);
         let mut restored = replacement
             .execute_subscription_with_retained_lifetime(
                 &lifetime.caller,
@@ -15143,7 +15170,10 @@ mod tests {
         replacement.poll_timeouts_at(&fresh, observed_at).unwrap();
         assert!(replacement.pending_records().is_empty());
         assert_eq!(
-            replacement.try_take_response(&mut restored).unwrap_err().code,
+            replacement
+                .try_take_response(&mut restored)
+                .unwrap_err()
+                .code,
             McpErrorCode::RequestCancelled
         );
         let sent = replacement.state.borrow().transport.sent.len();
@@ -15174,10 +15204,8 @@ mod tests {
     fn subscription_restoration_preserves_original_cancellation_token() {
         let caller = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
-        let original = RequestExecutor::with_protocol_era(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let original =
+            RequestExecutor::with_protocol_era(ScriptedTransport::new([]), ProtocolEra::Modern2026);
         let first = original
             .execute_subscription_with_retained_lifetime(
                 &caller,
@@ -15190,10 +15218,8 @@ mod tests {
         let lifetime = first.subscription_lifetime().unwrap();
         cancellation.cancel();
         assert!(lifetime.is_stopped());
-        let replacement = RequestExecutor::with_protocol_era(
-            ScriptedTransport::new([]),
-            ProtocolEra::Modern2026,
-        );
+        let replacement =
+            RequestExecutor::with_protocol_era(ScriptedTransport::new([]), ProtocolEra::Modern2026);
         assert!(
             replacement
                 .execute_subscription_with_retained_lifetime(

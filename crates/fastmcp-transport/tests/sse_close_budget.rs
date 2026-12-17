@@ -309,7 +309,10 @@ mod ingress_budget {
             assert_eq!(snapshot(&effects).bytes, before.bytes + 1);
             if tail.is_empty() {
                 // The one byte was the start of the new field, not a delimiter.
-                assert!(matches!(reader.read_event(&live), Err(TransportError::Closed)));
+                assert!(matches!(
+                    reader.read_event(&live),
+                    Err(TransportError::Closed)
+                ));
             } else {
                 assert_eq!(reader.read_event(&live).unwrap().unwrap().data, "second");
                 assert!(reader.read_event(&live).unwrap().is_none());
@@ -408,7 +411,10 @@ mod ingress_budget {
         assert_eq!(client.establish(&live).unwrap(), "/original");
         let caller = Cx::for_testing();
         control.lock().expect("read control").cancel_after_progress = Some(caller.clone());
-        assert!(matches!(client.recv(&caller), Err(TransportError::Cancelled)));
+        assert!(matches!(
+            client.recv(&caller),
+            Err(TransportError::Cancelled)
+        ));
         assert_eq!(posts.load(Ordering::SeqCst), 0);
         let ping = JsonRpcMessage::Request(JsonRpcRequest::new("ping", None, 41_i64));
         client.send(&live, &ping).unwrap();
@@ -934,8 +940,8 @@ mod egress_budget {
                     .to_bytes()
                     .expect("message")
             }
-            Operation::Comment => b": alive\n".to_vec(),
-            Operation::KeepAlive => b": keep-alive\n".to_vec(),
+            Operation::Comment => b": alive\n\n".to_vec(),
+            Operation::KeepAlive => b": keep-alive\n\n".to_vec(),
         }
     }
 
@@ -1073,7 +1079,7 @@ mod egress_budget {
             Err(TransportError::Cancelled)
         ));
         let stopped = snapshot(&effects);
-        assert_eq!(stopped.bytes, b": keep-alive\n");
+        assert_eq!(stopped.bytes, b": keep-alive\n\n");
         assert_eq!(stopped.flushes, 0);
         assert!(matches!(
             writer.keep_alive(&Cx::for_testing()),
@@ -1092,12 +1098,15 @@ mod egress_budget {
             .keep_alive(&cx)
             .expect("the frame was already committed");
         assert!(cx.is_cancel_requested());
-        assert_eq!(snapshot(&effects).bytes, b": keep-alive\n");
+        assert_eq!(snapshot(&effects).bytes, b": keep-alive\n\n");
         assert_eq!(snapshot(&effects).flushes, 1);
         writer
             .keep_alive(&Cx::for_testing())
             .expect("successful commit did not poison the stream");
-        assert_eq!(snapshot(&effects).bytes, b": keep-alive\n: keep-alive\n");
+        assert_eq!(
+            snapshot(&effects).bytes,
+            b": keep-alive\n\n: keep-alive\n\n"
+        );
     }
 
     #[test]

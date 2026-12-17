@@ -546,10 +546,7 @@ impl fmt::Display for JsonInteger {
 
 impl From<i32> for JsonInteger {
     fn from(value: i32) -> Self {
-        Self(
-            RawValue::from_string(value.to_string())
-                .expect("formatted i32 must be valid JSON"),
-        )
+        Self(RawValue::from_string(value.to_string()).expect("formatted i32 must be valid JSON"))
     }
 }
 
@@ -561,19 +558,13 @@ impl From<fastmcp_core::McpErrorCode> for JsonInteger {
 
 impl From<i64> for JsonInteger {
     fn from(value: i64) -> Self {
-        Self(
-            RawValue::from_string(value.to_string())
-                .expect("formatted i64 must be valid JSON"),
-        )
+        Self(RawValue::from_string(value.to_string()).expect("formatted i64 must be valid JSON"))
     }
 }
 
 impl From<u64> for JsonInteger {
     fn from(value: u64) -> Self {
-        Self(
-            RawValue::from_string(value.to_string())
-                .expect("formatted u64 must be valid JSON"),
-        )
+        Self(RawValue::from_string(value.to_string()).expect("formatted u64 must be valid JSON"))
     }
 }
 
@@ -1195,9 +1186,7 @@ impl<'de> Deserialize<'de> for Implementation {
         reject_explicit_null_fields(&value, &["title", "description", "websiteUrl", "icons"])
             .map_err(serde::de::Error::custom)?;
         let Value::Object(mut object) = value else {
-            return Err(serde::de::Error::custom(
-                "implementation must be an object",
-            ));
+            return Err(serde::de::Error::custom("implementation must be an object"));
         };
         let name: String = take_required_field(&mut object, "name")?;
         let version: String = take_required_field(&mut object, "version")?;
@@ -3402,7 +3391,12 @@ mod tests {
 
     #[test]
     fn json_integer_serializes_verbatim_and_to_value_yields_number() {
-        for lexeme in ["-326e2", "1e2", "-2147483648e0", "123456789012345678901234567890"] {
+        for lexeme in [
+            "-326e2",
+            "1e2",
+            "-2147483648e0",
+            "123456789012345678901234567890",
+        ] {
             let parsed = lexeme.parse::<JsonInteger>().expect("valid JSON integer");
             assert_eq!(parsed.as_str(), lexeme);
             assert_eq!(

@@ -2,6 +2,7 @@
 //!
 //! Each test is deliberately at this integration crate's root so the frozen
 //! runner can select its literal ID with `--exact`.
+#![recursion_limit = "256"]
 
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
@@ -1431,6 +1432,9 @@ fn assert_task_service_recovers_without_new_event(expired: bool) {
         )
         .expect("retained work exists before the new service starts");
     let snapshot = store.get_task_snapshot(&task_id).unwrap().unwrap();
+    let initial_notification = store
+        .latest_notification(&task_id)
+        .expect("committed initial notification must be retained");
     let previous_owner = "previous-application-instance";
     assert!(
         store
@@ -1528,11 +1532,11 @@ fn assert_task_service_recovers_without_new_event(expired: bool) {
         assert_eq!(current.generation(), snapshot.generation());
         assert_eq!(
             serde_json::to_value(current.task()).unwrap(),
-            serde_json::to_value(task).unwrap()
+            serde_json::to_value(snapshot.task()).unwrap()
         );
         assert_eq!(
             serde_json::to_value(store.latest_notification(&task_id)).unwrap(),
-            serde_json::to_value(Some(notification)).unwrap(),
+            serde_json::to_value(Some(initial_notification)).unwrap(),
         );
     }
 }

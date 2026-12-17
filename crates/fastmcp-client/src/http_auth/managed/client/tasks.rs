@@ -379,7 +379,11 @@ impl TaskCall<'_> {
                     "Task wait requires a nonzero poll count",
                 )))
             }
-            Self::Listen(request) => request.dispatch(cx, cancellation, client, id, boundary).await,
+            Self::Listen(request) => {
+                request
+                    .dispatch(cx, cancellation, client, id, boundary)
+                    .await
+            }
             Self::Watch(request) => {
                 Box::pin(request.dispatch(cx, cancellation, client, id, boundary)).await
             }

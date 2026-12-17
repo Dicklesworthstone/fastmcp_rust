@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::http_auth::dpop::native::core::stream::{StreamDecoder, StreamEvent};
-use crate::http_auth::dpop::native::core::tasks::stream::{TaskStreamDecoder, notification_options};
+use crate::http_auth::dpop::native::core::tasks::stream::{
+    TaskStreamDecoder, notification_options,
+};
 use crate::http_auth::rpc::HttpNotificationOptions;
 
 fn stream_metadata() -> FinalRequestMeta {

@@ -1096,69 +1096,72 @@ fn async_worker_real_service_keeps_committed_receipt_without_late_application_po
             let effects_in_lab = Arc::clone(&effects);
             let service_context = Arc::new(Mutex::new(None));
             let captured_service = Arc::clone(&service_context);
-            let ((), report) = asupersync::lab::run_async_under_lab(0xA51C_2026, move |cx| async move {
-                let mut running = cx
-                    .spawn(move |service_cx| async move {
-                        *captured_service.lock().unwrap() = Some(service_cx.clone());
-                        runner.resume_handoff(&service_cx, handoff).await
-                    })
-                    .unwrap();
-                store.committed.wait().await;
-                assert_eq!(store.writes.load(Ordering::SeqCst), 1);
-                assert_eq!(effects_in_lab.load(Ordering::SeqCst), 0);
-                // An ordinary wake after commit must not revalidate the now
-                // consumed lease as though a different owner stole it.
-                store.receipt_gate.pulse();
-                let mut sibling = cx.spawn(|_| async { 17usize }).unwrap();
-                assert_eq!(sibling.join(&cx).await.unwrap(), 17);
-                match interruption {
-                    ReceiptInterruption::None => {}
-                    ReceiptInterruption::AttemptCancelled => {
-                        store
-                            .provider_cx
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .unwrap()
-                            .cancel_with(CancelKind::User, None);
+            let ((), report) = asupersync::lab::run_async_under_lab(
+                0xA51C_2026,
+                move |cx| async move {
+                    let mut running = cx
+                        .spawn(move |service_cx| async move {
+                            *captured_service.lock().unwrap() = Some(service_cx.clone());
+                            runner.resume_handoff(&service_cx, handoff).await
+                        })
+                        .unwrap();
+                    store.committed.wait().await;
+                    assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+                    assert_eq!(effects_in_lab.load(Ordering::SeqCst), 0);
+                    // An ordinary wake after commit must not revalidate the now
+                    // consumed lease as though a different owner stole it.
+                    store.receipt_gate.pulse();
+                    let mut sibling = cx.spawn(|_| async { 17usize }).unwrap();
+                    assert_eq!(sibling.join(&cx).await.unwrap(), 17);
+                    match interruption {
+                        ReceiptInterruption::None => {}
+                        ReceiptInterruption::AttemptCancelled => {
+                            store
+                                .provider_cx
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .cancel_with(CancelKind::User, None);
+                        }
+                        ReceiptInterruption::ServiceCancelled => {
+                            service_context
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .cancel_with(CancelKind::User, None);
+                        }
+                        ReceiptInterruption::Revoked => {
+                            permission.0.store(false, Ordering::SeqCst);
+                        }
+                        ReceiptInterruption::Expired => {
+                            *store.clock.lock().unwrap() += StdDuration::from_secs(7_200);
+                        }
+                        ReceiptInterruption::ProviderError => {
+                            store.fail_after_admission.store(true, Ordering::SeqCst);
+                        }
                     }
-                    ReceiptInterruption::ServiceCancelled => {
-                        service_context
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .unwrap()
-                            .cancel_with(CancelKind::User, None);
+                    store.receipt_gate.pulse();
+                    let mut sibling = cx.spawn(|_| async { 23usize }).unwrap();
+                    assert_eq!(sibling.join(&cx).await.unwrap(), 23);
+                    assert_eq!(
+                        effects_in_lab.load(Ordering::SeqCst),
+                        0,
+                        "receipt remains pending: {interruption:?}"
+                    );
+                    store.receipt_gate.release();
+                    let joined = running.join(&cx).await;
+                    if matches!(interruption, ReceiptInterruption::None) {
+                        assert!(matches!(joined, Ok(Ok(()))), "{joined:?}");
                     }
-                    ReceiptInterruption::Revoked => {
-                        permission.0.store(false, Ordering::SeqCst);
-                    }
-                    ReceiptInterruption::Expired => {
-                        *store.clock.lock().unwrap() += StdDuration::from_secs(7_200);
-                    }
-                    ReceiptInterruption::ProviderError => {
-                        store.fail_after_admission.store(true, Ordering::SeqCst);
-                    }
-                }
-                store.receipt_gate.pulse();
-                let mut sibling = cx.spawn(|_| async { 23usize }).unwrap();
-                assert_eq!(sibling.join(&cx).await.unwrap(), 23);
-                assert_eq!(
-                    effects_in_lab.load(Ordering::SeqCst),
-                    0,
-                    "receipt remains pending: {interruption:?}"
-                );
-                store.receipt_gate.release();
-                let joined = running.join(&cx).await;
-                if matches!(interruption, ReceiptInterruption::None) {
-                    assert!(matches!(joined, Ok(Ok(()))), "{joined:?}");
-                }
-                assert_eq!(
-                    effects_in_lab.load(Ordering::SeqCst),
-                    usize::from(matches!(interruption, ReceiptInterruption::None)),
-                    "settlement cannot resume expired/cancelled/revoked application code: {interruption:?}"
-                );
-            });
+                    assert_eq!(
+                        effects_in_lab.load(Ordering::SeqCst),
+                        usize::from(matches!(interruption, ReceiptInterruption::None)),
+                        "settlement cannot resume expired/cancelled/revoked application code: {interruption:?}"
+                    );
+                },
+            );
             assert!(
                 report.lab_test_passed(),
                 "custody receipt lab run ({interruption:?}) must satisfy runtime oracles: {report:?}"

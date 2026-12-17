@@ -31,10 +31,7 @@ pub struct SubcaseOutcome {
 }
 
 /// Every declared check must appear exactly once, in order, without diagnostics.
-pub(super) fn passed_exactly(
-    observed: &[SubcaseOutcome],
-    expected: &[(&str, &str)],
-) -> bool {
+pub(super) fn passed_exactly(observed: &[SubcaseOutcome], expected: &[(&str, &str)]) -> bool {
     observed.len() == expected.len()
         && observed.iter().zip(expected).all(|(result, &(id, name))| {
             result.id == id

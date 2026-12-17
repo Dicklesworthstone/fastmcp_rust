@@ -569,7 +569,11 @@ fn planted_docs_subject_mismatch_fails() {
             "fastmcp-core/0.15.0/source",
             "fastmcp-rust URL",
         ),
-        ("Neither 0.15.0 package", "Each 0.15.0 package", "tls switch"),
+        (
+            "Neither 0.15.0 package",
+            "Each 0.15.0 package",
+            "tls switch",
+        ),
     ] {
         let changed = readme.replacen(from, to, 1);
         let error = check_published_docs(&changed, &parity).unwrap_err();

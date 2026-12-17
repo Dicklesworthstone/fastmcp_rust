@@ -49,11 +49,7 @@ impl Session {
     /// Uses the same foreground terminal and signal lifetime for a native
     /// browser login. The identity contains only operator-selected public
     /// configuration, never an authorization URL or credential.
-    pub(super) fn open_oauth(
-        cx: &Cx,
-        identity: Value,
-        budget: OperationBudget,
-    ) -> McpResult<Self> {
+    pub(super) fn open_oauth(cx: &Cx, identity: Value, budget: OperationBudget) -> McpResult<Self> {
         Self::open_for_identity(cx, identity, budget)
     }
 
@@ -248,19 +244,20 @@ impl Session {
         let mut handlers = fastmcp_client::ReverseRequestHandlers::new();
         if capabilities.sampling.is_some() {
             let reviewer = Arc::clone(&self.reviewer);
-            handlers = handlers.with_modern_sampling_create_message(move |cx, cancellation, params| {
-                let reviewer = Arc::clone(&reviewer);
-                Box::pin(async move {
-                    reviewer
-                        .respond_task_input(
-                            cx,
-                            &cancellation,
-                            "sampling/createMessage",
-                            task_sampling_parameters(params)?,
-                        )
-                        .await
-                })
-            });
+            handlers =
+                handlers.with_modern_sampling_create_message(move |cx, cancellation, params| {
+                    let reviewer = Arc::clone(&reviewer);
+                    Box::pin(async move {
+                        reviewer
+                            .respond_task_input(
+                                cx,
+                                &cancellation,
+                                "sampling/createMessage",
+                                task_sampling_parameters(params)?,
+                            )
+                            .await
+                    })
+                });
         }
         if capabilities.roots.is_some() {
             let reviewer = Arc::clone(&self.reviewer);
@@ -327,7 +324,10 @@ impl Session {
                     cancellation,
                     deadline,
                     target(parameters, "name")?,
-                    parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                    parameters
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
                     limits,
                     super::CLI_OUTPUT_MAX_BYTES,
                     respond,
@@ -360,27 +360,54 @@ impl Session {
         let operation = async {
             let result = match method {
                 "tools/call" => {
-                    client.call_tool_with_async_mrtr_retry_with_cancellation(
-                        cx, cancellation, deadline, target(&parameters, "name")?,
-                        parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
-                        limits, super::CLI_OUTPUT_MAX_BYTES, respond,
-                    ).await
+                    client
+                        .call_tool_with_async_mrtr_retry_with_cancellation(
+                            cx,
+                            cancellation,
+                            deadline,
+                            target(&parameters, "name")?,
+                            parameters
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| json!({})),
+                            limits,
+                            super::CLI_OUTPUT_MAX_BYTES,
+                            respond,
+                        )
+                        .await
                 }
                 "resources/read" => {
-                    client.read_resource_with_async_mrtr_retry_with_cancellation(
-                        cx, cancellation, deadline, target(&parameters, "uri")?,
-                        limits, super::CLI_OUTPUT_MAX_BYTES, respond,
-                    ).await
+                    client
+                        .read_resource_with_async_mrtr_retry_with_cancellation(
+                            cx,
+                            cancellation,
+                            deadline,
+                            target(&parameters, "uri")?,
+                            limits,
+                            super::CLI_OUTPUT_MAX_BYTES,
+                            respond,
+                        )
+                        .await
                 }
                 "prompts/get" => {
-                    client.get_prompt_with_async_mrtr_retry_with_cancellation(
-                        cx, cancellation, deadline, target(&parameters, "name")?,
-                        prompt_arguments(&parameters)?, limits, super::CLI_OUTPUT_MAX_BYTES, respond,
-                    ).await
+                    client
+                        .get_prompt_with_async_mrtr_retry_with_cancellation(
+                            cx,
+                            cancellation,
+                            deadline,
+                            target(&parameters, "name")?,
+                            prompt_arguments(&parameters)?,
+                            limits,
+                            super::CLI_OUTPUT_MAX_BYTES,
+                            respond,
+                        )
+                        .await
                 }
                 _ => return Err(invalid_operation()),
             };
-            result.map(CoreResult::Final).map_err(super::oauth::managed_error)
+            result
+                .map(CoreResult::Final)
+                .map_err(super::oauth::managed_error)
         };
         self.wait(cx, cancellation, operation).await
     }
@@ -726,17 +753,25 @@ impl Session {
         let respond = self.responder();
         let deadline = self.reviewer.budget.deadline;
         let creation = async {
-            Box::pin(client.call_tool_final_outcome_with_async_mrtr_retry_with_cx(
-                cx,
-                cancellation,
-                deadline,
-                target(&parameters, "name")?,
-                parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
-                respond,
-            ))
+            Box::pin(
+                client.call_tool_final_outcome_with_async_mrtr_retry_with_cx(
+                    cx,
+                    cancellation,
+                    deadline,
+                    target(&parameters, "name")?,
+                    parameters
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    respond,
+                ),
+            )
             .await
             .map_err(|error| {
-                super::operation_failure(error, "interactive Task creation failed; no action was retried")
+                super::operation_failure(
+                    error,
+                    "interactive Task creation failed; no action was retried",
+                )
             })
         };
         let created = self.wait(cx, cancellation, creation).await?;
@@ -791,16 +826,21 @@ impl Session {
         )
         .ok_or_else(|| McpError::internal_error("invalid interactive input SSE limits"))?;
         let creation = async {
-            Box::pin(client.call_tool_final_outcome_with_async_mrtr_retry(
-                cx,
-                cancellation,
-                deadline,
-                target(&parameters, "name")?,
-                parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
-                limits,
-                super::CLI_OUTPUT_MAX_BYTES,
-                respond,
-            ))
+            Box::pin(
+                client.call_tool_final_outcome_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    target(&parameters, "name")?,
+                    parameters
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    limits,
+                    super::CLI_OUTPUT_MAX_BYTES,
+                    respond,
+                ),
+            )
             .await
             .map_err(super::http_task_observation_failure)
         };
@@ -848,17 +888,25 @@ impl Session {
         let respond = self.responder();
         let deadline = self.reviewer.budget.deadline;
         let creation = async {
-            Box::pin(client.call_tool_final_outcome_with_async_mrtr_retry(
-                cx,
-                cancellation,
-                deadline,
-                target(&parameters, "name")?,
-                parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
-                respond,
-            ))
+            Box::pin(
+                client.call_tool_final_outcome_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    deadline,
+                    target(&parameters, "name")?,
+                    parameters
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    respond,
+                ),
+            )
             .await
             .map_err(|error| {
-                super::operation_failure(error, "interactive Task creation failed; no action was retried")
+                super::operation_failure(
+                    error,
+                    "interactive Task creation failed; no action was retried",
+                )
             })
         };
         let created = self.wait(cx, cancellation, creation).await?;
@@ -908,13 +956,23 @@ impl Session {
     ) -> McpResult<()> {
         let reviewer = Arc::clone(&self.reviewer);
         let operation = async {
-            let task = client.get_task_final_with_cancellation(cx, cancellation, task_id.clone())
-                .await.map_err(super::oauth::managed_error)?.task;
+            let task = client
+                .get_task_final_with_cancellation(cx, cancellation, task_id.clone())
+                .await
+                .map_err(super::oauth::managed_error)?
+                .task;
             let mut clock = super::task_poll::WatchClock::new(budget);
-            let inputs = clock.until(cx, &task, reviewer.respond_task(cx, &task_id, &task)).await??;
-            let result = clock.until(cx, &task, client.update_task_final_with_cancellation(
-                cx, cancellation, &task, inputs,
-            )).await?.map_err(super::oauth::managed_error)?;
+            let inputs = clock
+                .until(cx, &task, reviewer.respond_task(cx, &task_id, &task))
+                .await??;
+            let result = clock
+                .until(
+                    cx,
+                    &task,
+                    client.update_task_final_with_cancellation(cx, cancellation, &task, inputs),
+                )
+                .await?
+                .map_err(super::oauth::managed_error)?;
             output.write_event(cx, "update-acknowledged", &result)
         };
         self.wait(cx, cancellation, operation).await
@@ -1110,9 +1168,14 @@ impl Reviewer {
             || url.has_userinfo()
             || url.fragment().is_some()
             || url.as_str().len() > MAX_REVIEW_BYTES / 2
-            || !url.as_bytes().iter().all(|byte| (0x21..=0x7e).contains(byte))
+            || !url
+                .as_bytes()
+                .iter()
+                .all(|byte| (0x21..=0x7e).contains(byte))
         {
-            return Err(McpError::invalid_request("OAuth browser URL failed admission"));
+            return Err(McpError::invalid_request(
+                "OAuth browser URL failed admission",
+            ));
         }
         let origin = match url.port() {
             Some(port) => format!("https://{}:{port}", url.host()),
@@ -1122,7 +1185,11 @@ impl Reviewer {
             "authorization": self.identity,
             "authorizationOrigin": origin,
         }))?;
-        self.write(cx, "\nOAuth authorization review. Configuration below is inert JSON.\n").await?;
+        self.write(
+            cx,
+            "\nOAuth authorization review. Configuration below is inert JSON.\n",
+        )
+        .await?;
         self.write(cx, &review).await?;
         self.write(cx, "\nType yes to receive a private browser authorization URL, or no to stop.\nThe browser owns login and consent. Never enter credentials in this terminal.\n").await?;
         self.discard_pending_input(cx)?;
@@ -1132,9 +1199,17 @@ impl Reviewer {
         }
         admit_terminal_effects(cx, self.budget)?;
         require_editable_terminal(&self.terminal)?;
-        self.write(cx, "\nOpen this URL in your browser to authorize this one command:\n").await?;
+        self.write(
+            cx,
+            "\nOpen this URL in your browser to authorize this one command:\n",
+        )
+        .await?;
         self.write(cx, url.as_str()).await?;
-        self.write(cx, "\nWaiting for the local browser callback. Ctrl-C cancels this command.\n").await
+        self.write(
+            cx,
+            "\nWaiting for the local browser callback. Ctrl-C cancels this command.\n",
+        )
+        .await
     }
 
     /// The synthetic key is only the local terminal answer field. The SDK
@@ -1635,7 +1710,8 @@ mod tests {
         });
         let mut callback = embedded.clone();
         callback["_meta"] = json!({});
-        let parameters = task_sampling_parameters(serde_json::from_value(callback).unwrap()).unwrap();
+        let parameters =
+            task_sampling_parameters(serde_json::from_value(callback).unwrap()).unwrap();
         assert_eq!(parameters, embedded);
         let requests = json!({"input": {"method": "sampling/createMessage", "params": parameters}});
         assert!(admit_requests(&requests).is_ok());

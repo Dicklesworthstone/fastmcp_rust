@@ -181,10 +181,18 @@ pub(crate) fn metrics_response(
             .with_header("cache-control", "no-store");
     };
     #[cfg(feature = "tasks")]
-    let rendered = if server.http_config.metrics.as_ref().is_some_and(|config| config.include_tasks) {
-        let Some(tasks) = server.final_task_runtime.as_ref()
+    let rendered = if server
+        .http_config
+        .metrics
+        .as_ref()
+        .is_some_and(|config| config.include_tasks)
+    {
+        let Some(tasks) = server
+            .final_task_runtime
+            .as_ref()
             .and_then(|runtime| runtime.task_operator_handle())
-            .and_then(|handle| OperatorSnapshot::capture(&handle).ok()) else {
+            .and_then(|handle| OperatorSnapshot::capture(&handle).ok())
+        else {
             return HttpResponse::new(HttpStatus::SERVICE_UNAVAILABLE)
                 .with_header("cache-control", "no-store");
         };
@@ -214,26 +222,43 @@ mod tests {
     #[cfg(feature = "tasks")]
     #[test]
     fn task_metrics_require_explicit_installation_authorization_and_a_live_store() {
-        use crate::{HttpDiagnosticRoute, HttpServerConfig, Server};
         use crate::ProtocolPolicy;
+        use crate::{HttpDiagnosticRoute, HttpServerConfig, Server};
         let mut server = Server::new("private-metrics-server", "1").build();
-        let limiter = Arc::new(crate::HttpConnectionLimiter::for_http(2, ProtocolPolicy::ModernOnly).unwrap());
+        let limiter = Arc::new(
+            crate::HttpConnectionLimiter::for_http(2, ProtocolPolicy::ModernOnly).unwrap(),
+        );
         limiter.start_serving(&asupersync::Cx::for_testing());
         let handle = HttpOperatorHandle { limiter };
         let metrics = HttpMetricsConfig::public("/metrics");
         server.http_config = HttpServerConfig::new().metrics(metrics.clone());
-        assert_eq!(server.http_config.diagnostic_route("/metrics"), Some(HttpDiagnosticRoute::Metrics));
+        assert_eq!(
+            server.http_config.diagnostic_route("/metrics"),
+            Some(HttpDiagnosticRoute::Metrics)
+        );
         let body = metrics_response(&server, Some(&handle), true).body;
-        assert!(!std::str::from_utf8(&body).unwrap().contains("fastmcp_operator_tasks_"));
+        assert!(
+            !std::str::from_utf8(&body)
+                .unwrap()
+                .contains("fastmcp_operator_tasks_")
+        );
         server.http_config = HttpServerConfig::new().metrics(metrics.with_task_store());
         let response = metrics_response(&server, Some(&handle), true);
         assert_eq!(response.status, HttpStatus::OK);
         let body = std::str::from_utf8(&response.body).unwrap();
-        assert!(body.contains("fastmcp_operator_tasks_storage_retained_tasks{profile=\"modern\"} 0"));
+        assert!(
+            body.contains("fastmcp_operator_tasks_storage_retained_tasks{profile=\"modern\"} 0")
+        );
         assert!(!body.contains("private-metrics-server"));
         server.final_task_runtime = None;
-        assert_eq!(metrics_response(&server, Some(&handle), true).status, HttpStatus::SERVICE_UNAVAILABLE);
-        assert_eq!(metrics_response(&server, Some(&handle), false).status, HttpStatus::UNAUTHORIZED);
+        assert_eq!(
+            metrics_response(&server, Some(&handle), true).status,
+            HttpStatus::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            metrics_response(&server, Some(&handle), false).status,
+            HttpStatus::UNAUTHORIZED
+        );
     }
 
     #[test]

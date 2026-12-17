@@ -527,8 +527,7 @@ fn collect_cfg_sites_with_enclosing(src: &str) -> Vec<(CfgExpr, Vec<CfgExpr>)> {
             continue;
         }
         // Raw string literal: r#"..."# or br#"..."#
-        if (bytes[i] == b'r'
-            || (bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r'))
+        if (bytes[i] == b'r' || (bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r'))
             && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
         {
             let mut j = if bytes[i] == b'b' { i + 2 } else { i + 1 };
@@ -680,10 +679,7 @@ fn feature_table(manifest_toml: &str) -> BTreeMap<String, Vec<String>> {
     out
 }
 
-fn local_feature_closure(
-    features: &BTreeMap<String, Vec<String>>,
-    seed: &str,
-) -> BTreeSet<String> {
+fn local_feature_closure(features: &BTreeMap<String, Vec<String>>, seed: &str) -> BTreeSet<String> {
     let mut active = BTreeSet::new();
     let mut stack = vec![seed.to_owned()];
     while let Some(current) = stack.pop() {
@@ -692,7 +688,9 @@ fn local_feature_closure(
         }
         if let Some(entries) = features.get(&current) {
             for entry in entries {
-                if !entry.contains('/') && !entry.starts_with("dep:") && features.contains_key(entry)
+                if !entry.contains('/')
+                    && !entry.starts_with("dep:")
+                    && features.contains_key(entry)
                 {
                     stack.push(entry.clone());
                 }
@@ -810,7 +808,9 @@ fn every_src_gated_feature_is_satisfiable_under_single_feature_activation() {
         .get("websocket-experimental")
         .expect("fastmcp-cli declares websocket-experimental");
     assert!(
-        cli_ws.iter().any(|entry| entry == "fastmcp-server?/websocket"),
+        cli_ws
+            .iter()
+            .any(|entry| entry == "fastmcp-server?/websocket"),
         "fastmcp-cli/websocket-experimental must forward fastmcp-server?/websocket; got {cli_ws:?}"
     );
 }

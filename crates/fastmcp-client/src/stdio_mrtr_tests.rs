@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::task::Poll;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 
 use asupersync::runtime::RuntimeBuilder;
 use serde_json::{Value, json};
@@ -705,17 +705,15 @@ fn stdio_async_mrtr_all_verbs_borrow_caller_and_preserve_rounds() {
         for verb in [Verb::Tool, Verb::Resource, Verb::Prompt] {
             let installed_calls = Arc::new(AtomicUsize::new(0));
             let observed_installed = Arc::clone(&installed_calls);
-            let handlers = ReverseRequestHandlers::new().with_modern_roots_list(
-                move |_, _, _| {
-                    observed_installed.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async {
-                        Ok(FinalEmbeddedRootsListResult { roots: Vec::new() })
-                    })
-                },
-            );
+            let handlers = ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
+                observed_installed.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(FinalEmbeddedRootsListResult { roots: Vec::new() }) })
+            });
             let mut client = connected(
                 &cx,
-                builder().reverse_request_handlers(handlers).auto_initialize(true),
+                builder()
+                    .reverse_request_handlers(handlers)
+                    .auto_initialize(true),
                 MULTI_ROUND,
                 &[discovery(), verb.completed_fields().to_owned()],
             )
@@ -754,7 +752,10 @@ fn stdio_async_mrtr_all_verbs_borrow_caller_and_preserve_rounds() {
                         })
                         .await;
                         assert_eq!(caller.region_id(), expected_region);
-                        states.lock().unwrap().push(input.request_state().map(str::to_owned));
+                        states
+                            .lock()
+                            .unwrap()
+                            .push(input.request_state().map(str::to_owned));
                         answer_roots(input)
                     })
                 },
@@ -778,7 +779,8 @@ fn stdio_async_mrtr_all_verbs_borrow_caller_and_preserve_rounds() {
                 assert_eq!(&original[key], value);
             }
             assert_eq!(
-                original["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]["com.example/preserved"]["mode"],
+                original["_meta"][FINAL_CLIENT_CAPABILITIES_META_KEY]["extensions"]["com.example/preserved"]
+                    ["mode"],
                 "read",
             );
             assert!(
@@ -834,7 +836,11 @@ fn stdio_async_mrtr_pending_cancel_deadline_or_drop_publishes_no_continuation() 
                 &cx,
                 builder(),
                 REJECT_CONTINUATION,
-                &[discovery(), response(2, roots_input(1, "pending")), tools(3)],
+                &[
+                    discovery(),
+                    response(2, roots_input(1, "pending")),
+                    tools(3),
+                ],
             )
             .await;
             let cancellation = McpRequestCancellation::new();
@@ -903,8 +909,7 @@ fn stdio_async_mrtr_retains_resumed_authority_during_pending_callback_and_drop()
 
     impl Drop for ObserveDrop {
         fn drop(&mut self) {
-            *self.0.lock().unwrap() =
-                Cx::current().map(|current| current.capabilities().spawn);
+            *self.0.lock().unwrap() = Cx::current().map(|current| current.capabilities().spawn);
         }
     }
 
@@ -913,7 +918,11 @@ fn stdio_async_mrtr_retains_resumed_authority_during_pending_callback_and_drop()
             &cx,
             builder(),
             REJECT_CONTINUATION,
-            &[discovery(), response(2, roots_input(1, "pending")), tools(3)],
+            &[
+                discovery(),
+                response(2, roots_input(1, "pending")),
+                tools(3),
+            ],
         )
         .await;
         assert!(Cx::current().unwrap().capabilities().spawn);
@@ -957,8 +966,7 @@ fn stdio_async_mrtr_retains_resumed_authority_during_pending_callback_and_drop()
         assert_eq!(*dropped.lock().unwrap(), None);
 
         poll_fn(|task| {
-            let restriction =
-                Cx::push_restriction(CapSet::<false, true, true, true, true>::MASK);
+            let restriction = Cx::push_restriction(CapSet::<false, true, true, true, true>::MASK);
             assert!(operation.as_mut().poll(task).is_pending());
             assert_eq!(*polls.lock().unwrap(), [true, false]);
             drop(restriction);
@@ -1111,7 +1119,10 @@ exit 0
         let CoreResult::Legacy(LegacyCoreResult::ToolsCall(result)) = result else {
             panic!("exact legacy results must keep their selected result family");
         };
-        assert_eq!(serde_json::to_value(result).unwrap()["content"][0]["text"], "legacy result");
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["content"][0]["text"],
+            "legacy result"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(client.next_id.load(Ordering::SeqCst), 3);
         client.close_with_cx(&cx).await.unwrap();

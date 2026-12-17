@@ -765,10 +765,11 @@ fn form_byte_budget_and_invalid_numbers_are_distinct() {
                     .unwrap();
             let mut host = Host::default();
             if let Some(number) = invalid {
-                host.form.content.as_mut().unwrap().insert(
-                    "quantity".to_owned(),
-                    ElicitContentValue::Float(number),
-                );
+                host.form
+                    .content
+                    .as_mut()
+                    .unwrap()
+                    .insert("quantity".to_owned(), ElicitContentValue::Float(number));
             }
             let reply = resolve_selected_core_inputs(
                 &cx,

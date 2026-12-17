@@ -1677,9 +1677,8 @@ impl PendingSamlRefreshIdJagExchange {
                 // Clamp SAML validity to the earliest of the original SAML
                 // assertion bound and the active refresh-token expiry so a
                 // refresh token can never widen the original assertion bound.
-                let effective_saml_bound = self
-                    .saml_effective_expires_at
-                    .min(self.refresh_expires_at);
+                let effective_saml_bound =
+                    self.saml_effective_expires_at.min(self.refresh_expires_at);
                 let exchanged = SamlExchangedIdJag {
                     id_jag,
                     saml_identity: self.saml_identity,
@@ -3314,9 +3313,15 @@ pub(in crate::http_auth) mod tests {
             )),
         ]);
         let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
-        let exchanged =
-            Box::pin(exchange_test_saml(cx, &replay, &driver, &profile, &policy, assertion_id))
-                .await;
+        let exchanged = Box::pin(exchange_test_saml(
+            cx,
+            &replay,
+            &driver,
+            &profile,
+            &policy,
+            assertion_id,
+        ))
+        .await;
         let secret = EnterpriseClientSecret::try_new("reserved-saml-resource-secret").unwrap();
         let (outcome, _) = driver
             .exchange_reserved_saml_id_jag_for_access_token(
@@ -5245,7 +5250,7 @@ pub(in crate::http_auth) mod tests {
 
     #[test]
     fn authorize_http_saml_with_provider_completes_reserved_exchange_and_enforces_planted_negatives()
-    {
+     {
         use super::super::credentials::EnterpriseCredentialRole;
         use super::super::credentials::tests::CredentialStoreFixture;
         use super::super::http::EnterpriseHttpPolicy;
@@ -5253,13 +5258,13 @@ pub(in crate::http_auth) mod tests {
         use super::super::policy::EnterpriseClientAuthentication;
         use super::super::replay::IdentityAssertionFlowEvidence;
         use super::super::replay::tests::ExchangeReplayFixture;
-        use super::super::response::{
-            EnterpriseAuthorizationStage, EnterpriseHttpSamlAuthorization,
-        };
         use super::super::response::tests::{
             ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
             profile_for_http_resource, protected_exchange_provider, run_exchange_async,
             subject_mappings,
+        };
+        use super::super::response::{
+            EnterpriseAuthorizationStage, EnterpriseHttpSamlAuthorization,
         };
         use std::sync::Arc;
 
@@ -5369,7 +5374,9 @@ pub(in crate::http_auth) mod tests {
                 value: credential, ..
             } = auth_result.outcome
             else {
-                panic!("expected Success BoundBearerCredential from authorize_http_saml_with_provider");
+                panic!(
+                    "expected Success BoundBearerCredential from authorize_http_saml_with_provider"
+                );
             };
             assert_eq!(credential.resource().as_str(), resource.as_str());
             assert!(!credential.is_revoked());
@@ -5495,8 +5502,7 @@ pub(in crate::http_auth) mod tests {
             )
             .unwrap();
             let cross_poster = ScriptedExchangePoster::new(vec![]);
-            let (cross_driver, _) =
-                driver_with_poster(profile.clone(), Arc::clone(&cross_poster));
+            let (cross_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&cross_poster));
             let xml_cross = sign_saml_assertion_xml("_saml_auth_http_cross_1", "alice-corp");
             let grant_cross = policy
                 .admit_assertion_grant(
@@ -5576,7 +5582,12 @@ pub(in crate::http_auth) mod tests {
                     )
                     .unwrap();
                 ras_provider
-                    .rotate(&ras_rev, next_rev, 2, Instant::now() + Duration::from_secs(60))
+                    .rotate(
+                        &ras_rev,
+                        next_rev,
+                        2,
+                        Instant::now() + Duration::from_secs(60),
+                    )
                     .unwrap();
                 assert!(
                     pre_rotate_selection.check().is_err(),
@@ -5744,15 +5755,10 @@ pub(in crate::http_auth) mod tests {
                 )),
             ]);
             let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
-            let reserved = reserve_test_saml(
-                &cx,
-                &replay_fixture,
-                &profile,
-                &policy,
-                "_saml_s06_ok_1",
-            )
-            .await
-            .unwrap();
+            let reserved =
+                reserve_test_saml(&cx, &replay_fixture, &profile, &policy, "_saml_s06_ok_1")
+                    .await
+                    .unwrap();
             let (stage1a, _) = driver
                 .exchange_reserved_saml_grant_for_refresh_token_with_provider(
                     &cx,
@@ -5868,12 +5874,26 @@ pub(in crate::http_auth) mod tests {
             let recorded = poster.take_recorded();
             assert_eq!(recorded.len(), 4);
             let form_1a = recorded[0].body.as_str();
-            assert!(form_1a.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"));
-            assert!(form_1a.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2"));
-            assert!(form_1a.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"));
+            assert!(
+                form_1a.contains(
+                    "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"
+                )
+            );
+            assert!(
+                form_1a.contains(
+                    "subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Asaml2"
+                )
+            );
+            assert!(form_1a.contains(
+                "requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"
+            ));
             let form_1b = recorded[1].body.as_str();
-            assert!(form_1b.contains("subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"));
-            assert!(form_1b.contains("requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid-jag"));
+            assert!(form_1b.contains(
+                "subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"
+            ));
+            assert!(form_1b.contains(
+                "requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid-jag"
+            ));
             assert!(form_1b.contains("subject_token=saml-refresh-gen1-secret-value"));
 
             // 2. Planted negative (RH-5): Family revocation handle invalidates rotated
@@ -5918,7 +5938,8 @@ pub(in crate::http_auth) mod tests {
                     serde_json::to_vec(&static_replay_jag).unwrap(),
                 )),
             ]);
-            let (replay_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&replay_poster));
+            let (replay_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&replay_poster));
             let reserved_replay = reserve_test_saml(
                 &cx,
                 &replay_fixture,
@@ -6099,15 +6120,10 @@ pub(in crate::http_auth) mod tests {
                 refresh_body_gen1.clone(),
             ))]);
             let (scope_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&scope_poster));
-            let reserved_scope = reserve_test_saml(
-                &cx,
-                &replay_fixture,
-                &profile,
-                &policy,
-                "_saml_s06_scope_1",
-            )
-            .await
-            .unwrap();
+            let reserved_scope =
+                reserve_test_saml(&cx, &replay_fixture, &profile, &policy, "_saml_s06_scope_1")
+                    .await
+                    .unwrap();
             let EnterpriseResponseOutcome::Success {
                 value: scope_custody,
                 ..
@@ -6163,7 +6179,8 @@ pub(in crate::http_auth) mod tests {
     }
 
     #[test]
-    fn saml_section_06_refresh_token_enforces_scope_narrowing_boundary_reuse_invalid_grant_and_expiry_clamping() {
+    fn saml_section_06_refresh_token_enforces_scope_narrowing_boundary_reuse_invalid_grant_and_expiry_clamping()
+     {
         use super::super::credentials::EnterpriseCredentialRole;
         use super::super::credentials::tests::CredentialStoreFixture;
         use super::super::identity::EnterpriseSamlSubjectMappingTable;
@@ -6221,7 +6238,8 @@ pub(in crate::http_auth) mod tests {
             // 7. Planted negative (RH-5): Sub-second refresh lifetime ceiling is refused
             //    before credential acquisition or dispatch.
             let subsec_poster = ScriptedExchangePoster::new(vec![]);
-            let (subsec_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&subsec_poster));
+            let (subsec_driver, _) =
+                driver_with_poster(profile.clone(), Arc::clone(&subsec_poster));
             let reserved_subsec = reserve_test_saml(
                 &cx,
                 &replay_fixture,
@@ -6322,10 +6340,26 @@ pub(in crate::http_auth) mod tests {
             }))
             .unwrap();
             let narrow_poster = ScriptedExchangePoster::new(vec![
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", narrowed_refresh_body.clone())),
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", omitted_scope_jag_body)),
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", narrowed_refresh_body)),
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", widened_scope_jag_body)),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    narrowed_refresh_body.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    omitted_scope_jag_body,
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    narrowed_refresh_body,
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    widened_scope_jag_body,
+                )),
             ]);
             let (narrow_driver, _) =
                 driver_with_poster(wide_profile.clone(), Arc::clone(&narrow_poster));
@@ -6382,9 +6416,16 @@ pub(in crate::http_auth) mod tests {
             else {
                 panic!("expected narrowed ID-JAG success");
             };
-            assert_eq!(narrow_jag_ok.id_jag().granted_scopes(), &["read".to_owned()]);
             assert_eq!(
-                narrow_jag_ok.id_jag().response().id_jag().requested_scopes(),
+                narrow_jag_ok.id_jag().granted_scopes(),
+                &["read".to_owned()]
+            );
+            assert_eq!(
+                narrow_jag_ok
+                    .id_jag()
+                    .response()
+                    .id_jag()
+                    .requested_scopes(),
                 &["read".to_owned()]
             );
             let res_widen = reserve_test_saml(
@@ -6614,8 +6655,7 @@ pub(in crate::http_auth) mod tests {
                     saml_id_jag_body_for_resource(resource.as_str()),
                 )),
             ]);
-            let (short_driver, _) =
-                driver_with_poster(profile.clone(), Arc::clone(&short_poster));
+            let (short_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&short_poster));
             let res_short = reserve_test_saml(
                 &cx,
                 &replay_fixture,
@@ -6686,7 +6726,7 @@ pub(in crate::http_auth) mod tests {
 
     #[test]
     fn authorize_http_saml_with_provider_delivers_live_loopback_https_mcp_requests_and_enforces_revocation()
-    {
+     {
         use super::super::credentials::EnterpriseCredentialRole;
         use super::super::credentials::tests::CredentialStoreFixture;
         use super::super::http::EnterpriseHttpPolicy;
@@ -6694,12 +6734,12 @@ pub(in crate::http_auth) mod tests {
         use super::super::policy::EnterpriseClientAuthentication;
         use super::super::replay::IdentityAssertionFlowEvidence;
         use super::super::replay::tests::ExchangeReplayFixture;
-        use super::super::response::{
-            EnterpriseAuthorizationStage, EnterpriseHttpSamlAuthorization,
-        };
         use super::super::response::tests::{
             ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
             profile_for_http_resource, protected_exchange_provider,
+        };
+        use super::super::response::{
+            EnterpriseAuthorizationStage, EnterpriseHttpSamlAuthorization,
         };
         use crate::{ClientBuilder, ClientProtocolPlan};
         use asupersync::io::{AsyncReadExt, AsyncWriteExt};
@@ -7006,19 +7046,20 @@ pub(in crate::http_auth) mod tests {
         use super::super::http::EnterpriseHttpPolicy;
         use super::super::identity::EnterpriseSamlSubjectMappingTable;
         use super::super::policy::EnterpriseClientAuthentication;
-        use super::super::response::{
-            EnterpriseAuthorizationStage, EnterpriseHttpSamlRefreshAuthorization,
-            EnterpriseOAuthErrorCode,
-        };
         use super::super::response::tests::{
             ScriptedExchangePoster, driver_with_poster, ok_exchange_response,
             profile_for_http_resource, protected_exchange_provider, run_exchange_async,
+        };
+        use super::super::response::{
+            EnterpriseAuthorizationStage, EnterpriseHttpSamlRefreshAuthorization,
+            EnterpriseOAuthErrorCode,
         };
         use std::sync::Arc;
 
         run_exchange_async(async {
             let cx = asupersync::Cx::current().unwrap();
-            let resource = CanonicalHttpUrl::parse("https://mcp.example/saml-s06-composed").unwrap();
+            let resource =
+                CanonicalHttpUrl::parse("https://mcp.example/saml-s06-composed").unwrap();
             let profile = profile_for_http_resource(
                 &["read"],
                 EnterpriseClientAuthentication::ClientSecretBasic,
@@ -7091,11 +7132,31 @@ pub(in crate::http_auth) mod tests {
             // 1. Positive: Stage 1a followed by two consecutive composed refresh-to-HTTP
             //    rotations (gen1 -> bearer1 + gen2, gen2 -> bearer2 + gen3).
             let poster = ScriptedExchangePoster::new(vec![
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", refresh_body_gen1.clone())),
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", jag_rot1_bytes.clone())),
-                Ok(ok_exchange_response("as.example", "test-root-rev-1", access_bytes_1)),
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", jag_rot2_bytes)),
-                Ok(ok_exchange_response("as.example", "test-root-rev-1", access_bytes_2)),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    jag_rot1_bytes.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    "test-root-rev-1",
+                    access_bytes_1,
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    jag_rot2_bytes,
+                )),
+                Ok(ok_exchange_response(
+                    "as.example",
+                    "test-root-rev-1",
+                    access_bytes_2,
+                )),
             ]);
             let (driver, _) = driver_with_poster(profile.clone(), Arc::clone(&poster));
             let reserved_1 = reserve_test_saml(
@@ -7250,10 +7311,22 @@ pub(in crate::http_auth) mod tests {
             );
             stage1b_stepup_resp.status = 400;
             let stepup_poster = ScriptedExchangePoster::new(vec![
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", refresh_body_gen1.clone())),
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", jag_rot1_bytes)),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1.clone(),
+                )),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    jag_rot1_bytes,
+                )),
                 Ok(stage2_denied_resp),
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", refresh_body_gen1.clone())),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1.clone(),
+                )),
                 Ok(stage1b_stepup_resp),
             ]);
             let (stepup_driver, _) =
@@ -7308,8 +7381,14 @@ pub(in crate::http_auth) mod tests {
                 )
                 .await
                 .expect("Stage 2 access_denied must return typed Denied outcome");
-            assert_eq!(s2_deny_outcome.stage, EnterpriseAuthorizationStage::AccessToken);
-            let EnterpriseResponseOutcome::Denied { denial: s2_denial, .. } = s2_deny_outcome.outcome else {
+            assert_eq!(
+                s2_deny_outcome.stage,
+                EnterpriseAuthorizationStage::AccessToken
+            );
+            let EnterpriseResponseOutcome::Denied {
+                denial: s2_denial, ..
+            } = s2_deny_outcome.outcome
+            else {
                 panic!("expected AccessToken Denied outcome");
             };
             assert_eq!(s2_denial.code(), EnterpriseOAuthErrorCode::AccessDenied);
@@ -7384,7 +7463,11 @@ pub(in crate::http_auth) mod tests {
             );
             ig_resp.status = 400;
             let ig_poster = ScriptedExchangePoster::new(vec![
-                Ok(ok_exchange_response("idp.example", "test-root-rev-1", refresh_body_gen1.clone())),
+                Ok(ok_exchange_response(
+                    "idp.example",
+                    "test-root-rev-1",
+                    refresh_body_gen1.clone(),
+                )),
                 Ok(ig_resp),
             ]);
             let (ig_driver, _) = driver_with_poster(profile.clone(), Arc::clone(&ig_poster));
@@ -7603,16 +7686,14 @@ pub(in crate::http_auth) mod tests {
 
     #[test]
     fn authorize_http_saml_refresh_with_provider_aborts_mid_flight_on_external_family_revocation_and_narrows_scopes()
-    {
+     {
         use std::collections::VecDeque;
         use std::future::poll_fn;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         use std::task::Poll;
 
-        use fastmcp_transport::{
-            GuardedHttpFetchError, GuardedHttpFetchResponse, GuardedHttpsUrl,
-        };
+        use fastmcp_transport::{GuardedHttpFetchError, GuardedHttpFetchResponse, GuardedHttpsUrl};
 
         use super::super::credentials::EnterpriseCredentialRole;
         use super::super::credentials::tests::CredentialStoreFixture;
@@ -7629,9 +7710,8 @@ pub(in crate::http_auth) mod tests {
         };
 
         struct ParkingExchangePoster {
-            responses: Mutex<
-                VecDeque<Option<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>>,
-            >,
+            responses:
+                Mutex<VecDeque<Option<Result<GuardedHttpFetchResponse, GuardedHttpFetchError>>>>,
             recorded: Mutex<Vec<RecordedPost>>,
             parked_calls: Arc<AtomicUsize>,
         }
@@ -7790,8 +7870,10 @@ pub(in crate::http_auth) mod tests {
                 ],
                 Arc::clone(&parked_stage2),
             );
-            let (s2_driver, _) =
-                driver_with_custom_poster(profile.clone(), Arc::clone(&s2_poster) as Arc<dyn ExchangePoster>);
+            let (s2_driver, _) = driver_with_custom_poster(
+                profile.clone(),
+                Arc::clone(&s2_poster) as Arc<dyn ExchangePoster>,
+            );
             let res_s2 = reserve_test_saml(
                 &cx,
                 &replay_fixture,
@@ -8052,8 +8134,7 @@ pub(in crate::http_auth) mod tests {
             let recorded = narrow_poster.take_recorded();
             assert_eq!(recorded.len(), 3);
             assert!(
-                recorded[1].body.contains("scope=read")
-                    && !recorded[1].body.contains("write"),
+                recorded[1].body.contains("scope=read") && !recorded[1].body.contains("write"),
                 "Stage 1b POST must send narrowed scope=read only: {}",
                 recorded[1].body
             );

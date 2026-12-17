@@ -55,16 +55,36 @@ fn websocket_cli_without_feature_refuses_before_contact() {
         vec!["call", "echo", "--json"],
         vec!["read", "test://status", "--json"],
         vec!["prompt", "greeting", "--json"],
-        vec!["complete", "--prompt", "greeting", "--argument", "name", "--value", "Al", "--json"],
+        vec![
+            "complete",
+            "--prompt",
+            "greeting",
+            "--argument",
+            "name",
+            "--value",
+            "Al",
+            "--json",
+        ],
     ] {
         let mut arguments = prefix;
-        arguments.extend(["--websocket-url", &endpoint, "--protocol-policy", "modern-only"]);
+        arguments.extend([
+            "--websocket-url",
+            &endpoint,
+            "--protocol-policy",
+            "modern-only",
+        ]);
         let output = run_cli(&arguments);
         assert!(!output.status.success());
         let diagnostics = format!("{}{}", stdout_str(&output), stderr_str(&output));
         assert!(diagnostics.contains("FeatureUnavailable"), "{diagnostics}");
-        assert!(diagnostics.contains("websocket-experimental"), "{diagnostics}");
-        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            diagnostics.contains("websocket-experimental"),
+            "{diagnostics}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 
@@ -1788,8 +1808,8 @@ fn e2e_cli_durable_echo_server_task_survives_process_restart_and_enforces_reauth
         "reauthorized echo_server restart must serve recovered task {task_id}: stderr={}",
         stderr_str(&recovered)
     );
-    let recovered_doc: serde_json::Value =
-        serde_json::from_slice(&recovered.stdout).unwrap_or_else(|e| {
+    let recovered_doc: serde_json::Value = serde_json::from_slice(&recovered.stdout)
+        .unwrap_or_else(|e| {
             panic!(
                 "tasks get --json must emit valid JSON: {e}; stdout={}",
                 stdout_str(&recovered)
@@ -2065,7 +2085,13 @@ fn e2e_cli_inspect_output_file_refuses_fifo_without_a_writer() {
 
     let directory = TestTempDir::new("inspect-output-fifo");
     let path = directory.join("output.json");
-    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
     let before = path.symlink_metadata().unwrap();
     for format in ["json", "text"] {
         let output = run_cli(&fixture_server_args(
@@ -6361,13 +6387,25 @@ else:
         if mode.starts_with("poll_") {
             command.args(["tasks", "watch", task_id, "--poll", "--timeout", "5"]);
         } else if mode.starts_with("listen_") {
-            let bound = if mode == "listen_retention_extend" { "2" } else { "1" };
+            let bound = if mode == "listen_retention_extend" {
+                "2"
+            } else {
+                "1"
+            };
             let timeout = match mode {
                 "listen_stale" => "900",
                 "listen_equal" => "301",
                 _ => "5",
             };
-            command.args(["tasks", "watch", task_id, "--max-events", bound, "--timeout", timeout]);
+            command.args([
+                "tasks",
+                "watch",
+                task_id,
+                "--max-events",
+                bound,
+                "--timeout",
+                timeout,
+            ]);
         } else {
             command.args(["call", "background"]);
             if !mode.starts_with("plain_") {
@@ -6432,7 +6470,16 @@ else:
             let endpoint = std::fs::read_to_string(&ready).unwrap();
             for action in ["get", "watch"] {
                 let mut followup = Command::new(get_binary_path());
-                followup.args(["tasks", action, id, "--http-url", &endpoint, "--json", "--timeout", "5"]);
+                followup.args([
+                    "tasks",
+                    action,
+                    id,
+                    "--http-url",
+                    &endpoint,
+                    "--json",
+                    "--timeout",
+                    "5",
+                ]);
                 let result = run_with_deadline(followup, Duration::from_secs(15)).unwrap();
                 assert!(result.status.success(), "{action}: {}", stderr_str(&result));
                 let entries = documents(&result);
@@ -6520,7 +6567,10 @@ else:
             assert_eq!(docs[2]["event"], "task-updated");
             assert!(docs[2]["data"]["ttlMs"].is_null());
             assert_eq!(docs[3]["data"]["status"], "completed");
-            assert_eq!(docs[4]["data"], json!({"reason":"task-terminal","updates":2}));
+            assert_eq!(
+                docs[4]["data"],
+                json!({"reason":"task-terminal","updates":2})
+            );
         }
     }
 
@@ -6539,11 +6589,18 @@ else:
                     "{mode} http={http}: {output:?}"
                 );
                 let docs = documents(&output);
-                let gets = events.iter().filter(|event| event["request"]["method"] == "tasks/get").count();
+                let gets = events
+                    .iter()
+                    .filter(|event| event["request"]["method"] == "tasks/get")
+                    .count();
                 if mode == "listen_retention_initial" {
                     assert!(docs.is_empty());
                     assert_eq!(gets, 1);
-                    assert!(!events.iter().any(|e| e["request"]["method"] == "subscriptions/listen"));
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|e| e["request"]["method"] == "subscriptions/listen")
+                    );
                 } else {
                     assert_eq!(docs.len(), 2);
                     assert_eq!(docs[0]["event"], "snapshot");
@@ -6571,7 +6628,10 @@ else:
             if completed {
                 assert_eq!(docs.len(), 4);
                 assert_eq!(docs[2]["data"]["status"], "completed");
-                assert_eq!(docs[3]["data"], json!({"reason":"task-terminal","updates":1}));
+                assert_eq!(
+                    docs[3]["data"],
+                    json!({"reason":"task-terminal","updates":1})
+                );
             } else {
                 assert_eq!(docs.len(), expected_reads);
             }
@@ -6587,20 +6647,34 @@ else:
             let (output, events) = call(mode, true, true, &[]);
             assert_eq!(output.status.success(), success, "{mode}: {output:?}");
             let mut expected = vec![
-                "server/discover", "tasks/get", "subscriptions/listen", "tasks/get",
-                "tasks/get", "subscriptions/listen",
+                "server/discover",
+                "tasks/get",
+                "subscriptions/listen",
+                "tasks/get",
+                "tasks/get",
+                "subscriptions/listen",
             ];
             if success {
                 expected.push("tasks/get");
             }
             assert_exchange(&events, &expected);
             let docs = documents(&output);
-            let names: Vec<_> = docs.iter().map(|doc| doc["event"].as_str().unwrap()).collect();
+            let names: Vec<_> = docs
+                .iter()
+                .map(|doc| doc["event"].as_str().unwrap())
+                .collect();
             if success {
-                assert_eq!(names, [
-                    "snapshot", "watch-acknowledged", "watch-acknowledged", "watch-reconnected",
-                    "task-updated", "watch-ended",
-                ]);
+                assert_eq!(
+                    names,
+                    [
+                        "snapshot",
+                        "watch-acknowledged",
+                        "watch-acknowledged",
+                        "watch-reconnected",
+                        "task-updated",
+                        "watch-ended",
+                    ]
+                );
                 assert_eq!(docs[3]["data"]["attempt"], 1);
                 assert_eq!(docs[4]["data"]["status"], "completed");
             } else {
@@ -6612,10 +6686,18 @@ else:
     #[test]
     fn tasks_watch_listener_reconciles_stale_and_equal_notifications() {
         for http in [false, true] {
-            for mode in ["listen_stale", "listen_equal", "listen_replaced", "listen_replaced_read"] {
+            for mode in [
+                "listen_stale",
+                "listen_equal",
+                "listen_replaced",
+                "listen_replaced_read",
+            ] {
                 let (output, events) = call(mode, http, true, &[]);
                 let docs = documents(&output);
-                assert_eq!(docs[0]["event"], "snapshot", "{mode} http={http}: {output:?}");
+                assert_eq!(
+                    docs[0]["event"], "snapshot",
+                    "{mode} http={http}: {output:?}"
+                );
                 assert_eq!(docs[1]["event"], "watch-acknowledged");
                 assert!(!stdout_str(&output).contains("unconfirmed queued state"));
                 let reads = events
@@ -6632,7 +6714,10 @@ else:
                     assert_eq!(reads, 3);
                     assert_eq!(docs.len(), 4);
                     assert_eq!(docs[2]["data"]["status"], "completed");
-                    assert_eq!(docs[3]["data"], json!({"reason":"task-terminal","updates":1}));
+                    assert_eq!(
+                        docs[3]["data"],
+                        json!({"reason":"task-terminal","updates":1})
+                    );
                 }
             }
         }
@@ -6672,7 +6757,11 @@ else:
                     expected.push("tasks/get");
                 }
                 assert_exchange(&events, &expected);
-                assert_eq!(documents(&output).len(), usize::from(mode == "poll_replaced"), "invalid snapshot was emitted");
+                assert_eq!(
+                    documents(&output).len(),
+                    usize::from(mode == "poll_replaced"),
+                    "invalid snapshot was emitted"
+                );
             }
         }
     }
@@ -6681,7 +6770,10 @@ else:
     fn tasks_watch_poll_waits_one_second_when_peer_omits_its_interval() {
         let (output, events) = call("poll_with_default", false, true, &["--max-events", "1"]);
         assert!(output.status.success(), "{}", stderr_str(&output));
-        assert_exchange(&events, &["server/discover", "tasks/get", "tasks/get", "tasks/get"]);
+        assert_exchange(
+            &events,
+            &["server/discover", "tasks/get", "tasks/get", "tasks/get"],
+        );
         assert!(events[2]["elapsed_ms"].as_f64().unwrap() >= 1000.0);
         assert!(events[3]["elapsed_ms"].as_f64().unwrap() >= 1000.0);
     }
@@ -6736,7 +6828,10 @@ else:
                 assert_eq!(snapshots.len(), 2);
                 assert_eq!(snapshots[0]["status"], "working");
                 assert_eq!(snapshots[1]["taskId"], snapshots[0]["taskId"]);
-                assert_eq!(snapshots[1]["status"], if success { "completed" } else { "working" });
+                assert_eq!(
+                    snapshots[1]["status"],
+                    if success { "completed" } else { "working" }
+                );
             }
         }
     }
@@ -6943,10 +7038,21 @@ else:
     #[test]
     fn call_accept_task_receipt_can_be_used_by_separate_http_task_commands() {
         let (_, events) = call("accept_followup", true, true, &[]);
-        let methods = events.iter().map(|e| e["request"]["method"].as_str().unwrap()).collect::<Vec<_>>();
-        assert_eq!(methods, [
-            "server/discover", "tools/call", "server/discover", "tasks/get", "server/discover", "tasks/get",
-        ]);
+        let methods = events
+            .iter()
+            .map(|e| e["request"]["method"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            methods,
+            [
+                "server/discover",
+                "tools/call",
+                "server/discover",
+                "tasks/get",
+                "server/discover",
+                "tasks/get",
+            ]
+        );
     }
 
     #[test]
@@ -7055,7 +7161,14 @@ fn call_wait_without_tasks_feature_is_hidden_and_fails_before_connecting() {
     assert!(help.status.success());
     assert!(!stdout_str(&help).contains("--wait"));
     assert!(!stdout_str(&help).contains("--accept-task"));
-    let rejected = run_cli(&["call", "background", "--accept-task", "--http-url", "http://127.0.0.1:1/mcp", "--json"]);
+    let rejected = run_cli(&[
+        "call",
+        "background",
+        "--accept-task",
+        "--http-url",
+        "http://127.0.0.1:1/mcp",
+        "--json",
+    ]);
     assert!(stderr_str(&rejected).contains("--features tasks"));
     assert!(!rejected.status.success());
 }
@@ -7374,14 +7487,20 @@ else:
         ] {
             let mode = format!("scope_{method}");
             let (output, requests, saved) = inspect(&mode, http, false, Some("3"), true);
-            assert!(!output.status.success(), "{method} must reject the third page");
+            assert!(
+                !output.status.success(),
+                "{method} must reject the third page"
+            );
             assert_eq!(saved.as_deref(), Some(SAVED_REPORT));
             let error = inspect_json_stdout(&output);
             assert_eq!(error["schema"], "fastmcp.cli.error/v2");
             assert!(error.get("tools").is_none());
             assert_eq!(requests.last().unwrap()["method"], method);
             assert_eq!(
-                requests.iter().filter(|request| request["method"] == method).count(),
+                requests
+                    .iter()
+                    .filter(|request| request["method"] == method)
+                    .count(),
                 3
             );
         }
@@ -7410,7 +7529,6 @@ else:
         }
     }
 }
-
 
 #[cfg(unix)]
 mod core_watch {
@@ -7723,7 +7841,10 @@ else:
                         peer.endpoint = Some(endpoint);
                         break;
                     }
-                    assert!(started.elapsed() < Duration::from_secs(5), "HTTP watch peer did not bind");
+                    assert!(
+                        started.elapsed() < Duration::from_secs(5),
+                        "HTTP watch peer did not bind"
+                    );
                     std::thread::sleep(PROCESS_POLL_INTERVAL);
                 }
             }
@@ -7811,15 +7932,17 @@ else:
             loop {
                 let records = self.records();
                 let closed = if self.endpoint.is_some() {
-                    let subscriptions = records.iter().filter(|record| {
-                        record["request"]["method"] == "subscriptions/listen"
-                    }).collect::<Vec<_>>();
-                    !subscriptions.is_empty() && subscriptions.iter().all(|subscription| {
-                        records.iter().any(|record| {
-                            record["kind"] == "closed"
-                                && record["request_id"] == subscription["request"]["id"]
+                    let subscriptions = records
+                        .iter()
+                        .filter(|record| record["request"]["method"] == "subscriptions/listen")
+                        .collect::<Vec<_>>();
+                    !subscriptions.is_empty()
+                        && subscriptions.iter().all(|subscription| {
+                            records.iter().any(|record| {
+                                record["kind"] == "closed"
+                                    && record["request_id"] == subscription["request"]["id"]
+                            })
                         })
-                    })
                 } else {
                     records.iter().any(|record| record["kind"] == "closed")
                 };
@@ -7842,14 +7965,16 @@ else:
         }
 
         fn requests(&self) -> Vec<Value> {
-            self.records().into_iter()
+            self.records()
+                .into_iter()
                 .filter_map(|record| record.get("request").cloned())
                 .collect()
         }
 
         fn assert_one_subscription(&self) {
             let requests = self.requests();
-            let ordinary = requests.iter()
+            let ordinary = requests
+                .iter()
                 .filter(|request| request.get("id").is_some())
                 .collect::<Vec<_>>();
             assert_eq!(ordinary.len(), 2, "watch must not reconnect or retry");
@@ -7876,64 +8001,97 @@ else:
             assert!(self.endpoint.is_none());
             let started = Instant::now();
             loop {
-                let processes = self.records().into_iter()
+                let processes = self
+                    .records()
+                    .into_iter()
                     .filter(|record| record["kind"] == "started")
                     .collect::<Vec<_>>();
-                assert!(processes.len() <= expected, "watch exceeded its subprocess budget");
-                if processes.len() == expected && processes.iter().all(|process| {
-                    let pgid = u32::try_from(process["pgid"].as_u64().unwrap()).unwrap();
-                    !process_group_has_live_member(pgid).unwrap()
-                }) {
+                assert!(
+                    processes.len() <= expected,
+                    "watch exceeded its subprocess budget"
+                );
+                if processes.len() == expected
+                    && processes.iter().all(|process| {
+                        let pgid = u32::try_from(process["pgid"].as_u64().unwrap()).unwrap();
+                        !process_group_has_live_member(pgid).unwrap()
+                    })
+                {
                     break;
                 }
-                assert!(started.elapsed() < Duration::from_secs(3),
-                    "watch did not close every owned subprocess generation");
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "watch did not close every owned subprocess generation"
+                );
                 std::thread::sleep(PROCESS_POLL_INTERVAL);
             }
         }
     }
 
     fn output(peer: &Peer, max_events: u64, timeout: u64, json: bool) -> Output {
-        run_with_deadline(peer.command(max_events, timeout, json), Duration::from_secs(12))
-            .unwrap_or_else(|error| panic!("watch exceeded its outer test deadline: {error:?}"))
+        run_with_deadline(
+            peer.command(max_events, timeout, json),
+            Duration::from_secs(12),
+        )
+        .unwrap_or_else(|error| panic!("watch exceeded its outer test deadline: {error:?}"))
     }
 
     fn reconnecting_output(peer: &Peer, attempts: u32, max_events: u64, timeout: u64) -> Output {
         let mut command = peer.command(max_events, timeout, true);
-        command.arg("--reconnect-attempts").arg(attempts.to_string());
-        run_with_deadline(command, Duration::from_secs(12))
-            .unwrap_or_else(|error| panic!("recovering watch exceeded its outer deadline: {error:?}"))
+        command
+            .arg("--reconnect-attempts")
+            .arg(attempts.to_string());
+        run_with_deadline(command, Duration::from_secs(12)).unwrap_or_else(|error| {
+            panic!("recovering watch exceeded its outer deadline: {error:?}")
+        })
     }
 
     fn restarting_output(peer: &Peer, attempts: u32, max_events: u64, timeout: u64) -> Output {
         let mut command = peer.command(max_events, timeout, true);
         command.arg("--restart-attempts").arg(attempts.to_string());
-        run_with_deadline(command, Duration::from_secs(12))
-            .unwrap_or_else(|error| panic!("supervised watch exceeded its outer deadline: {error:?}"))
+        run_with_deadline(command, Duration::from_secs(12)).unwrap_or_else(|error| {
+            panic!("supervised watch exceeded its outer deadline: {error:?}")
+        })
     }
 
     fn stdio_subscriptions(peer: &Peer, expected: usize) -> Vec<Value> {
         assert!(peer.endpoint.is_none());
         let requests = peer.requests();
-        let discoveries = requests.iter()
+        let discoveries = requests
+            .iter()
             .filter(|request| request["method"] == "server/discover")
             .count();
-        assert_eq!(discoveries, expected, "every process must negotiate a fresh connection");
-        let subscriptions = requests.iter()
+        assert_eq!(
+            discoveries, expected,
+            "every process must negotiate a fresh connection"
+        );
+        let subscriptions = requests
+            .iter()
             .filter(|request| request["method"] == "subscriptions/listen")
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(subscriptions.len(), expected);
         for request in &subscriptions {
-            assert_eq!(request["params"], subscriptions[0]["params"],
-                "process replacement must retain the requested filters and metadata");
+            assert_eq!(
+                request["params"], subscriptions[0]["params"],
+                "process replacement must retain the requested filters and metadata"
+            );
         }
-        let ordinary = requests.iter().filter(|request| request.get("id").is_some())
+        let ordinary = requests
+            .iter()
+            .filter(|request| request.get("id").is_some())
             .collect::<Vec<_>>();
-        assert_eq!(ordinary.len(), expected * 2, "recovery must not replay an application request");
+        assert_eq!(
+            ordinary.len(),
+            expected * 2,
+            "recovery must not replay an application request"
+        );
         for (index, request) in ordinary.iter().enumerate() {
-            assert!(ordinary[..index].iter().all(|previous| previous["id"] != request["id"]),
-                "discovery and listeners must use fresh IDs across process generations");
+            assert!(
+                ordinary[..index]
+                    .iter()
+                    .all(|previous| previous["id"] != request["id"]),
+                "discovery and listeners must use fresh IDs across process generations"
+            );
         }
         subscriptions
     }
@@ -7941,27 +8099,51 @@ else:
     fn subscriptions(peer: &Peer, expected: usize) -> Vec<Value> {
         let requests = peer.requests();
         assert_eq!(
-            requests.iter().filter(|request| request["method"] == "server/discover").count(),
+            requests
+                .iter()
+                .filter(|request| request["method"] == "server/discover")
+                .count(),
             1,
             "recovery must preserve the already negotiated connection",
         );
-        let subscriptions = requests.into_iter()
+        let subscriptions = requests
+            .into_iter()
             .filter(|request| request["method"] == "subscriptions/listen")
             .collect::<Vec<_>>();
-        assert_eq!(subscriptions.len(), expected, "exact bounded listen attempt count");
+        assert_eq!(
+            subscriptions.len(),
+            expected,
+            "exact bounded listen attempt count"
+        );
         for (index, request) in subscriptions.iter().enumerate() {
-            assert_eq!(request["params"], subscriptions[0]["params"], "original filters and metadata stay bound");
-            assert!(subscriptions[..index].iter().all(|previous| previous["id"] != request["id"]),
-                "each replacement must have a fresh request ID");
+            assert_eq!(
+                request["params"], subscriptions[0]["params"],
+                "original filters and metadata stay bound"
+            );
+            assert!(
+                subscriptions[..index]
+                    .iter()
+                    .all(|previous| previous["id"] != request["id"]),
+                "each replacement must have a fresh request ID"
+            );
         }
-        assert!(peer.records().iter().filter(|record| record["kind"] == "request")
-            .all(|record| record["last_event_id"].is_null()), "modern recovery must not request SSE replay");
+        assert!(
+            peer.records()
+                .iter()
+                .filter(|record| record["kind"] == "request")
+                .all(|record| record["last_event_id"].is_null()),
+            "modern recovery must not request SSE replay"
+        );
         subscriptions
     }
 
     fn records(output: &Output) -> Vec<Value> {
-        String::from_utf8(output.stdout.clone()).unwrap().lines()
-            .map(|line| serde_json::from_str(line).expect("one complete JSON value per output line"))
+        String::from_utf8(output.stdout.clone())
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str(line).expect("one complete JSON value per output line")
+            })
             .collect()
     }
 
@@ -8060,17 +8242,22 @@ else:
                 }),
             );
             assert_eq!(
-                records[1]["data"]["method"],
-                "notifications/tools/list_changed",
+                records[1]["data"]["method"], "notifications/tools/list_changed",
                 "a notification queued before the subscribe reply must survive readiness",
             );
-            assert_eq!(records[2]["data"]["method"], "notifications/resources/updated");
+            assert_eq!(
+                records[2]["data"]["method"],
+                "notifications/resources/updated"
+            );
             assert_eq!(records[2]["data"]["params"]["uri"], peer.uri);
             assert_eq!(
                 records[2]["data"]["params"]["_meta"]["watchCanary"],
                 "watch-peer-secret-\u{1b}[31m\nnext-line",
             );
-            assert_eq!(records[3]["data"], json!({"reason": "max_events", "events": 2}));
+            assert_eq!(
+                records[3]["data"],
+                json!({"reason": "max_events", "events": 2})
+            );
             assert_legacy_stdio_lifecycle(&peer, policy, true);
         }
     }
@@ -8085,9 +8272,19 @@ else:
                 Duration::from_secs(12),
             )
             .expect("capability refusal must still settle its owned child");
-            assert!(!output.status.success(), "{mode} must refuse the complete selection");
-            assert!(output.stdout.is_empty(), "no local readiness before capability admission");
-            assert!(stderr_str(&output).contains("capabilit"), "{}", stderr_str(&output));
+            assert!(
+                !output.status.success(),
+                "{mode} must refuse the complete selection"
+            );
+            assert!(
+                output.stdout.is_empty(),
+                "no local readiness before capability admission"
+            );
+            assert!(
+                stderr_str(&output).contains("capabilit"),
+                "{}",
+                stderr_str(&output)
+            );
             assert!(!stderr_str(&output).contains("watch-peer-secret"));
             assert_legacy_stdio_lifecycle(&peer, "legacy-only", false);
         }
@@ -8125,22 +8322,45 @@ else:
                 Duration::from_secs(12),
             )
             .expect("partial ingress must not strand the owned child");
-            assert_eq!(output.status.success(), fragmented, "{}", stderr_str(&output));
+            assert_eq!(
+                output.status.success(),
+                fragmented,
+                "{}",
+                stderr_str(&output)
+            );
             let records = records(&output);
             assert_eq!(records[0]["event"], "ready");
             if fragmented {
                 assert_eq!(records.len(), 3);
                 assert_eq!(records[1]["event"], "notification");
-                assert_eq!(records[1]["data"]["method"], "notifications/resources/updated");
+                assert_eq!(
+                    records[1]["data"]["method"],
+                    "notifications/resources/updated"
+                );
                 assert_eq!(records[1]["data"]["params"]["uri"], peer.uri);
-                assert_eq!(records[2]["data"], json!({"reason": "max_events", "events": 1}));
+                assert_eq!(
+                    records[2]["data"],
+                    json!({"reason": "max_events", "events": 1})
+                );
             } else {
-                assert_eq!(records.len(), 1, "an unfinished frame is never an event or completion");
-                assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
+                assert_eq!(
+                    records.len(),
+                    1,
+                    "an unfinished frame is never an event or completion"
+                );
+                assert!(
+                    stderr_str(&output).contains("--timeout"),
+                    "{}",
+                    stderr_str(&output)
+                );
                 assert!(!stdout_str(&output).contains("watch-peer-secret"));
                 assert!(started.elapsed() < Duration::from_secs(8));
             }
-            assert!(peer.records().iter().any(|record| record["kind"] == "partial"));
+            assert!(
+                peer.records()
+                    .iter()
+                    .any(|record| record["kind"] == "partial")
+            );
             assert_legacy_stdio_lifecycle(&peer, "legacy-only", true);
         }
     }
@@ -8167,7 +8387,10 @@ else:
             if ready && partial {
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(5), "legacy watch never became ready");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "legacy watch never became ready"
+            );
             std::thread::sleep(PROCESS_POLL_INTERVAL);
         }
         let pid = process.child_mut().id().to_string();
@@ -8186,7 +8409,11 @@ else:
         assert_eq!(stdout.lines().count(), 1);
         assert!(stdout.contains("\"event\":\"ready\""));
         assert!(!stdout.contains("\"event\":\"ended\""));
-        assert!(!std::fs::read_to_string(stderr).unwrap().contains("watch-peer-secret"));
+        assert!(
+            !std::fs::read_to_string(stderr)
+                .unwrap()
+                .contains("watch-peer-secret")
+        );
         assert_legacy_stdio_lifecycle(&peer, "legacy-only", true);
     }
 
@@ -8202,9 +8429,16 @@ else:
             .expect("unavailable policy must fail before a child exists");
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
-            assert!(stderr_str(&output).contains("FeatureUnavailable"), "{}", stderr_str(&output));
+            assert!(
+                stderr_str(&output).contains("FeatureUnavailable"),
+                "{}",
+                stderr_str(&output)
+            );
             assert!(stderr_str(&output).contains("legacy-2024-11-05"));
-            assert!(!peer.log.exists(), "feature-disabled legacy watch spawned a child");
+            assert!(
+                !peer.log.exists(),
+                "feature-disabled legacy watch spawned a child"
+            );
         }
     }
 
@@ -8221,19 +8455,32 @@ else:
                 assert_eq!(record["protocolVersion"], "2026-07-28");
             }
             assert_eq!(records[0]["event"], "acknowledged");
-            assert_eq!(records[0]["data"]["notifications"]["resourceSubscriptions"], json!([peer.uri]));
-            let methods = records[1..5].iter()
+            assert_eq!(
+                records[0]["data"]["notifications"]["resourceSubscriptions"],
+                json!([peer.uri])
+            );
+            let methods = records[1..5]
+                .iter()
                 .map(|record| record["data"]["method"].as_str().unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(methods, [
-                "notifications/tools/list_changed",
-                "notifications/resources/list_changed",
-                "notifications/prompts/list_changed",
-                "notifications/resources/updated",
-            ]);
+            assert_eq!(
+                methods,
+                [
+                    "notifications/tools/list_changed",
+                    "notifications/resources/list_changed",
+                    "notifications/prompts/list_changed",
+                    "notifications/resources/updated",
+                ]
+            );
             assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
-            assert_eq!(records[4]["data"]["params"]["_meta"]["watchCanary"], "watch-peer-secret-\u{1b}[31m\nnext-line");
-            assert_eq!(records[5]["data"], json!({"reason": "complete", "events": 4}));
+            assert_eq!(
+                records[4]["data"]["params"]["_meta"]["watchCanary"],
+                "watch-peer-secret-\u{1b}[31m\nnext-line"
+            );
+            assert_eq!(
+                records[5]["data"],
+                json!({"reason": "complete", "events": 4})
+            );
             peer.assert_closed();
             peer.assert_one_subscription();
         }
@@ -8246,14 +8493,23 @@ else:
             let output = output(&peer, 2, 5, true);
             assert!(output.status.success(), "{}", stderr_str(&output));
             let records = records(&output);
-            assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
-                ["acknowledged", "notification", "notification", "ended"]);
-            assert_eq!(records[3]["data"], json!({"reason": "max_events", "events": 2}));
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|record| record["event"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["acknowledged", "notification", "notification", "ended"]
+            );
+            assert_eq!(
+                records[3]["data"],
+                json!({"reason": "max_events", "events": 2})
+            );
             peer.assert_closed();
             peer.assert_one_subscription();
             if !http {
                 let requests = peer.requests();
-                let cancellations = requests.iter()
+                let cancellations = requests
+                    .iter()
                     .filter(|request| request["method"] == "notifications/cancelled")
                     .collect::<Vec<_>>();
                 assert_eq!(cancellations.len(), 1);
@@ -8270,9 +8526,18 @@ else:
             assert!(output.status.success(), "{}", stderr_str(&output));
             let records = records(&output);
             assert_eq!(records.len(), 3);
-            assert_eq!(records[0]["data"]["notifications"], json!({"toolsListChanged": true}));
-            assert_eq!(records[1]["data"]["method"], "notifications/tools/list_changed");
-            assert_eq!(records[2]["data"], json!({"reason": "complete", "events": 1}));
+            assert_eq!(
+                records[0]["data"]["notifications"],
+                json!({"toolsListChanged": true})
+            );
+            assert_eq!(
+                records[1]["data"]["method"],
+                "notifications/tools/list_changed"
+            );
+            assert_eq!(
+                records[2]["data"],
+                json!({"reason": "complete", "events": 1})
+            );
             peer.assert_closed();
             peer.assert_one_subscription();
         }
@@ -8284,18 +8549,42 @@ else:
         let output = reconnecting_output(&peer, 2, 2, 5);
         assert!(output.status.success(), "{}", stderr_str(&output));
         let records = records(&output);
-        assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["acknowledged", "notification", "observation-gap", "recovered", "notification", "ended"]);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record["event"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "acknowledged",
+                "notification",
+                "observation-gap",
+                "recovered",
+                "notification",
+                "ended"
+            ]
+        );
         let subscriptions = subscriptions(&peer, 2);
-        assert_eq!(records[2]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(
+            records[2]["data"]["previousRequestId"],
+            subscriptions[0]["id"]
+        );
         assert_eq!(records[2]["data"]["reconnectionAttempt"], 1);
-        assert_eq!(records[3]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(
+            records[3]["data"]["previousRequestId"],
+            subscriptions[0]["id"]
+        );
         assert_eq!(records[3]["data"]["requestId"], subscriptions[1]["id"]);
         assert_eq!(records[3]["data"]["reconnectionAttempt"], 1);
-        assert_eq!(records[3]["data"]["notifications"], subscriptions[1]["params"]["notifications"]);
+        assert_eq!(
+            records[3]["data"]["notifications"],
+            subscriptions[1]["params"]["notifications"]
+        );
         assert_eq!(records[3]["data"]["resyncRequired"], true);
         assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
-        assert_eq!(records[5]["data"], json!({"reason": "max_events", "events": 2}));
+        assert_eq!(
+            records[5]["data"],
+            json!({"reason": "max_events", "events": 2})
+        );
         peer.assert_closed();
     }
 
@@ -8311,11 +8600,22 @@ else:
         assert_eq!(
             arguments,
             [
-                "--http-url", "https://mcp.example/mcp", "--tools", "--resource",
-                "file:///notes.md", "--reconnect-attempts", "2", "--max-events", "2", "--json",
+                "--http-url",
+                "https://mcp.example/mcp",
+                "--tools",
+                "--resource",
+                "file:///notes.md",
+                "--reconnect-attempts",
+                "2",
+                "--max-events",
+                "2",
+                "--json",
             ]
         );
-        for (mode, accepted) in [("recovery_success", true), ("recovery_foreign_owner", false)] {
+        for (mode, accepted) in [
+            ("recovery_success", true),
+            ("recovery_foreign_owner", false),
+        ] {
             let peer = Peer::start(mode, true);
             let mut command = Command::new(get_binary_path());
             command.arg("watch").env("FASTMCP_CHECK_FOR_UPDATES", "0");
@@ -8326,9 +8626,14 @@ else:
                     other => other,
                 });
             }
-            let output = run_with_deadline(command, Duration::from_secs(12))
-                .expect("bounded watch example");
-            assert_eq!(output.status.success(), accepted, "{mode}: {}", stderr_str(&output));
+            let output =
+                run_with_deadline(command, Duration::from_secs(12)).expect("bounded watch example");
+            assert_eq!(
+                output.status.success(),
+                accepted,
+                "{mode}: {}",
+                stderr_str(&output)
+            );
             let observed = records(&output);
             let events: Vec<_> = observed
                 .iter()
@@ -8339,7 +8644,14 @@ else:
             if accepted {
                 assert_eq!(
                     events,
-                    ["acknowledged", "notification", "observation-gap", "recovered", "notification", "ended"]
+                    [
+                        "acknowledged",
+                        "notification",
+                        "observation-gap",
+                        "recovered",
+                        "notification",
+                        "ended"
+                    ]
                 );
                 assert_eq!(observed[3]["data"]["requestId"], requests[1]["id"]);
                 assert_eq!(observed[3]["data"]["resyncRequired"], true);
@@ -8358,24 +8670,47 @@ else:
         let output = restarting_output(&peer, 2, 2, 8);
         assert!(output.status.success(), "{}", stderr_str(&output));
         let records = records(&output);
-        assert_eq!(records.iter().map(|record| record["event"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-            ["acknowledged", "notification", "observation-gap", "recovered", "notification", "ended"]);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record["event"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "acknowledged",
+                "notification",
+                "observation-gap",
+                "recovered",
+                "notification",
+                "ended"
+            ]
+        );
         let subscriptions = stdio_subscriptions(&peer, 2);
-        assert_eq!(records[2]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(
+            records[2]["data"]["previousRequestId"],
+            subscriptions[0]["id"]
+        );
         assert_eq!(records[2]["data"]["previousGeneration"], 1);
         assert_eq!(records[2]["data"]["restartAttempt"], 1);
         assert_eq!(records[2]["data"]["resyncRequired"], true);
-        assert_eq!(records[3]["data"]["previousRequestId"], subscriptions[0]["id"]);
+        assert_eq!(
+            records[3]["data"]["previousRequestId"],
+            subscriptions[0]["id"]
+        );
         assert_eq!(records[3]["data"]["requestId"], subscriptions[1]["id"]);
         assert_eq!(records[3]["data"]["previousGeneration"], 1);
         assert_eq!(records[3]["data"]["generation"], 2);
         assert_eq!(records[3]["data"]["restartAttempt"], 1);
         assert_eq!(records[3]["data"]["recoveryAttempts"], 1);
-        assert_eq!(records[3]["data"]["notifications"], subscriptions[1]["params"]["notifications"]);
+        assert_eq!(
+            records[3]["data"]["notifications"],
+            subscriptions[1]["params"]["notifications"]
+        );
         assert_eq!(records[3]["data"]["resyncRequired"], true);
         assert_eq!(records[4]["data"]["params"]["uri"], peer.uri);
-        assert_eq!(records[5]["data"], json!({"reason": "max_events", "events": 2}));
+        assert_eq!(
+            records[5]["data"],
+            json!({"reason": "max_events", "events": 2})
+        );
         peer.assert_stdio_generations_closed(2);
     }
 
@@ -8384,29 +8719,47 @@ else:
         let interrupted = Peer::start("restart_success", false);
         let output = output(&interrupted, 2, 5, true);
         assert!(!output.status.success());
-        assert_eq!(records(&output).iter().map(|record| record["event"].as_str().unwrap())
-            .collect::<Vec<_>>(), ["acknowledged", "notification"]);
+        assert_eq!(
+            records(&output)
+                .iter()
+                .map(|record| record["event"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["acknowledged", "notification"]
+        );
         stdio_subscriptions(&interrupted, 1);
         interrupted.assert_stdio_generations_closed(1);
 
         let completed = Peer::start("complete", false);
         let output = restarting_output(&completed, 2, 10, 5);
         assert!(output.status.success(), "{}", stderr_str(&output));
-        assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(),
-            Some("observation-gap" | "recovered"))));
+        assert!(records(&output).iter().all(|record| !matches!(
+            record["event"].as_str(),
+            Some("observation-gap" | "recovered")
+        )));
         stdio_subscriptions(&completed, 1);
         completed.assert_stdio_generations_closed(1);
     }
 
     #[test]
     fn cli_core_watch_stdio_restart_refuses_protocol_errors_and_eof_from_a_live_process() {
-        for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource",
-            "restart_live_eof", "restart_wrong_ack"] {
+        for mode in [
+            "foreign_ack",
+            "widened",
+            "before_ack",
+            "wrong_filter",
+            "wrong_resource",
+            "restart_live_eof",
+            "restart_wrong_ack",
+        ] {
             let peer = Peer::start(mode, false);
             let output = restarting_output(&peer, 3, 10, 5);
             assert!(!output.status.success(), "{mode} must stop the observation");
-            assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(),
-                Some("recovered" | "ended"))), "{mode} must not claim a recovered observation");
+            assert!(
+                records(&output)
+                    .iter()
+                    .all(|record| !matches!(record["event"].as_str(), Some("recovered" | "ended"))),
+                "{mode} must not claim a recovered observation"
+            );
             let generations = if mode == "restart_wrong_ack" { 2 } else { 1 };
             stdio_subscriptions(&peer, generations);
             peer.assert_stdio_generations_closed(generations);
@@ -8419,11 +8772,19 @@ else:
         for mode in ["restart_exhaust", "restart_no_ack"] {
             let peer = Peer::start(mode, false);
             let output = restarting_output(&peer, 2, 10, 8);
-            assert!(!output.status.success(), "{mode} must exhaust the finite restart budget");
+            assert!(
+                !output.status.success(),
+                "{mode} must exhaust the finite restart budget"
+            );
             let records = records(&output);
             assert!(records.iter().all(|record| record["event"] != "ended"));
-            assert_eq!(records.iter().filter(|record| record["event"] == "recovered").count(),
-                if mode == "restart_exhaust" { 2 } else { 0 });
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|record| record["event"] == "recovered")
+                    .count(),
+                if mode == "restart_exhaust" { 2 } else { 0 }
+            );
             stdio_subscriptions(&peer, 3);
             peer.assert_stdio_generations_closed(3);
         }
@@ -8432,10 +8793,20 @@ else:
         let started = Instant::now();
         let output = restarting_output(&silent, 8, 2, 4);
         assert!(!output.status.success());
-        assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
-        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
-        assert!(started.elapsed() < Duration::from_secs(8),
-            "watch timeout and owned child cleanup must stay bounded");
+        assert!(
+            stderr_str(&output).contains("--timeout"),
+            "{}",
+            stderr_str(&output)
+        );
+        assert!(
+            records(&output)
+                .iter()
+                .all(|record| record["event"] != "ended")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "watch timeout and owned child cleanup must stay bounded"
+        );
         stdio_subscriptions(&silent, 2);
         silent.assert_stdio_generations_closed(2);
     }
@@ -8445,29 +8816,49 @@ else:
         let interrupted = Peer::start("recovery_success", true);
         let output = output(&interrupted, 2, 5, true);
         assert!(!output.status.success());
-        assert_eq!(records(&output).iter().map(|record| record["event"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["acknowledged", "notification"]);
+        assert_eq!(
+            records(&output)
+                .iter()
+                .map(|record| record["event"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["acknowledged", "notification"]
+        );
         subscriptions(&interrupted, 1);
         interrupted.assert_closed();
 
         let completed = Peer::start("complete", true);
         let output = reconnecting_output(&completed, 2, 10, 5);
         assert!(output.status.success(), "{}", stderr_str(&output));
-        assert!(records(&output).iter().all(|record| !matches!(record["event"].as_str(), Some("observation-gap" | "recovered"))));
+        assert!(records(&output).iter().all(|record| !matches!(
+            record["event"].as_str(),
+            Some("observation-gap" | "recovered")
+        )));
         subscriptions(&completed, 1);
         completed.assert_closed();
     }
 
     #[test]
     fn cli_core_watch_http_recovery_never_retries_invalid_records_or_authorization_denials() {
-        for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource",
-            "recovery_wrong_ack", "recovery_no_ack", "recovery_denied"] {
+        for mode in [
+            "foreign_ack",
+            "widened",
+            "before_ack",
+            "wrong_filter",
+            "wrong_resource",
+            "recovery_wrong_ack",
+            "recovery_no_ack",
+            "recovery_denied",
+        ] {
             let peer = Peer::start(mode, true);
             let output = reconnecting_output(&peer, 3, 10, 5);
             assert!(!output.status.success(), "{mode} must stop the watch");
             let records = records(&output);
-            assert!(records.iter().all(|record| !matches!(record["event"].as_str(), Some("recovered" | "ended"))),
-                "{mode} must not claim recovery or complete observation");
+            assert!(
+                records
+                    .iter()
+                    .all(|record| !matches!(record["event"].as_str(), Some("recovered" | "ended"))),
+                "{mode} must not claim recovery or complete observation"
+            );
             subscriptions(&peer, if mode.starts_with("recovery_") { 2 } else { 1 });
             assert!(!stderr_str(&output).contains("watch-peer-secret"));
             peer.assert_closed();
@@ -8479,8 +8870,18 @@ else:
         let disconnected = Peer::start("disconnect", true);
         let output = reconnecting_output(&disconnected, 2, 10, 5);
         assert!(!output.status.success());
-        assert_eq!(records(&output).iter().filter(|record| record["event"] == "recovered").count(), 2);
-        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
+        assert_eq!(
+            records(&output)
+                .iter()
+                .filter(|record| record["event"] == "recovered")
+                .count(),
+            2
+        );
+        assert!(
+            records(&output)
+                .iter()
+                .all(|record| record["event"] != "ended")
+        );
         subscriptions(&disconnected, 3);
         disconnected.assert_closed();
 
@@ -8488,10 +8889,20 @@ else:
         let started = Instant::now();
         let output = reconnecting_output(&silent, 8, 10, 2);
         assert!(!output.status.success());
-        assert!(started.elapsed() < Duration::from_secs(3),
-            "recovery must retain the original deadline after a delayed interruption");
-        assert!(records(&output).iter().all(|record| record["event"] != "ended"));
-        assert!(stderr_str(&output).contains("--timeout"), "{}", stderr_str(&output));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "recovery must retain the original deadline after a delayed interruption"
+        );
+        assert!(
+            records(&output)
+                .iter()
+                .all(|record| record["event"] != "ended")
+        );
+        assert!(
+            stderr_str(&output).contains("--timeout"),
+            "{}",
+            stderr_str(&output)
+        );
         subscriptions(&silent, 2);
         silent.assert_closed();
     }
@@ -8499,19 +8910,41 @@ else:
     #[test]
     fn cli_core_watch_refuses_foreign_unacknowledged_and_widened_frames_without_reconnect() {
         for http in [false, true] {
-            for mode in ["foreign_ack", "widened", "before_ack", "wrong_filter", "wrong_resource", "disconnect"] {
+            for mode in [
+                "foreign_ack",
+                "widened",
+                "before_ack",
+                "wrong_filter",
+                "wrong_resource",
+                "disconnect",
+            ] {
                 let peer = Peer::start(mode, http);
                 let output = output(&peer, 10, 2, true);
-                assert!(!output.status.success(), "{mode} must not become successful completion");
+                assert!(
+                    !output.status.success(),
+                    "{mode} must not become successful completion"
+                );
                 let records = records(&output);
-                assert!(records.iter().all(|record| record["event"] == "acknowledged"),
-                    "{mode} leaked an unowned notification or fabricated completion");
+                assert!(
+                    records
+                        .iter()
+                        .all(|record| record["event"] == "acknowledged"),
+                    "{mode} leaked an unowned notification or fabricated completion"
+                );
                 assert!(!stdout_str(&output).contains("watch-peer-secret"));
                 assert!(!stderr_str(&output).contains("watch-peer-secret"));
                 if matches!(mode, "foreign_ack" | "widened" | "before_ack") {
-                    assert!(records.is_empty(), "{mode} was not an owned acknowledgement");
+                    assert!(
+                        records.is_empty(),
+                        "{mode} was not an owned acknowledgement"
+                    );
                 }
-                if !http && matches!(mode, "before_ack" | "widened" | "wrong_filter" | "wrong_resource") {
+                if !http
+                    && matches!(
+                        mode,
+                        "before_ack" | "widened" | "wrong_filter" | "wrong_resource"
+                    )
+                {
                     // Protocol violations terminate the stdio process group
                     // immediately without waiting for a post-EOF grace exit.
                     peer.assert_stdio_generations_closed(1);
@@ -8567,22 +9000,35 @@ else:
             if restart {
                 command.args(["--restart-attempts", "2"]);
             }
-            command.stdout(std::fs::File::create(&stdout).unwrap())
+            command
+                .stdout(std::fs::File::create(&stdout).unwrap())
                 .stderr(std::fs::File::create(&stderr).unwrap());
             let mut process = ProcessGroupGuard::spawn(&mut command);
             let started = Instant::now();
             let marker = format!("\"event\":\"{awaited_event}\"");
             loop {
-                if std::fs::read_to_string(&stdout).unwrap_or_default().contains(&marker) {
+                if std::fs::read_to_string(&stdout)
+                    .unwrap_or_default()
+                    .contains(&marker)
+                {
                     break;
                 }
-                assert!(started.elapsed() < Duration::from_secs(5),
-                    "watch did not reach {awaited_event}");
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "watch did not reach {awaited_event}"
+                );
                 std::thread::sleep(PROCESS_POLL_INTERVAL);
             }
             let pid = process.child_mut().id().to_string();
-            assert!(Command::new("/bin/kill").args(["-TERM", "--", &pid]).status().unwrap().success());
-            let status = process.wait_until(Duration::from_secs(8))
+            assert!(
+                Command::new("/bin/kill")
+                    .args(["-TERM", "--", &pid])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let status = process
+                .wait_until(Duration::from_secs(8))
                 .expect("signal cleanup must be bounded");
             assert!(!status.success());
             let stdout = std::fs::read_to_string(stdout).unwrap();
@@ -8599,18 +9045,24 @@ else:
         let peer = Peer::start("blocked", false);
         let stderr = peer.root.join("blocked.stderr");
         let mut command = peer.command(10, 5, true);
-        command.stdout(Stdio::piped())
+        command
+            .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&stderr).unwrap());
         let mut process = ProcessGroupGuard::spawn(&mut command);
         // Retain the reader without draining it: one admitted event exceeds
         // pipe capacity, so a blocking stdout fallback would hang here.
         let _unread_stdout = process.child_mut().stdout.take().unwrap();
         let started = Instant::now();
-        let status = process.wait_until(Duration::from_secs(8))
+        let status = process
+            .wait_until(Duration::from_secs(8))
             .expect("a full stdout pipe must not strand the owned server");
         assert!(!status.success());
         assert!(started.elapsed() < Duration::from_secs(7));
-        assert!(std::fs::read_to_string(stderr).unwrap().contains("bounded settlement"));
+        assert!(
+            std::fs::read_to_string(stderr)
+                .unwrap()
+                .contains("bounded settlement")
+        );
         peer.assert_closed();
         peer.assert_one_subscription();
     }
@@ -8624,8 +9076,20 @@ else:
         let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
         for arguments in [
             vec![],
-            vec!["--tools", "--protocol-policy", "auto", "--restart-attempts", "1"],
-            vec!["--tools", "--protocol-policy", "legacy-only", "--restart-attempts", "1"],
+            vec![
+                "--tools",
+                "--protocol-policy",
+                "auto",
+                "--restart-attempts",
+                "1",
+            ],
+            vec![
+                "--tools",
+                "--protocol-policy",
+                "legacy-only",
+                "--restart-attempts",
+                "1",
+            ],
             vec!["--resource", "relative/path"],
             vec!["--tools", "--max-events", "0"],
             vec!["--tools", "--timeout", "0"],
@@ -8633,7 +9097,8 @@ else:
             vec!["--tools", "--restart-attempts", "9"],
         ] {
             let mut command = Command::new(get_binary_path());
-            command.arg("watch")
+            command
+                .arg("watch")
                 .args(["--server", "/bin/sh", "--server-arg=-c", "--server-arg"])
                 .arg("printf spawned > \"$1\"")
                 .args(["--server-arg=watch", "--server-arg"])
@@ -8644,10 +9109,17 @@ else:
             assert!(!marker.exists(), "invalid watch options spawned a process");
 
             let mut command = Command::new(get_binary_path());
-            command.arg("watch").arg("--http-url").arg(&endpoint).args(&arguments);
+            command
+                .arg("watch")
+                .arg("--http-url")
+                .arg(&endpoint)
+                .args(&arguments);
             let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
             assert!(!output.status.success());
-            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
         }
 
         // HTTP still has only the modern subscription path. Stdio now admits
@@ -8655,11 +9127,11 @@ else:
         // combination tested above before process creation.
         for policy in ["auto", "legacy-only"] {
             let mut command = Command::new(get_binary_path());
-            command
-                .arg("watch")
-                .arg("--http-url")
-                .arg(&endpoint)
-                .args(["--tools", "--protocol-policy", policy]);
+            command.arg("watch").arg("--http-url").arg(&endpoint).args([
+                "--tools",
+                "--protocol-policy",
+                policy,
+            ]);
             let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
             assert!(!output.status.success());
             assert_eq!(
@@ -8670,28 +9142,44 @@ else:
         }
 
         let mut command = Command::new(get_binary_path());
-        command.arg("watch")
-            .args(["--tools", "--reconnect-attempts", "1", "--server", "/bin/sh",
-                "--server-arg=-c", "--server-arg"])
+        command
+            .arg("watch")
+            .args([
+                "--tools",
+                "--reconnect-attempts",
+                "1",
+                "--server",
+                "/bin/sh",
+                "--server-arg=-c",
+                "--server-arg",
+            ])
             .arg("printf spawned > \"$1\"")
             .args(["--server-arg=watch", "--server-arg"])
             .arg(&marker);
         let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
         assert!(!output.status.success());
         assert!(stderr_str(&output).contains("--http-url"));
-        assert!(!marker.exists(), "HTTP recovery must be refused before spawning stdio");
+        assert!(
+            !marker.exists(),
+            "HTTP recovery must be refused before spawning stdio"
+        );
 
         let mut command = Command::new(get_binary_path());
-        command.arg("watch").arg("--http-url").arg(&endpoint)
-            .args(["--tools", "--restart-attempts", "1"]);
+        command.arg("watch").arg("--http-url").arg(&endpoint).args([
+            "--tools",
+            "--restart-attempts",
+            "1",
+        ]);
         let output = run_with_deadline(command, Duration::from_secs(5)).unwrap();
         assert!(!output.status.success());
         assert!(stderr_str(&output).contains("--server"));
-        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock,
-            "stdio supervision must be refused before contacting an HTTP endpoint");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "stdio supervision must be refused before contacting an HTTP endpoint"
+        );
     }
 }
-
 
 #[cfg(not(unix))]
 #[test]
@@ -8703,5 +9191,8 @@ fn core_watch_platform_refusal_happens_before_http_contact() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(stderr_str(&output).contains("watch requires Unix"));
-    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

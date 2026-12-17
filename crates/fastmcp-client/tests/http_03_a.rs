@@ -1725,10 +1725,7 @@ async fn negative_04_compressed_response(cx: &Cx) {
     .await
     .expect_err("a body shorter than its declared length must not be delivered");
     assert!(
-        matches!(
-            refusal,
-            ModernHttpExecutorError::ResponseBodyInterrupted
-        ),
+        matches!(refusal, ModernHttpExecutorError::ResponseBodyInterrupted),
         "a truncated fixed-length body must retain its confirmed interruption, saw {refusal:?}"
     );
     // Unchanged state: the same lane still delivers a complete body verbatim

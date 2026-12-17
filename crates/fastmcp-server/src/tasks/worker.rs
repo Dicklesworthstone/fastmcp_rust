@@ -398,9 +398,8 @@ impl FinalTaskHandoffAuthority {
         CallerContextFuture::new(cx, async move {
             // Capture the effective caller after the public wrapper intersects
             // its authority with the polling host, including resumed limits.
-            let caller = Cx::current().ok_or_else(|| {
-                McpError::internal_error("Task worker has no installed caller")
-            })?;
+            let caller = Cx::current()
+                .ok_or_else(|| McpError::internal_error("Task worker has no installed caller"))?;
             let ctx = Arc::new(McpContext::new(caller, 0));
             let authority = Arc::new(WorkerAuthority::capture(self));
             if self.transition_committed.load(TaskServiceOrdering::Acquire) {
@@ -441,13 +440,23 @@ impl FinalTaskHandoffAuthority {
                     abort: &abort,
                 };
                 let operation = if status_only {
-                    provider_authority.runtime.store.update_working_status_for_handoff_with_context(
-                        admission, task.clone(), notification,
-                    )
+                    provider_authority
+                        .runtime
+                        .store
+                        .update_working_status_for_handoff_with_context(
+                            admission,
+                            task.clone(),
+                            notification,
+                        )
                 } else {
-                    provider_authority.runtime.store.replace_task_and_clear_input_for_handoff_with_context(
-                        admission, task.clone(), notification,
-                    )
+                    provider_authority
+                        .runtime
+                        .store
+                        .replace_task_and_clear_input_for_handoff_with_context(
+                            admission,
+                            task.clone(),
+                            notification,
+                        )
                 };
                 let outcome = await_worker_write(
                     &provider_ctx,
@@ -455,7 +464,8 @@ impl FinalTaskHandoffAuthority {
                     operation,
                     &write_admitted,
                     &authorize,
-                ).await;
+                )
+                .await;
                 let returned = match outcome {
                     Ok(Some(committed)) => {
                         if !write_admitted.load(TaskServiceOrdering::Acquire) {
@@ -480,7 +490,8 @@ impl FinalTaskHandoffAuthority {
                         return Err(error);
                     }
                 };
-                let committed = match provider_authority.runtime
+                let committed = match provider_authority
+                    .runtime
                     .validate_committed_transition(&current, &task, returned)
                 {
                     Ok(committed) => committed,
@@ -490,17 +501,33 @@ impl FinalTaskHandoffAuthority {
                     }
                 };
                 if !status_only {
-                    provider_authority.transition_committed.store(true, TaskServiceOrdering::Release);
+                    provider_authority
+                        .transition_committed
+                        .store(true, TaskServiceOrdering::Release);
                 }
                 Ok(committed)
             });
-            *write.future.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::pin(future));
+            *write
+                .future
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::pin(future));
             let committed = std::future::poll_fn(|poll| {
-                if write.poll(poll).is_pending() { return Poll::Pending; }
+                if write.poll(poll).is_pending() {
+                    return Poll::Pending;
+                }
                 self.pending_write.clear(&write);
-                Poll::Ready(write.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take().ok_or_else(|| McpError::internal_error("Task worker receipt was already consumed"))?)
-            }).await?;
+                Poll::Ready(
+                    write
+                        .result
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .ok_or_else(|| {
+                            McpError::internal_error("Task worker receipt was already consumed")
+                        })?,
+                )
+            })
+            .await?;
             drop(observer);
             // A validated committed receipt is authoritative. Publication is
             // best effort and cannot replace it with a late cancellation.
@@ -514,9 +541,8 @@ impl FinalTaskHandoffAuthority {
         cx: &'a Cx,
     ) -> impl Future<Output = McpResult<bool>> + Send + 'a {
         CallerContextFuture::new(cx, async move {
-            let caller = Cx::current().ok_or_else(|| {
-                McpError::internal_error("Task worker has no installed caller")
-            })?;
+            let caller = Cx::current()
+                .ok_or_else(|| McpError::internal_error("Task worker has no installed caller"))?;
             let ctx = McpContext::new(caller, 0);
             let authority = WorkerAuthority::capture(self);
             let (metadata, _) = authority.load_worker_snapshot(&ctx).await?;
@@ -538,11 +564,7 @@ impl FinalTaskHandoffAuthority {
 }
 
 impl WorkerAuthority {
-    async fn emit_worker_commit(
-        &self,
-        ctx: &McpContext,
-        committed: &FinalTaskSnapshot,
-    ) {
+    async fn emit_worker_commit(&self, ctx: &McpContext, committed: &FinalTaskSnapshot) {
         let notification = final_task_notification(committed.task());
         let metadata = FinalTaskAccessMetadata::new(
             self.task_id.clone(),

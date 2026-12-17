@@ -2164,7 +2164,11 @@ mod tests {
         }
 
         run(|cx| async move {
-            for invalid in [Invalid::MissingKey, Invalid::WrongKey, Invalid::Unadvertised] {
+            for invalid in [
+                Invalid::MissingKey,
+                Invalid::WrongKey,
+                Invalid::Unadvertised,
+            ] {
                 let (mut client, mut peer) = connected(&cx, explicit_builder(), json!({})).await;
                 let mut challenge = input("not-replayed");
                 if matches!(invalid, Invalid::Unadvertised) {
