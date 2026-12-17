@@ -63,6 +63,26 @@ pub(super) struct ReadState {
 }
 
 impl ReadState {
+    // A read can supply several documents at once. Only inspect the unread
+    // suffix, skipping the already scanned prefix of a partial document.
+    fn can_recv_without_io(&self, limit: usize) -> bool {
+        if self.eof {
+            return true;
+        }
+        let mut start = self.start;
+        for (offset, byte) in self.buffer[self.scanned..].iter().enumerate() {
+            if *byte == b'\n' {
+                let next = self.scanned + offset + 1;
+                let line = &self.buffer[start..next];
+                if ndjson_frame_len(line) > limit || !line.iter().all(u8::is_ascii_whitespace) {
+                    return true;
+                }
+                start = next;
+            }
+        }
+        ndjson_prefix_len(&self.buffer[start..]) > limit
+    }
+
     /// Releases buffered bytes without changing the observed EOF state.
     fn clear_buffer(&mut self) {
         self.buffer = Vec::new();
@@ -392,9 +412,11 @@ async fn receive<R: AsyncRead + Unpin>(
             }
             chunks += 1;
         }
-        if chunks >= READ_TURN_CHUNKS {
-            // Even an always-readable peer sending empty lines or a large
-            // frame must yield so unrelated caller-owned tasks can run.
+        // A writer waiting on this receive may resume as soon as we yield.
+        // Finish a known frame first, including any leading blank lines in
+        // the last bounded read. In that case the loop must return before
+        // the next read, so check the suffix just once at the turn boundary.
+        if chunks == READ_TURN_CHUNKS && !state.can_recv_without_io(codec.max_message_size()) {
             asupersync::runtime::yield_now().await;
             chunks = 0;
         }
@@ -751,6 +773,17 @@ impl<R: AsyncRead + Unpin> AsyncStdioRecvHalf<R> {
     #[must_use]
     pub fn last_read_was_idle(&self) -> bool {
         self.state.idle_read && !self.is_closed()
+    }
+
+    /// Reports whether a receive can return a frame or error using only
+    /// previously read bytes or a known terminal state. Does no I/O.
+    ///
+    /// Blank lines and an unfinished document alone are insufficient. A
+    /// dispatcher can use this to service read-ahead before publishing a new
+    /// request whose identifier or progress token might match an older frame.
+    #[must_use]
+    pub fn can_recv_without_io(&self) -> bool {
+        self.is_closed() || self.state.can_recv_without_io(self.codec.max_message_size())
     }
 
     /// Reports whether ingress or the shared connection is closed.
@@ -1131,6 +1164,76 @@ mod tests {
     }
 
     #[test]
+    fn async_stdio_buffered_frame_probe_distinguishes_delimiters_without_io() {
+        let cx = Cx::for_testing();
+        let reply = br#"{"jsonrpc":"2.0","id":2,"result":1.20e+03}"#;
+        for complete in [false, true] {
+            let feed = Arc::new(Feed::default());
+            feed.push(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}\n \t\r\n");
+            feed.push(reply);
+            feed.push(b"\r");
+            if complete {
+                feed.push(b"\n");
+            }
+            let (mut reader, _writer) =
+                AsyncStdioTransport::from_io(FeedReader(Arc::clone(&feed)), Vec::<u8>::new())
+                    .into_split();
+            assert!(!reader.can_recv_without_io());
+            assert_eq!(feed.polls.load(Ordering::SeqCst), 0);
+            let first = ready(reader.recv_with_source_async(&cx)).unwrap();
+            assert_eq!(first.raw_result(), Some("null"));
+            // Repeated probes neither consume the next frame nor poll the feed.
+            for _ in 0..2 {
+                assert_eq!(reader.can_recv_without_io(), complete);
+                assert_eq!(feed.polls.load(Ordering::SeqCst), 1);
+            }
+            if !complete {
+                feed.push(b"\n");
+                assert!(!reader.can_recv_without_io(), "the LF is still in the source");
+            }
+            let second = ready(reader.recv_with_source_async(&cx)).unwrap();
+            assert_eq!(second.source(), reply);
+            assert_eq!(second.raw_result(), Some("1.20e+03"));
+            let expected_reads = if complete { 1 } else { 2 };
+            assert_eq!(feed.polls.load(Ordering::SeqCst), expected_reads);
+            assert!(!reader.can_recv_without_io());
+        }
+    }
+
+    #[test]
+    fn async_stdio_ready_frame_survives_the_read_turn_boundary() {
+        let cx = Cx::for_testing();
+        let frame = br#"{"jsonrpc":"2.0","id":2,"result":true}"#;
+        for complete in [true, false] {
+            let feed = Arc::new(Feed::default());
+            // A single read and all but the last blank consume the turn.
+            // A complete suffix must be dispatched before a writer can run.
+            feed.push(&[b'\n'; READ_TURN_CHUNKS]);
+            feed.push(frame);
+            if complete {
+                feed.push(b"\n");
+            }
+            let (mut reader, _writer) =
+                AsyncStdioTransport::from_io(FeedReader(Arc::clone(&feed)), Vec::<u8>::new())
+                    .into_split();
+            let first = {
+                let mut receiving = pin!(reader.recv_with_source_async(&cx));
+                poll(receiving.as_mut(), Waker::noop())
+            };
+            assert_eq!(feed.polls.load(Ordering::SeqCst), 1);
+            if complete {
+                assert!(matches!(first, Poll::Ready(Ok(received)) if received.source() == frame));
+            } else {
+                assert!(first.is_pending());
+                assert!(!reader.can_recv_without_io());
+                feed.push(b"\n");
+                let received = ready(reader.recv_with_source_async(&cx)).unwrap();
+                assert_eq!(received.source(), frame);
+            }
+        }
+    }
+
+    #[test]
     fn async_stdio_coalesced_frames_keep_the_unread_suffix_in_place() {
         let source = br#"{"jsonrpc":"2.0","id":1,"result":{"n":1e1}}"#;
         let mut batch = Vec::new();
@@ -1205,14 +1308,18 @@ mod tests {
             ready(reader.recv_with_source_async(&cx)).unwrap().source(),
             source
         );
+        // The second frame is unterminated until a read observes EOF.
+        assert!(!reader.can_recv_without_io());
         assert_eq!(
             ready(reader.recv_with_source_async(&cx)).unwrap().source(),
             second
         );
+        assert!(reader.can_recv_without_io());
         assert!(matches!(
             ready(reader.recv_async(&cx)),
             Err(TransportError::Closed)
         ));
+        assert!(reader.can_recv_without_io());
         // A clean inbound EOF permits the response writer to finish its work.
         ready(writer.send_async(&cx, &request(3))).unwrap();
         assert!(!writer.is_closed());
@@ -1315,10 +1422,17 @@ mod tests {
     fn async_stdio_checks_prefix_before_waiting() {
         let source = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
         let cx = Cx::for_testing();
-        for extra in *b"\r " {
+        // One blank fits in the first read. With more blanks the wire limit
+        // forces a second read exactly at the cooperative turn boundary.
+        let boundary = &[b'\n'; READ_TURN_CHUNKS - 2];
+        for (blanks, extra, expected_polls) in [
+            (b"\n".as_slice(), b'\r', 2),
+            (b"\n", b' ', 1),
+            (boundary, b'\r', 2),
+            (boundary, b' ', 2),
+        ] {
             let feed = Arc::new(Feed::default());
-            // One fill contains a blank line and the next document's prefix.
-            feed.push(b"\n");
+            feed.push(blanks);
             feed.push(source);
             feed.push(&[extra]);
             let transport =
@@ -1330,9 +1444,10 @@ mod tests {
                 let mut receive = pin!(reader.recv_with_source_async(&cx));
                 poll(receive.as_mut(), Waker::noop())
             };
+            assert_eq!(feed.polls.load(Ordering::SeqCst), expected_polls);
             if extra == b'\r' {
                 assert!(result.is_pending());
-                assert_eq!(feed.polls.load(Ordering::SeqCst), 2);
+                assert!(!reader.can_recv_without_io());
                 feed.push(b"\n");
                 let frame = ready(reader.recv_with_source_async(&cx)).expect("split CRLF");
                 assert_eq!(frame.source(), source);
@@ -1343,7 +1458,6 @@ mod tests {
                     Poll::Ready(Err(TransportError::Codec(CodecError::MessageTooLarge(size))))
                         if size == source.len() + 1
                 ));
-                assert_eq!(feed.polls.load(Ordering::SeqCst), 1);
                 assert!(reader.is_closed());
                 assert!(writer.is_closed());
             }

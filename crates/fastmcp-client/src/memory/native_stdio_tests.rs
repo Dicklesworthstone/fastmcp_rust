@@ -18,6 +18,8 @@ struct Wire {
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
     write_budget: Option<usize>,
+    // Accept only a prefix on one poll, then immediately allow the rest.
+    next_write_limit: Option<usize>,
     hold_flush: bool,
     read_dropped: bool,
     write_dropped: bool,
@@ -108,6 +110,7 @@ impl AsyncWrite for Writer {
         let count = wire
             .write_budget
             .map_or(buffer.len(), |budget| budget.min(buffer.len()));
+        let count = wire.next_write_limit.take().map_or(count, |n| n.min(count));
         wire.output.extend_from_slice(&buffer[..count]);
         if let Some(budget) = &mut wire.write_budget {
             *budget -= count;
@@ -221,6 +224,209 @@ async fn final_result(
 
 fn tools() -> Value {
     serde_json::json!({"resultType":"complete", "tools":[], "ttlMs":0, "cacheScope":"private"})
+}
+
+// Make one physical read contain the selected result and the supplied tail.
+// Only the first frame is delivered before the next application call.
+async fn client_with_read_ahead(cx: &Cx, tail: &str) -> (AsyncStdioClient, Peer) {
+    let (mut client, peer) = connect(cx).await;
+    let live = McpRequestCancellation::new();
+    let mut first = client
+        .execute_core(cx, &live, "tools/list", serde_json::json!({}))
+        .await
+        .unwrap();
+    peer.result(2, tools());
+    peer.input(tail);
+    assert!(matches!(
+        final_result(cx, &mut client, &mut first).await,
+        CoreResult::Final(FinalCoreResult::ToolsList { .. })
+    ));
+    assert!(peer.0.lock().unwrap().input.is_empty());
+    assert_eq!(peer.messages().len(), 2);
+    (client, peer)
+}
+
+#[test]
+fn async_stdio_client_routes_buffered_frames_before_the_next_request() {
+    const PROGRESS: &str = concat!(
+        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"next","progress":1}}"#,
+        "\r\n",
+    );
+    const REPLY: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":3.00,"result":{"resultType":"complete","content":[]}}"#,
+        "\n",
+    );
+    run(|cx| async move {
+        let tail = format!(" \r\n{PROGRESS}\n{REPLY}");
+        let (mut client, peer) = client_with_read_ahead(&cx, &tail).await;
+        let live = McpRequestCancellation::new();
+        let mut owner = client
+            .execute_core(
+                &cx,
+                &live,
+                "tools/call",
+                serde_json::json!({
+                    "name":"next", "arguments":{}, "_meta":{"progressToken":"next"}
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.request_id(), &RequestId::Number(3));
+        let replies = client.take_uncorrelated_responses();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, Some(RequestId::Integer("3.00".to_owned())));
+        let notices = client.take_server_notifications();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].params.as_ref().unwrap()["progressToken"], "next");
+        let mut waiting = Box::pin(client.next_event(&cx, &live, &mut owner));
+        assert!(poll_once(waiting.as_mut()).await.is_pending());
+        // The exact same two frames received after publication now belong
+        // to this request. Neither earlier frame may have advanced its state.
+        peer.input(&tail);
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Some(AsyncStdioRequestEvent::Notification(_))
+        ));
+        assert!(matches!(
+            client.next_event(&cx, &live, &mut owner).await.unwrap(),
+            Some(AsyncStdioRequestEvent::Result(_))
+        ));
+        assert!(client.take_uncorrelated_responses().is_empty());
+        assert!(client.take_server_notifications().is_empty());
+        assert_eq!(peer.messages().len(), 3);
+    });
+}
+
+#[test]
+fn async_stdio_client_buffered_blank_and_partial_lines_do_not_block_publication() {
+    run(|cx| async move {
+        for partial in [false, true] {
+            let prefix = if partial { "{\"jsonrpc\":\"2.0\"," } else { "" };
+            let tail = format!("\r\n \t\n{prefix}");
+            let (mut client, peer) = client_with_read_ahead(&cx, &tail).await;
+            let live = McpRequestCancellation::new();
+            let mut owner = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            assert_eq!(peer.messages().len(), 3);
+            assert_eq!(owner.request_id(), &RequestId::Number(3));
+            if partial {
+                peer.input("\"id\":91,\"result\":null}\n");
+            }
+            peer.result(3, tools());
+            assert!(matches!(
+                final_result(&cx, &mut client, &mut owner).await,
+                CoreResult::Final(FinalCoreResult::ToolsList { .. })
+            ));
+            let replies = client.take_uncorrelated_responses();
+            assert_eq!(replies.len(), usize::from(partial));
+            if partial {
+                assert_eq!(replies[0].id, Some(RequestId::Number(91)));
+                assert_eq!(replies[0].result, Some(Value::Null));
+            }
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_buffered_error_prevents_the_next_write() {
+    run(|cx| async move {
+        for (tail, code) in [
+            ("{malformed}\n", McpErrorCode::InternalError),
+            (
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid\"}}\n",
+                McpErrorCode::InternalError,
+            ),
+            (
+                "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"invalid\"}}\n",
+                McpErrorCode::InvalidRequest,
+            ),
+        ] {
+            let (mut client, peer) = client_with_read_ahead(&cx, tail).await;
+            let before = peer.0.lock().unwrap().output.len();
+            let live = McpRequestCancellation::new();
+            let error = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            if code == McpErrorCode::InvalidRequest {
+                assert_eq!(error.message, "Peer response omitted a request ID");
+            } else {
+                assert_eq!(error.message, crate::TRANSPORT_CODEC_ERROR);
+            }
+            assert!(client.is_closed());
+            assert_eq!(peer.0.lock().unwrap().output.len(), before);
+            assert!(client.executor.pending_records().is_empty());
+            assert!(client.take_cancellation_events().is_empty());
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_buffered_reverse_request_precedes_application_publication() {
+    run(|cx| async move {
+        let tail = "{\"jsonrpc\":\"2.0\",\"id\":3.00,\"method\":\"roots/list\",\"params\":{}}\n";
+        let (mut client, peer) = client_with_read_ahead(&cx, tail).await;
+        let live = McpRequestCancellation::new();
+        let mut owner = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        let messages = peer.messages();
+        assert_eq!(messages.len(), 4);
+        assert!(matches!(
+            &messages[2],
+            JsonRpcMessage::Response(reply)
+                if reply.id == Some(RequestId::Integer("3.00".to_owned()))
+                    && reply.error.as_ref().and_then(|error| error.code.as_i32()) == Some(-32601)
+        ));
+        assert!(matches!(
+            &messages[3],
+            JsonRpcMessage::Request(request) if request.id == Some(RequestId::Number(3))
+        ));
+        peer.result(3, tools());
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut owner).await,
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+    });
+}
+
+#[test]
+fn async_stdio_client_buffered_sibling_reply_precedes_a_resumed_write() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut first = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        // The first short write yields once. While it is suspended, one read
+        // supplies both the sibling result and a premature reply for ID 3.
+        peer.0.lock().unwrap().next_write_limit = Some(7);
+        peer.result(2, tools());
+        peer.result(3, serde_json::json!({"before":true}));
+        let mut second = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(peer.messages().len(), 3);
+        let replies = client.take_uncorrelated_responses();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, Some(RequestId::Number(3)));
+        assert_eq!(replies[0].result.as_ref().unwrap()["before"], true);
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut first).await,
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+        peer.result(3, tools());
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut second).await,
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+    });
 }
 
 #[test]

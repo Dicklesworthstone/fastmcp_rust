@@ -121,6 +121,10 @@ where
 }
 
 impl ClientReceiver {
+    pub(super) fn has_buffered_stdio_frame(&self) -> bool {
+        matches!(self, Self::Stdio(Some(reader)) if reader.can_recv_without_io())
+    }
+
     // Memory delivers whole frames. Native stdio can suspend mid-frame or
     // yield to the executor while more input is ready.
     pub(super) fn idle_after_pending(&self) -> bool {
@@ -461,8 +465,10 @@ impl ClientSender {
         let result = {
             // Retain this future across ingress and timer turns. Recreating
             // it would abandon a partially written line and poison framing.
+            let line_written = AtomicBool::new(false);
             let mut sending = pin!(guard.writer.send_async_with_frame_observer(cx, message, || {
                 executor.external_frame_written(message);
+                line_written.store(true, Ordering::Relaxed);
             }));
             loop {
                 let maintenance = executor.poll_timeouts_at(cx, Instant::now());
@@ -471,8 +477,16 @@ impl ClientSender {
                 if let Some(error) = executor.terminal_error() {
                     break Err(error);
                 }
+                // A stalled writer can become writable while a sibling is
+                // receiving a batch of lines. Preserve their earlier ownership
+                // until the delimiter is written, then give flush priority.
+                let buffered =
+                    !line_written.load(Ordering::Relaxed) && receiver.has_buffered_stdio_frame();
                 let mut receiving = pin!(receiver.recv_with_source_async(cx));
                 let mut progress = pin!(poll_fn(|task| {
+                    if buffered {
+                        return receiving.as_mut().poll(task).map(WriteTurn::Received);
+                    }
                     // Capacity and a retained flush may outlive the operation's
                     // authority. Revalidate before polling the actual writer,
                     // including its very first accepted byte. Never add a

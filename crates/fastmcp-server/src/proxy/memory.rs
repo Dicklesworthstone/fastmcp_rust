@@ -2104,18 +2104,35 @@ mod tests {
         });
     }
 
-    struct BytesReader(std::io::Cursor<Vec<u8>>);
-    struct BytesWriter(Arc<StdMutex<Vec<u8>>>);
+    // Release each batch only once its outbound request line is complete.
+    // One batch may contain multiple frames from the same physical read.
+    #[derive(Default)]
+    struct PeerBytes {
+        output: Vec<u8>,
+        input: std::collections::VecDeque<u8>,
+        reader: Option<std::task::Waker>,
+    }
+
+    struct BytesReader(Arc<StdMutex<PeerBytes>>);
+    struct BytesWriter {
+        peer: Arc<StdMutex<PeerBytes>>,
+        batches: std::array::IntoIter<String, 2>,
+    }
 
     impl AsyncRead for BytesReader {
         fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
+            self: Pin<&mut Self>,
+            task: &mut Context<'_>,
             buffer: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
-            let mut bytes = vec![0; buffer.remaining()];
-            let count = std::io::Read::read(&mut self.0, &mut bytes)?;
-            buffer.put_slice(&bytes[..count]);
+            let mut peer = self.0.lock().unwrap();
+            if peer.input.is_empty() && buffer.remaining() > 0 {
+                peer.reader = Some(task.waker().clone());
+                return Poll::Pending;
+            }
+            let count = buffer.remaining().min(peer.input.len());
+            buffer.put_slice(&peer.input.make_contiguous()[..count]);
+            peer.input.drain(..count);
             Poll::Ready(Ok(()))
         }
     }
@@ -2126,7 +2143,19 @@ mod tests {
             _: &mut Context<'_>,
             bytes: &[u8],
         ) -> Poll<std::io::Result<usize>> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            let writer = self.get_mut();
+            let mut peer = writer.peer.lock().unwrap();
+            peer.output.extend_from_slice(bytes);
+            for &byte in bytes {
+                if byte == b'\n' && let Some(batch) = writer.batches.next() {
+                    peer.input.extend(batch.into_bytes());
+                }
+            }
+            let reader = peer.reader.take();
+            drop(peer);
+            if let Some(reader) = reader {
+                reader.wake();
+            }
             Poll::Ready(Ok(bytes.len()))
         }
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -2140,20 +2169,32 @@ mod tests {
     #[test]
     fn native_async_stdio_proxy_uses_actual_transport_and_no_private_runtime() {
         run(|cx| async move {
-            let input = format!(
+            // A premature, well-formed reply for the next ID must not win.
+            let discovery_batch = format!(
                 "{}\n{}\n",
                 serde_json::to_string(&response(1, discovery(json!({"tools":{}})))).unwrap(),
+                serde_json::to_string(&response(
+                    2,
+                    json!({"resultType":"complete","content":[{"type":"text","text":"stale"}]})
+                ))
+                .unwrap(),
+            );
+            let call_batch = format!(
+                "{}\n",
                 serde_json::to_string(&response(
                     2,
                     json!({"resultType":"complete","content":[{"type":"text","text":"native"}]})
                 ))
                 .unwrap(),
             );
-            let output = Arc::new(StdMutex::new(Vec::new()));
+            let peer = Arc::new(StdMutex::new(PeerBytes::default()));
             let client = fastmcp_client::AsyncStdioClient::connect_stdio_io(
                 &cx,
-                BytesReader(std::io::Cursor::new(input.into_bytes())),
-                BytesWriter(output.clone()),
+                BytesReader(Arc::clone(&peer)),
+                BytesWriter {
+                    peer: Arc::clone(&peer),
+                    batches: [discovery_batch, call_batch].into_iter(),
+                },
                 info(),
                 ClientCapabilities::default(),
             )
@@ -2171,8 +2212,10 @@ mod tests {
                 json!({"name":"echo","arguments":{}}),
             )
             .await;
-            assert!(result.encode().unwrap().contains("native"));
-            let source = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+            let encoded = result.encode().unwrap();
+            assert!(encoded.contains("native"));
+            assert!(!encoded.contains("stale"));
+            let source = String::from_utf8(peer.lock().unwrap().output.clone()).unwrap();
             let messages: Vec<JsonRpcRequest> = source
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
@@ -2186,13 +2229,16 @@ mod tests {
     #[test]
     fn native_stdio_catalog_listener_relays_and_flushes_cancellation() {
         run(|cx| async move {
-            let input = format!(
-                "{}\n{}\n{}\n",
+            let discovery_batch = format!(
+                "{}\n",
                 serde_json::to_string(&response(
                     1,
                     discovery(json!({"tools":{},"resources":{}})),
                 ))
                 .unwrap(),
+            );
+            let listener_batch = format!(
+                "{}\n{}\n",
                 serde_json::to_string(&catalog_acknowledgement(2)).unwrap(),
                 serde_json::to_string(&catalog_notification(
                     "notifications/resources/updated",
@@ -2201,11 +2247,14 @@ mod tests {
                 ))
                 .unwrap(),
             );
-            let output = Arc::new(StdMutex::new(Vec::new()));
+            let peer = Arc::new(StdMutex::new(PeerBytes::default()));
             let client = fastmcp_client::AsyncStdioClient::connect_stdio_io(
                 &cx,
-                BytesReader(std::io::Cursor::new(input.into_bytes())),
-                BytesWriter(output.clone()),
+                BytesReader(Arc::clone(&peer)),
+                BytesWriter {
+                    peer: Arc::clone(&peer),
+                    batches: [discovery_batch, listener_batch].into_iter(),
+                },
                 info(),
                 ClientCapabilities::default(),
             )
@@ -2227,7 +2276,7 @@ mod tests {
                 ProxyCatalogListenerEvent::Notification(ServerNotification::ResourceUpdated(_))
             ));
             finish_proxy_catalog_listener(listener.as_mut()).await;
-            let source = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+            let source = String::from_utf8(peer.lock().unwrap().output.clone()).unwrap();
             let messages: Vec<JsonRpcRequest> = source
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())

@@ -2204,9 +2204,13 @@ async fn reserve_capacity<'a>(
         if let Some(error) = executor.terminal_error() {
             return Err(error);
         }
+        // A previous read may already contain a reply for the next ID or a
+        // reverse request that needs a control slot. Route it before granting
+        // a fresh application permit. Never wait for another byte here.
+        let buffered = receiver.has_buffered_stdio_frame();
         let mut receiving = pin!(receiver.recv_with_source_async(cx));
         let mut progress = pin!(poll_fn(|task| {
-            if let Poll::Ready(result) = sending.as_mut().poll(task) {
+            if !buffered && let Poll::Ready(result) = sending.as_mut().poll(task) {
                 return Poll::Ready(Ok(result));
             }
             receiving.as_mut().poll(task).map(Err)
