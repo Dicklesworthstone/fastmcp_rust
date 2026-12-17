@@ -1117,7 +1117,14 @@ mod tests {
     #[test]
     fn authenticated_log_floor_is_request_owned_and_rejection_preserves_quotas() {
         let levels = [
-            "debug", "info", "notice", "warning", "error", "critical", "alert", "emergency",
+            "debug",
+            "info",
+            "notice",
+            "warning",
+            "error",
+            "critical",
+            "alert",
+            "emergency",
         ];
         let progress = br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"owned","progress":1.00}}"#;
         // One extra iteration exercises a request with no log opt-in at all.
@@ -1163,7 +1170,10 @@ mod tests {
                 let before = state.usage();
                 let event = state.admit(&frame, true);
                 if severity < floor {
-                    assert!(matches!(event, Err(ManagedCoreError::UnexpectedNotification)));
+                    assert!(matches!(
+                        event,
+                        Err(ManagedCoreError::UnexpectedNotification)
+                    ));
                     assert_eq!(state.usage(), before);
                 } else {
                     assert!(matches!(
@@ -1215,7 +1225,11 @@ mod tests {
             state.admit(first, true),
             Ok(ManagedCoreEvent::Notification(_))
         ));
-        let before = (state.bytes, state.notifications, state.last_progress.clone());
+        let before = (
+            state.bytes,
+            state.notifications,
+            state.last_progress.clone(),
+        );
         for member in ["total", "message", "_meta"] {
             let mut invalid: serde_json::Value = serde_json::from_slice(next).unwrap();
             invalid["params"][member] = serde_json::Value::Null;
@@ -1224,7 +1238,11 @@ mod tests {
                 Err(ManagedCoreError::UnexpectedNotification)
             ));
             assert_eq!(
-                (state.bytes, state.notifications, state.last_progress.clone()),
+                (
+                    state.bytes,
+                    state.notifications,
+                    state.last_progress.clone()
+                ),
                 before
             );
         }
@@ -1298,13 +1316,21 @@ mod tests {
             };
             let ordinary = frame(&params);
             params["_meta"] = json!({"io.modelcontextprotocol/subscriptionId":8});
-            let before = (state.bytes, state.notifications, state.last_progress.clone());
+            let before = (
+                state.bytes,
+                state.notifications,
+                state.last_progress.clone(),
+            );
             assert!(matches!(
                 state.admit(&frame(&params), true),
                 Err(ManagedCoreError::UnexpectedNotification)
             ));
             assert_eq!(
-                (state.bytes, state.notifications, state.last_progress.clone()),
+                (
+                    state.bytes,
+                    state.notifications,
+                    state.last_progress.clone()
+                ),
                 before
             );
             assert!(matches!(

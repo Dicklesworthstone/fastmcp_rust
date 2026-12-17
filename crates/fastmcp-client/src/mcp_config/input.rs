@@ -241,7 +241,9 @@ mod tests {
         replacement
             .write_all(br#"{"mcpServers":{"local":{"command":"new"}}} "#)
             .unwrap();
-        replacement.set_modified(before.modified().unwrap()).unwrap();
+        replacement
+            .set_modified(before.modified().unwrap())
+            .unwrap();
         let current = replacement.metadata().unwrap();
         assert_ne!(before.ino(), current.ino());
         assert_eq!(before.len(), current.len());

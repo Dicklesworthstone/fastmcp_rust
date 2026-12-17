@@ -18,18 +18,16 @@ use super::callbacks::CallbackBoundary;
 use super::{Call, CallResult, ManagedHttpClient, ManagedHttpClientError, OAuthSessionError};
 use crate::http_executor::{ClientHttpConnectionError, ModernHttpMrtrError};
 use crate::sse::SseLimits;
-use crate::{
-    HttpClient, HttpClientError, MrtrResponderFuture, catch_client_callback_unwind,
-};
+use crate::{HttpClient, HttpClientError, MrtrResponderFuture, catch_client_callback_unwind};
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SSE_LINES: usize = 65_536;
 
 type Responder<'a> = &'a mut (
-    dyn for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>
-        + Send
-        + 'a
-);
+            dyn for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>
+                + Send
+                + 'a
+        );
 
 enum Method<'a> {
     Tool(&'a str, Value),
@@ -97,67 +95,59 @@ impl<'a> Request<'a> {
         let core = |result| CallResult::Core(Box::new(CoreResult::Final(result)));
         let result = match self.method {
             #[cfg(feature = "tasks")]
-            Method::TaskTool(name, arguments) => {
-                client
-                    .call_tool_final_outcome_with_async_mrtr_retry(
-                        cx,
-                        cancellation,
-                        self.deadline,
-                        name,
-                        arguments,
-                        self.limits,
-                        self.response_bytes,
-                        respond,
-                    )
-                    .await
-                    .map(|result| {
-                        CallResult::Task(Box::new(super::tasks::TaskResult::Tool(Box::new(result))))
-                    })
-            }
-            Method::Tool(name, arguments) => {
-                client
-                    .call_tool_with_async_mrtr_retry(
-                        cx,
-                        cancellation,
-                        self.deadline,
-                        name,
-                        arguments,
-                        self.limits,
-                        self.response_bytes,
-                        respond,
-                    )
-                    .await
-                    .map(core)
-            }
-            Method::Read(uri) => {
-                client
-                    .read_resource_with_async_mrtr_retry(
-                        cx,
-                        cancellation,
-                        self.deadline,
-                        uri,
-                        self.limits,
-                        self.response_bytes,
-                        respond,
-                    )
-                    .await
-                    .map(core)
-            }
-            Method::Prompt(name, arguments) => {
-                client
-                    .get_prompt_with_async_mrtr_retry(
-                        cx,
-                        cancellation,
-                        self.deadline,
-                        name,
-                        arguments,
-                        self.limits,
-                        self.response_bytes,
-                        respond,
-                    )
-                    .await
-                    .map(core)
-            }
+            Method::TaskTool(name, arguments) => client
+                .call_tool_final_outcome_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    self.deadline,
+                    name,
+                    arguments,
+                    self.limits,
+                    self.response_bytes,
+                    respond,
+                )
+                .await
+                .map(|result| {
+                    CallResult::Task(Box::new(super::tasks::TaskResult::Tool(Box::new(result))))
+                }),
+            Method::Tool(name, arguments) => client
+                .call_tool_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    self.deadline,
+                    name,
+                    arguments,
+                    self.limits,
+                    self.response_bytes,
+                    respond,
+                )
+                .await
+                .map(core),
+            Method::Read(uri) => client
+                .read_resource_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    self.deadline,
+                    uri,
+                    self.limits,
+                    self.response_bytes,
+                    respond,
+                )
+                .await
+                .map(core),
+            Method::Prompt(name, arguments) => client
+                .get_prompt_with_async_mrtr_retry(
+                    cx,
+                    cancellation,
+                    self.deadline,
+                    name,
+                    arguments,
+                    self.limits,
+                    self.response_bytes,
+                    respond,
+                )
+                .await
+                .map(core),
         };
         // A ready callback/native result cannot outrun closure or revocation
         // in the same poll. The outer guards retain the precise stop reason.
@@ -178,9 +168,8 @@ fn responder_panicked() -> McpError {
 fn guarded_responder(
     boundary: CallbackBoundary,
     respond: Responder<'_>,
-) -> impl for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx>
-       + Send
-       + '_ {
+) -> impl for<'cx> FnMut(&'cx Cx, &'cx InputRequiredResult) -> MrtrResponderFuture<'cx> + Send + '_
+{
     move |cx, input| guarded_response(boundary.clone(), cx, input, &mut *respond)
 }
 
@@ -358,7 +347,10 @@ impl ManagedHttpClient {
             response_bytes,
             &mut respond,
         )?;
-        match self.perform_any(cx, cancellation, Call::Mrtr(request)).await? {
+        match self
+            .perform_any(cx, cancellation, Call::Mrtr(request))
+            .await?
+        {
             CallResult::Task(result) => match *result {
                 super::tasks::TaskResult::Tool(outcome) => Ok(*outcome),
                 _ => Err(ManagedHttpClientError::InvalidPolicy),

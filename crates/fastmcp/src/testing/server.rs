@@ -112,7 +112,13 @@ impl TestServerBuilder {
     /// });
     /// ```
     #[must_use]
-    pub fn build_modern(self) -> (crate::modern::ServerBuilder, MemoryTransport, MemoryTransport) {
+    pub fn build_modern(
+        self,
+    ) -> (
+        crate::modern::ServerBuilder,
+        MemoryTransport,
+        MemoryTransport,
+    ) {
         let (client_transport, server_transport) = create_memory_transport_pair();
 
         let mut builder = crate::modern::ServerBuilder::new(&self.name, &self.version);
@@ -178,7 +184,13 @@ impl TestServerBuilder {
     /// connected transports in ModernOnly profiles (`legacy-2024-11-05` disabled).
     #[cfg(not(feature = "legacy-2024-11-05"))]
     #[must_use]
-    pub fn build(self) -> (crate::modern::ServerBuilder, MemoryTransport, MemoryTransport) {
+    pub fn build(
+        self,
+    ) -> (
+        crate::modern::ServerBuilder,
+        MemoryTransport,
+        MemoryTransport,
+    ) {
         self.build_modern()
     }
 }
@@ -587,8 +599,7 @@ mod tests {
             let (completed, mut completion) = asupersync::channel::oneshot::channel();
             let _pump = cx
                 .spawn_blocking(move |pump_cx| {
-                    let result =
-                        server.run_transport_returning_with_cx(&pump_cx, server_transport);
+                    let result = server.run_transport_returning_with_cx(&pump_cx, server_transport);
                     let _ = completed.send_blocking(result);
                 })
                 .expect("admit modern server pump");
@@ -611,7 +622,12 @@ mod tests {
 
             let cancellation = fastmcp_core::McpRequestCancellation::new();
             let tool_result = client
-                .call_tool(&cx, &cancellation, "counting_echo", json!({"msg": "facade"}))
+                .call_tool(
+                    &cx,
+                    &cancellation,
+                    "counting_echo",
+                    json!({"msg": "facade"}),
+                )
                 .await
                 .expect("modern tool call succeeds");
             assert_eq!(calls.load(Ordering::SeqCst), 1);

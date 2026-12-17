@@ -1060,7 +1060,8 @@ impl MemoryClient {
                 return Err(error);
             }
         } else if deferred {
-            self.executor.confirm_external_commit(&mut execution.inner)?;
+            self.executor
+                .confirm_external_commit(&mut execution.inner)?;
         }
         self.next_id = next_id;
         slot.take()
@@ -1280,12 +1281,11 @@ impl MemoryClient {
                 deadline,
             )
             .await?;
-            let published = self.executor.send_external_notification(
-                cx,
-                cancellation,
-                wire,
-                |message| permit.send(message),
-            )?;
+            let published =
+                self.executor
+                    .send_external_notification(cx, cancellation, wire, |message| {
+                        permit.send(message)
+                    })?;
             match published {
                 ControlFlow::Continue(unsent) => wire = unsent,
                 ControlFlow::Break(()) => break,
@@ -3092,7 +3092,9 @@ mod tests {
                 assert!(!client.is_closed());
                 assert_eq!(client.executor.pending_records(), pending);
 
-                peer.send_async(&cx, &response(778, json!({}))).await.unwrap();
+                peer.send_async(&cx, &response(778, json!({})))
+                    .await
+                    .unwrap();
                 client.drive_once(&cx, &live).await.unwrap();
                 let retained = client.take_uncorrelated_responses();
                 if drain {
@@ -3260,7 +3262,9 @@ mod tests {
             assert_eq!(wire["params"]["arguments"]["value"], "x".repeat(room));
             peer.send_async(&cx, &response(2, tools())).await.unwrap();
             result(&cx, &mut client, &mut sibling).await;
-            peer.send_async(&cx, &response(3, complete())).await.unwrap();
+            peer.send_async(&cx, &response(3, complete()))
+                .await
+                .unwrap();
             result(&cx, &mut client, &mut exact).await;
             client.close(&cx).unwrap();
         });

@@ -387,155 +387,153 @@ fn run_case(case: Case) {
         .unwrap();
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        let scenario =
-            async {
-                let (mut peer, mut client, credential) = Peer::new().await;
-                let cancellation = McpRequestCancellation::new();
-                let snapshots = if matches!(case, Case::SnapshotCap) {
-                    3
-                } else {
-                    16
-                };
-                let notifications = if matches!(case, Case::AckCap) { 1 } else { 32 };
-                let timeout = if matches!(case, Case::Deadline) {
-                    Duration::from_secs(5)
-                } else {
-                    Duration::from_secs(15)
-                };
-                let delay = match case {
-                    Case::Deadline => Duration::from_secs(10),
-                    Case::CancelDelay => Duration::from_millis(500),
-                    _ => Duration::from_millis(1),
-                };
-                let limits = DpopStreamLimits::new(
-                    ManagedCoreLimits::new(8192, 8192, 262144, notifications, timeout).unwrap(),
-                    Duration::from_secs(10).min(timeout),
-                )
-                .unwrap();
-                let mut policy = DpopTaskWatchPolicy::new(snapshots).unwrap();
-                if !matches!(case, Case::Disabled) {
-                    policy = policy.with_reconnects(1, delay).unwrap();
-                }
-                if matches!(case, Case::PollFallback) {
-                    policy = policy
-                        .with_polling_fallback(1, Duration::from_millis(1))
-                        .unwrap();
-                }
-                let resolver_calls = std::cell::Cell::new(0);
-                let started = Instant::now();
-                let application =
-                    async {
-                        if matches!(case, Case::InputHandoff) {
-                            let driver = DpopTaskWatchDriverPolicy::new(16, 4, 32, 65536, timeout)
-                                .unwrap()
-                                .with_reconnects(1, delay)
-                                .unwrap();
-                            Box::pin(client.drive_task_with_subscription(
-                                &cx,
-                                &cancellation,
-                                &credential,
-                                FinalRequestMeta::new(serde_json::from_value(json!({"roots":{}})).unwrap()),
-                                TaskId::parse("task-one").unwrap(),
-                                "watch",
-                                driver,
-                                limits,
-                                |_| -> Ready<Result<ManagedTaskInputAction, ManagedTaskDriverError>> {
-                                    resolver_calls.set(resolver_calls.get() + 1);
-                                    panic!("reconnection cannot revive a resolver or update capability")
-                                },
-                                |_| Ok(()),
-                            ))
-                            .await
-                        } else {
-                            client
-                                .watch_task_with_cancellation(
-                                    &cx,
-                                    &cancellation,
-                                    &credential,
-                                    FinalRequestMeta::new(ClientCapabilities::default()),
-                                    TaskId::parse("task-one").unwrap(),
-                                    "watch",
-                                    policy,
-                                    limits,
-                                )
-                                .await
-                        }
-                    };
-                let ((), result) = pair(peer.serve(&cx, &cancellation, case), application).await;
-                let expected_posts = match case {
-                    Case::Complete | Case::InputHandoff => 12,
-                    Case::StaleAck => 10,
-                    Case::MalformedTail | Case::MissingTerminal => 6,
-                    Case::ReconnectCap => 14,
-                    Case::PollFallback => 16,
-                    _ => 8,
-                };
-                assert_eq!(peer.posts, expected_posts, "{case:?}");
-                assert_eq!(peer.proofs.len(), peer.posts);
-                match case {
-                    Case::Complete | Case::TerminalBeforeReconnect | Case::PollFallback => {
-                        let DpopTaskWaitOutcome::Terminal(result) = result.unwrap() else {
-                            panic!("terminal Task required")
-                        };
-                        assert!(matches!(result.task, Task::Completed { .. }));
-                    }
-                    Case::InputHandoff => {
-                        assert!(matches!(
-                            result.unwrap(),
-                            DpopTaskWaitOutcome::InputRequired(_)
-                        ));
-                        assert_eq!(resolver_calls.get(), 0);
-                    }
-                    Case::Disabled => assert!(matches!(
-                        result,
-                        Err(DpopTaskWatchError::SubscriptionEndedWhileWorking)
-                    )),
-                    Case::ReconnectCap => {
-                        assert!(matches!(result, Err(DpopTaskWatchError::ReconnectLimit)));
-                    }
-                    Case::SnapshotCap => {
-                        assert!(matches!(result, Err(DpopTaskWatchError::SnapshotLimit)));
-                    }
-                    Case::AckCap => {
-                        assert!(matches!(
-                            result,
-                            Err(DpopTaskWatchError::Stream(DpopStreamError::Core(
-                                DpopCoreError::Protocol(ManagedCoreError::NotificationLimit)
-                            )))
-                        ));
-                    }
-                    Case::CancelDelay => {
-                        assert!(matches!(
-                            result,
-                            Err(DpopTaskWatchError::Stream(DpopStreamError::Core(
-                                DpopCoreError::Transport(DpopHttpError::Cancelled)
-                            )))
-                        ));
-                    }
-                    Case::Deadline => {
-                        assert!(result.is_err());
-                        assert!(
-                            started.elapsed() < Duration::from_secs(10),
-                            "reconnect delay cannot reset the absolute deadline"
-                        );
-                    }
-                    Case::StaleAck | Case::MalformedTail | Case::MissingTerminal => {
-                        assert!(result.is_err());
-                    }
-                }
-                assert!(!client.revocation_handle().is_revoked());
-                assert!(!cx.is_cancel_requested());
-                assert!(
-                    asupersync::time::timeout(
-                        cx.now(),
-                        Duration::from_millis(30),
-                        peer.listener.accept()
-                    )
-                    .await
-                    .is_err(),
-                    "no replay or unowned successor connection after the operation settles"
-                );
+        let scenario = async {
+            let (mut peer, mut client, credential) = Peer::new().await;
+            let cancellation = McpRequestCancellation::new();
+            let snapshots = if matches!(case, Case::SnapshotCap) {
+                3
+            } else {
+                16
             };
+            let notifications = if matches!(case, Case::AckCap) { 1 } else { 32 };
+            let timeout = if matches!(case, Case::Deadline) {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(15)
+            };
+            let delay = match case {
+                Case::Deadline => Duration::from_secs(10),
+                Case::CancelDelay => Duration::from_millis(500),
+                _ => Duration::from_millis(1),
+            };
+            let limits = DpopStreamLimits::new(
+                ManagedCoreLimits::new(8192, 8192, 262144, notifications, timeout).unwrap(),
+                Duration::from_secs(10).min(timeout),
+            )
+            .unwrap();
+            let mut policy = DpopTaskWatchPolicy::new(snapshots).unwrap();
+            if !matches!(case, Case::Disabled) {
+                policy = policy.with_reconnects(1, delay).unwrap();
+            }
+            if matches!(case, Case::PollFallback) {
+                policy = policy
+                    .with_polling_fallback(1, Duration::from_millis(1))
+                    .unwrap();
+            }
+            let resolver_calls = std::cell::Cell::new(0);
+            let started = Instant::now();
+            let application = async {
+                if matches!(case, Case::InputHandoff) {
+                    let driver = DpopTaskWatchDriverPolicy::new(16, 4, 32, 65536, timeout)
+                        .unwrap()
+                        .with_reconnects(1, delay)
+                        .unwrap();
+                    Box::pin(client.drive_task_with_subscription(
+                        &cx,
+                        &cancellation,
+                        &credential,
+                        FinalRequestMeta::new(serde_json::from_value(json!({"roots":{}})).unwrap()),
+                        TaskId::parse("task-one").unwrap(),
+                        "watch",
+                        driver,
+                        limits,
+                        |_| -> Ready<Result<ManagedTaskInputAction, ManagedTaskDriverError>> {
+                            resolver_calls.set(resolver_calls.get() + 1);
+                            panic!("reconnection cannot revive a resolver or update capability")
+                        },
+                        |_| Ok(()),
+                    ))
+                    .await
+                } else {
+                    client
+                        .watch_task_with_cancellation(
+                            &cx,
+                            &cancellation,
+                            &credential,
+                            FinalRequestMeta::new(ClientCapabilities::default()),
+                            TaskId::parse("task-one").unwrap(),
+                            "watch",
+                            policy,
+                            limits,
+                        )
+                        .await
+                }
+            };
+            let ((), result) = pair(peer.serve(&cx, &cancellation, case), application).await;
+            let expected_posts = match case {
+                Case::Complete | Case::InputHandoff => 12,
+                Case::StaleAck => 10,
+                Case::MalformedTail | Case::MissingTerminal => 6,
+                Case::ReconnectCap => 14,
+                Case::PollFallback => 16,
+                _ => 8,
+            };
+            assert_eq!(peer.posts, expected_posts, "{case:?}");
+            assert_eq!(peer.proofs.len(), peer.posts);
+            match case {
+                Case::Complete | Case::TerminalBeforeReconnect | Case::PollFallback => {
+                    let DpopTaskWaitOutcome::Terminal(result) = result.unwrap() else {
+                        panic!("terminal Task required")
+                    };
+                    assert!(matches!(result.task, Task::Completed { .. }));
+                }
+                Case::InputHandoff => {
+                    assert!(matches!(
+                        result.unwrap(),
+                        DpopTaskWaitOutcome::InputRequired(_)
+                    ));
+                    assert_eq!(resolver_calls.get(), 0);
+                }
+                Case::Disabled => assert!(matches!(
+                    result,
+                    Err(DpopTaskWatchError::SubscriptionEndedWhileWorking)
+                )),
+                Case::ReconnectCap => {
+                    assert!(matches!(result, Err(DpopTaskWatchError::ReconnectLimit)));
+                }
+                Case::SnapshotCap => {
+                    assert!(matches!(result, Err(DpopTaskWatchError::SnapshotLimit)));
+                }
+                Case::AckCap => {
+                    assert!(matches!(
+                        result,
+                        Err(DpopTaskWatchError::Stream(DpopStreamError::Core(
+                            DpopCoreError::Protocol(ManagedCoreError::NotificationLimit)
+                        )))
+                    ));
+                }
+                Case::CancelDelay => {
+                    assert!(matches!(
+                        result,
+                        Err(DpopTaskWatchError::Stream(DpopStreamError::Core(
+                            DpopCoreError::Transport(DpopHttpError::Cancelled)
+                        )))
+                    ));
+                }
+                Case::Deadline => {
+                    assert!(result.is_err());
+                    assert!(
+                        started.elapsed() < Duration::from_secs(10),
+                        "reconnect delay cannot reset the absolute deadline"
+                    );
+                }
+                Case::StaleAck | Case::MalformedTail | Case::MissingTerminal => {
+                    assert!(result.is_err());
+                }
+            }
+            assert!(!client.revocation_handle().is_revoked());
+            assert!(!cx.is_cancel_requested());
+            assert!(
+                asupersync::time::timeout(
+                    cx.now(),
+                    Duration::from_millis(30),
+                    peer.listener.accept()
+                )
+                .await
+                .is_err(),
+                "no replay or unowned successor connection after the operation settles"
+            );
+        };
         asupersync::time::timeout(cx.now(), Duration::from_secs(20), Box::pin(scenario))
             .await
             .expect("DPoP Task rollover TLS scenario exceeded its external bound");

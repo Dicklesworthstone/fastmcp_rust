@@ -325,16 +325,15 @@ impl ManagedTasksClient {
                                 ManagedTaskRequest::Get(task_id.clone()),
                             )
                             .await?;
-                        let Some(ManagedTaskEvent::Snapshot(snapshot)) = Box::pin(
-                            self.next_driver_terminal(
+                        let Some(ManagedTaskEvent::Snapshot(snapshot)) =
+                            Box::pin(self.next_driver_terminal(
                                 cx,
                                 cancellation,
                                 deadline,
                                 &mut call,
                                 &mut notify,
-                            ),
-                        )
-                        .await?
+                            ))
+                            .await?
                         else {
                             return Err(ManagedTaskDriverError::UnexpectedResponse);
                         };

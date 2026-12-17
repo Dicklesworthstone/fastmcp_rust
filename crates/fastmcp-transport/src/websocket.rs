@@ -4443,12 +4443,9 @@ mod tests {
         let cx = Cx::for_testing();
         let token = "exact.AZaz09-._~+/==";
         let bearer = WebSocketBearerToken::new(token.to_owned()).unwrap();
-        let upgrade = prepare_client_upgrade(
-            &cx,
-            "wss://example.test/mcp?opaque=%2f",
-            Some(&bearer),
-        )
-        .unwrap();
+        let upgrade =
+            prepare_client_upgrade(&cx, "wss://example.test/mcp?opaque=%2f", Some(&bearer))
+                .unwrap();
         let text = std::str::from_utf8(&upgrade.request).unwrap();
         let authorization = format!("Authorization: Bearer {token}\r\n");
         assert_eq!(text.matches(&authorization).count(), 1);
@@ -4469,27 +4466,30 @@ mod tests {
         upgrade.handshake.validate_response(&response).unwrap();
 
         let anonymous = prepare_client_upgrade(&cx, "wss://example.test/mcp", None).unwrap();
-        assert!(!std::str::from_utf8(&anonymous.request)
-            .unwrap()
-            .to_ascii_lowercase()
-            .contains("authorization:"));
+        assert!(
+            !std::str::from_utf8(&anonymous.request)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization:")
+        );
     }
 
     #[cfg(feature = "tls")]
     #[test]
     fn authenticated_upgrade_composition_enforces_exact_header_bound() {
         let cx = Cx::for_testing();
-        let bearer = WebSocketBearerToken::new(
-            "a".repeat(fastmcp_core::MAX_ACCESS_TOKEN_BYTES),
-        )
-        .unwrap();
+        let bearer =
+            WebSocketBearerToken::new("a".repeat(fastmcp_core::MAX_ACCESS_TOKEN_BYTES)).unwrap();
         let prefix = "wss://example.test/";
         let baseline = prepare_client_upgrade(&cx, prefix, Some(&bearer)).unwrap();
         let padding = FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE - baseline.request.len();
         let exact = format!("{prefix}{}", "p".repeat(padding));
         validate_authenticated_websocket_url(&exact).unwrap();
         let prepared = prepare_client_upgrade(&cx, &exact, Some(&bearer)).unwrap();
-        assert_eq!(prepared.request.len(), FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE);
+        assert_eq!(
+            prepared.request.len(),
+            FASTMCP_WEBSOCKET_MAX_HTTP_HEADER_SIZE
+        );
 
         let excessive = format!("{exact}p");
         validate_authenticated_websocket_url(&excessive).unwrap();
@@ -4545,7 +4545,11 @@ mod tests {
         )
         .expect_err("malformed status must fail native response parsing");
         let error = client_upgrade_handshake_error(true, error);
-        assert!(error.to_string().contains("authenticated WebSocket Upgrade was rejected"));
+        assert!(
+            error
+                .to_string()
+                .contains("authenticated WebSocket Upgrade was rejected")
+        );
         assert!(!error.to_string().contains("private-credential"));
     }
 
@@ -7343,7 +7347,10 @@ mod tests {
         assert_eq!(frame.opcode, Opcode::Text);
         assert!(frame.fin);
         assert_eq!(frame.payload.as_ref(), expected_source.as_slice());
-        assert!(encoded.is_empty(), "yielding must not duplicate frame bytes");
+        assert!(
+            encoded.is_empty(),
+            "yielding must not duplicate frame bytes"
+        );
         if maximum_write == 1 {
             assert_eq!(writes.load(Ordering::Acquire), bytes.len());
         }
@@ -7382,7 +7389,10 @@ mod tests {
             Poll::Ready(())
         })
         .await;
-        let prefix = output.lock().expect("committed prefix before yield").clone();
+        let prefix = output
+            .lock()
+            .expect("committed prefix before yield")
+            .clone();
         assert_eq!(prefix.len(), FASTMCP_WEBSOCKET_MAX_WRITE_CALLS_PER_TURN);
         assert_eq!(writes.load(Ordering::Acquire), prefix.len());
         if cancel {
@@ -9909,4 +9919,3 @@ mod tests {
         }
     }
 }
-

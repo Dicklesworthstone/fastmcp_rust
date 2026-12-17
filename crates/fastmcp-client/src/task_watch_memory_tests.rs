@@ -1759,10 +1759,20 @@ fn attached_task_rejects_other_clients_before_requests_or_input_work() {
             assert_eq!(error.code, McpErrorCode::InvalidRequest);
             assert_eq!(error.message, "Task handle belongs to a different client");
         };
-        assert_foreign(handle.poll_with_memory(&cx, &mut other, &cancellation).await.unwrap_err());
         assert_foreign(
             handle
-                .resume_input_with_memory(&cx, &mut other, &cancellation, FinalTaskInputResponses::new())
+                .poll_with_memory(&cx, &mut other, &cancellation)
+                .await
+                .unwrap_err(),
+        );
+        assert_foreign(
+            handle
+                .resume_input_with_memory(
+                    &cx,
+                    &mut other,
+                    &cancellation,
+                    FinalTaskInputResponses::new(),
+                )
                 .await
                 .unwrap_err(),
         );
@@ -1776,7 +1786,12 @@ fn attached_task_rejects_other_clients_before_requests_or_input_work() {
         assert!(!driver.input_resolution_interrupted());
         assert_eq!(
             handle
-                .wait_with_memory(&cx, &mut first, &cancellation, FinalTaskWaitPolicy::default())
+                .wait_with_memory(
+                    &cx,
+                    &mut first,
+                    &cancellation,
+                    FinalTaskWaitPolicy::default()
+                )
                 .await
                 .unwrap(),
             FinalTaskWaitOutcome::InputRequired,
@@ -1798,13 +1813,12 @@ async fn memory_input_custody_after_stop(cx: Cx, acknowledged: bool, cancel: boo
     let observed = Arc::clone(&calls);
     let owners = Arc::new(Mutex::new(Vec::new()));
     let retained = Arc::clone(&owners);
-    let handlers = crate::ReverseRequestHandlers::new().with_modern_roots_list(
-        move |_, owner, _| {
+    let handlers =
+        crate::ReverseRequestHandlers::new().with_modern_roots_list(move |_, owner, _| {
             observed.fetch_add(1, Ordering::SeqCst);
             retained.lock().unwrap().push(owner);
             Box::pin(async { Ok(crate::FinalEmbeddedRootsListResult { roots: vec![] }) })
-        },
-    );
+        });
     let (mut client, handle, mut peer) =
         attached_with_handlers(&cx, input_task(1, false), handlers).await;
     let mut driver = handle.into_driver(drive_policy());
@@ -1929,7 +1943,10 @@ fn created_task_clones_share_the_first_selected_client() {
         let cancellation = McpRequestCancellation::new();
         let policy = FinalTaskWaitPolicy::default();
         assert_eq!(
-            handle.wait_with_memory(&cx, &mut origin, &cancellation, policy).await.unwrap(),
+            handle
+                .wait_with_memory(&cx, &mut origin, &cancellation, policy)
+                .await
+                .unwrap(),
             FinalTaskWaitOutcome::InputRequired,
         );
         let error = cloned_before_selection

@@ -393,64 +393,59 @@ async fn exercise(kind: usize, case: Case) {
                         DpopStreamError::Task(DpopTasksError::Task(
                             ManagedTasksError::ResponseIdMismatch,
                         )),
-                    )
-                    | (
+                    ) | (
                         Case::WrongTask,
                         DpopStreamError::Task(DpopTasksError::Task(
                             ManagedTasksError::TaskIdMismatch,
                         )),
-                    )
-                    | (
+                    ) | (
                         Case::RemoteError,
-                        DpopStreamError::Task(DpopTasksError::Task(ManagedTasksError::Remote {
-                            ..
-                        })),
-                    )
-                    | (
+                        DpopStreamError::Task(DpopTasksError::Task(
+                            ManagedTasksError::Remote { .. }
+                        )),
+                    ) | (
                         Case::NoOffer,
                         DpopStreamError::Task(DpopTasksError::Task(ManagedTasksError::Negotiation)),
-                    )
-                    | (
+                    ) | (
                         Case::DuplicateTerminal | Case::IncompleteTail,
                         DpopStreamError::Core(DpopCoreError::Protocol(
                             ManagedCoreError::InvalidResponse,
                         )),
-                    )
-                    | (
+                    ) | (
                         Case::MissingTerminal,
                         DpopStreamError::Core(DpopCoreError::Protocol(
                             ManagedCoreError::MissingTerminal,
                         )),
-                    )
-                    | (
+                    ) | (
                         Case::NonceChallenge,
                         DpopStreamError::Core(DpopCoreError::Protocol(
                             ManagedCoreError::HttpStatus { status: 401 },
                         )),
-                    )
-                    | (Case::Stop, DpopStreamError::ObserverStopped)
-                    | (
-                        Case::Cancel,
-                        DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::Cancelled)),
-                    )
-                    | (
-                        Case::Revoke,
-                        DpopStreamError::Core(DpopCoreError::Transport(
-                            DpopHttpError::Authorization(_),
-                        )),
-                    )
-                    | (
-                        Case::Quota,
-                        DpopStreamError::Core(DpopCoreError::Protocol(
-                            ManagedCoreError::NotificationLimit,
-                        )),
-                    )
-                    | (
-                        Case::BadProgress,
-                        DpopStreamError::Core(DpopCoreError::Protocol(
-                            ManagedCoreError::InvalidProgress,
-                        )),
-                    )
+                    ) | (Case::Stop, DpopStreamError::ObserverStopped)
+                        | (
+                            Case::Cancel,
+                            DpopStreamError::Core(DpopCoreError::Transport(
+                                DpopHttpError::Cancelled
+                            )),
+                        )
+                        | (
+                            Case::Revoke,
+                            DpopStreamError::Core(DpopCoreError::Transport(
+                                DpopHttpError::Authorization(_),
+                            )),
+                        )
+                        | (
+                            Case::Quota,
+                            DpopStreamError::Core(DpopCoreError::Protocol(
+                                ManagedCoreError::NotificationLimit,
+                            )),
+                        )
+                        | (
+                            Case::BadProgress,
+                            DpopStreamError::Core(DpopCoreError::Protocol(
+                                ManagedCoreError::InvalidProgress,
+                            )),
+                        )
                 ),
                 "wrong failure disposition for {case:?}"
             );

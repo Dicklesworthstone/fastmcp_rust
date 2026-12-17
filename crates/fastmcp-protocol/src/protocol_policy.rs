@@ -1086,7 +1086,14 @@ pub(crate) mod tests {
             assert_eq!(serde_json::to_value(policy).unwrap(), bundle);
             assert_eq!(ProtocolPolicy::from_launch_value(bundle), None);
         }
-        for invalid in ["", "AUTO", " auto", "legacy-only ", "modern_only", "2026-07-28"] {
+        for invalid in [
+            "",
+            "AUTO",
+            " auto",
+            "legacy-only ",
+            "modern_only",
+            "2026-07-28",
+        ] {
             assert_eq!(ProtocolPolicy::from_launch_value(invalid), None);
         }
     }

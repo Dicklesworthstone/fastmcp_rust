@@ -7817,7 +7817,11 @@ mod tests {
                     };
                     opening.params.as_mut().unwrap()["protocolVersion"] =
                         serde_json::json!("2025-06-18");
-                    for message in [JsonRpcMessage::Request(opening), initialized(), legacy_call(21, false)] {
+                    for message in [
+                        JsonRpcMessage::Request(opening),
+                        initialized(),
+                        legacy_call(21, false),
+                    ] {
                         io.feed(&encoded(&message));
                     }
                     io.eof();
@@ -9409,7 +9413,10 @@ mod tests {
                             .unwrap();
                         let negotiated = response(&cx, &mut peer, 40).await;
                         assert!(negotiated.error.is_none(), "{negotiated:?}");
-                        assert_eq!(negotiated.result.unwrap()["protocolVersion"], LEGACY_PROTOCOL_VERSION);
+                        assert_eq!(
+                            negotiated.result.unwrap()["protocolVersion"],
+                            LEGACY_PROTOCOL_VERSION
+                        );
                         peer.send_async(&cx, &initialized()).await.unwrap();
                         peer.send_async(&cx, &legacy_call(41, false)).await.unwrap();
                         assert_legacy_result(response(&cx, &mut peer, 41).await, "executed");

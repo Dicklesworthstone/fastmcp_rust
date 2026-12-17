@@ -465,7 +465,9 @@ fn aggregate_numeric_limit_stops_before_the_next_tool() {
             } else {
                 assert_eq!(
                     result.err(),
-                    Some(SamplingRunError::Protocol(SamplingToolLoopError::StructureLimit))
+                    Some(SamplingRunError::Protocol(
+                        SamplingToolLoopError::StructureLimit
+                    ))
                 );
                 assert_eq!(host.calls, ["a", "b"]);
                 assert_eq!(host.requests.len(), 1);
@@ -626,8 +628,10 @@ fn requested_tokens_cover_required_and_optional_tool_rounds() {
             (required_request(), 199, 0),
             (required_request(), 200, 2),
         ] {
-            let mut host =
-                Host::new(vec![response(call("a")), final_response()], vec![answer("a")]);
+            let mut host = Host::new(
+                vec![response(call("a")), final_response()],
+                vec![answer("a")],
+            );
             let result = complete(run_sampling_tool_loop(
                 &cx,
                 &McpRequestCancellation::new(),
@@ -734,7 +738,10 @@ fn tool_result_reservations_count_escaped_ids_before_approval() {
                 + serde_json::to_vec(&last).unwrap().len();
             for maximum in [exact, exact - 1] {
                 let mut host = Host::new(
-                    vec![response(json!([call(ids[0]), call(ids[1])])), final_response()],
+                    vec![
+                        response(json!([call(ids[0]), call(ids[1])])),
+                        final_response(),
+                    ],
                     vec![first.clone(), last.clone()],
                 );
                 let limits = SamplingRunLimits::new(
@@ -1636,7 +1643,9 @@ mod embedded_inputs {
                 } else {
                     assert_eq!(
                         result.err(),
-                        Some(SamplingInputError::Run(SamplingRunError::RequestedTokenLimit))
+                        Some(SamplingInputError::Run(
+                            SamplingRunError::RequestedTokenLimit
+                        ))
                     );
                     assert_eq!(host.approvals, 0);
                     assert!(host.calls.is_empty());
@@ -1654,7 +1663,12 @@ mod embedded_inputs {
                 (3, 1, size, None),
                 (2, 1, size, Some(SamplingInputError::ModelRoundLimit)),
                 (3, 0, size, Some(SamplingInputError::ToolCallLimit)),
-                (3, 1, size - 1, Some(SamplingInputError::ToolResultByteLimit)),
+                (
+                    3,
+                    1,
+                    size - 1,
+                    Some(SamplingInputError::ToolResultByteLimit),
+                ),
             ] {
                 let run = SamplingRunLimits::new(
                     SamplingToolLoopLimits::default(),
@@ -1698,7 +1712,12 @@ mod embedded_inputs {
                 (4, 2, exact, None),
                 (3, 2, exact, Some(SamplingInputError::ModelRoundLimit)),
                 (4, 1, exact, Some(SamplingInputError::ToolCallLimit)),
-                (4, 2, exact - 1, Some(SamplingInputError::ToolResultByteLimit)),
+                (
+                    4,
+                    2,
+                    exact - 1,
+                    Some(SamplingInputError::ToolResultByteLimit),
+                ),
             ] {
                 let run = SamplingRunLimits::new(
                     SamplingToolLoopLimits::default(),

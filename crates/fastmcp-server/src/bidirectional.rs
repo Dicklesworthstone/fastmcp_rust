@@ -4320,7 +4320,8 @@ mod tests {
 
         let edit = |content: &mut FinalSamplingMessageContent, key: &str| {
             let FinalSamplingMessageContent::Block(SamplingContentBlock::ToolUse {
-                additional, ..
+                additional,
+                ..
             }) = content
             else {
                 panic!("expected one call");
@@ -4601,9 +4602,8 @@ mod tests {
             )
             .unwrap();
         let state = mrtr_state_from_wire(&required);
-        let resume = |answer| {
-            registry.accept_wire(&state, &BTreeMap::from([("form".to_owned(), answer)]))
-        };
+        let resume =
+            |answer| registry.accept_wire(&state, &BTreeMap::from([("form".to_owned(), answer)]));
         for invalid in [
             r#"{"action":"accept","content":{"quantity":1.0000000000000000001}}"#,
             r#"{"action":{"accept":null},"content":{"quantity":1}}"#,

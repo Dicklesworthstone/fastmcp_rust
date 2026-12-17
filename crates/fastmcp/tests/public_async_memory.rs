@@ -325,116 +325,121 @@ mod typed_client {
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
             assert!(cx.blocking_pool_handle().is_none());
-            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-                let (transport, server_transport) = create_memory_transport_pair_with_capacity(1);
-                let stopped = Arc::new(AtomicBool::new(false));
-                let server_stopped = Arc::clone(&stopped);
-                let mut serving = cx
-                    .spawn(move |serve_cx| async move {
-                        facade
-                            .serve(&serve_cx, server_transport, server_stopped)
-                            .await
-                    })
-                    .unwrap();
-                let mut client: fastmcp_rust::prelude::MemoryClient =
-                    modern::MemoryClient::connect(
-                        &cx,
-                        transport,
-                        ClientInfo {
-                            name: "public-memory-client".to_owned(),
-                            version: "1".to_owned(),
-                        },
-                        ClientCapabilities::default(),
-                    )
-                    .await
-                    .unwrap();
-                assert!(
-                    client
-                        .server_discovery()
-                        .supported_versions()
-                        .iter()
-                        .any(|version| version == modern::PROTOCOL_VERSION)
-                );
-                let cancellation = McpRequestCancellation::new();
-                let CoreResult::Final(FinalCoreResult::ToolsList {
-                    result: catalog, ..
-                }) = client.list_tools(&cx, &cancellation, None).await.unwrap()
-                else {
-                    panic!("memory catalog must retain its typed result and cache metadata");
-                };
-                assert_eq!(catalog.payload.tools.len(), 1);
-                assert_eq!(catalog.payload.tools[0].name, "memory_echo");
-                assert_eq!(
-                    catalog.payload.tools[0].input_schema["properties"]["value"]["type"],
-                    "string"
-                );
-
-                // Refusal happens before publication and consumes no ID.
-                assert_eq!(
-                    client
-                        .execute_core(&cx, &cancellation, "tools/call", json!({}))
+            Box::pin(asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(8),
+                async {
+                    let (transport, server_transport) =
+                        create_memory_transport_pair_with_capacity(1);
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let server_stopped = Arc::clone(&stopped);
+                    let mut serving = cx
+                        .spawn(move |serve_cx| async move {
+                            facade
+                                .serve(&serve_cx, server_transport, server_stopped)
+                                .await
+                        })
+                        .unwrap();
+                    let mut client: fastmcp_rust::prelude::MemoryClient =
+                        modern::MemoryClient::connect(
+                            &cx,
+                            transport,
+                            ClientInfo {
+                                name: "public-memory-client".to_owned(),
+                                version: "1".to_owned(),
+                            },
+                            ClientCapabilities::default(),
+                        )
                         .await
-                        .unwrap_err()
-                        .code,
-                    McpErrorCode::InvalidParams
-                );
-                let first_value = "first résumé 東京\\literal\nline";
-                let second_value = "second independent request";
-                let mut first = client
-                    .execute_core(
-                        &cx,
-                        &cancellation,
-                        "tools/call",
-                        json!({
-                            "name": "memory_echo", "arguments": {"value": first_value},
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                let mut second = client
-                    .execute_core(
-                        &cx,
-                        &cancellation,
-                        "tools/call",
-                        json!({
-                            "name": "memory_echo", "arguments": {"value": second_value},
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(first.request_id(), &RequestId::Number(3));
-                assert_eq!(second.request_id(), &RequestId::Number(4));
-                // Driving the second owner must preserve the first result,
-                // including when its response arrives during send admission.
-                assert_echo(
-                    finish(&cx, &mut client, &cancellation, &mut second).await,
-                    second_value,
-                );
-                assert_echo(
-                    finish(&cx, &mut client, &cancellation, &mut first).await,
-                    first_value,
-                );
-                assert_echo(
-                    client
-                        .call_tool(
+                        .unwrap();
+                    assert!(
+                        client
+                            .server_discovery()
+                            .supported_versions()
+                            .iter()
+                            .any(|version| version == modern::PROTOCOL_VERSION)
+                    );
+                    let cancellation = McpRequestCancellation::new();
+                    let CoreResult::Final(FinalCoreResult::ToolsList {
+                        result: catalog, ..
+                    }) = client.list_tools(&cx, &cancellation, None).await.unwrap()
+                    else {
+                        panic!("memory catalog must retain its typed result and cache metadata");
+                    };
+                    assert_eq!(catalog.payload.tools.len(), 1);
+                    assert_eq!(catalog.payload.tools[0].name, "memory_echo");
+                    assert_eq!(
+                        catalog.payload.tools[0].input_schema["properties"]["value"]["type"],
+                        "string"
+                    );
+
+                    // Refusal happens before publication and consumes no ID.
+                    assert_eq!(
+                        client
+                            .execute_core(&cx, &cancellation, "tools/call", json!({}))
+                            .await
+                            .unwrap_err()
+                            .code,
+                        McpErrorCode::InvalidParams
+                    );
+                    let first_value = "first résumé 東京\\literal\nline";
+                    let second_value = "second independent request";
+                    let mut first = client
+                        .execute_core(
                             &cx,
                             &cancellation,
-                            "memory_echo",
+                            "tools/call",
                             json!({
-                                "value": "same connection remains usable",
+                                "name": "memory_echo", "arguments": {"value": first_value},
                             }),
                         )
                         .await
-                        .unwrap(),
-                    "same connection remains usable",
-                );
+                        .unwrap();
+                    let mut second = client
+                        .execute_core(
+                            &cx,
+                            &cancellation,
+                            "tools/call",
+                            json!({
+                                "name": "memory_echo", "arguments": {"value": second_value},
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(first.request_id(), &RequestId::Number(3));
+                    assert_eq!(second.request_id(), &RequestId::Number(4));
+                    // Driving the second owner must preserve the first result,
+                    // including when its response arrives during send admission.
+                    assert_echo(
+                        finish(&cx, &mut client, &cancellation, &mut second).await,
+                        second_value,
+                    );
+                    assert_echo(
+                        finish(&cx, &mut client, &cancellation, &mut first).await,
+                        first_value,
+                    );
+                    assert_echo(
+                        client
+                            .call_tool(
+                                &cx,
+                                &cancellation,
+                                "memory_echo",
+                                json!({
+                                    "value": "same connection remains usable",
+                                }),
+                            )
+                            .await
+                            .unwrap(),
+                        "same connection remains usable",
+                    );
 
-                assert!(!stopped.load(Ordering::Acquire));
-                client.close(&cx).unwrap();
-                serving.join(&cx).await.unwrap().unwrap();
-                assert!(stopped.load(Ordering::Acquire));
-                assert!(cx.checkpoint().is_ok());
-            }))
+                    assert!(!stopped.load(Ordering::Acquire));
+                    client.close(&cx).unwrap();
+                    serving.join(&cx).await.unwrap().unwrap();
+                    assert!(stopped.load(Ordering::Acquire));
+                    assert!(cx.checkpoint().is_ok());
+                },
+            ))
             .await
             .expect("typed memory client and server must progress on their caller runtime");
         });
@@ -939,8 +944,9 @@ mod subscriptions {
         #[cfg(unix)]
         let builder = match transport {
             ProxyTransport::Memory => builder,
-            ProxyTransport::NativeStdio => builder
-                .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap()),
+            ProxyTransport::NativeStdio => {
+                builder.with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            }
         };
         let runtime = builder.build().unwrap();
         runtime.block_on(async {
@@ -1253,77 +1259,81 @@ mod subscriptions {
             .unwrap();
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
-            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(5), async {
-                let mut peers = Vec::new();
-                let mut gateway = modern::ServerBuilder::new("failed-catalog-gateway", "1")
-                    .tool(MemoryEcho);
-                for (prefix, narrow_acknowledgement) in [("first", false), ("second", true)] {
-                    let (client, peer) = create_memory_transport_pair_with_capacity(1);
-                    peers.push(
-                        cx.spawn(move |peer_cx| {
-                            serve_catalog_cleanup_peer(peer_cx, peer, narrow_acknowledgement)
+            Box::pin(asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(5),
+                async {
+                    let mut peers = Vec::new();
+                    let mut gateway =
+                        modern::ServerBuilder::new("failed-catalog-gateway", "1").tool(MemoryEcho);
+                    for (prefix, narrow_acknowledgement) in [("first", false), ("second", true)] {
+                        let (client, peer) = create_memory_transport_pair_with_capacity(1);
+                        peers.push(
+                            cx.spawn(move |peer_cx| {
+                                serve_catalog_cleanup_peer(peer_cx, peer, narrow_acknowledgement)
+                            })
+                            .unwrap(),
+                        );
+                        let upstream = modern::MemoryClient::builder(ClientInfo {
+                            name: format!("{prefix}-catalog-connection"),
+                            version: "1".to_owned(),
                         })
-                        .unwrap(),
-                    );
-                    let upstream = modern::MemoryClient::builder(ClientInfo {
-                        name: format!("{prefix}-catalog-connection"),
+                        .connect(&cx, client)
+                        .await
+                        .unwrap();
+                        let proxy = fastmcp_rust::ProxyClient::from_memory(upstream, 1).unwrap();
+                        let catalog = proxy.catalog_typed_with_cx(&cx).await.unwrap();
+                        gateway = gateway.as_proxy_typed(prefix, proxy, catalog).unwrap();
+                    }
+                    let gateway = gateway.build();
+                    let (client, server) = create_memory_transport_pair_with_capacity(1);
+                    let mut serving = cx
+                        .spawn(move |server_cx| async move {
+                            gateway.serve_memory(&server_cx, server).await
+                        })
+                        .unwrap();
+                    let mut client = modern::MemoryClient::builder(ClientInfo {
+                        name: "failed-catalog-subscriber".to_owned(),
                         version: "1".to_owned(),
                     })
                     .connect(&cx, client)
                     .await
                     .unwrap();
-                    let proxy = fastmcp_rust::ProxyClient::from_memory(upstream, 1).unwrap();
-                    let catalog = proxy.catalog_typed_with_cx(&cx).await.unwrap();
-                    gateway = gateway.as_proxy_typed(prefix, proxy, catalog).unwrap();
-                }
-                let gateway = gateway.build();
-                let (client, server) = create_memory_transport_pair_with_capacity(1);
-                let mut serving = cx
-                    .spawn(move |server_cx| async move {
-                        gateway.serve_memory(&server_cx, server).await
-                    })
-                    .unwrap();
-                let mut client = modern::MemoryClient::builder(ClientInfo {
-                    name: "failed-catalog-subscriber".to_owned(),
-                    version: "1".to_owned(),
-                })
-                .connect(&cx, client)
-                .await
-                .unwrap();
-                let live = McpRequestCancellation::new();
-                let mut subscription = client
-                    .subscribe(
-                        &cx,
-                        &live,
-                        SubscriptionFilter {
-                            tools_list_changed: Some(true),
-                            ..SubscriptionFilter::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let error = client
-                    .next_subscription_event(&cx, &live, &mut subscription)
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.code, McpErrorCode::InvalidParams);
-                assert!(subscription.terminal_result().is_none());
+                    let live = McpRequestCancellation::new();
+                    let mut subscription = client
+                        .subscribe(
+                            &cx,
+                            &live,
+                            SubscriptionFilter {
+                                tools_list_changed: Some(true),
+                                ..SubscriptionFilter::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let error = client
+                        .next_subscription_event(&cx, &live, &mut subscription)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert!(subscription.terminal_result().is_none());
 
-                // Await these before any other downstream operation: they
-                // prove failure cleanup owns the upstream cancellation work.
-                for mut peer in peers {
-                    peer.join(&cx).await.unwrap();
-                }
-                assert!(cx.checkpoint().is_ok());
-                assert!(!live.is_cancel_requested());
-                let result = client
-                    .call_tool(&cx, &live, "memory_echo", json!({"value": "still live"}))
-                    .await
-                    .unwrap();
-                assert!(result.encode().unwrap().contains("still live"));
-                client.close(&cx).unwrap();
-                serving.join(&cx).await.unwrap().unwrap();
-            }))
+                    // Await these before any other downstream operation: they
+                    // prove failure cleanup owns the upstream cancellation work.
+                    for mut peer in peers {
+                        peer.join(&cx).await.unwrap();
+                    }
+                    assert!(cx.checkpoint().is_ok());
+                    assert!(!live.is_cancel_requested());
+                    let result = client
+                        .call_tool(&cx, &live, "memory_echo", json!({"value": "still live"}))
+                        .await
+                        .unwrap();
+                    assert!(result.encode().unwrap().contains("still live"));
+                    client.close(&cx).unwrap();
+                    serving.join(&cx).await.unwrap().unwrap();
+                },
+            ))
             .await
             .expect("failed proxy opening must settle every acquired native listener");
         });
@@ -1381,7 +1391,10 @@ mod subscriptions {
                     .await
                     .unwrap();
                 assert!(matches!(
-                    client.next_subscription_event(&cx, &live, &mut sibling).await.unwrap(),
+                    client
+                        .next_subscription_event(&cx, &live, &mut sibling)
+                        .await
+                        .unwrap(),
                     Some(MemorySubscriptionEvent::Acknowledged { .. })
                 ));
                 let mut rejected = client
@@ -1416,12 +1429,20 @@ mod subscriptions {
                 }
                 client.cancel_subscription(&cx, &mut sibling).unwrap();
                 assert_eq!(
-                    client.next_subscription_event(&cx, &live, &mut sibling)
-                        .await.unwrap_err().code,
+                    client
+                        .next_subscription_event(&cx, &live, &mut sibling)
+                        .await
+                        .unwrap_err()
+                        .code,
                     McpErrorCode::RequestCancelled,
                 );
                 let result = client
-                    .call_tool(&cx, &live, "memory_echo", json!({"value": "capacity isolated"}))
+                    .call_tool(
+                        &cx,
+                        &live,
+                        "memory_echo",
+                        json!({"value": "capacity isolated"}),
+                    )
                     .await
                     .unwrap();
                 assert!(result.encode().unwrap().contains("capacity isolated"));
@@ -1844,7 +1865,6 @@ mod interactions {
         }
     }
 
-
     fn operation_response<'cx>(
         cx: &'cx Cx,
         required: &'cx modern::InputRequiredResult,
@@ -1979,46 +1999,51 @@ mod interactions {
         runtime.block_on(async {
             let cx = Cx::current().unwrap();
             assert!(cx.blocking_pool_handle().is_none());
-            Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-                let stopped = Arc::new(AtomicBool::new(false));
-                let server_stopped = Arc::clone(&stopped);
-                let server = modern::ServerBuilder::new("testing-handoff", "1")
-                    .tool(MemoryEcho)
-                    .tool(MemoryInteractiveTool)
-                    .resource(MemoryInteractiveResourceResource)
-                    .prompt(MemoryInteractivePromptPrompt)
-                    .on_shutdown(move || server_stopped.store(true, Ordering::Release))
-                    .build();
-                let (transport, peer) = create_memory_transport_pair_with_capacity(4);
-                let mut serving = cx
-                    .spawn(
-                        move |serve_cx| async move { server.serve_memory(&serve_cx, peer).await },
-                    )
-                    .unwrap();
-                let calls = Arc::new(AtomicUsize::new(0));
-                let reverse = handlers(&calls);
-                let mut client = TestClient::new_modern(cx.clone(), transport)
-                    .with_client_info("testing-handoff-consumer", "1")
-                    .connect_modern_with(|builder| Ok(builder.reverse_request_handlers(reverse)))
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    client.server_discovery().server_info().unwrap().name,
-                    "testing-handoff"
-                );
-                let cancellation = McpRequestCancellation::new();
+            Box::pin(asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(8),
+                async {
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let server_stopped = Arc::clone(&stopped);
+                    let server = modern::ServerBuilder::new("testing-handoff", "1")
+                        .tool(MemoryEcho)
+                        .tool(MemoryInteractiveTool)
+                        .resource(MemoryInteractiveResourceResource)
+                        .prompt(MemoryInteractivePromptPrompt)
+                        .on_shutdown(move || server_stopped.store(true, Ordering::Release))
+                        .build();
+                    let (transport, peer) = create_memory_transport_pair_with_capacity(4);
+                    let mut serving =
+                        cx.spawn(move |serve_cx| async move {
+                            server.serve_memory(&serve_cx, peer).await
+                        })
+                        .unwrap();
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let reverse = handlers(&calls);
+                    let mut client = TestClient::new_modern(cx.clone(), transport)
+                        .with_client_info("testing-handoff-consumer", "1")
+                        .connect_modern_with(
+                            |builder| Ok(builder.reverse_request_handlers(reverse)),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        client.server_discovery().server_info().unwrap().name,
+                        "testing-handoff"
+                    );
+                    let cancellation = McpRequestCancellation::new();
 
-                // These are two independently owned, actually committed requests.
-                let mut cancelled = client
-                    .execute_core(
-                        &cx,
-                        &cancellation,
-                        "tools/call",
-                        json!({"name": "memory_echo", "arguments": {"value": "cancelled"}}),
-                    )
-                    .await
-                    .unwrap();
-                let mut sibling = client
+                    // These are two independently owned, actually committed requests.
+                    let mut cancelled = client
+                        .execute_core(
+                            &cx,
+                            &cancellation,
+                            "tools/call",
+                            json!({"name": "memory_echo", "arguments": {"value": "cancelled"}}),
+                        )
+                        .await
+                        .unwrap();
+                    let mut sibling = client
                     .execute_core(
                         &cx,
                         &cancellation,
@@ -2027,96 +2052,100 @@ mod interactions {
                     )
                     .await
                     .unwrap();
-                assert_ne!(cancelled.request_id(), sibling.request_id());
-                client.cancel(&cx, &mut cancelled).unwrap();
-                assert_eq!(
-                    client
-                        .next_event(&cx, &cancellation, &mut cancelled)
-                        .await
-                        .unwrap_err()
-                        .code,
-                    McpErrorCode::RequestCancelled,
-                );
-                assert!(
-                    client
-                        .next_event(&cx, &cancellation, &mut cancelled)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                let retained = loop {
-                    match client
-                        .next_event(&cx, &cancellation, &mut sibling)
-                        .await
-                        .unwrap()
-                    {
-                        Some(MemoryRequestEvent::Result(result)) => break *result,
-                        Some(MemoryRequestEvent::Notification(_)) => {}
-                        None => panic!("the independent sibling must retain its terminal result"),
-                    }
-                };
-                let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = retained else {
-                    panic!("the sibling keeps its exact typed tool result");
-                };
-                assert_eq!(
-                    serde_json::to_value(result.payload).unwrap()["content"][0]["text"],
-                    "retained sibling"
-                );
-                assert!(
-                    client
-                        .next_event(&cx, &cancellation, &mut sibling)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
+                    assert_ne!(cancelled.request_id(), sibling.request_id());
+                    client.cancel(&cx, &mut cancelled).unwrap();
+                    assert_eq!(
+                        client
+                            .next_event(&cx, &cancellation, &mut cancelled)
+                            .await
+                            .unwrap_err()
+                            .code,
+                        McpErrorCode::RequestCancelled,
+                    );
+                    assert!(
+                        client
+                            .next_event(&cx, &cancellation, &mut cancelled)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    let retained = loop {
+                        match client
+                            .next_event(&cx, &cancellation, &mut sibling)
+                            .await
+                            .unwrap()
+                        {
+                            Some(MemoryRequestEvent::Result(result)) => break *result,
+                            Some(MemoryRequestEvent::Notification(_)) => {}
+                            None => {
+                                panic!("the independent sibling must retain its terminal result")
+                            }
+                        }
+                    };
+                    let CoreResult::Final(FinalCoreResult::ToolsCall { result, .. }) = retained
+                    else {
+                        panic!("the sibling keeps its exact typed tool result");
+                    };
+                    assert_eq!(
+                        serde_json::to_value(result.payload).unwrap()["content"][0]["text"],
+                        "retained sibling"
+                    );
+                    assert!(
+                        client
+                            .next_event(&cx, &cancellation, &mut sibling)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
 
-                // The configured production client owns actual MRTR callbacks and
-                // retries, including the server's opaque continuation state.
-                let tool = client
-                    .call_tool(
-                        &cx,
-                        &cancellation,
-                        "memory_interactive_tool",
-                        json!({"subject": "tool"}),
-                    )
-                    .await
-                    .unwrap();
-                let resource = client
-                    .read_resource(&cx, &cancellation, "memory://interactive/resource")
-                    .await
-                    .unwrap();
-                let prompt = client
-                    .get_prompt(
-                        &cx,
-                        &cancellation,
-                        "memory_interactive_prompt",
-                        HashMap::from([("subject".to_owned(), "prompt".to_owned())]),
-                    )
-                    .await
-                    .unwrap();
-                for result in [tool, resource, prompt] {
-                    assert!(matches!(
-                        result,
-                        CoreResult::Final(
-                            FinalCoreResult::ToolsCall { .. }
-                                | FinalCoreResult::ResourcesRead { .. }
-                                | FinalCoreResult::PromptsGet { .. }
+                    // The configured production client owns actual MRTR callbacks and
+                    // retries, including the server's opaque continuation state.
+                    let tool = client
+                        .call_tool(
+                            &cx,
+                            &cancellation,
+                            "memory_interactive_tool",
+                            json!({"subject": "tool"}),
                         )
-                    ));
-                }
-                assert_eq!(calls.load(Ordering::Acquire), 3);
-                assert!(
-                    cx.checkpoint().is_ok(),
-                    "request cancellation never cancels the caller"
-                );
-                client.close(&cx).unwrap();
-                assert!(client.list_tools(&cx, &cancellation, None).await.is_err());
-                serving.join(&cx).await.unwrap().unwrap();
-                assert!(
-                    stopped.load(Ordering::Acquire),
-                    "the real server must finish cleanup"
-                );
-            }))
+                        .await
+                        .unwrap();
+                    let resource = client
+                        .read_resource(&cx, &cancellation, "memory://interactive/resource")
+                        .await
+                        .unwrap();
+                    let prompt = client
+                        .get_prompt(
+                            &cx,
+                            &cancellation,
+                            "memory_interactive_prompt",
+                            HashMap::from([("subject".to_owned(), "prompt".to_owned())]),
+                        )
+                        .await
+                        .unwrap();
+                    for result in [tool, resource, prompt] {
+                        assert!(matches!(
+                            result,
+                            CoreResult::Final(
+                                FinalCoreResult::ToolsCall { .. }
+                                    | FinalCoreResult::ResourcesRead { .. }
+                                    | FinalCoreResult::PromptsGet { .. }
+                            )
+                        ));
+                    }
+                    assert_eq!(calls.load(Ordering::Acquire), 3);
+                    assert!(
+                        cx.checkpoint().is_ok(),
+                        "request cancellation never cancels the caller"
+                    );
+                    client.close(&cx).unwrap();
+                    assert!(client.list_tools(&cx, &cancellation, None).await.is_err());
+                    serving.join(&cx).await.unwrap().unwrap();
+                    assert!(
+                        stopped.load(Ordering::Acquire),
+                        "the real server must finish cleanup"
+                    );
+                },
+            ))
             .await
             .expect("the public testing handoff must make bounded caller-runtime progress");
         });
@@ -2486,15 +2515,16 @@ mod typed_tasks {
                 assert!(cx.blocking_pool_handle().is_none());
                 match handoff {
                     FinalTaskSupervisorHandoff::Initial(initial) => {
-                        initial.require_input_with_cx(
-                            cx,
-                            serde_json::from_value(json!({
-                                "roots": {"method": "roots/list"},
-                            }))
-                            .unwrap(),
-                            None,
-                        )
-                        .await?;
+                        initial
+                            .require_input_with_cx(
+                                cx,
+                                serde_json::from_value(json!({
+                                    "roots": {"method": "roots/list"},
+                                }))
+                                .unwrap(),
+                                None,
+                            )
+                            .await?;
                     }
                     FinalTaskSupervisorHandoff::Resumed(accepted) => {
                         assert_eq!(
@@ -3502,7 +3532,6 @@ mod retention_administration {
     }
 }
 
-
 #[cfg(feature = "testing")]
 mod testing_catalog_pagination {
     use super::*;
@@ -3606,8 +3635,7 @@ mod testing_catalog_pagination {
                 assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
             });
             let clock = Cx::for_testing();
-            let cx =
-                Cx::for_testing_with_budget(clock.budget_for_timeout(Duration::from_secs(10)));
+            let cx = Cx::for_testing_with_budget(clock.budget_for_timeout(Duration::from_secs(10)));
             let mut client = TestClient::new(transport, cx)
                 .with_protocol_mode(mode)
                 .with_pagination_limits(TestClientPaginationLimits {
@@ -3621,25 +3649,43 @@ mod testing_catalog_pagination {
             let templates = client.list_resource_templates();
             let prompts = client.list_prompts();
             client.close();
-            serving.join().expect("the real server must settle after client close");
+            serving
+                .join()
+                .expect("the real server must settle after client close");
             assert!(stopped.load(Ordering::Acquire));
 
             if max_pages == 3 {
                 let expected = ["alpha", "beta", "gamma"];
                 assert_eq!(
-                    tools.unwrap().into_iter().map(|item| item.name).collect::<Vec<_>>(),
+                    tools
+                        .unwrap()
+                        .into_iter()
+                        .map(|item| item.name)
+                        .collect::<Vec<_>>(),
                     expected,
                 );
                 assert_eq!(
-                    resources.unwrap().into_iter().map(|item| item.name).collect::<Vec<_>>(),
+                    resources
+                        .unwrap()
+                        .into_iter()
+                        .map(|item| item.name)
+                        .collect::<Vec<_>>(),
                     expected,
                 );
                 assert_eq!(
-                    templates.unwrap().into_iter().map(|item| item.name).collect::<Vec<_>>(),
+                    templates
+                        .unwrap()
+                        .into_iter()
+                        .map(|item| item.name)
+                        .collect::<Vec<_>>(),
                     expected,
                 );
                 assert_eq!(
-                    prompts.unwrap().into_iter().map(|item| item.name).collect::<Vec<_>>(),
+                    prompts
+                        .unwrap()
+                        .into_iter()
+                        .map(|item| item.name)
+                        .collect::<Vec<_>>(),
                     expected,
                 );
             } else {
@@ -3658,9 +3704,12 @@ mod testing_catalog_pagination {
 
     #[test]
     fn test_client_catalogs_collect_all_real_server_pages() {
-        for mode in [TestClientProtocolMode::Modern2026, TestClientProtocolMode::Auto]
-            .into_iter()
-            .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024))
+        for mode in [
+            TestClientProtocolMode::Modern2026,
+            TestClientProtocolMode::Auto,
+        ]
+        .into_iter()
+        .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024))
         {
             exercise_real_catalogs(mode, 3);
         }
@@ -3668,9 +3717,12 @@ mod testing_catalog_pagination {
 
     #[test]
     fn test_client_catalog_page_limit_never_returns_real_server_prefix_as_success() {
-        for mode in [TestClientProtocolMode::Modern2026, TestClientProtocolMode::Auto]
-            .into_iter()
-            .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024))
+        for mode in [
+            TestClientProtocolMode::Modern2026,
+            TestClientProtocolMode::Auto,
+        ]
+        .into_iter()
+        .chain(cfg!(feature = "legacy-2024-11-05").then_some(TestClientProtocolMode::Legacy2024))
         {
             // Only the page allowance differs from the positive; all four
             // catalogs and the real transport/dispatch pipeline are identical.

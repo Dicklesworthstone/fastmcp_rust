@@ -220,10 +220,7 @@ fn wait_for_memory_frame(
     }
 }
 
-fn close_memory_receiver(
-    receiver: &mut Option<mpsc::Receiver<ChannelFrame>>,
-    closed: &mut bool,
-) {
+fn close_memory_receiver(receiver: &mut Option<mpsc::Receiver<ChannelFrame>>, closed: &mut bool) {
     *closed = true;
     let Some(mut receiver) = receiver.take() else {
         return;
@@ -1704,7 +1701,10 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         let request = JsonRpcRequest::new("wake", None, 1_i64);
         client.send_request(&cx, &request).unwrap();
-        let message = result.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let message = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
         assert_eq!(json(&message), json(&JsonRpcMessage::Request(request)));
 
         starting.recv().unwrap();

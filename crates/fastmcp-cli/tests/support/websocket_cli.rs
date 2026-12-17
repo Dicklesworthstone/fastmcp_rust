@@ -396,7 +396,8 @@ fn run_connectivity_test_with_policy(
     if let Some(policy) = policy {
         command.args(["--protocol-policy", policy]);
     }
-    run_with_deadline(command, Duration::from_secs(15)).expect("bounded WebSocket connectivity test")
+    run_with_deadline(command, Duration::from_secs(15))
+        .expect("bounded WebSocket connectivity test")
 }
 
 #[test]
@@ -408,8 +409,22 @@ fn websocket_cli_test_probes_real_catalogs_and_closes() {
     assert_eq!(report["schema"], "fastmcp.cli.test/v1");
     assert_eq!(report["success"], true);
     let tests = report["tests"].as_array().unwrap();
-    let names: Vec<_> = tests.iter().map(|test| test["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["initialize", "ping", "list_tools", "list_resources", "list_prompts", "list_resource_templates", "cleanup"]);
+    let names: Vec<_> = tests
+        .iter()
+        .map(|test| test["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "initialize",
+            "ping",
+            "list_tools",
+            "list_resources",
+            "list_prompts",
+            "list_resource_templates",
+            "cleanup"
+        ]
+    );
     for test in tests {
         assert_eq!(test["success"], true, "{test}");
         assert_ne!(test["skipped"], true, "{test}");
@@ -426,7 +441,14 @@ fn websocket_cli_test_probes_real_catalogs_and_closes() {
         .collect();
     assert_eq!(
         methods,
-        ["server/discover", "server/discover", "tools/list", "resources/list", "prompts/list", "resources/templates/list"]
+        [
+            "server/discover",
+            "server/discover",
+            "tools/list",
+            "resources/list",
+            "prompts/list",
+            "resources/templates/list"
+        ]
     );
     fixture.stop();
 }
@@ -1066,12 +1088,20 @@ fn websocket_cli_test_unadvertised_catalogs_are_skipped() {
     for test in &tests[2..6] {
         assert_eq!(test["success"], true);
         assert_eq!(test["skipped"], true);
-        assert!(test["details"].as_str().unwrap().starts_with("server did not advertise"));
+        assert!(
+            test["details"]
+                .as_str()
+                .unwrap()
+                .starts_with("server did not advertise")
+        );
     }
     assert_eq!(tests[5]["name"], "list_resource_templates");
     assert_eq!(tests[6]["name"], "cleanup");
     assert_eq!(tests[6]["success"], true);
-    assert_eq!(peer.join().unwrap(), ["server/discover", "server/discover", "close"]);
+    assert_eq!(
+        peer.join().unwrap(),
+        ["server/discover", "server/discover", "close"]
+    );
 }
 
 #[test]
@@ -1126,7 +1156,10 @@ fn websocket_cli_test_resource_templates_are_bounded_and_validated() {
 
 #[test]
 fn websocket_cli_test_probe_timeout_retains_cleanup() {
-    for mode in [ConnectivityPeerMode::QuietLiveness, ConnectivityPeerMode::ForgedTimeout] {
+    for mode in [
+        ConnectivityPeerMode::QuietLiveness,
+        ConnectivityPeerMode::ForgedTimeout,
+    ] {
         let (endpoint, peer) = connectivity_peer(mode);
         let started = Instant::now();
         let output = run_connectivity_test(&endpoint, 1, 2);
@@ -1140,16 +1173,21 @@ fn websocket_cli_test_probe_timeout_retains_cleanup() {
         assert_eq!(tests[1]["name"], "ping");
         assert_eq!(tests[1]["success"], false);
         assert_eq!(tests[1]["timeout_source"], Value::Null);
-        assert!(tests[1]["error"]
-            .as_str()
-            .unwrap()
-            .ends_with("] WebSocket MCP probe failed"));
+        assert!(
+            tests[1]["error"]
+                .as_str()
+                .unwrap()
+                .ends_with("] WebSocket MCP probe failed")
+        );
         assert_eq!(tests[6]["name"], "cleanup");
         assert_eq!(tests[6]["success"], true);
         assert!(!stdout_str(&output).contains("untrusted-peer-secret"));
         assert!(!stdout_str(&output).contains("subprocess cleanup"));
         assert!(!stdout_str(&output).contains("fastmcpCleanupUnverified"));
-        assert_eq!(peer.join().unwrap(), ["server/discover", "server/discover", "close"]);
+        assert_eq!(
+            peer.join().unwrap(),
+            ["server/discover", "server/discover", "close"]
+        );
     }
 }
 
@@ -1170,10 +1208,15 @@ fn websocket_cli_test_upgrade_timeout_is_bounded() {
                 Err(error) => panic!("quiet upgrade accept failed: {error}"),
             }
         };
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut request = Vec::new();
         stream.take(16_384).read_to_end(&mut request).unwrap();
-        assert!(request.len() < 16_384, "deadline must close the pending upgrade socket");
+        assert!(
+            request.len() < 16_384,
+            "deadline must close the pending upgrade socket"
+        );
         assert!(request.starts_with(b"GET /mcp HTTP/1.1\r\n"));
     });
     let started = Instant::now();
@@ -1485,7 +1528,6 @@ fn websocket_cli_call_wait_timeout_retains_the_task_receipt_without_cancelling_w
     fixture.stop();
 }
 
-
 #[derive(Clone, Copy, Debug)]
 enum CoreWatchPeerMode {
     Complete,
@@ -1514,7 +1556,12 @@ fn core_watch_peer(
             asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
                 let upgrade = listener.accept(&cx).await.unwrap();
                 assert_eq!(upgrade.path(), "/mcp");
-                let mut transport = upgrade.into_admission().unwrap().complete(&cx).await.unwrap();
+                let mut transport = upgrade
+                    .into_admission()
+                    .unwrap()
+                    .complete(&cx)
+                    .await
+                    .unwrap();
                 let mut methods = Vec::new();
                 let fastmcp_protocol::JsonRpcMessage::Request(discovery) =
                     transport.recv(&cx).await.unwrap()
@@ -1533,7 +1580,10 @@ fn core_watch_peer(
                         }},
                     },
                 });
-                transport.send(&cx, &serde_json::from_value(response).unwrap()).await.unwrap();
+                transport
+                    .send(&cx, &serde_json::from_value(response).unwrap())
+                    .await
+                    .unwrap();
                 let fastmcp_protocol::JsonRpcMessage::Request(listen) =
                     transport.recv(&cx).await.unwrap()
                 else {
@@ -1547,7 +1597,10 @@ fn core_watch_peer(
                     "resourceSubscriptions": [resource_uri],
                 });
                 assert_eq!(params["notifications"], expected_filter);
-                assert_eq!(params["_meta"]["io.modelcontextprotocol/protocolVersion"], "2026-07-28");
+                assert_eq!(
+                    params["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                    "2026-07-28"
+                );
                 methods.push(listen.method);
 
                 let owner = if matches!(mode, CoreWatchPeerMode::ForeignAcknowledgement) {
@@ -1569,7 +1622,10 @@ fn core_watch_peer(
                         "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": request_id}},
                     }));
                 }
-                if !matches!(mode, CoreWatchPeerMode::Silent | CoreWatchPeerMode::ForeignAcknowledgement) {
+                if !matches!(
+                    mode,
+                    CoreWatchPeerMode::Silent | CoreWatchPeerMode::ForeignAcknowledgement
+                ) {
                     let emitted_uri = if matches!(mode, CoreWatchPeerMode::ForeignResource) {
                         format!("{resource_uri}-foreign")
                     } else {
@@ -1596,7 +1652,10 @@ fn core_watch_peer(
                     }));
                 }
                 for frame in frames {
-                    transport.send(&cx, &serde_json::from_value(frame).unwrap()).await.unwrap();
+                    transport
+                        .send(&cx, &serde_json::from_value(frame).unwrap())
+                        .await
+                        .unwrap();
                 }
                 loop {
                     match transport.recv(&cx).await {
@@ -1604,7 +1663,9 @@ fn core_watch_peer(
                         Ok(fastmcp_protocol::JsonRpcMessage::Request(request)) => {
                             assert_eq!(request.method, "notifications/cancelled");
                         }
-                        other => panic!("watch must explicitly close without reconnecting, got {other:?}"),
+                        other => panic!(
+                            "watch must explicitly close without reconnecting, got {other:?}"
+                        ),
                     }
                 }
                 methods.push("close".to_owned());
@@ -1620,7 +1681,8 @@ fn core_watch_peer(
 
 fn run_core_watch(endpoint: &str, resource_uri: &str, max_events: u64, timeout: u64) -> Output {
     let mut command = Command::new(get_binary_path());
-    command.args(["watch", "--tools", "--resource"])
+    command
+        .args(["watch", "--tools", "--resource"])
         .arg(resource_uri)
         .arg("--websocket-url")
         .arg(endpoint)
@@ -1648,24 +1710,39 @@ fn websocket_cli_core_watch_streams_and_closes_on_terminal_or_event_limit() {
         let (endpoint, peer) = core_watch_peer(mode, resource_uri.clone());
         let output = run_core_watch(&endpoint, &resource_uri, max_events, 5);
         assert!(output.status.success(), "{mode:?}: {}", stderr_str(&output));
-        let records = stdout_str(&output).lines()
+        let records = stdout_str(&output)
+            .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(records.len(), expected_events + 2);
         assert_eq!(records[0]["event"], "acknowledged");
-        assert_eq!(records[0]["data"]["notifications"]["resourceSubscriptions"], json!([resource_uri]));
+        assert_eq!(
+            records[0]["data"]["notifications"]["resourceSubscriptions"],
+            json!([resource_uri])
+        );
         let resource = &records[records.len() - 2];
         assert_eq!(resource["event"], "notification");
-        assert_eq!(resource["data"]["method"], "notifications/resources/updated");
+        assert_eq!(
+            resource["data"]["method"],
+            "notifications/resources/updated"
+        );
         assert_eq!(resource["data"]["params"]["uri"], resource_uri);
-        assert_eq!(resource["data"]["params"]["_meta"]["watchCanary"], "native-watch-secret");
-        assert_eq!(records.last().unwrap()["data"],
-            json!({"reason": expected_reason, "events": expected_events}));
+        assert_eq!(
+            resource["data"]["params"]["_meta"]["watchCanary"],
+            "native-watch-secret"
+        );
+        assert_eq!(
+            records.last().unwrap()["data"],
+            json!({"reason": expected_reason, "events": expected_events})
+        );
         for record in records {
             assert_eq!(record["schema"], "fastmcp.cli.watch/v1");
             assert_eq!(record["protocolVersion"], "2026-07-28");
         }
-        assert_eq!(peer.join().unwrap(), ["server/discover", "subscriptions/listen", "close"]);
+        assert_eq!(
+            peer.join().unwrap(),
+            ["server/discover", "subscriptions/listen", "close"]
+        );
     }
 }
 
@@ -1684,12 +1761,20 @@ fn websocket_cli_core_watch_refuses_foreign_frames_and_times_out_without_reconne
         let (endpoint, peer) = core_watch_peer(mode, resource_uri.clone());
         let started = Instant::now();
         let output = run_core_watch(&endpoint, &resource_uri, 10, 1);
-        assert!(!output.status.success(), "{mode:?} must not fabricate completion");
+        assert!(
+            !output.status.success(),
+            "{mode:?} must not fabricate completion"
+        );
         assert!(started.elapsed() < Duration::from_secs(8));
-        let records = stdout_str(&output).lines()
+        let records = stdout_str(&output)
+            .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>();
-        assert!(records.iter().all(|record| record["event"] == "acknowledged"));
+        assert!(
+            records
+                .iter()
+                .all(|record| record["event"] == "acknowledged")
+        );
         assert!(!stdout_str(&output).contains("native-watch-secret"));
         assert!(!stderr_str(&output).contains("native-watch-secret"));
         if matches!(mode, CoreWatchPeerMode::ForeignAcknowledgement) {
@@ -1699,6 +1784,9 @@ fn websocket_cli_core_watch_refuses_foreign_frames_and_times_out_without_reconne
             assert_eq!(records.len(), 1);
             assert!(stderr_str(&output).contains("--timeout"));
         }
-        assert_eq!(peer.join().unwrap(), ["server/discover", "subscriptions/listen", "close"]);
+        assert_eq!(
+            peer.join().unwrap(),
+            ["server/discover", "subscriptions/listen", "close"]
+        );
     }
 }

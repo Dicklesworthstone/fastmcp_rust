@@ -618,74 +618,75 @@ async fn exercise(case: Case) {
                 DpopStreamError::Core(DpopCoreError::Protocol(
                     ManagedCoreError::ResponseIdMismatch,
                 )),
-            )
-            | (
+            ) | (
                 Case::ForeignResult
-                | Case::UnknownResult
-                | Case::InvalidDiscriminator
-                | Case::InvalidResultMeta,
+                    | Case::UnknownResult
+                    | Case::InvalidDiscriminator
+                    | Case::InvalidResultMeta,
                 DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::InvalidResult)),
-            )
-            | (
+            ) | (
                 Case::DuplicateMember | Case::DuplicateTerminal | Case::IncompleteTail,
                 DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::InvalidResponse)),
-            )
-            | (
+            ) | (
                 Case::MissingTerminal,
                 DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::MissingTerminal)),
-            )
-            | (
+            ) | (
                 Case::RemoteError,
                 DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::Remote { .. })),
-            )
-            | (
+            ) | (
                 Case::NoOffer
-                | Case::InactiveOffer
-                | Case::UnknownOffer
-                | Case::IncompatibleOffer
-                | Case::UnsupportedVersion,
+                    | Case::InactiveOffer
+                    | Case::UnknownOffer
+                    | Case::IncompatibleOffer
+                    | Case::UnsupportedVersion,
                 DpopStreamError::Core(DpopCoreError::Protocol(
                     ManagedCoreError::UnsupportedRequest,
                 )),
-            )
-            | (
+            ) | (
                 Case::NonceChallenge,
                 DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::HttpStatus {
                     status: 401,
                 })),
-            )
-            | (Case::Stop, DpopStreamError::ObserverStopped)
-            | (Case::Panic, DpopStreamError::ObserverPanicked)
-            | (
-                Case::Cancel,
-                DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::Cancelled)),
-            )
-            | (
-                Case::Revoke,
-                DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::Authorization(_))),
-            )
-            | (
-                Case::NotificationLimit,
-                DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::NotificationLimit)),
-            )
-            | (
-                Case::BadProgress | Case::ForeignProgress,
-                DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::InvalidProgress)),
-            )
-            | (
-                Case::ReverseRequest | Case::UnknownNotification | Case::Log(_),
-                DpopStreamError::Core(DpopCoreError::Protocol(
-                    ManagedCoreError::UnexpectedNotification,
-                )),
-            )
-            | (
-                Case::BodyLimit,
-                DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::BodyTooLarge)),
-            )
-            | (
-                Case::FrameLimit,
-                DpopStreamError::Core(DpopCoreError::Protocol(ManagedCoreError::ResponseByteLimit)),
-            )
+            ) | (Case::Stop, DpopStreamError::ObserverStopped)
+                | (Case::Panic, DpopStreamError::ObserverPanicked)
+                | (
+                    Case::Cancel,
+                    DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::Cancelled)),
+                )
+                | (
+                    Case::Revoke,
+                    DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::Authorization(
+                        _
+                    ))),
+                )
+                | (
+                    Case::NotificationLimit,
+                    DpopStreamError::Core(DpopCoreError::Protocol(
+                        ManagedCoreError::NotificationLimit
+                    )),
+                )
+                | (
+                    Case::BadProgress | Case::ForeignProgress,
+                    DpopStreamError::Core(DpopCoreError::Protocol(
+                        ManagedCoreError::InvalidProgress
+                    )),
+                )
+                | (
+                    Case::ReverseRequest | Case::UnknownNotification | Case::Log(_),
+                    DpopStreamError::Core(DpopCoreError::Protocol(
+                        ManagedCoreError::UnexpectedNotification,
+                    )),
+                )
+                | (
+                    Case::BodyLimit,
+                    DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::BodyTooLarge)),
+                )
+                | (
+                    Case::FrameLimit,
+                    DpopStreamError::Core(DpopCoreError::Protocol(
+                        ManagedCoreError::ResponseByteLimit
+                    )),
+                )
         );
         assert!(expected, "unexpected disposition for {case:?}: {error:?}");
     }
@@ -949,35 +950,31 @@ fn extension_preflight_rejects_unowned_or_invalid_operations_without_a_connectio
                 (rejection, &error),
                 (
                     Rejection::Owner
-                    | Rejection::Direction
-                    | Rejection::Disabled
-                    | Rejection::Method
-                    | Rejection::BaseCapabilities,
+                        | Rejection::Direction
+                        | Rejection::Disabled
+                        | Rejection::Method
+                        | Rejection::BaseCapabilities,
                     DpopStreamError::Core(DpopCoreError::Protocol(
                         ManagedCoreError::UnsupportedRequest,
                     )),
-                )
-                | (
+                ) | (
                     Rejection::Metadata
-                    | Rejection::Capabilities
-                    | Rejection::ClientInfo
-                    | Rejection::Progress
-                    | Rejection::Version,
+                        | Rejection::Capabilities
+                        | Rejection::ClientInfo
+                        | Rejection::Progress
+                        | Rejection::Version,
                     DpopStreamError::Core(DpopCoreError::Protocol(
                         ManagedCoreError::InvalidRequest,
                     )),
-                )
-                | (
+                ) | (
                     Rejection::RequestLimit,
                     DpopStreamError::Core(DpopCoreError::Protocol(
                         ManagedCoreError::RequestTooLarge,
                     )),
-                )
-                | (
+                ) | (
                     Rejection::Cancelled,
                     DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::Cancelled)),
-                )
-                | (
+                ) | (
                     Rejection::Revoked,
                     DpopStreamError::Core(DpopCoreError::Transport(DpopHttpError::Authorization(
                         _,
@@ -1340,7 +1337,8 @@ fn resolver_cancellation_revocation_and_panics_cannot_dispatch_the_extension() {
                 .await;
             };
             let (outcome, ()) = pair(application, peer).await;
-            let error = outcome.expect_err("resolver interruption cannot grant execution authority");
+            let error =
+                outcome.expect_err("resolver interruption cannot grant execution authority");
             assert!(!format!("{error:?} {error}").contains("canary"));
             match stop {
                 Stop::Cancel | Stop::CancelAndPanic => assert!(matches!(

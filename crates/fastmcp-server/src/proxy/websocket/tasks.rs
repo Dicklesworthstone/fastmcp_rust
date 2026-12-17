@@ -10,9 +10,9 @@ use super::{
     FinalProgressNotificationParams, FinalRequestMeta, McpContext, McpError,
     McpRequestCancellation, McpResult, Mutex, ProtocolEra, ProxyAsyncRequest,
     ProxyNativeCatalogCleanup, ProxyWebSocketClient, SubscriptionFilter, WebSocketClient,
-    WebSocketCoreRequest, WebSocketSubscriptionTurn, await_native_admission,
-    drive_native_listener, drive_native_request, next_subscription_turn,
-    relay_upstream_log_message, websocket_requires_async,
+    WebSocketCoreRequest, WebSocketSubscriptionTurn, await_native_admission, drive_native_listener,
+    drive_native_request, next_subscription_turn, relay_upstream_log_message,
+    websocket_requires_async,
 };
 use crate::proxy::{
     ProxyFinalTaskListener, ProxyFinalTaskListenerEvent, ProxyFinalTaskOperation,
@@ -246,11 +246,7 @@ where
             ctx.ensure_live()?;
             let owner = Box::pin(await_native_admission(ctx, &backend.stop, async {
                 client
-                    .open_owned_final_task_subscription_listener(
-                        ctx.cx(),
-                        notifications,
-                        metadata,
-                    )
+                    .open_owned_final_task_subscription_listener(ctx.cx(), notifications, metadata)
                     .await
             }))
             .await?;

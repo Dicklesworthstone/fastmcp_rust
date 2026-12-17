@@ -355,7 +355,8 @@ where
                 client.poll_legacy_notification(ctx.cx(), Some(&cancellation)),
             )
             .await?;
-            self.backend.retain_legacy_resource_notifications(notification)?;
+            self.backend
+                .retain_legacy_resource_notifications(notification)?;
             ctx.ensure_live()?;
             Ok(())
         })
@@ -889,9 +890,9 @@ where
 
     #[cfg(feature = "tasks")]
     fn supports_final_tasks_relay(&mut self) -> McpResult<bool> {
-        Ok(self.modern_discovery().is_ok_and(|discovery| {
-            super::discovery_admits_final_tasks_relay(discovery).is_ok()
-        }))
+        Ok(self
+            .modern_discovery()
+            .is_ok_and(|discovery| super::discovery_admits_final_tasks_relay(discovery).is_ok()))
     }
 
     #[cfg(feature = "tasks")]

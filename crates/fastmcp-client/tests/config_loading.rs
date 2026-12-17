@@ -110,8 +110,16 @@ fn serialization_failure_never_yields_an_empty_registry() {
         assert!(!format!("{error:?} {error}").contains("private-"));
     }
     assert_eq!(config.get_server("local").unwrap().command, "echo");
-    assert_eq!(config.get_server("remote").unwrap().command, "private-command");
-    config.mcp_servers.get_mut("remote").unwrap().command.clear();
+    assert_eq!(
+        config.get_server("remote").unwrap().command,
+        "private-command"
+    );
+    config
+        .mcp_servers
+        .get_mut("remote")
+        .unwrap()
+        .command
+        .clear();
     assert_eq!(config.to_json().unwrap(), json);
     assert_eq!(config.to_toml().unwrap(), toml);
 }

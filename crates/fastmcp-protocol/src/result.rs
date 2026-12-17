@@ -1113,8 +1113,7 @@ impl CacheTtl {
             return (0, String::new());
         }
         // A JsonInteger is bounded to 4096 bytes and |exponent| <= 10000.
-        let width = i32::try_from(digits.len()).expect("bounded mantissa")
-            + exponent
+        let width = i32::try_from(digits.len()).expect("bounded mantissa") + exponent
             - i32::try_from(fraction.len()).expect("bounded fraction");
         (
             usize::try_from(width).expect("nonzero integer has positive width"),
@@ -2731,7 +2730,11 @@ mod tests {
             ("1.20e+3", "1200", "1.20e+3"),
             ("1210", "1.201e+3", "1.201e+3"),
             ("0.001e+5", "99", "99"),
-            ("18446744073709551617", "18446744073709551616", "18446744073709551616"),
+            (
+                "18446744073709551617",
+                "18446744073709551616",
+                "18446744073709551616",
+            ),
             ("1000000000000000000001", "1e21", "1e21"),
             ("1.00001e+9999", "1e10000", "1.00001e+9999"),
         ] {

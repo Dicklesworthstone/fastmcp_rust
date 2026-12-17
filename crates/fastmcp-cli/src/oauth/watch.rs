@@ -21,7 +21,10 @@ pub(crate) fn validate(watch: &WatchArguments) -> McpResult<()> {
         ));
     }
     let plan = crate::http_inspect_protocol_plan(
-        watch.http_url.as_deref(), None, None, watch.protocol_policy,
+        watch.http_url.as_deref(),
+        None,
+        None,
+        watch.protocol_policy,
     )?;
     watch.oauth.discovery_plan(&plan)?;
     if !cfg!(unix) {
@@ -54,24 +57,33 @@ async fn run_unix(
     filter: SubscriptionFilter,
     budget: OperationBudget,
 ) -> McpResult<()> {
-    use std::time::Duration;
     use fastmcp_client::{
         HttpSubscriptionRecoveryPolicy, HttpSubscriptionWatchEvent,
         ModernHttpSubscriptionListenEvent, ModernHttpSubscriptionTermination,
         StdioSubscriptionEvent,
     };
     use fastmcp_core::McpRequestCancellation;
+    use std::time::Duration;
 
     let plan = crate::http_inspect_protocol_plan(
-        watch.http_url.as_deref(), None, None, watch.protocol_policy,
+        watch.http_url.as_deref(),
+        None,
+        None,
+        watch.protocol_policy,
     )?;
     let identity = serde_json::json!({
         "method": "subscriptions/listen",
         "notifications": filter,
     });
     let mut authorized = super::Connection::open(
-        cx, &watch.oauth, plan, budget, crate::CallTaskMode::Core, Some(identity),
-    ).await?;
+        cx,
+        &watch.oauth,
+        plan,
+        budget,
+        crate::CallTaskMode::Core,
+        Some(identity),
+    )
+    .await?;
     let cancellation = McpRequestCancellation::new();
     let mut observation = Observation {
         cx,
@@ -87,26 +99,50 @@ async fn run_unix(
     let client = &mut authorized.client;
     let outcome = if watch.reconnect_attempts == 0 {
         let mut observer = |event: &ModernHttpSubscriptionListenEvent| observation.stream(event);
-        authorized.terminal.wait(cx, &cancellation, async {
-            crate::watch_remaining(cx, budget)?;
-            client.listen_core_events_with_cancellation(
-                cx, &cancellation, filter, maximum, MAX_PAYLOAD_BYTES, &mut observer,
-            ).await.map_err(super::managed_error)
-        }).await
+        authorized
+            .terminal
+            .wait(cx, &cancellation, async {
+                crate::watch_remaining(cx, budget)?;
+                client
+                    .listen_core_events_with_cancellation(
+                        cx,
+                        &cancellation,
+                        filter,
+                        maximum,
+                        MAX_PAYLOAD_BYTES,
+                        &mut observer,
+                    )
+                    .await
+                    .map_err(super::managed_error)
+            })
+            .await
     } else {
         let policy = HttpSubscriptionRecoveryPolicy::new(
             watch.reconnect_attempts as usize,
             crate::watch_remaining(cx, budget)?,
             Duration::from_millis(100),
             Duration::from_secs(1),
-        ).map_err(|_| McpError::invalid_params("invalid OAuth watch recovery limits"))?;
+        )
+        .map_err(|_| McpError::invalid_params("invalid OAuth watch recovery limits"))?;
         let mut observer = |event: &HttpSubscriptionWatchEvent| observation.recovery(event);
-        authorized.terminal.wait(cx, &cancellation, async {
-            crate::watch_remaining(cx, budget)?;
-            client.listen_core_events_recovering_with_cancellation(
-                cx, &cancellation, filter, policy, maximum, MAX_PAYLOAD_BYTES, &mut observer,
-            ).await.map_err(super::managed_error)
-        }).await
+        authorized
+            .terminal
+            .wait(cx, &cancellation, async {
+                crate::watch_remaining(cx, budget)?;
+                client
+                    .listen_core_events_recovering_with_cancellation(
+                        cx,
+                        &cancellation,
+                        filter,
+                        policy,
+                        maximum,
+                        MAX_PAYLOAD_BYTES,
+                        &mut observer,
+                    )
+                    .await
+                    .map_err(super::managed_error)
+            })
+            .await
     }?;
     // Managed cancellation, expiry and authority checks win over a callback's
     // local stop. Only after successful custody settlement may output succeed.
@@ -115,7 +151,8 @@ async fn run_unix(
         return Err(error);
     }
     let end = match outcome {
-        Some(ModernHttpSubscriptionTermination::Complete(_)) => observation.output
+        Some(ModernHttpSubscriptionTermination::Complete(_)) => observation
+            .output
             .observe(cx, budget, StdioSubscriptionEvent::Terminal)?
             .ok_or_else(|| McpError::invalid_request("OAuth watch terminal was not admitted"))?,
         Some(ModernHttpSubscriptionTermination::Cancelled(_)) => {
@@ -124,9 +161,11 @@ async fn run_unix(
                 "watch subscription was cancelled by the server; start a new watch to resume",
             ));
         }
-        None => observation.end.ok_or_else(|| McpError::invalid_request(
-            "OAuth watch stopped without an admitted terminal or event limit",
-        ))?,
+        None => observation.end.ok_or_else(|| {
+            McpError::invalid_request(
+                "OAuth watch stopped without an admitted terminal or event limit",
+            )
+        })?,
     };
     // The managed SDK already closed this response; retire the command login
     // before publishing the same bounded summary as every other watch path.
@@ -195,7 +234,10 @@ impl Observation<'_> {
                 previous_request_id,
                 reconnection_attempt,
             } => self.output.observation_gap(
-                self.cx, self.budget, previous_request_id, *reconnection_attempt,
+                self.cx,
+                self.budget,
+                previous_request_id,
+                *reconnection_attempt,
             ),
             HttpSubscriptionWatchEvent::Recovered {
                 previous_request_id,
@@ -203,8 +245,12 @@ impl Observation<'_> {
                 reconnection_attempt,
                 accepted_filter,
             } => self.output.recovered(
-                self.cx, self.budget, previous_request_id, request_id,
-                *reconnection_attempt, accepted_filter,
+                self.cx,
+                self.budget,
+                previous_request_id,
+                request_id,
+                *reconnection_attempt,
+                accepted_filter,
             ),
         };
         self.admitted(result.map(|()| None))
@@ -218,20 +264,35 @@ mod tests {
 
     fn parsed(extra: &[&str]) -> WatchArguments {
         let mut args = vec![
-            "fastmcp", "watch", "--http-url", "https://mcp.example/mcp", "--tools",
-            "--oauth-client-id", "native-client", "--oauth-issuer", "https://issuer.example",
+            "fastmcp",
+            "watch",
+            "--http-url",
+            "https://mcp.example/mcp",
+            "--tools",
+            "--oauth-client-id",
+            "native-client",
+            "--oauth-issuer",
+            "https://issuer.example",
         ];
         args.extend_from_slice(extra);
         let crate::Commands::Watch { watch } = crate::Cli::try_parse_from(args).unwrap().command
-        else { panic!("watch command"); };
+        else {
+            panic!("watch command");
+        };
         watch
     }
 
     #[test]
     fn oauth_core_watch_admits_explicit_filters_and_bounded_recovery() {
         let watch = parsed(&[
-            "--resources", "--prompts", "--resource", "test://status",
-            "--reconnect-attempts", "8", "--max-events", "10000",
+            "--resources",
+            "--prompts",
+            "--resource",
+            "test://status",
+            "--reconnect-attempts",
+            "8",
+            "--max-events",
+            "10000",
         ]);
         assert_eq!(watch.timeout, 300);
         assert_eq!(watch.protocol_policy, crate::CliProtocolPolicy::ModernOnly);
@@ -240,7 +301,10 @@ mod tests {
         assert_eq!(filter.tools_list_changed, Some(true));
         assert_eq!(filter.resources_list_changed, Some(true));
         assert_eq!(filter.prompts_list_changed, Some(true));
-        assert_eq!(filter.resource_subscriptions, Some(vec!["test://status".to_owned()]));
+        assert_eq!(
+            filter.resource_subscriptions,
+            Some(vec!["test://status".to_owned()])
+        );
         assert!(filter.additional.is_empty());
     }
 

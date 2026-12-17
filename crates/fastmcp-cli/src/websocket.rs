@@ -22,14 +22,6 @@ use fastmcp_transport::websocket::{AsyncWsClientTransport, WebSocketBearerToken}
 use super::LEGACY_PROTOCOL_POLICY_FEATURE;
 #[cfg(unix)]
 use super::interactive_input;
-#[cfg(feature = "tasks")]
-use super::{
-    MAX_TASK_WATCH_RECONNECTS, TaskAction, TaskCallResult, TaskCommandBudget, TaskOutput,
-    TaskWatchStep, emitted_operation_task_outcome, finish_operation_task_wait,
-    observe_task_notification, operation_task_wait_policy, prepare_task_call_result,
-    reconcile_task_snapshot, task_poll, task_poll_delay, validate_task_watch_acknowledgement,
-    wait_for_task_poll_delay,
-};
 use super::{
     CallTaskMode, CliProtocolPolicy, CoreOperation, InspectCapabilities, InspectClient,
     InspectFormat, InspectIdentity, InspectProtocolStatus, OperationBudget, OperationConnection,
@@ -39,6 +31,14 @@ use super::{
     operation_input_capabilities, print_test_result, read_bearer_token_file, run_test,
     sanitize_peer_text, skipped_test, validate_websocket_cli_policy, write_inspect_report,
     write_stdout, write_test_report,
+};
+#[cfg(feature = "tasks")]
+use super::{
+    MAX_TASK_WATCH_RECONNECTS, TaskAction, TaskCallResult, TaskCommandBudget, TaskOutput,
+    TaskWatchStep, emitted_operation_task_outcome, finish_operation_task_wait,
+    observe_task_notification, operation_task_wait_policy, prepare_task_call_result,
+    reconcile_task_snapshot, task_poll, task_poll_delay, validate_task_watch_acknowledgement,
+    wait_for_task_poll_delay,
 };
 
 mod legacy_watch;
@@ -149,38 +149,57 @@ impl Connection {
         }
         if endpoint.tls {
             Ok(Self::Tls(Box::new(
-                connect_client(cx, protocol_policy, capabilities, handlers, policy, |factory_cx| {
-                    let factory_cx = factory_cx.clone();
-                    async move {
-                        let transport = match bearer {
-                            Some(token) => AsyncWsClientTransport::connect_wss_with_bearer(
-                                &factory_cx, url, token,
-                            ).await,
-                            None => AsyncWsClientTransport::connect_wss(&factory_cx, url).await,
-                        };
-                        transport.map_err(|_| {
+                connect_client(
+                    cx,
+                    protocol_policy,
+                    capabilities,
+                    handlers,
+                    policy,
+                    |factory_cx| {
+                        let factory_cx = factory_cx.clone();
+                        async move {
+                            let transport = match bearer {
+                                Some(token) => {
+                                    AsyncWsClientTransport::connect_wss_with_bearer(
+                                        &factory_cx,
+                                        url,
+                                        token,
+                                    )
+                                    .await
+                                }
+                                None => AsyncWsClientTransport::connect_wss(&factory_cx, url).await,
+                            };
+                            transport.map_err(|_| {
                                 McpError::internal_error(
                                     "could not establish the TLS WebSocket transport",
                                 )
                             })
-                    }
-                })
+                        }
+                    },
+                )
                 .await?,
             )))
         } else {
             Ok(Self::Plain(Box::new(
-                connect_client(cx, protocol_policy, capabilities, handlers, policy, |factory_cx| {
-                    let factory_cx = factory_cx.clone();
-                    async move {
-                        AsyncWsClientTransport::connect(&factory_cx, url)
-                            .await
-                            .map_err(|_| {
-                                McpError::internal_error(
-                                    "could not establish the WebSocket transport",
-                                )
-                            })
-                    }
-                })
+                connect_client(
+                    cx,
+                    protocol_policy,
+                    capabilities,
+                    handlers,
+                    policy,
+                    |factory_cx| {
+                        let factory_cx = factory_cx.clone();
+                        async move {
+                            AsyncWsClientTransport::connect(&factory_cx, url)
+                                .await
+                                .map_err(|_| {
+                                    McpError::internal_error(
+                                        "could not establish the WebSocket transport",
+                                    )
+                                })
+                        }
+                    },
+                )
                 .await?,
             )))
         }
@@ -358,26 +377,33 @@ async fn execute_watch<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if client.selected_protocol_era() == fastmcp_protocol::protocol_policy::ProtocolEra::Legacy2024 {
+    if client.selected_protocol_era() == fastmcp_protocol::protocol_policy::ProtocolEra::Legacy2024
+    {
         return legacy_watch::execute(cx, client, filter, control, output).await;
     }
     control
         .wait(cx, async {
-            client.open_subscriptions_listener(cx, filter).await.map_err(|error| {
-                operation_failure(error, "could not open the watch WebSocket subscription")
-            })
+            client
+                .open_subscriptions_listener(cx, filter)
+                .await
+                .map_err(|error| {
+                    operation_failure(error, "could not open the watch WebSocket subscription")
+                })
         })
         .await?;
     let cancellation = McpRequestCancellation::new();
     loop {
         let event = control
             .wait(cx, async {
-                client.next_subscription_event(cx, &cancellation).await.map_err(|error| {
-                    operation_failure(
-                        error,
-                        "watch WebSocket stream failed; no reconnection was attempted",
-                    )
-                })
+                client
+                    .next_subscription_event(cx, &cancellation)
+                    .await
+                    .map_err(|error| {
+                        operation_failure(
+                            error,
+                            "watch WebSocket stream failed; no reconnection was attempted",
+                        )
+                    })
             })
             .await?;
         if let Some(end) = output.observe(cx, control.budget, event)? {
@@ -399,7 +425,13 @@ pub(super) async fn operation(
     let mut interaction = connection
         .interactive_input
         .then(|| {
-            interactive_input::Session::open(cx, connection, operation.method(), &parameters, budget)
+            interactive_input::Session::open(
+                cx,
+                connection,
+                operation.method(),
+                &parameters,
+                budget,
+            )
         })
         .transpose()?;
     #[cfg(unix)]
@@ -439,13 +471,23 @@ pub(super) async fn operation(
                 return match &mut client {
                     Connection::Plain(client) => {
                         Box::pin(interaction.websocket_task_operation(
-                            cx, client, &cancellation, connection, parameters, mode,
+                            cx,
+                            client,
+                            &cancellation,
+                            connection,
+                            parameters,
+                            mode,
                         ))
                         .await
                     }
                     Connection::Tls(client) => {
                         Box::pin(interaction.websocket_task_operation(
-                            cx, client, &cancellation, connection, parameters, mode,
+                            cx,
+                            client,
+                            &cancellation,
+                            connection,
+                            parameters,
+                            mode,
                         ))
                         .await
                     }
@@ -509,7 +551,16 @@ where
     let cancellation = McpRequestCancellation::new();
     #[cfg(feature = "tasks")]
     if mode != CallTaskMode::Core {
-        return task_aware_tool_call(cx, client, connection, parameters, budget, mode, &cancellation).await;
+        return task_aware_tool_call(
+            cx,
+            client,
+            connection,
+            parameters,
+            budget,
+            mode,
+            &cancellation,
+        )
+        .await;
     }
     #[cfg(not(feature = "tasks"))]
     {
@@ -519,8 +570,11 @@ where
     let request = async {
         match operation {
             CoreOperation::Complete(_) => {
-                let parameters = serde_json::from_value::<fastmcp_client::CompletionParams>(parameters)
-                    .map_err(|_| McpError::invalid_params("completion parameters are invalid"))?;
+                let parameters =
+                    serde_json::from_value::<fastmcp_client::CompletionParams>(parameters)
+                        .map_err(|_| {
+                            McpError::invalid_params("completion parameters are invalid")
+                        })?;
                 client
                     .complete_with_cancellation(cx, &cancellation, parameters)
                     .await
@@ -718,7 +772,10 @@ pub(super) async fn test(
     let bearer = read_websocket_bearer_token(url, bearer_token_file)?;
     if !json_output {
         write_stdout(
-            &format!("Testing server: {}", sanitize_peer_text(url, PEER_FIELD_LIMIT)),
+            &format!(
+                "Testing server: {}",
+                sanitize_peer_text(url, PEER_FIELD_LIMIT)
+            ),
             "test output",
             true,
         )?;
@@ -1021,7 +1078,9 @@ where
                 })?;
             output.write_event(cx, "update-acknowledged", &result)
         }
-        TaskAction::Watch { max_events, poll, .. } => {
+        TaskAction::Watch {
+            max_events, poll, ..
+        } => {
             Box::pin(watch_task(
                 cx,
                 client,
@@ -1114,20 +1173,34 @@ where
     let mut filter = fastmcp_protocol::SubscriptionFilter::default();
     fastmcp_protocol::set_task_subscription_ids(&mut filter, vec![task_id.clone()])
         .map_err(|_| McpError::invalid_params("invalid task watch filter"))?;
-    clock.until(cx, &latest_task, client.open_final_task_subscription_listener(cx, filter.clone()))
+    clock
+        .until(
+            cx,
+            &latest_task,
+            client.open_final_task_subscription_listener(cx, filter.clone()),
+        )
         .await?
         .map_err(|error| operation_failure(error, "WebSocket Task watch could not start"))?;
     let mut updates = 0;
     let mut reconnects = 0;
     let mut reconnect_ack_pending = false;
     loop {
-        let event = clock.until(cx, &latest_task, client.next_final_task_subscription_event(cx, cancellation))
+        let event = clock
+            .until(
+                cx,
+                &latest_task,
+                client.next_final_task_subscription_event(cx, cancellation),
+            )
             .await?
             .map_err(|error| operation_failure(error, "WebSocket Task watch failed"))?;
         let reconnect = match event {
             StdioTaskSubscriptionEvent::Acknowledged(accepted) => {
                 validate_task_watch_acknowledgement(&accepted, &task_id)?;
-                clock.output(cx, &latest_task, output)?.write_event(cx, "watch-acknowledged", &accepted)?;
+                clock.output(cx, &latest_task, output)?.write_event(
+                    cx,
+                    "watch-acknowledged",
+                    &accepted,
+                )?;
                 false
             }
             StdioTaskSubscriptionEvent::Notification(notification) => {
@@ -1156,7 +1229,13 @@ where
         if let Some(delay) =
             task_poll_delay(last_poll, latest_task.base().poll_interval_ms.as_ref())?
         {
-            clock.until(cx, &latest_task, wait_for_task_poll_delay(cx, budget, delay)).await??;
+            clock
+                .until(
+                    cx,
+                    &latest_task,
+                    wait_for_task_poll_delay(cx, budget, delay),
+                )
+                .await??;
         }
         let task = Box::pin(clock.until(
             cx,
@@ -1164,8 +1243,8 @@ where
             handle.poll_with_websocket(cx, client, cancellation),
         ))
         .await?
-            .map_err(|error| operation_failure(error, "WebSocket Task reconciliation failed"))?
-            .clone();
+        .map_err(|error| operation_failure(error, "WebSocket Task reconciliation failed"))?
+        .clone();
         last_poll = std::time::Instant::now();
         clock.accept(cx, &latest_task, &task)?;
         let output = clock.output(cx, &task, output)?;
@@ -1188,7 +1267,12 @@ where
                 ));
             }
             reconnects += 1;
-            clock.until(cx, &latest_task, client.open_final_task_subscription_listener(cx, filter.clone()))
+            clock
+                .until(
+                    cx,
+                    &latest_task,
+                    client.open_final_task_subscription_listener(cx, filter.clone()),
+                )
                 .await?
                 .map_err(|error| {
                     operation_failure(error, "WebSocket Task watch could not resume")
@@ -1214,7 +1298,10 @@ mod bearer_tests {
         }
         let path = std::env::temp_dir().join(format!("fastmcp-wss-bearer-{suffix}"));
         let mut file = std::fs::OpenOptions::new()
-            .write(true).create_new(true).open(&path).unwrap();
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
         file.write_all(contents).unwrap();
         path
     }
@@ -1228,19 +1315,24 @@ mod bearer_tests {
         ] {
             let path = token_file(contents);
             let token = read_websocket_bearer_token("wss://localhost/mcp", Some(&path))
-                .unwrap().unwrap();
+                .unwrap()
+                .unwrap();
             let diagnostic = format!("{token:?}");
             assert!(!diagnostic.contains("Canary"));
             assert!(!diagnostic.contains(&path.display().to_string()));
         }
         for contents in [
-            Vec::new(), b"\n".to_vec(), b"Canary\ninjected".to_vec(),
-            b"Canary secret".to_vec(), b"Canary\xff".to_vec(),
-            b"Canary:injected".to_vec(), vec![b'a'; 16 * 1024 + 1],
+            Vec::new(),
+            b"\n".to_vec(),
+            b"Canary\ninjected".to_vec(),
+            b"Canary secret".to_vec(),
+            b"Canary\xff".to_vec(),
+            b"Canary:injected".to_vec(),
+            vec![b'a'; 16 * 1024 + 1],
         ] {
             let path = token_file(&contents);
-            let error = read_websocket_bearer_token("wss://localhost/mcp", Some(&path))
-                .unwrap_err();
+            let error =
+                read_websocket_bearer_token("wss://localhost/mcp", Some(&path)).unwrap_err();
             assert!(!error.message.contains("Canary"));
             assert!(!error.message.contains(&path.display().to_string()));
         }
@@ -1260,7 +1352,11 @@ mod bearer_tests {
             assert!(!error.message.contains("password"));
             assert!(!error.message.contains("Injected"));
         }
-        assert!(read_websocket_bearer_token("ws://localhost/mcp", None).unwrap().is_none());
+        assert!(
+            read_websocket_bearer_token("ws://localhost/mcp", None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1274,7 +1370,8 @@ mod bearer_tests {
             let policy = fastmcp_client::RequestTimeoutPolicy::new(
                 std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(2),
-            ).unwrap();
+            )
+            .unwrap();
             let result = Connection::connect_with_policy(
                 &cx,
                 &endpoint,
@@ -1282,8 +1379,11 @@ mod bearer_tests {
                 CliProtocolPolicy::ModernOnly,
                 ClientCapabilities::default(),
                 policy,
-            ).await;
-            let Err(error) = result else { panic!("plaintext bearer connection was admitted"); };
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("plaintext bearer connection was admitted");
+            };
             assert!(error.message.contains("wss://"));
             assert!(!error.message.contains("Canary"));
         });
@@ -1351,27 +1451,59 @@ mod tests {
             let mut created = task("2026-07-28T00:00:00Z", "accepted", false);
             created["resultType"] = json!("task");
             // There is deliberately no response to any observation request.
-            for frame in [discovery, json!({"jsonrpc":"2.0", "id":2, "result":created})] {
-                peer.send(&cx, &serde_json::from_value(frame).unwrap()).await.unwrap();
+            for frame in [
+                discovery,
+                json!({"jsonrpc":"2.0", "id":2, "result":created}),
+            ] {
+                peer.send(&cx, &serde_json::from_value(frame).unwrap())
+                    .await
+                    .unwrap();
             }
             let mut client = ClientBuilder::new()
                 .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
                 .connect_websocket_with_cx(&cx, AsyncWsClientTransport::from_upgraded(client_io))
-                .await.unwrap();
+                .await
+                .unwrap();
             let cli = Cli::try_parse_from([
-                "fastmcp", "call", "background", "--accept-task", "--json",
-                "--protocol-policy", "modern-only", "--websocket-url", "ws://localhost/mcp",
-            ]).unwrap();
-            let Commands::Call { connection, .. } = cli.command else { panic!("call expected") };
-            let result = execute(&cx, &mut client, &connection, CoreOperation::Call("background"),
-                json!({"name":"background","arguments":{}}), OperationBudget::new(2).unwrap(),
-                CallTaskMode::Receipt).await.unwrap();
+                "fastmcp",
+                "call",
+                "background",
+                "--accept-task",
+                "--json",
+                "--protocol-policy",
+                "modern-only",
+                "--websocket-url",
+                "ws://localhost/mcp",
+            ])
+            .unwrap();
+            let Commands::Call { connection, .. } = cli.command else {
+                panic!("call expected")
+            };
+            let result = execute(
+                &cx,
+                &mut client,
+                &connection,
+                CoreOperation::Call("background"),
+                json!({"name":"background","arguments":{}}),
+                OperationBudget::new(2).unwrap(),
+                CallTaskMode::Receipt,
+            )
+            .await
+            .unwrap();
             assert!(result.is_none(), "the creation receipt was already emitted");
             client.close(&cx).await.unwrap();
             for expected in ["server/discover", "tools/call"] {
-                let message = asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(1),
-                    Box::pin(peer.recv(&cx))).await.unwrap().unwrap();
-                let JsonRpcMessage::Request(request) = message else { panic!("request expected") };
+                let message = asupersync::time::timeout(
+                    cx.now(),
+                    std::time::Duration::from_secs(1),
+                    Box::pin(peer.recv(&cx)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let JsonRpcMessage::Request(request) = message else {
+                    panic!("request expected")
+                };
                 assert_eq!(request.method, expected);
             }
         });
@@ -1379,48 +1511,87 @@ mod tests {
 
     #[test]
     fn websocket_task_watch_poll_uses_only_get_and_retains_terminal_result() {
-        RuntimeBuilder::current_thread().build().unwrap().block_on(async {
-            let cx = Cx::current().unwrap();
-            let (client_io, peer_io) = VirtualTcpStream::pair(
-                "127.0.0.1:45251".parse().unwrap(),
-                "127.0.0.1:45252".parse().unwrap(),
-            );
-            let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
-            let discovery = json!({"jsonrpc":"2.0","id":1,"result":{
-                "resultType":"complete","supportedVersions":["2026-07-28"],
-                "capabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},
-                "ttlMs":0,"cacheScope":"private"
-            }});
-            let mut initial = task("2026-07-28T00:00:00Z", "initial", false);
-            initial["pollIntervalMs"] = json!(1);
-            let terminal = task("2026-07-28T00:00:02Z", "finished", true);
-            for frame in [discovery, task_response(2, &initial), task_response(3, &terminal)] {
-                peer.send(&cx, &serde_json::from_value(frame).unwrap()).await.unwrap();
-            }
-            let mut client = ClientBuilder::new()
-                .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
-                .connect_websocket_with_cx(&cx, AsyncWsClientTransport::from_upgraded(client_io))
-                .await.unwrap();
-            let cancellation = McpRequestCancellation::new();
-            let mut handle = client.attach_final_task(
-                &cx, &cancellation, fastmcp_protocol::FinalTaskId::parse("cli-watch-task").unwrap(),
-            ).await.unwrap();
-            let budget = TaskCommandBudget {
-                deadline: std::time::Instant::now() + std::time::Duration::from_secs(3),
-            };
-            let output = TaskOutput { json: true, budget };
-            watch_task(&cx, &mut client, &output, budget, &mut handle, 1, true, &cancellation)
-                .await.unwrap();
-            assert_eq!(serde_json::to_value(handle.task()).unwrap(), terminal);
-            client.close(&cx).await.unwrap();
-            for (index, method) in ["server/discover", "tasks/get", "tasks/get"].into_iter().enumerate() {
-                let message = asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(1),
-                    Box::pin(peer.recv(&cx))).await.unwrap().unwrap();
-                let JsonRpcMessage::Request(request) = message else { panic!("expected request") };
-                assert_eq!(request.method, method);
-                assert_eq!(request.id, Some(RequestId::Number((index + 1) as i64)));
-            }
-        });
+        RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let (client_io, peer_io) = VirtualTcpStream::pair(
+                    "127.0.0.1:45251".parse().unwrap(),
+                    "127.0.0.1:45252".parse().unwrap(),
+                );
+                let mut peer = AsyncWsServerTransport::from_upgraded(peer_io);
+                let discovery = json!({"jsonrpc":"2.0","id":1,"result":{
+                    "resultType":"complete","supportedVersions":["2026-07-28"],
+                    "capabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},
+                    "ttlMs":0,"cacheScope":"private"
+                }});
+                let mut initial = task("2026-07-28T00:00:00Z", "initial", false);
+                initial["pollIntervalMs"] = json!(1);
+                let terminal = task("2026-07-28T00:00:02Z", "finished", true);
+                for frame in [
+                    discovery,
+                    task_response(2, &initial),
+                    task_response(3, &terminal),
+                ] {
+                    peer.send(&cx, &serde_json::from_value(frame).unwrap())
+                        .await
+                        .unwrap();
+                }
+                let mut client = ClientBuilder::new()
+                    .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+                    .connect_websocket_with_cx(
+                        &cx,
+                        AsyncWsClientTransport::from_upgraded(client_io),
+                    )
+                    .await
+                    .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let mut handle = client
+                    .attach_final_task(
+                        &cx,
+                        &cancellation,
+                        fastmcp_protocol::FinalTaskId::parse("cli-watch-task").unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let budget = TaskCommandBudget {
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                };
+                let output = TaskOutput { json: true, budget };
+                watch_task(
+                    &cx,
+                    &mut client,
+                    &output,
+                    budget,
+                    &mut handle,
+                    1,
+                    true,
+                    &cancellation,
+                )
+                .await
+                .unwrap();
+                assert_eq!(serde_json::to_value(handle.task()).unwrap(), terminal);
+                client.close(&cx).await.unwrap();
+                for (index, method) in ["server/discover", "tasks/get", "tasks/get"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let message = asupersync::time::timeout(
+                        cx.now(),
+                        std::time::Duration::from_secs(1),
+                        Box::pin(peer.recv(&cx)),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    let JsonRpcMessage::Request(request) = message else {
+                        panic!("expected request")
+                    };
+                    assert_eq!(request.method, method);
+                    assert_eq!(request.id, Some(RequestId::Number((index + 1) as i64)));
+                }
+            });
     }
 
     #[test]
@@ -1437,33 +1608,67 @@ mod tests {
                 "capabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},
                 "ttlMs":0,"cacheScope":"private"
             }});
-            peer.send(&cx, &serde_json::from_value(discovery).unwrap()).await.unwrap();
+            peer.send(&cx, &serde_json::from_value(discovery).unwrap())
+                .await
+                .unwrap();
             let mut client = ClientBuilder::new()
                 .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
                 .connect_websocket_with_cx(&cx, AsyncWsClientTransport::from_upgraded(client_io))
-                .await.unwrap();
+                .await
+                .unwrap();
             let now = chrono::Utc::now().to_rfc3339();
             let mut initial = task(&now, "live", false);
             initial["createdAt"] = json!(now);
             initial["ttlMs"] = json!(1500);
-            peer.send(&cx, &serde_json::from_value(task_response(2, &initial)).unwrap()).await.unwrap();
+            peer.send(
+                &cx,
+                &serde_json::from_value(task_response(2, &initial)).unwrap(),
+            )
+            .await
+            .unwrap();
             let cancellation = McpRequestCancellation::new();
-            let mut handle = client.attach_final_task(
-                &cx, &cancellation, fastmcp_protocol::FinalTaskId::parse("cli-watch-task").unwrap(),
-            ).await.unwrap();
+            let mut handle = client
+                .attach_final_task(
+                    &cx,
+                    &cancellation,
+                    fastmcp_protocol::FinalTaskId::parse("cli-watch-task").unwrap(),
+                )
+                .await
+                .unwrap();
             let budget = TaskCommandBudget {
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(8),
             };
             let output = TaskOutput { json: true, budget };
             // Keep the socket open without acknowledging the listener.
-            let result = asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(5),
-                Box::pin(watch_task(&cx, &mut client, &output, budget, &mut handle, 1, false, &cancellation)),
-            ).await.expect("finite retention must interrupt idle WebSocket ingress");
+            let result = asupersync::time::timeout(
+                cx.now(),
+                std::time::Duration::from_secs(5),
+                Box::pin(watch_task(
+                    &cx,
+                    &mut client,
+                    &output,
+                    budget,
+                    &mut handle,
+                    1,
+                    false,
+                    &cancellation,
+                )),
+            )
+            .await
+            .expect("finite retention must interrupt idle WebSocket ingress");
             assert!(result.unwrap_err().message.contains("retention expired"));
             for expected in ["server/discover", "tasks/get", "subscriptions/listen"] {
-                let message = asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(1),
-                    Box::pin(peer.recv(&cx))).await.unwrap().unwrap();
-                let JsonRpcMessage::Request(request) = message else { panic!("expected request") };
+                let message = asupersync::time::timeout(
+                    cx.now(),
+                    std::time::Duration::from_secs(1),
+                    Box::pin(peer.recv(&cx)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let JsonRpcMessage::Request(request) = message else {
+                    panic!("expected request")
+                };
                 assert_eq!(request.method, expected);
             }
             client.close(&cx).await.unwrap();

@@ -838,121 +838,127 @@ async fn sse(
         &cancellation,
         reader.read(&mut peer_byte),
         async {
-        let elected = guard_response(
-            cx,
-            &mut lease,
-            await_modern_sse_dispatch_election(cx, &cancellation, &mut election),
-        )
-        .await
-        .map_err(|_| ())??;
-        match elected {
-            ModernSseDispatchElection::Stream => {}
-            ModernSseDispatchElection::Immediate(mut response) => {
-                cors.apply_to(&mut response);
-                return guard_response(
-                    cx,
-                    &mut lease,
-                    asupersync::time::timeout(
-                        cx.now(),
-                        io.write_timeout,
-                        send_h1_bad_request_response(cx, shutdown, &mut writer, &response),
-                    ),
-                )
-                .await
-                .map_err(|_| ())?
-                .map_err(|_| ())?;
-            }
-            ModernSseDispatchElection::Failed => return Err(()),
-        }
-        let mut head = response.response().clone();
-        cors.apply_to(&mut head);
-        let head = sse_response_head(&head)?;
-        guard_response(cx, &mut lease, write_parts(cx, &mut writer, &[&head], io))
+            let elected = guard_response(
+                cx,
+                &mut lease,
+                await_modern_sse_dispatch_election(cx, &cancellation, &mut election),
+            )
             .await
             .map_err(|_| ())??;
-        keepalive.last_write = cx.now();
-        let (terminal_control, terminal_response) = loop {
-            if let Some(lease) = lease.as_mut() {
-                lease.check_async(cx).await.map_err(|_| ())?;
-            }
-            if terminal.is_settled() {
-                return Err(());
-            }
-            match pop_async_guarded_sse_body_event(&response, &terminal).await {
-                Ok(Some(event)) => {
-                    let control =
-                        response.is_finished() && final_subscription_terminal_event(&event);
-                    let complete = final_subscription_terminal_response_event(&event);
-                    let bytes = event.to_bytes().map_err(|_| ())?;
-                    let prefix = format!("{:X}\r\n", bytes.len());
-                    guard_response(
+            match elected {
+                ModernSseDispatchElection::Stream => {}
+                ModernSseDispatchElection::Immediate(mut response) => {
+                    cors.apply_to(&mut response);
+                    return guard_response(
                         cx,
                         &mut lease,
-                        guard_subscription_sse_write(
-                            &terminal,
-                            &event,
-                            write_parts(cx, &mut writer, &[prefix.as_bytes(), &bytes, b"\r\n"], io),
+                        asupersync::time::timeout(
+                            cx.now(),
+                            io.write_timeout,
+                            send_h1_bad_request_response(cx, shutdown, &mut writer, &response),
                         ),
                     )
                     .await
-                    .map_err(|_| ())??;
-                    keepalive.event_written(&event, cx.now());
-                    if control || complete {
-                        break (control, complete);
-                    }
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
                 }
-                Ok(None) if response.is_finished() => break (false, false),
-                Ok(None) if cancellation.is_cancel_requested() && !terminal.is_committed() => {
-                    terminal.mark_failed();
-                    break (false, false);
+                ModernSseDispatchElection::Failed => return Err(()),
+            }
+            let mut head = response.response().clone();
+            cors.apply_to(&mut head);
+            let head = sse_response_head(&head)?;
+            guard_response(cx, &mut lease, write_parts(cx, &mut writer, &[&head], io))
+                .await
+                .map_err(|_| ())??;
+            keepalive.last_write = cx.now();
+            let (terminal_control, terminal_response) = loop {
+                if let Some(lease) = lease.as_mut() {
+                    lease.check_async(cx).await.map_err(|_| ())?;
                 }
-                Ok(None) if cx.checkpoint().is_err() => {
-                    terminal.mark_failed();
-                    break (false, false);
+                if terminal.is_settled() {
+                    return Err(());
                 }
-                Ok(None) => {
-                    if let Some(chunk) = keepalive.due_chunk(cx.now()) {
-                        // A heartbeat uses the same authorization lease and
-                        // finite write budget as data. It has no right to
-                        // survive cancellation or a terminal election.
-                        if guard_response(
+                match pop_async_guarded_sse_body_event(&response, &terminal).await {
+                    Ok(Some(event)) => {
+                        let control =
+                            response.is_finished() && final_subscription_terminal_event(&event);
+                        let complete = final_subscription_terminal_response_event(&event);
+                        let bytes = event.to_bytes().map_err(|_| ())?;
+                        let prefix = format!("{:X}\r\n", bytes.len());
+                        guard_response(
                             cx,
                             &mut lease,
-                            guard_http_sse_keepalive(
-                                cx,
-                                shutdown,
-                                &cancellation,
+                            guard_subscription_sse_write(
                                 &terminal,
-                                write_parts(cx, &mut writer, &[chunk], io),
+                                &event,
+                                write_parts(
+                                    cx,
+                                    &mut writer,
+                                    &[prefix.as_bytes(), &bytes, b"\r\n"],
+                                    io,
+                                ),
                             ),
                         )
                         .await
-                        .map_err(|_| ())??
-                        {
-                            keepalive.last_write = cx.now();
+                        .map_err(|_| ())??;
+                        keepalive.event_written(&event, cx.now());
+                        if control || complete {
+                            break (control, complete);
                         }
                     }
-                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                    Ok(None) if response.is_finished() => break (false, false),
+                    Ok(None) if cancellation.is_cancel_requested() && !terminal.is_committed() => {
+                        terminal.mark_failed();
+                        break (false, false);
+                    }
+                    Ok(None) if cx.checkpoint().is_err() => {
+                        terminal.mark_failed();
+                        break (false, false);
+                    }
+                    Ok(None) => {
+                        if let Some(chunk) = keepalive.due_chunk(cx.now()) {
+                            // A heartbeat uses the same authorization lease and
+                            // finite write budget as data. It has no right to
+                            // survive cancellation or a terminal election.
+                            if guard_response(
+                                cx,
+                                &mut lease,
+                                guard_http_sse_keepalive(
+                                    cx,
+                                    shutdown,
+                                    &cancellation,
+                                    &terminal,
+                                    write_parts(cx, &mut writer, &[chunk], io),
+                                ),
+                            )
+                            .await
+                            .map_err(|_| ())??
+                            {
+                                keepalive.last_write = cx.now();
+                            }
+                        }
+                        asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                    }
+                    Err(DualEraHttpEndpointError::Transport(TransportError::Closed))
+                        if response.is_finished() =>
+                    {
+                        break (false, false);
+                    }
+                    Err(_) => return Err(()),
                 }
-                Err(DualEraHttpEndpointError::Transport(TransportError::Closed))
-                    if response.is_finished() =>
-                {
-                    break (false, false);
-                }
-                Err(_) => return Err(()),
-            }
-        };
-        finish_sse_body(&terminal, terminal_control, terminal_response, async {
-            guard_response(
-                cx,
-                &mut lease,
-                write_parts(cx, &mut writer, &[b"0\r\n\r\n"], io),
-            )
+            };
+            finish_sse_body(&terminal, terminal_control, terminal_response, async {
+                guard_response(
+                    cx,
+                    &mut lease,
+                    write_parts(cx, &mut writer, &[b"0\r\n\r\n"], io),
+                )
+                .await
+                .map_err(|_| ())?
+            })
             .await
-            .map_err(|_| ())?
-        })
-        .await
-    }))
+        },
+    ))
     .await;
     if result.is_err() {
         terminal.mark_failed();
@@ -1561,7 +1567,11 @@ mod tests {
                 if self.control.admit_before_wait.load(Ordering::Acquire)
                     && arguments["stream"] == true
                 {
-                    ctx.report_progress_exact(0.into(), Some(1.into()), Some("waiting for release"));
+                    ctx.report_progress_exact(
+                        0.into(),
+                        Some(1.into()),
+                        Some("waiting for release"),
+                    );
                 }
                 loop {
                     if ctx.checkpoint().is_err() || request_cx.is_cancel_requested() {
@@ -1812,7 +1822,9 @@ mod tests {
             asupersync::runtime::RuntimeBuilder::current_thread()
                 .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
                 .blocking_threads(1, 4)
-                .build().unwrap().block_on(async {
+                .build()
+                .unwrap()
+                .block_on(async {
                     let cx = Cx::current().unwrap();
                     let control = Arc::new(SecuredPeerControl::default());
                     control.admit_before_wait.store(true, Ordering::Release);
@@ -1820,17 +1832,38 @@ mod tests {
                     let verifier = crate::StaticTokenVerifier::new([(
                         "secured-peer-token",
                         fastmcp_core::AuthContext::with_subject("secured-quiet-peer"),
-                    )]).unwrap();
+                    )])
+                    .unwrap();
                     let policy = HttpSecurityPolicy::new(
-                        HttpEndpointConfig::new("/mcp", HttpAdmissionLimits::new(32, 8192, 4096).unwrap()).unwrap(),
-                        "https://service.example", vec![],
-                    ).unwrap();
-                    let bound = Box::pin(Server::new("secured-quiet-peer", "1")
-                        .protocol_policy(fastmcp_protocol::protocol_policy::ProtocolPolicy::ModernOnly).unwrap()
-                        .http_config(crate::HttpServerConfig::new().subscription_keepalive_interval(None))
-                        .auth_provider(crate::TokenAuthProvider::new(verifier))
-                        .tool(SecuredPeerTool { control: Arc::clone(&control), events })
-                        .build().bind_secured_http(&cx, "127.0.0.1:0", policy)).await.unwrap();
+                        HttpEndpointConfig::new(
+                            "/mcp",
+                            HttpAdmissionLimits::new(32, 8192, 4096).unwrap(),
+                        )
+                        .unwrap(),
+                        "https://service.example",
+                        vec![],
+                    )
+                    .unwrap();
+                    let bound = Box::pin(
+                        Server::new("secured-quiet-peer", "1")
+                            .protocol_policy(
+                                fastmcp_protocol::protocol_policy::ProtocolPolicy::ModernOnly,
+                            )
+                            .unwrap()
+                            .http_config(
+                                crate::HttpServerConfig::new()
+                                    .subscription_keepalive_interval(None),
+                            )
+                            .auth_provider(crate::TokenAuthProvider::new(verifier))
+                            .tool(SecuredPeerTool {
+                                control: Arc::clone(&control),
+                                events,
+                            })
+                            .build()
+                            .bind_secured_http(&cx, "127.0.0.1:0", policy),
+                    )
+                    .await
+                    .unwrap();
                     let address = bound.local_addr().unwrap();
                     let caller = cx.clone();
                     let observed = Arc::clone(&control);
@@ -1838,17 +1871,24 @@ mod tests {
                         struct Stop(Cx);
                         impl Drop for Stop {
                             fn drop(&mut self) {
-                                self.0.cancel_with(asupersync::types::CancelKind::User, Some("quiet SSE peer complete"));
+                                self.0.cancel_with(
+                                    asupersync::types::CancelKind::User,
+                                    Some("quiet SSE peer complete"),
+                                );
                             }
                         }
                         let _stop = Stop(caller.clone());
                         let mut peer = std::net::TcpStream::connect(address).unwrap();
                         peer.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
-                        peer.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                        peer.set_write_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
                         peer.write_all(&secured_peer_request(0, true)).unwrap();
                         peer.flush().unwrap();
                         peer.shutdown(std::net::Shutdown::Write).unwrap();
-                        assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), SecuredPeerEvent::Started(0));
+                        assert_eq!(
+                            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            SecuredPeerEvent::Started(0)
+                        );
                         let mut response = Vec::new();
                         while !response.windows(4).any(|bytes| bytes == b"\n\n\r\n") {
                             let mut byte = [0_u8; 1];
@@ -1856,12 +1896,17 @@ mod tests {
                             response.push(byte[0]);
                             assert!(response.len() < 8192);
                         }
-                        assert!(String::from_utf8_lossy(&response).contains("notifications/progress"));
+                        assert!(
+                            String::from_utf8_lossy(&response).contains("notifications/progress")
+                        );
                         assert_eq!(observed.effects[0].load(Ordering::Acquire), 0);
                         if depart {
                             peer.shutdown(std::net::Shutdown::Both).unwrap();
                             drop(peer);
-                            assert_eq!(received.recv_timeout(Duration::from_secs(6)).unwrap(), SecuredPeerEvent::Cancelled(0));
+                            assert_eq!(
+                                received.recv_timeout(Duration::from_secs(6)).unwrap(),
+                                SecuredPeerEvent::Cancelled(0)
+                            );
                             assert_eq!(observed.effects[0].load(Ordering::Acquire), 0);
                             assert!(caller.checkpoint().is_ok());
                         } else {
@@ -1885,7 +1930,10 @@ mod tests {
                     }
                     transcript.unwrap();
                     assert_eq!(control.started[0].load(Ordering::Acquire), 1);
-                    assert_eq!(control.effects[0].load(Ordering::Acquire), usize::from(!depart));
+                    assert_eq!(
+                        control.effects[0].load(Ordering::Acquire),
+                        usize::from(!depart)
+                    );
                     assert_eq!(control.cancelled[0].load(Ordering::Acquire), depart);
                 });
         }

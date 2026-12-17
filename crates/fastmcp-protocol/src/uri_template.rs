@@ -2219,13 +2219,12 @@ mod tests {
             .expect("the mandatory literal is a reachable boundary");
         for collection in [None, Some(""), Some("books/fiction")] {
             for revision in [None, Some(""), Some("2/next")] {
-                let values: TemplateValues =
-                    [("collection", collection), ("revision", revision)]
-                        .into_iter()
-                        .filter_map(|(name, value)| {
-                            value.map(|value| (name.to_owned(), TemplateValue::scalar(value)))
-                        })
-                        .collect();
+                let values: TemplateValues = [("collection", collection), ("revision", revision)]
+                    .into_iter()
+                    .filter_map(|(name, value)| {
+                        value.map(|value| (name.to_owned(), TemplateValue::scalar(value)))
+                    })
+                    .collect();
                 let uri = matcher.expand(&values).expect("defined scalars expand");
                 assert_eq!(
                     matcher.match_uri(&uri).expect("matching is bounded"),
@@ -2243,7 +2242,9 @@ mod tests {
             "mcp://resource/books?revision=%FF/manifest",
         ] {
             assert_eq!(
-                matcher.match_uri(uri).expect("invalid candidates are bounded"),
+                matcher
+                    .match_uri(uri)
+                    .expect("invalid candidates are bounded"),
                 None,
                 "omission support must not accept a changed suffix or invalid query: {uri}",
             );
@@ -2298,7 +2299,10 @@ mod tests {
                 ),
                 "omitting revision exposes the ambiguous capture boundary: {source}",
             );
-            assert_eq!(template, before, "refused compilation leaves its input unchanged");
+            assert_eq!(
+                template, before,
+                "refused compilation leaves its input unchanged"
+            );
         }
     }
 

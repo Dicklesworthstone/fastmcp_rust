@@ -221,7 +221,11 @@ impl Peer {
             json!({"toolsListChanged":true})
         );
         tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
-        let notifications = if covered { json!({"toolsListChanged":true}) } else { json!({}) };
+        let notifications = if covered {
+            json!({"toolsListChanged":true})
+        } else {
+            json!({})
+        };
         chunk(&mut tls, &json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
             "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":id},"notifications":notifications}
         }).to_string(), false).await;

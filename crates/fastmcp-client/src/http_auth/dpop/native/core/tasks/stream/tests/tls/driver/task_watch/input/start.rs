@@ -426,9 +426,9 @@ fn invalid_creation_selection_is_refused_before_discovery_or_host_work() {
                 if case == 2 { "" } else { "preflight" },
                 policy(2, 1),
                 watch_limits(4),
-                |_| -> std::future::Ready<
-                    Result<ManagedTaskInputAction, ManagedTaskDriverError>,
-                > { panic!("invalid creation cannot invoke a resolver") },
+                |_| -> std::future::Ready<Result<ManagedTaskInputAction, ManagedTaskDriverError>> {
+                    panic!("invalid creation cannot invoke a resolver")
+                },
                 |_| panic!("invalid creation cannot publish a Task"),
             ))
             .await;

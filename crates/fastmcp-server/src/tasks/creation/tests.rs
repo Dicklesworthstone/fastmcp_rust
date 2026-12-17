@@ -102,7 +102,10 @@ impl FinalTaskStore for AsyncCreationStore {
     ) -> FinalTaskStoreFuture<'a, FinalTaskSnapshot> {
         Box::pin(async move {
             let ctx = admission.context();
-            assert!(ctx.auth().is_none(), "embedding does not invent credentials");
+            assert!(
+                ctx.auth().is_none(),
+                "embedding does not invent credentials"
+            );
             let installed = Cx::current().expect("provider inherits the caller's Cx");
             assert_eq!(
                 ctx.cx().capabilities().spawn,
@@ -113,11 +116,13 @@ impl FinalTaskStore for AsyncCreationStore {
             self.before_commit.wait().await;
             admission.checkpoint_before_write()?;
             let mut committed =
-                self.inner.create_task_with_work(task, notification, work_descriptor)?;
+                self.inner
+                    .create_task_with_work(task, notification, work_descriptor)?;
             *self.created_task_id.lock().unwrap() = Some(committed.task().base().task_id.clone());
             self.committed_writes.fetch_add(1, Ordering::SeqCst);
             if self.cancel_after_commit.load(Ordering::SeqCst) {
-                ctx.cx().cancel_with(asupersync::types::CancelKind::User, None);
+                ctx.cx()
+                    .cancel_with(asupersync::types::CancelKind::User, None);
             }
             self.after_commit.wait().await;
             if self.substitute_receipt.load(Ordering::SeqCst) {
@@ -915,7 +920,14 @@ fn async_embedding_creation_preserves_commit_after_cancellation_and_service_exit
         assert_eq!(fixture.store.create_calls.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.notifications.load(Ordering::SeqCst), 0);
-        assert!(fixture.store.inner.next_initial_work_snapshot().unwrap().is_some());
+        assert!(
+            fixture
+                .store
+                .inner
+                .next_initial_work_snapshot()
+                .unwrap()
+                .is_some()
+        );
         fixture.assert_admission_empty();
     });
 }
@@ -930,9 +942,11 @@ fn async_embedding_creation_drop_releases_admission_and_preserves_committed_work
             } else {
                 fixture.store.before_commit.close();
             }
-            let mut create = Box::pin(
-                fixture.runtime.create_task_with_work_with_cx(&cx, work(), None),
-            );
+            let mut create = Box::pin(fixture.runtime.create_task_with_work_with_cx(
+                &cx,
+                work(),
+                None,
+            ));
             assert!(poll_once(create.as_mut()).is_pending());
             assert_eq!(fixture.runtime.admission.lock().unwrap().total.permits, 1);
             drop(create);
@@ -943,7 +957,12 @@ fn async_embedding_creation_drop_releases_admission_and_preserves_committed_work
             );
             assert_eq!(fixture.notifications.load(Ordering::SeqCst), 0);
             assert_eq!(
-                fixture.store.inner.next_initial_work_snapshot().unwrap().is_some(),
+                fixture
+                    .store
+                    .inner
+                    .next_initial_work_snapshot()
+                    .unwrap()
+                    .is_some(),
                 committed
             );
             fixture.assert_admission_empty();
@@ -955,13 +974,17 @@ fn async_embedding_creation_drop_releases_admission_and_preserves_committed_work
 fn async_embedding_creation_rejects_substituted_committed_identity() {
     with_embedding_caller(|cx| {
         let fixture = Fixture::new();
-        fixture.store.substitute_receipt.store(true, Ordering::SeqCst);
+        fixture
+            .store
+            .substitute_receipt
+            .store(true, Ordering::SeqCst);
         let mut create = std::pin::pin!(fixture.runtime.create_task_with_work_with_cx(
             &cx,
             work(),
             None
         ));
-        ready(poll_once(create.as_mut())).expect_err("a different owner cannot validate the receipt");
+        ready(poll_once(create.as_mut()))
+            .expect_err("a different owner cannot validate the receipt");
         assert_eq!(fixture.store.inner.task_count(), 1);
         assert_eq!(fixture.store.committed_writes.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.notifications.load(Ordering::SeqCst), 0);

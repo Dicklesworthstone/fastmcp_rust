@@ -35,7 +35,10 @@ fn memory_driver_remote_request_wakes_a_poll_delay_and_stops_after_one_ack() {
         assert!(matches!(driver.task(), FinalTask::Working(_)));
         control.request();
         assert_eq!(
-            driver.drive_with_memory(&cx, &mut client, &local).await.unwrap(),
+            driver
+                .drive_with_memory(&cx, &mut client, &local)
+                .await
+                .unwrap(),
             FinalTaskWaitOutcome::CancellationRequested,
         );
         assert_eq!(
@@ -67,11 +70,7 @@ fn memory_driver_cancellation_retires_its_watch_and_preserves_an_unrelated_reque
                 .unwrap();
             receive(&cx, &mut peer, "tools/list", Some(3)).await;
 
-            let mut driving = Box::pin(driver.drive_watching_with_memory(
-                &cx,
-                &mut client,
-                &local,
-            ));
+            let mut driving = Box::pin(driver.drive_watching_with_memory(&cx, &mut client, &local));
             poll_fn(|task_cx| {
                 assert!(driving.as_mut().poll(task_cx).is_pending());
                 Poll::Ready(())
@@ -98,12 +97,9 @@ fn memory_driver_cancellation_retires_its_watch_and_preserves_an_unrelated_reque
                     if remote {
                         let cancel = receive(&peer_cx, &mut peer, "tasks/cancel", Some(5)).await;
                         assert_eq!(cancel.params.unwrap()["taskId"], TASK_ID);
-                        peer.send_async(
-                            &peer_cx,
-                            &response(5, json!({"resultType":"complete"})),
-                        )
-                        .await
-                        .unwrap();
+                        peer.send_async(&peer_cx, &response(5, json!({"resultType":"complete"})))
+                            .await
+                            .unwrap();
                     }
                     peer.send_async(&peer_cx, &tools_response(3)).await.unwrap();
                     peer
@@ -128,10 +124,8 @@ fn memory_driver_cancellation_retires_its_watch_and_preserves_an_unrelated_reque
                 },
             );
             let live = McpRequestCancellation::new();
-            let Some(crate::MemoryRequestEvent::Result(result)) = client
-                .next_event(&cx, &live, &mut sibling)
-                .await
-                .unwrap()
+            let Some(crate::MemoryRequestEvent::Result(result)) =
+                client.next_event(&cx, &live, &mut sibling).await.unwrap()
             else {
                 panic!("Task cancellation must preserve the sibling request");
             };
@@ -181,11 +175,16 @@ fn memory_driver_dropped_cancel_and_late_ack_never_authorize_another_attempt() {
         control.request();
         for watching in [false, true] {
             let outcome = if watching {
-                driver.drive_watching_with_memory(&cx, &mut client, &local).await
+                driver
+                    .drive_watching_with_memory(&cx, &mut client, &local)
+                    .await
             } else {
                 driver.drive_with_memory(&cx, &mut client, &local).await
             };
-            assert_eq!(outcome.unwrap(), FinalTaskWaitOutcome::CancellationUnconfirmed);
+            assert_eq!(
+                outcome.unwrap(),
+                FinalTaskWaitOutcome::CancellationUnconfirmed
+            );
         }
         assert_eq!(control.state(), FinalTaskCancellationState::Unconfirmed);
         assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
@@ -207,13 +206,12 @@ fn memory_driver_remote_cancel_abandons_pending_host_input_without_replaying_it(
         let observed = Arc::clone(&calls);
         let owners = Arc::new(Mutex::new(Vec::new()));
         let retained = Arc::clone(&owners);
-        let handlers = crate::ReverseRequestHandlers::new().with_modern_roots_list(
-            move |_, owner, _| {
+        let handlers =
+            crate::ReverseRequestHandlers::new().with_modern_roots_list(move |_, owner, _| {
                 observed.fetch_add(1, Ordering::SeqCst);
                 retained.lock().unwrap().push(owner);
                 Box::pin(std::future::pending())
-            },
-        );
+            });
         let (mut client, handle, mut peer) =
             attached_with_handlers(&cx, input_task(1, false), handlers).await;
         let mut driver = handle.into_driver(drive_policy());
@@ -245,7 +243,10 @@ fn memory_driver_remote_cancel_abandons_pending_host_input_without_replaying_it(
         assert!(driver.input_resolution_interrupted());
         assert_eq!(serde_json::to_vec(driver.task()).unwrap(), before);
         assert_eq!(
-            driver.drive_with_memory(&cx, &mut client, &local).await.unwrap(),
+            driver
+                .drive_with_memory(&cx, &mut client, &local)
+                .await
+                .unwrap(),
             FinalTaskWaitOutcome::CancellationRequested,
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -258,7 +259,11 @@ fn memory_driver_remote_request_cannot_bypass_local_stop_retention_or_terminal_s
     run(|cx| async move {
         for mode in ["local-cancel", "expired", "terminal"] {
             let initial = task(
-                if mode == "terminal" { "completed" } else { "working" },
+                if mode == "terminal" {
+                    "completed"
+                } else {
+                    "working"
+                },
                 (mode == "expired").then_some(1),
                 1,
             );
@@ -272,7 +277,10 @@ fn memory_driver_remote_request_cannot_bypass_local_stop_retention_or_terminal_s
                 local.cancel();
             }
             assert_eq!(
-                driver.drive_with_memory(&cx, &mut client, &local).await.unwrap(),
+                driver
+                    .drive_with_memory(&cx, &mut client, &local)
+                    .await
+                    .unwrap(),
                 match mode {
                     "local-cancel" => FinalTaskWaitOutcome::ObservationCancelled,
                     "expired" => FinalTaskWaitOutcome::TaskExpired,
@@ -297,7 +305,9 @@ fn memory_driver_foreign_client_cannot_act_on_a_remote_cancellation_signal() {
         let local = McpRequestCancellation::new();
         for watching in [false, true] {
             let result = if watching {
-                driver.drive_watching_with_memory(&cx, &mut other, &local).await
+                driver
+                    .drive_watching_with_memory(&cx, &mut other, &local)
+                    .await
             } else {
                 driver.drive_with_memory(&cx, &mut other, &local).await
             };

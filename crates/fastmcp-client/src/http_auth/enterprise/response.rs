@@ -51,9 +51,7 @@ use super::identity::{
     EnterpriseIdentityError, EnterpriseIdentitySnapshotKey, EnterpriseSamlSubjectMappingTable,
     EnterpriseSubjectMappingTable, LocalEnterpriseSubjectId,
 };
-use super::oidc::{
-    OidcAuthorizationCodeAssertionEvidence, OidcCodeFlowError, OidcCodeGrant,
-};
+use super::oidc::{OidcAuthorizationCodeAssertionEvidence, OidcCodeFlowError, OidcCodeGrant};
 use super::policy::{
     EnterpriseClientAuthentication, EnterpriseProfile, ID_JAG_TOKEN_TYPE, IdJagGrantedScopeSet,
     JWT_BEARER_GRANT, RequestedEnterpriseScopeSet, TOKEN_EXCHANGE_GRANT,
@@ -313,7 +311,8 @@ impl EnterpriseIdentityAssertion {
             return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
         }
         evidence.admit_assertion(
-            self.identity.compact_digest().as_bytes(), &self.temporary_access_token_digest,
+            self.identity.compact_digest().as_bytes(),
+            &self.temporary_access_token_digest,
         )?;
         self.authorization_code_evidence = Some(Arc::new(evidence));
         self.check_assertion_binding()
@@ -335,8 +334,10 @@ impl EnterpriseIdentityAssertion {
     /// verified facts cannot license a different compact JWS with equal claims.
     pub(super) fn check_assertion_binding(&self) -> Result<(), OidcCodeFlowError> {
         let actual = fastmcp_core::crypto::sha256_bounded(
-            self.compact_assertion.as_str().as_bytes(), MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
-        ).map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
+            self.compact_assertion.as_str().as_bytes(),
+            MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
+        )
+        .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
         if actual != self.identity.compact_digest() {
             return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
         }
@@ -537,8 +538,11 @@ impl EnterpriseProfile {
             return Err(EnterpriseResponseError::InvalidLifetime);
         }
         let temporary_access_token_digest = fastmcp_core::crypto::sha256_bounded(
-            access.as_str().as_bytes(), MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
-        ).map_err(|_| EnterpriseResponseError::InvalidResponse)?.into_bytes();
+            access.as_str().as_bytes(),
+            MAX_ENTERPRISE_EXCHANGE_RESPONSE_BYTES,
+        )
+        .map_err(|_| EnterpriseResponseError::InvalidResponse)?
+        .into_bytes();
         // Only this digest survives. The temporary token never enters a bearer,
         // refresh, cache or result owner, including when at_hash is absent.
         drop(access);
@@ -1250,7 +1254,8 @@ impl EnterpriseBoundAccessToken {
         use super::http::EnterpriseHttpPolicyError;
 
         policy.admit(&self.profile, self.subject_binding.snapshot())?;
-        self.reservation.admit_credential_snapshot(Some(self.subject_binding.snapshot()))
+        self.reservation
+            .admit_credential_snapshot(Some(self.subject_binding.snapshot()))
             .map_err(|_| EnterpriseHttpPolicyError::CredentialUnavailable)?;
         let credential = self
             .into_guarded_bearer_credential(now_monotonic, received_at_wall)
@@ -1754,7 +1759,9 @@ impl EnterpriseExchangeDriver {
         if authorization.deadline == Time::MAX {
             return Err(EnterpriseExchangeError::InvalidConfiguration);
         }
-        authorization.http_policy.admit(profile, authorization.subject_mappings.snapshot())
+        authorization
+            .http_policy
+            .admit(profile, authorization.subject_mappings.snapshot())
             .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
         if grant.persistent_revision().is_none()
             || grant.browser_launch_receipt_digest().is_none()
@@ -1764,10 +1771,14 @@ impl EnterpriseExchangeDriver {
                 OidcCodeFlowError::PersistentCustodyUnavailable,
             ));
         }
-        grant.admit_credential_snapshot(Some(snapshot))
+        grant
+            .admit_credential_snapshot(Some(snapshot))
             .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         grant.admit_token_request(
-            profile, self.inner.response_policy, authorization.oidc_keys, clock.wall_now()?,
+            profile,
+            self.inner.response_policy,
+            authorization.oidc_keys,
+            clock.wall_now()?,
         )?;
         if authorization.id_jag_keys.issuer() != profile.idp_issuer()
             || authorization.id_jag_keys.generation() != profile.id_jag_key_generation()
@@ -1776,20 +1787,30 @@ impl EnterpriseExchangeDriver {
                 EnterpriseResponseError::PolicyBindingMismatch,
             ));
         }
-        let idp = authorization.idp_credentials.select(
-            profile, snapshot, EnterpriseCredentialRole::Idp,
-        ).map_err(EnterpriseExchangeError::CredentialRejected)?;
-        let resource_as = authorization.resource_as_credentials.select(
-            profile, snapshot, EnterpriseCredentialRole::ResourceAuthorizationServer,
-        ).map_err(EnterpriseExchangeError::CredentialRejected)?;
+        let idp = authorization
+            .idp_credentials
+            .select(profile, snapshot, EnterpriseCredentialRole::Idp)
+            .map_err(EnterpriseExchangeError::CredentialRejected)?;
+        let resource_as = authorization
+            .resource_as_credentials
+            .select(
+                profile,
+                snapshot,
+                EnterpriseCredentialRole::ResourceAuthorizationServer,
+            )
+            .map_err(EnterpriseExchangeError::CredentialRejected)?;
         let idp_provenance = idp.provenance();
         let resource_as_provenance = resource_as.provenance();
-        let remaining = authorization.deadline.as_nanos()
+        let remaining = authorization
+            .deadline
+            .as_nanos()
             .checked_sub(clock.runtime.as_nanos())
             .filter(|remaining| *remaining != 0)
             .ok_or(EnterpriseExchangeError::TimedOut)?;
         let timeout = Duration::from_nanos(remaining);
-        let input_deadline = clock.monotonic.checked_add(timeout)
+        let input_deadline = clock
+            .monotonic
+            .checked_add(timeout)
             .ok_or(EnterpriseExchangeError::InvalidPolicy)?
             .min(authorization.http_policy.metadata_valid_until())
             .min(authorization.subject_mappings.review_deadline());
@@ -1799,10 +1820,15 @@ impl EnterpriseExchangeDriver {
         let permit = Arc::new(ExchangePermit::acquire(Arc::clone(&self.inner.busy))?);
         let check_authority = || {
             deadline.check(&admitted)?;
-            authorization.http_policy.admit(profile, authorization.subject_mappings.snapshot())
+            authorization
+                .http_policy
+                .admit(profile, authorization.subject_mappings.snapshot())
                 .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
-            idp.check().map_err(EnterpriseExchangeError::CredentialRejected)?;
-            resource_as.check().map_err(EnterpriseExchangeError::CredentialRejected)
+            idp.check()
+                .map_err(EnterpriseExchangeError::CredentialRejected)?;
+            resource_as
+                .check()
+                .map_err(EnterpriseExchangeError::CredentialRejected)
         };
         let idp_credentials = || ExchangeCredentials::ProtectedFlow {
             provider: authorization.idp_credentials,
@@ -1825,63 +1851,97 @@ impl EnterpriseExchangeDriver {
                 } else {
                     Poll::Pending
                 }
-            }).await;
+            })
+            .await;
         };
         Box::pin(deadline.run_with_credential(
             &admitted,
             async {
-                let (outcome, _) = self.exchange_oidc_code_using(
-                    &admitted, grant, idp_credentials(), authorization.oidc_keys,
-                    clock.wall_now()?,
-                ).await?;
+                let (outcome, _) = self
+                    .exchange_oidc_code_using(
+                        &admitted,
+                        grant,
+                        idp_credentials(),
+                        authorization.oidc_keys,
+                        clock.wall_now()?,
+                    )
+                    .await?;
                 check_authority()?;
                 let assertion = match authorization_stage_value(
-                    EnterpriseAuthorizationStage::OidcCode, outcome,
+                    EnterpriseAuthorizationStage::OidcCode,
+                    outcome,
                 ) {
                     Ok((assertion, _)) => assertion,
                     Err(terminal) => return Ok(*terminal),
                 };
-                let flow = assertion.authorization_code_evidence()
+                let flow = assertion
+                    .authorization_code_evidence()
                     .ok_or(EnterpriseExchangeError::CodeFlowRejected(
                         OidcCodeFlowError::PersistentCustodyUnavailable,
-                    ))?.flow_evidence();
-                let reserved = authorization.replay.reserve(
-                    &admitted, profile, assertion, flow, clock.wall_now()?, deadline.runtime,
-                ).await.map_err(EnterpriseExchangeError::ReplayRejected)?;
+                    ))?
+                    .flow_evidence();
+                let reserved = authorization
+                    .replay
+                    .reserve(
+                        &admitted,
+                        profile,
+                        assertion,
+                        flow,
+                        clock.wall_now()?,
+                        deadline.runtime,
+                    )
+                    .await
+                    .map_err(EnterpriseExchangeError::ReplayRejected)?;
                 check_authority()?;
-                let (outcome, _) = self.exchange_identity_using(
-                    &admitted, reserved, idp_credentials(), authorization.id_jag_keys,
-                    authorization.idp_tenant, authorization.resource_tenant, clock.wall_now()?,
-                ).await?;
+                let (outcome, _) = self
+                    .exchange_identity_using(
+                        &admitted,
+                        reserved,
+                        idp_credentials(),
+                        authorization.id_jag_keys,
+                        authorization.idp_tenant,
+                        authorization.resource_tenant,
+                        clock.wall_now()?,
+                    )
+                    .await?;
                 check_authority()?;
-                let exchanged = match authorization_stage_value(
-                    EnterpriseAuthorizationStage::IdJag, outcome,
-                ) {
-                    Ok((exchanged, _)) => exchanged,
-                    Err(terminal) => return Ok(*terminal),
-                };
-                let (outcome, _) = self.exchange_id_jag_using(
-                    &admitted, exchanged, authorization.subject_mappings, snapshot,
-                    ExchangeCredentials::ProtectedFlow {
-                        provider: authorization.resource_as_credentials,
-                        expected_snapshot: snapshot,
-                        original: &resource_as_provenance,
-                        permit: &permit,
-                        deadline,
-                        authority: &check_authority,
-                    },
-                    clock.wall_now()?,
-                ).await?;
+                let exchanged =
+                    match authorization_stage_value(EnterpriseAuthorizationStage::IdJag, outcome) {
+                        Ok((exchanged, _)) => exchanged,
+                        Err(terminal) => return Ok(*terminal),
+                    };
+                let (outcome, _) = self
+                    .exchange_id_jag_using(
+                        &admitted,
+                        exchanged,
+                        authorization.subject_mappings,
+                        snapshot,
+                        ExchangeCredentials::ProtectedFlow {
+                            provider: authorization.resource_as_credentials,
+                            expected_snapshot: snapshot,
+                            original: &resource_as_provenance,
+                            permit: &permit,
+                            deadline,
+                            authority: &check_authority,
+                        },
+                        clock.wall_now()?,
+                    )
+                    .await?;
                 check_authority()?;
                 let (access, cache) = match authorization_stage_value(
-                    EnterpriseAuthorizationStage::AccessToken, outcome,
+                    EnterpriseAuthorizationStage::AccessToken,
+                    outcome,
                 ) {
                     Ok(success) => success,
                     Err(terminal) => return Ok(*terminal),
                 };
-                let value = access.into_http_credential(
-                    authorization.http_policy, Instant::now(), clock.wall_now()?,
-                ).map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
+                let value = access
+                    .into_http_credential(
+                        authorization.http_policy,
+                        Instant::now(),
+                        clock.wall_now()?,
+                    )
+                    .map_err(EnterpriseExchangeError::AuthorizationPolicyRejected)?;
                 check_authority()?;
                 Ok(EnterpriseHttpAuthorizationOutcome {
                     stage: EnterpriseAuthorizationStage::AccessToken,
@@ -2045,13 +2105,11 @@ impl EnterpriseExchangeDriver {
                 ))
                 .await?;
                 check_authority()?;
-                let exchanged = match authorization_stage_value(
-                    EnterpriseAuthorizationStage::IdJag,
-                    outcome,
-                ) {
-                    Ok((exchanged, _)) => exchanged,
-                    Err(terminal) => return Ok(*terminal),
-                };
+                let exchanged =
+                    match authorization_stage_value(EnterpriseAuthorizationStage::IdJag, outcome) {
+                        Ok((exchanged, _)) => exchanged,
+                        Err(terminal) => return Ok(*terminal),
+                    };
                 let (outcome, _) = Box::pin(self.exchange_reserved_saml_id_jag_using(
                     &admitted,
                     exchanged,
@@ -2488,8 +2546,10 @@ impl EnterpriseExchangeDriver {
             .run_with_credential(
                 &admitted,
                 async {
-                    grant.into_redeeming(&admitted, deadline.runtime)
-                        .await.map_err(map_code_custody_error)
+                    grant
+                        .into_redeeming(&admitted, deadline.runtime)
+                        .await
+                        .map_err(map_code_custody_error)
                 },
                 credential.revoked(),
                 || credential.check(),
@@ -2647,7 +2707,8 @@ impl EnterpriseExchangeDriver {
         let (assertion, reservation) = reserved
             .into_exchange(profile)
             .map_err(map_reservation_error)?;
-        reservation.admit_credential_snapshot(credentials.snapshot())
+        reservation
+            .admit_credential_snapshot(credentials.snapshot())
             .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         if assertion.profile != *profile
             || assertion.policy != self.inner.response_policy
@@ -2682,7 +2743,8 @@ impl EnterpriseExchangeDriver {
                 || reservation.check().map_err(map_reservation_error),
             )
             .await?;
-        assertion.check_assertion_binding()
+        assertion
+            .check_assertion_binding()
             .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         let scope_wire = profile.requested_scopes().as_wire_value();
         let mut fields: Vec<(&str, &str)> = vec![
@@ -3890,10 +3952,12 @@ impl EnterpriseExchangeDriver {
             expires_at_monotonic,
         } = exchanged;
         reservation.check().map_err(map_reservation_error)?;
-        reservation.admit_credential_snapshot(credentials.snapshot())
+        reservation
+            .admit_credential_snapshot(credentials.snapshot())
             .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         if let Some(origin) = reservation.authorization_code_evidence() {
-            origin.admit_snapshot(expected_snapshot)
+            origin
+                .admit_snapshot(expected_snapshot)
                 .map_err(EnterpriseExchangeError::CodeFlowRejected)?;
         }
         if id_jag.profile != *profile || id_jag.policy != self.inner.response_policy {
@@ -4349,8 +4413,12 @@ impl<'a> ExchangeCredentials<'a> {
     fn snapshot(&self) -> Option<&EnterpriseIdentitySnapshotKey> {
         match self {
             Self::Local(_) => None,
-            Self::Protected { expected_snapshot, .. }
-            | Self::ProtectedFlow { expected_snapshot, .. } => Some(*expected_snapshot),
+            Self::Protected {
+                expected_snapshot, ..
+            }
+            | Self::ProtectedFlow {
+                expected_snapshot, ..
+            } => Some(*expected_snapshot),
         }
     }
 
@@ -4358,7 +4426,10 @@ impl<'a> ExchangeCredentials<'a> {
         &self,
         busy: &Arc<AtomicBool>,
     ) -> Result<Arc<ExchangePermit>, EnterpriseExchangeError> {
-        if let Self::ProtectedFlow { permit, authority, .. } = self {
+        if let Self::ProtectedFlow {
+            permit, authority, ..
+        } = self
+        {
             authority()?;
             if !Arc::ptr_eq(&permit.0, busy) {
                 return Err(EnterpriseExchangeError::InvalidConfiguration);
@@ -4378,8 +4449,12 @@ impl<'a> ExchangeCredentials<'a> {
         check_input: impl Fn() -> Result<(), EnterpriseExchangeError>,
     ) -> Result<(ExchangeCredential<'a>, ExchangeDeadline), EnterpriseExchangeError> {
         let (authority, frozen) = if let Self::ProtectedFlow {
-            deadline: original_deadline, authority, original, ..
-        } = &self {
+            deadline: original_deadline,
+            authority,
+            original,
+            ..
+        } = &self
+        {
             deadline.monotonic = deadline.monotonic.min(original_deadline.monotonic);
             deadline.runtime = deadline.runtime.min(original_deadline.runtime);
             (Some(*authority), Some(*original))
@@ -4406,11 +4481,13 @@ impl<'a> ExchangeCredentials<'a> {
                     .select(profile, expected_snapshot, role)
                     .map_err(EnterpriseExchangeError::CredentialRejected)?;
                 if let Some(original) = original_credential {
-                    original.admit_selection(&selected.provenance())
+                    original
+                        .admit_selection(&selected.provenance())
                         .map_err(EnterpriseExchangeError::CredentialRejected)?;
                 }
                 if let Some(original) = frozen {
-                    original.admit_selection(&selected.provenance())
+                    original
+                        .admit_selection(&selected.provenance())
                         .map_err(EnterpriseExchangeError::CredentialRejected)?;
                 }
                 let deadline = deadline.cap_until(admitted, selected.valid_until())?;
@@ -4456,7 +4533,8 @@ impl ExchangeCredential<'_> {
         self.check()?;
         match self {
             Self::Local(_) => Ok(None),
-            Self::Protected { lease, .. } => lease.provenance()
+            Self::Protected { lease, .. } => lease
+                .provenance()
                 .map(Some)
                 .map_err(EnterpriseExchangeError::CredentialRejected),
         }
@@ -4479,7 +4557,9 @@ impl ExchangeCredential<'_> {
                 if let Some(check) = authority {
                     check()?;
                 }
-                lease.check().map_err(EnterpriseExchangeError::CredentialRejected)
+                lease
+                    .check()
+                    .map_err(EnterpriseExchangeError::CredentialRejected)
             }
         }
     }

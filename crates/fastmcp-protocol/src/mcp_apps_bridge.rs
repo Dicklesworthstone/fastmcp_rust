@@ -2994,7 +2994,10 @@ mod tests {
             ("toolChoice", json!({"mode": "arbitrary"})),
             ("toolChoice", json!({"mode": null})),
             ("toolChoice", json!({"mode": {"auto": null}})),
-            ("tools", json!([["weather",null,null,null,{"type":"object"}]])),
+            (
+                "tools",
+                json!([["weather",null,null,null,{"type":"object"}]]),
+            ),
             ("includeContext", json!("other")),
             ("includeContext", json!({"none":null})),
             ("modelPreferences", json!({"costPriority": null})),
@@ -3070,7 +3073,10 @@ mod tests {
         let reply = json!({"role":"assistant","model":"host","content":output});
         let result = McpAppsJsonRpcEnvelope::validate_sampling_response_for(&original, &reply);
         if valid {
-            assert!(matches!(decoded, Ok(McpAppsJsonRpcEnvelope::Request { .. })));
+            assert!(matches!(
+                decoded,
+                Ok(McpAppsJsonRpcEnvelope::Request { .. })
+            ));
             assert_eq!(result, Ok(()));
         } else {
             assert_eq!(decoded, Err(McpAppsBridgeError::InvalidParams));
@@ -3100,7 +3106,8 @@ mod tests {
             let with_extra = |name: &str| {
                 let mut answer = original.clone();
                 if let FinalSamplingMessageContent::Block(SamplingContentBlock::Text {
-                    additional, ..
+                    additional,
+                    ..
                 }) = &mut answer.content
                 {
                     additional.insert(name.to_owned(), value.clone());
@@ -3245,9 +3252,8 @@ mod tests {
                 value,
             )
         };
-        let bound = |value: &Value| {
-            McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, value)
-        };
+        let bound =
+            |value: &Value| McpAppsJsonRpcEnvelope::validate_sampling_response_for(&params, value);
         raw(&valid).unwrap();
         bound(&valid).unwrap();
         let mut foreign = valid.clone();

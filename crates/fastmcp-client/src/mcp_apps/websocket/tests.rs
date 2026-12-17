@@ -443,7 +443,10 @@ fn public_websocket_apps_peer_ttls_preserve_fresh_requests_and_diagnostics() {
                 (Some(json!(-12)), Some(0)),
                 (Some(json!(-1.2)), None),
                 (Some(Value::Null), None),
-                (Some(serde_json::from_str("18446744073709551616").unwrap()), None),
+                (
+                    Some(serde_json::from_str("18446744073709551616").unwrap()),
+                    None,
+                ),
                 (Some(json!(0)), Some(0)),
             ] {
                 let mut result = json!({"resultType":"complete","cacheScope":"private"});

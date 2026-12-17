@@ -288,11 +288,8 @@ impl InboundRequestContext {
     pub(crate) fn request_context(&self) -> McpContext {
         // Every modern dispatch owns fresh application state, even when the
         // transport remains open. Nested calls still share this request's bag.
-        let context = McpContext::with_state(
-            self.cx.clone(),
-            self.request_id,
-            SessionState::ephemeral(),
-        );
+        let context =
+            McpContext::with_state(self.cx.clone(), self.request_id, SessionState::ephemeral());
         let context = match &self.http_parameter_headers {
             Some(headers) => context.with_http_parameter_headers(Arc::clone(headers)),
             None => context,
@@ -2578,10 +2575,14 @@ impl Router {
                 self.decode_modern_catalog_cursor(request_ctx, cursor, &binding, order.len())?;
             (offset, Some(expiry), Some(binding))
         } else {
-            let expiry = self.list_page_size
+            let expiry = self
+                .list_page_size
                 .map(|_| {
-                    Instant::now().checked_add(MODERN_CATALOG_CURSOR_LIFETIME)
-                        .ok_or_else(|| McpError::internal_error("catalog cursor lifetime is out of range"))
+                    Instant::now()
+                        .checked_add(MODERN_CATALOG_CURSOR_LIFETIME)
+                        .ok_or_else(|| {
+                            McpError::internal_error("catalog cursor lifetime is out of range")
+                        })
                 })
                 .transpose()?;
             (0, expiry, None)
@@ -2593,7 +2594,10 @@ impl Router {
             let Some((tags, entry)) = lookup(key) else {
                 continue;
             };
-            if filters.as_ref().is_some_and(|filters| !filters.matches(tags)) {
+            if filters
+                .as_ref()
+                .is_some_and(|filters| !filters.matches(tags))
+            {
                 continue;
             }
             if self.list_page_size == Some(page.len()) {
@@ -5806,7 +5810,10 @@ impl Router {
             |key| {
                 let tool = self.tools.get(key)?;
                 let registration = tool.final_registration.as_ref()?;
-                Some((tool.definition.tags.as_slice(), &registration.final_definition))
+                Some((
+                    tool.definition.tags.as_slice(),
+                    &registration.final_definition,
+                ))
             },
             |definition| Ok(definition.clone()),
         )?;
@@ -5865,15 +5872,21 @@ impl Router {
             |key| {
                 let template = self.resource_templates.get(key)?;
                 let definition = template.final_definition.as_ref()?;
-                Some((template.template.tags.as_slice(), (template.uri_use_policy, definition)))
+                Some((
+                    template.template.tags.as_slice(),
+                    (template.uri_use_policy, definition),
+                ))
             },
             |(policy, definition)| {
                 admit_final_resource_template_uri(policy, &definition.uri_template)?;
                 Ok(definition.clone())
             },
         )?;
-        let hints =
-            self.final_catalog_cache_hints(FinalCatalogKind::ResourceTemplates, expiry, Instant::now());
+        let hints = self.final_catalog_cache_hints(
+            FinalCatalogKind::ResourceTemplates,
+            expiry,
+            Instant::now(),
+        );
         Ok(FinalListResourceTemplatesResult {
             resource_templates,
             next_cursor,
@@ -5898,7 +5911,8 @@ impl Router {
             },
             |definition| Ok(definition.clone()),
         )?;
-        let hints = self.final_catalog_cache_hints(FinalCatalogKind::Prompts, expiry, Instant::now());
+        let hints =
+            self.final_catalog_cache_hints(FinalCatalogKind::Prompts, expiry, Instant::now());
         Ok(FinalListPromptsResult {
             prompts,
             next_cursor,
@@ -10309,7 +10323,10 @@ mod router_tests {
             )
             .request_context();
             for independent in [&repeated, &later] {
-                assert!(!independent.has_state("prior-request-value"), "{transport:?}");
+                assert!(
+                    !independent.has_state("prior-request-value"),
+                    "{transport:?}"
+                );
                 assert!(independent.is_tool_enabled("private-tool"), "{transport:?}");
                 assert!(
                     independent.is_resource_enabled("file:///private-resource"),
@@ -12335,7 +12352,11 @@ mod router_tests {
 
             let tool = self.definition();
             let revision = ToolSchemaRevision::of(&tool.input_schema).unwrap();
-            vec![NonSensitiveHeaderExposure::new(tool.name, revision, ["region"])]
+            vec![NonSensitiveHeaderExposure::new(
+                tool.name,
+                revision,
+                ["region"],
+            )]
         }
 
         fn call(&self, _ctx: &McpContext, _args: serde_json::Value) -> McpResult<Vec<Content>> {
@@ -22105,10 +22126,8 @@ mod router_tests {
             let state = SessionState::new();
             let request_ctx = request_context(&cx, 29_100, Budget::INFINITE, &state);
             for (index, (uri, expected)) in reads.into_iter().enumerate() {
-                let request = template_catalog_request(
-                    "resources/read",
-                    serde_json::json!({"uri": uri}),
-                );
+                let request =
+                    template_catalog_request("resources/read", serde_json::json!({"uri": uri}));
                 let result = block_on(router.dispatch_stateless(&request_ctx, &request))
                     .expect("the modern route matches across omitted expressions");
                 assert_eq!(result["resultType"], "complete");
@@ -22119,14 +22138,15 @@ mod router_tests {
                         .expect("the handler returned its captures"),
                 )
                 .expect("capture data is JSON");
-                assert_eq!(captures, expected, "the handler receives exact bindings for {uri}");
+                assert_eq!(
+                    captures, expected,
+                    "the handler receives exact bindings for {uri}"
+                );
                 assert_eq!(read_calls.load(Ordering::SeqCst), index + 1);
             }
             for uri in rejected {
-                let request = template_catalog_request(
-                    "resources/read",
-                    serde_json::json!({"uri": uri}),
-                );
+                let request =
+                    template_catalog_request("resources/read", serde_json::json!({"uri": uri}));
                 assert!(
                     block_on(router.dispatch_stateless(&request_ctx, &request)).is_err(),
                     "invalid URI must not reach the template handler: {uri}",
@@ -26602,9 +26622,12 @@ mod router_tests {
             InboundRequestTransport::Http,
             &connection,
         );
-        let request_ctx = inbound.request_context().with_http_parameter_headers(
-            Arc::from([("mcp-param-region".to_owned(), "west".to_owned())]),
-        );
+        let request_ctx = inbound
+            .request_context()
+            .with_http_parameter_headers(Arc::from([(
+                "mcp-param-region".to_owned(),
+                "west".to_owned(),
+            )]));
         let metadata = serde_json::json!({
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
@@ -26679,7 +26702,9 @@ mod router_tests {
                 .expect("absent-member retry has parameters"),
         )
         .expect("absent-member retry parameters serialize");
-        let missing_header = request_ctx.clone().with_http_parameter_headers(Arc::from([]));
+        let missing_header = request_ctx
+            .clone()
+            .with_http_parameter_headers(Arc::from([]));
         let mismatch = block_on(router.dispatch_stateless_with_raw_params(
             &missing_header,
             &retry,

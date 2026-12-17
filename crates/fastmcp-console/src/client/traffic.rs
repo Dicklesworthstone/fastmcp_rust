@@ -667,7 +667,12 @@ mod tests {
             (DisplayContext::Agent, TestConsole::new(), "[OK]", "[FAIL]"),
             (DisplayContext::Human, TestConsole::new_rich(), "OK", "FAIL"),
             (DisplayContext::Human, TestConsole::new(), "[OK]", "[FAIL]"),
-            (DisplayContext::Agent, TestConsole::new_rich(), "[OK]", "[FAIL]"),
+            (
+                DisplayContext::Agent,
+                TestConsole::new_rich(),
+                "[OK]",
+                "[FAIL]",
+            ),
         ] {
             for (response, label) in [(&ok, success), (&error, failure)] {
                 let mut renderer = RequestResponseRenderer::new(context);

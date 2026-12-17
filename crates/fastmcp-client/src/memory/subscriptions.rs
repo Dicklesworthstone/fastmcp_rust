@@ -2003,7 +2003,11 @@ mod tests {
             let mut expected = initial.idle_deadline;
             let changed = |id| notification("notifications/tools/list_changed", id, json!({}));
             for (offset, owned, event) in [
-                (1, true, acknowledgement(2, json!({"toolsListChanged":true}))),
+                (
+                    1,
+                    true,
+                    acknowledgement(2, json!({"toolsListChanged":true})),
+                ),
                 (2, false, changed(3)),
                 (3, true, changed(2)),
             ] {
@@ -2793,7 +2797,10 @@ mod tests {
                 &client.executor,
                 &mut client.subscriptions,
                 &cx,
-                (ReceivedTransportFrame::admit(source.to_vec()).unwrap(), Instant::now()),
+                (
+                    ReceivedTransportFrame::admit(source.to_vec()).unwrap(),
+                    Instant::now(),
+                ),
             )
             .unwrap();
             let Some(MemorySubscriptionEvent::Task(notification)) = client

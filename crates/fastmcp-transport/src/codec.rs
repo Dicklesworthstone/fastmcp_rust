@@ -5,7 +5,8 @@
 
 use fastmcp_protocol::{
     AdmittedJsonRpcEnvelope, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
-    MAX_JSONRPC_STRING_ID_ENCODED_BYTES, RawJsonAdmissionError, RawJsonRpcEnvelopeMember, RequestId,
+    MAX_JSONRPC_STRING_ID_ENCODED_BYTES, RawJsonAdmissionError, RawJsonRpcEnvelopeMember,
+    RequestId,
 };
 use std::collections::BTreeSet;
 
@@ -868,15 +869,11 @@ impl Codec {
     pub(crate) fn decode_classified<T>(
         &self,
         frame: &[u8],
-        decode: impl FnOnce(
-            &AdmittedJsonRpcEnvelope<'_>,
-            InvalidMessageKind,
-        ) -> serde_json::Result<T>,
+        decode: impl FnOnce(&AdmittedJsonRpcEnvelope<'_>, InvalidMessageKind) -> serde_json::Result<T>,
     ) -> Result<T, CodecError> {
         let (envelope, admission) = self.admit_complete_frame(frame, None)?;
-        decode(&envelope, admission.kind).map_err(|error| {
-            typed_message_codec_error(error, admission.kind, admission.request_id)
-        })
+        decode(&envelope, admission.kind)
+            .map_err(|error| typed_message_codec_error(error, admission.kind, admission.request_id))
     }
 
     /// Decodes one complete JSON-RPC request frame.
@@ -1164,7 +1161,10 @@ mod tests {
             JsonRpcRequest::new("m", Some(literal.clone()), RequestId::Integer("7E0".into()));
         let before = codec.encode_ndjson_request(&valid).unwrap();
         assert!(before.ends_with(b"\"id\":7E0}\n"));
-        for key in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+        for key in [
+            "$serde_json::private::Number",
+            "$serde_json::private::RawValue",
+        ] {
             let mut payload = literal.clone();
             payload[0][key] = serde_json::json!("7");
             let mut request = valid.clone();
@@ -1188,7 +1188,11 @@ mod tests {
             ] {
                 let refusal = encoded.unwrap_err();
                 assert!(matches!(refusal, CodecError::Json(_)));
-                assert!(refusal.to_string().contains("reserved by the value decoder"));
+                assert!(
+                    refusal
+                        .to_string()
+                        .contains("reserved by the value decoder")
+                );
             }
             assert_eq!(codec.encode_ndjson_request(&valid).unwrap(), before);
             let messages = codec.decode(&before).unwrap();
@@ -2201,7 +2205,8 @@ mod tests {
                 ..
             })
         ));
-        let valid = br#"{"jsonrpc":"2.0","result":{"data":"$serde_json::private::RawValue"},"id":7}"#;
+        let valid =
+            br#"{"jsonrpc":"2.0","result":{"data":"$serde_json::private::RawValue"},"id":7}"#;
         assert!(codec.decode(valid).unwrap().is_empty());
         let messages = codec.decode(b"\n").unwrap();
         let [JsonRpcMessage::Response(reply)] = messages.as_slice() else {

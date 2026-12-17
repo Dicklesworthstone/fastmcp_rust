@@ -768,9 +768,7 @@ impl FinalTaskRuntime {
             )
             .await?
             .ok_or_else(|| {
-                McpError::invalid_params(
-                    "Task state changed before cancellation could be recorded",
-                )
+                McpError::invalid_params("Task state changed before cancellation could be recorded")
             })?;
             let cancellation = self.validate_loaded_task_snapshot(cancellation, Some(task_id))?;
             let terminal =
@@ -967,8 +965,7 @@ impl FinalTaskRuntime {
         {
             return;
         }
-        self.emit_control_notification(ctx, action, committed)
-            .await;
+        self.emit_control_notification(ctx, action, committed).await;
     }
 
     async fn emit_control_notification(

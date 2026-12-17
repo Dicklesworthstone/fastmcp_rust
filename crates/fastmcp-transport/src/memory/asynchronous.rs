@@ -18,9 +18,7 @@ mod wait;
 use asupersync::{Cx, channel::mpsc};
 use fastmcp_protocol::JsonRpcMessage;
 
-use super::{
-    ChannelFrame, MemoryRecvHalf, MemorySendHalf, MemoryTransport, admit_memory_source,
-};
+use super::{ChannelFrame, MemoryRecvHalf, MemorySendHalf, MemoryTransport, admit_memory_source};
 use crate::{Codec, MAX_CLIENT_TRANSPORT_SOURCE_BYTES, ReceivedTransportFrame, TransportError};
 use wait::await_channel;
 
@@ -64,7 +62,9 @@ fn send_error<T>(error: mpsc::SendError<T>) -> (TransportError, T) {
 
 fn check_frame_size(codec: &Codec, size: usize) -> Result<(), TransportError> {
     if size > codec.max_message_size() {
-        return Err(TransportError::Codec(crate::CodecError::MessageTooLarge(size)));
+        return Err(TransportError::Codec(crate::CodecError::MessageTooLarge(
+            size,
+        )));
     }
     Ok(())
 }
@@ -1067,7 +1067,10 @@ mod tests {
                 Poll::Ready(Err(TransportError::Cancelled))
             ));
         }
-        assert!(matches!(input.recv(&stopped), Err(TransportError::Cancelled)));
+        assert!(matches!(
+            input.recv(&stopped),
+            Err(TransportError::Cancelled)
+        ));
         assert!(matches!(
             ready(input.recv_async(&stopped)),
             Err(TransportError::Cancelled)
@@ -1110,7 +1113,10 @@ mod tests {
             ));
             assert!(relay.is_cancel_requested());
             assert_eq!(consumer.receiver.len(), 0);
-            assert!(matches!(poll(sending.as_mut(), &waker), Poll::Ready(Ok(()))));
+            assert!(matches!(
+                poll(sending.as_mut(), &waker),
+                Poll::Ready(Ok(()))
+            ));
         }
         {
             // Retrying that head wakes a consumer that cancels the relay.
@@ -1154,13 +1160,18 @@ mod tests {
                     if n == larger.len()
             ));
             assert_eq!(consumer.receiver.len(), 0);
-            assert_eq!(ready(input.peek_source_async(&cx)).unwrap(), larger.as_slice());
+            assert_eq!(
+                ready(input.peek_source_async(&cx)).unwrap(),
+                larger.as_slice()
+            );
             producer.send(&cx, &request(8)).unwrap();
             let message = match path {
                 0 => input.recv(&cx).unwrap(),
                 1 => ready(input.recv_async(&cx)).unwrap(),
                 2 => input.recv_with_source(&cx).unwrap().into_message(),
-                _ => ready(input.recv_with_source_async(&cx)).unwrap().into_message(),
+                _ => ready(input.recv_with_source_async(&cx))
+                    .unwrap()
+                    .into_message(),
             };
             assert_eq!(request_id(message), RequestId::Number(7));
             let later = ready(input.recv_async(&cx)).unwrap();

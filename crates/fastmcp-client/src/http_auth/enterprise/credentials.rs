@@ -463,10 +463,7 @@ impl EnterpriseCredentialProvenance {
         Ok(())
     }
 
-    pub(super) fn admit_selection(
-        &self,
-        selected: &Self,
-    ) -> Result<(), EnterpriseCredentialError> {
+    pub(super) fn admit_selection(&self, selected: &Self) -> Result<(), EnterpriseCredentialError> {
         self.check()?;
         selected.check()?;
         if self.binding_digest != selected.binding_digest

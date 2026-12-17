@@ -16,12 +16,11 @@ use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::AbsoluteUri;
 use fastmcp_protocol::{
-    CoreRequest, FINAL_CLIENT_CAPABILITIES_META_KEY,
-    FinalEmbeddedElicitationParams, FinalEmbeddedElicitationResult,
-    FinalEmbeddedFormElicitationParams, FinalEmbeddedInputRequest, FinalEmbeddedInputResponse,
-    FinalEmbeddedRootsListParams, FinalEmbeddedRootsListResult, FinalEmbeddedUrlElicitationParams,
-    FinalInputResponseCorrelationError, FinalInputResponses, InputRequiredResult, RequestId,
-    exact_json_to_serde,
+    CoreRequest, FINAL_CLIENT_CAPABILITIES_META_KEY, FinalEmbeddedElicitationParams,
+    FinalEmbeddedElicitationResult, FinalEmbeddedFormElicitationParams, FinalEmbeddedInputRequest,
+    FinalEmbeddedInputResponse, FinalEmbeddedRootsListParams, FinalEmbeddedRootsListResult,
+    FinalEmbeddedUrlElicitationParams, FinalInputResponseCorrelationError, FinalInputResponses,
+    InputRequiredResult, RequestId, exact_json_to_serde,
 };
 
 use super::super::{
@@ -483,7 +482,10 @@ async fn resolve_selection<H: CoreInputHost + ?Sized>(
                             FinalEmbeddedInputRequest::Elicitation(
                                 FinalEmbeddedElicitationParams::Form(_)
                             )
-                        ) => CoreInputError::InvalidFormContent,
+                        ) =>
+                        {
+                            CoreInputError::InvalidFormContent
+                        }
                         _ => CoreInputError::InvalidResponse,
                     })?;
                 validate_response(request, &response)?;

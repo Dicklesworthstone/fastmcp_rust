@@ -150,7 +150,10 @@ fn check_binding(
             Code::ManifestBindingMismatch,
             expected_schema,
             "schema",
-            format!("expected {expected_schema}, envelope={}, manifest={schema}", input.schema),
+            format!(
+                "expected {expected_schema}, envelope={}, manifest={schema}",
+                input.schema
+            ),
         ));
     }
 
@@ -203,7 +206,10 @@ pub fn join(
     // FND-02-I-03: exactly one joined projection, and the two slices must
     // agree on the configuration they were produced under.
     let mut third = Report::new();
-    let mut plans = a.source_bindings.iter().filter(|s| s.id == super::SOURCE_ID_PLAN);
+    let mut plans = a
+        .source_bindings
+        .iter()
+        .filter(|s| s.id == super::SOURCE_ID_PLAN);
     if !plans.next().is_some_and(|plan| {
         plan.path == super::b_eval::PLAN_PATH && plan.blob_sha1 == b.plan_blob_sha1
     }) || plans.next().is_some()

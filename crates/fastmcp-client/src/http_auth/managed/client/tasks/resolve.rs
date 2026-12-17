@@ -1340,7 +1340,10 @@ mod native_tests {
                     let mut driver = handle.into_driver(drive_policy(1, 1, 5));
                     let live = McpRequestCancellation::new();
                     assert_eq!(
-                        driver.drive_with_memory(&cx, &mut client, &live).await.unwrap(),
+                        driver
+                            .drive_with_memory(&cx, &mut client, &live)
+                            .await
+                            .unwrap(),
                         FinalTaskWaitOutcome::PollLimitReached
                     );
                     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -1390,8 +1393,7 @@ mod native_tests {
                         .expect("valid JSON number"),
                 );
                 terminal["result"]["zero"] = Value::Number(
-                    "-0"
-                        .parse::<serde_json::Number>()
+                    "-0".parse::<serde_json::Number>()
                         .expect("valid JSON number"),
                 );
                 let exact_result = serde_json::to_string(&terminal["result"]).unwrap();

@@ -2772,8 +2772,7 @@ impl TaskPollRecovery {
             return false;
         }
         self.remaining_retries -= 1;
-        self.backoff = (self.backoff * 2)
-            .clamp(Duration::from_millis(100), Duration::from_secs(5));
+        self.backoff = (self.backoff * 2).clamp(Duration::from_millis(100), Duration::from_secs(5));
         true
     }
 }
@@ -2868,15 +2867,9 @@ async fn drive_task_watching_inner<T: TaskDriveWatchTransport>(
             return Ok(outcome);
         }
         let previous_updates = updates;
-        if let Some(outcome) = resolve_driver_inputs(
-            driver,
-            cx,
-            watch.client,
-            cancellation,
-            budget,
-            &mut updates,
-        )
-        .await?
+        if let Some(outcome) =
+            resolve_driver_inputs(driver, cx, watch.client, cancellation, budget, &mut updates)
+                .await?
         {
             return Ok(outcome);
         }
@@ -3084,9 +3077,7 @@ async fn drive_task_inner<T: TaskInputTransport>(
             .await
         {
             Ok(Ok(task)) => task,
-            Ok(Err(error))
-                if polls < policy.wait.maximum_polls && recovery.retry::<T>(&error) =>
-            {
+            Ok(Err(error)) if polls < policy.wait.maximum_polls && recovery.retry::<T>(&error) => {
                 driver.reconcile_before_input = true;
                 continue;
             }

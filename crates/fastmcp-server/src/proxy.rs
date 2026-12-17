@@ -4,19 +4,19 @@
 //! calls to another MCP server via a backend client.
 
 mod memory;
-use memory::{PreparedProxyMemoryCatalogListener, PreparedProxyMemoryRequest};
 pub use memory::ProxyMemoryClient;
+use memory::{PreparedProxyMemoryCatalogListener, PreparedProxyMemoryRequest};
 #[cfg(feature = "tasks")]
 use memory::{PreparedProxyMemoryTaskListener, PreparedProxyMemoryTaskRequest};
 
 #[cfg(feature = "websocket")]
 mod websocket;
+#[cfg(all(feature = "websocket", feature = "legacy-2024-11-05"))]
+use websocket::PreparedProxyWebSocketLegacyPoll;
 #[cfg(feature = "websocket")]
 pub use websocket::ProxyWebSocketClient;
 #[cfg(feature = "websocket")]
 use websocket::{PreparedProxyWebSocketCatalogListener, PreparedProxyWebSocketRequest};
-#[cfg(all(feature = "websocket", feature = "legacy-2024-11-05"))]
-use websocket::PreparedProxyWebSocketLegacyPoll;
 #[cfg(all(feature = "websocket", feature = "tasks"))]
 use websocket::{PreparedProxyWebSocketTaskListener, PreparedProxyWebSocketTaskRequest};
 
@@ -332,7 +332,9 @@ impl ProxyFinalTaskRequest {
                 return (*request).execute(ctx, on_progress).await;
             }
             #[cfg(feature = "websocket")]
-            ProxyFinalTaskRequestKind::WebSocket(request) => return request.execute(ctx, on_progress).await,
+            ProxyFinalTaskRequestKind::WebSocket(request) => {
+                return request.execute(ctx, on_progress).await;
+            }
         };
         overlay_inbound_identity_on_detached_client(&mut client, ctx);
         match operation {
@@ -537,23 +539,25 @@ enum ProxyFinalTaskListenerRequestKind {
 impl ProxyFinalTaskListenerRequest {
     async fn open(self, ctx: &McpContext) -> McpResult<Box<dyn ProxyFinalTaskListener>> {
         let (client, request_id, notifications, limits) = match self.kind {
-            ProxyFinalTaskListenerRequestKind::Http { client, request_id, notifications, limits } => {
-                (client, request_id, notifications, limits)
+            ProxyFinalTaskListenerRequestKind::Http {
+                client,
+                request_id,
+                notifications,
+                limits,
+            } => (client, request_id, notifications, limits),
+            ProxyFinalTaskListenerRequestKind::Memory(request) => {
+                return (*request).open(ctx).await;
             }
-            ProxyFinalTaskListenerRequestKind::Memory(request) => return (*request).open(ctx).await,
             #[cfg(feature = "websocket")]
-            ProxyFinalTaskListenerRequestKind::WebSocket(request) => return request.open(ctx).await,
+            ProxyFinalTaskListenerRequestKind::WebSocket(request) => {
+                return request.open(ctx).await;
+            }
         };
         let listener = await_proxy_request_or_cancellation(
             ctx,
             Box::pin(async move {
                 client
-                    .open_subscriptions_listener(
-                        ctx.cx(),
-                        request_id,
-                        notifications,
-                        limits,
-                    )
+                    .open_subscriptions_listener(ctx.cx(), request_id, notifications, limits)
                     .await
                     .map_err(|error| {
                         McpError::invalid_request(format!(
@@ -887,11 +891,7 @@ impl ProxyLegacyHttpRequest {
         Self { request, handle }
     }
 
-    async fn wait(
-        &mut self,
-        ctx: &McpContext,
-        route: &ProxyClient,
-    ) -> McpResult<JsonRpcResponse> {
+    async fn wait(&mut self, ctx: &McpContext, route: &ProxyClient) -> McpResult<JsonRpcResponse> {
         match self
             .handle
             .wait_with_progress(ctx.cx(), |notification| {
@@ -2045,7 +2045,10 @@ pub trait ProxyBackend: Send {
 
     /// Validates an exact-2024 HTTP `initialize` response after the await.
     #[cfg(feature = "legacy-2024-11-05")]
-    fn admit_legacy_http_initialize_response(&mut self, _response: JsonRpcResponse) -> McpResult<()> {
+    fn admit_legacy_http_initialize_response(
+        &mut self,
+        _response: JsonRpcResponse,
+    ) -> McpResult<()> {
         Ok(())
     }
 
@@ -3310,7 +3313,9 @@ impl ProxyCatalogAdmission {
         cache_hint: Option<&ProxyCatalogCacheHint>,
     ) -> McpResult<()> {
         if let Some(hint) = cache_hint
-            && self.cache_scope.is_some_and(|scope| scope != hint.cache_scope)
+            && self
+                .cache_scope
+                .is_some_and(|scope| scope != hint.cache_scope)
         {
             return Err(McpError::invalid_request(format!(
                 "Proxy {method} catalog has inconsistent cacheScope across pages"
@@ -3346,7 +3351,9 @@ impl ProxyCatalogAdmission {
             )));
         }
         if let Some(first) = cache_hints.first()
-            && cache_hints.iter().any(|hint| hint.cache_scope != first.cache_scope)
+            && cache_hints
+                .iter()
+                .any(|hint| hint.cache_scope != first.cache_scope)
         {
             return Err(McpError::invalid_request(format!(
                 "Proxy {method} catalog has inconsistent cacheScope across pages"
@@ -5761,7 +5768,8 @@ impl ProxyMixedSubscriptionListener {
         self.terminated = true;
         let mut task_turns = vec![self.task_turn.take()];
         let mut task_listeners = vec![self.tasks.take()];
-        self.cleanup.begin_tasks(&mut task_turns, &mut task_listeners);
+        self.cleanup
+            .begin_tasks(&mut task_turns, &mut task_listeners);
         let mut turns = vec![self.catalog_turn.take()];
         let mut listeners = vec![self.catalog.take()];
         self.cleanup.begin(&mut turns, &mut listeners);
@@ -6479,7 +6487,10 @@ struct ProxyFinalTaskListenerOwner {
 #[cfg(feature = "tasks")]
 impl ProxyFinalTaskListenerOwner {
     fn new(listener: Box<dyn ProxyFinalTaskListener>) -> Self {
-        Self { listener, cancellation: fastmcp_core::McpRequestCancellation::new() }
+        Self {
+            listener,
+            cancellation: fastmcp_core::McpRequestCancellation::new(),
+        }
     }
 }
 
@@ -6506,7 +6517,10 @@ impl ProxyFinalTaskListenTurn {
         let native_cleanup = owner.listener.native_cleanup();
         Self {
             future: Box::pin(async move {
-                let event = owner.listener.next_async(&owned_cx, &owned_cancellation).await;
+                let event = owner
+                    .listener
+                    .next_async(&owned_cx, &owned_cancellation)
+                    .await;
                 (owner, event)
             }),
             cancellation,
@@ -6518,7 +6532,13 @@ impl ProxyFinalTaskListenTurn {
         self.native_cleanup.is_some()
     }
 
-    fn poll(&mut self, task_cx: &mut std::task::Context<'_>) -> Poll<(ProxyFinalTaskListenerOwner, McpResult<ProxyFinalTaskListenerEvent>)> {
+    fn poll(
+        &mut self,
+        task_cx: &mut std::task::Context<'_>,
+    ) -> Poll<(
+        ProxyFinalTaskListenerOwner,
+        McpResult<ProxyFinalTaskListenerEvent>,
+    )> {
         self.future.as_mut().poll(task_cx)
     }
 }
@@ -6577,7 +6597,10 @@ impl MultiplexedProxyFinalTaskListener {
     ) -> Self {
         Self {
             turns: (0..listeners.len()).map(|_| None).collect(),
-            listeners: listeners.into_iter().map(|listener| Some(ProxyFinalTaskListenerOwner::new(listener))).collect(),
+            listeners: listeners
+                .into_iter()
+                .map(|listener| Some(ProxyFinalTaskListenerOwner::new(listener)))
+                .collect(),
             cleanup: ProxyCatalogCleanup::default(),
             acknowledgement: Some(acknowledgement),
             context,
@@ -6590,7 +6613,8 @@ impl MultiplexedProxyFinalTaskListener {
     async fn terminate(&mut self) {
         self.terminated = true;
         self.acknowledgement = None;
-        self.cleanup.begin_tasks(&mut self.turns, &mut self.listeners);
+        self.cleanup
+            .begin_tasks(&mut self.turns, &mut self.listeners);
         self.cleanup.finish().await;
         self.selections.clear();
     }
@@ -6702,9 +6726,20 @@ impl MultiplexedProxyFinalTaskListener {
 #[cfg(feature = "tasks")]
 impl ProxyFinalTaskListener for MultiplexedProxyFinalTaskListener {
     fn native_cleanup(&self) -> Option<ProxyNativeCatalogCleanup> {
-        self.cleanup.native_cleanup
-            .or_else(|| self.listeners.iter().flatten().find_map(|owner| owner.listener.native_cleanup()))
-            .or_else(|| self.turns.iter().flatten().find_map(|turn| turn.native_cleanup))
+        self.cleanup
+            .native_cleanup
+            .or_else(|| {
+                self.listeners
+                    .iter()
+                    .flatten()
+                    .find_map(|owner| owner.listener.native_cleanup())
+            })
+            .or_else(|| {
+                self.turns
+                    .iter()
+                    .flatten()
+                    .find_map(|turn| turn.native_cleanup)
+            })
     }
 
     fn finish_native_cleanup(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -6815,7 +6850,9 @@ impl ProxyFinalTaskRelay {
         handle: &FinalTaskId,
         lookup: ProxyFinalTaskLookup,
     ) -> McpResult<()> {
-        self.client.authorize_route(ctx).map_err(|_| unknown_proxy_task())?;
+        self.client
+            .authorize_route(ctx)
+            .map_err(|_| unknown_proxy_task())?;
         if proxy_task_owner(ctx)? != owner {
             return Err(unknown_proxy_task());
         }
@@ -6854,7 +6891,9 @@ impl ProxyFinalTaskRelay {
         action: crate::TaskAccessAction,
         retained: &ProxyRelayedFinalTask,
     ) -> McpResult<()> {
-        self.client.authorize_route(ctx).map_err(|_| unknown_proxy_task())?;
+        self.client
+            .authorize_route(ctx)
+            .map_err(|_| unknown_proxy_task())?;
         if proxy_task_owner(ctx)? != retained.owner || retained.binding != self.binding {
             return Err(unknown_proxy_task());
         }
@@ -7891,12 +7930,13 @@ impl ProxyFinalTaskRelay {
                             })?
                             .orphans
                             .get(handle)
-                            .filter(|orphan| orphan.owner == owner && orphan.binding == self.binding)
+                            .filter(|orphan| {
+                                orphan.owner == owner && orphan.binding == self.binding
+                            })
                             .and_then(|orphan| orphan.original_operation.clone());
                         if let Some(original) = original
-                            && let Some(cleanup) = self.prepare_orphan_cleanup_for_handle(
-                                ctx, handle, original, action,
-                            )?
+                            && let Some(cleanup) = self
+                                .prepare_orphan_cleanup_for_handle(ctx, handle, original, action)?
                         {
                             return Err(cleanup.run(ctx).await);
                         }
@@ -9911,9 +9951,7 @@ impl ProxyBackend for ProxyHttpClient {
             inbound_client_capabilities(ctx),
         )?;
         let request_id = self.next_request_id()?;
-        if ctx.progress_marker().is_some()
-            || parameters.pointer("/_meta/progressToken").is_some()
-        {
+        if ctx.progress_marker().is_some() || parameters.pointer("/_meta/progressToken").is_some() {
             // Downstream peers may independently choose the same token.
             // Scope it to this connection's unique upstream request ID.
             overlay_legacy_progress_token(&mut parameters, &serde_json::json!(&request_id))?;
@@ -9952,9 +9990,7 @@ impl ProxyBackend for ProxyHttpClient {
             inbound_client_capabilities(ctx),
         )?;
         let request_id = self.next_request_id()?;
-        if ctx.progress_marker().is_some()
-            || parameters.pointer("/_meta/progressToken").is_some()
-        {
+        if ctx.progress_marker().is_some() || parameters.pointer("/_meta/progressToken").is_some() {
             overlay_legacy_progress_token(&mut parameters, &serde_json::json!(&request_id))?;
         }
         let request = CoreRequest::decode(ProtocolEra::Legacy2024, method, Some(&parameters))
@@ -10734,12 +10770,14 @@ impl ProxyBackend for ProxyHttpClient {
         let Some(client) = modern_http_client(&self.connection) else {
             return Ok(None);
         };
-        Ok(Some(ProxyFinalTaskListenerRequest { kind: ProxyFinalTaskListenerRequestKind::Http {
-            client: Box::new(client.clone()),
-            request_id: self.next_request_id()?,
-            notifications,
-            limits: Self::sse_limits(),
-        }}))
+        Ok(Some(ProxyFinalTaskListenerRequest {
+            kind: ProxyFinalTaskListenerRequestKind::Http {
+                client: Box::new(client.clone()),
+                request_id: self.next_request_id()?,
+                notifications,
+                limits: Self::sse_limits(),
+            },
+        }))
     }
 
     fn start_catalog_listener_request(
@@ -12814,11 +12852,7 @@ impl ProxyClient {
             configuration_generation,
         };
         let backend = ProxyWebSocketClient::new(client)?;
-        Self::from_backend_with_upstream_binding(
-            backend,
-            binding,
-            era.version().as_str(),
-        )
+        Self::from_backend_with_upstream_binding(backend, binding, era.version().as_str())
     }
 
     /// Creates a proxy client from a backend implementation.
@@ -13676,9 +13710,9 @@ impl ProxyClient {
     async fn ensure_legacy_http_initialized_async(&self, ctx: &McpContext) -> McpResult<()> {
         loop {
             ctx.checkpoint()?;
-            match self.with_request_backend(ctx, |backend| {
-                backend.prepare_legacy_http_initialize(ctx)
-            })? {
+            match self
+                .with_request_backend(ctx, |backend| backend.prepare_legacy_http_initialize(ctx))?
+            {
                 LegacyHttpInitAction::Ready => return Ok(()),
                 LegacyHttpInitAction::Wait(waiter) => {
                     await_proxy_request_or_cancellation(ctx, async {
@@ -14003,7 +14037,9 @@ impl ProxyClient {
         ctx.ensure_live()?;
         self.authorize_route(ctx)?;
         let prepared = self
-            .with_request_backend(ctx, |backend| backend.prepare_native_websocket_legacy_poll())?
+            .with_request_backend(ctx, |backend| {
+                backend.prepare_native_websocket_legacy_poll()
+            })?
             .ok_or_else(|| {
                 McpError::invalid_request(
                     "Idle legacy resource polling requires a native exact-2024 WebSocket upstream",
@@ -14050,10 +14086,9 @@ impl ProxyClient {
         // User callbacks may change subscriptions or revoke the binding.
         // Snapshot the rewrites before delivery and hold no lock across calls.
         let targets: Vec<_> = {
-            let rewrites = self
-                .subscription_rewrites
-                .lock()
-                .map_err(|_| McpError::internal_error("Proxy subscription rewrite lock poisoned"))?;
+            let rewrites = self.subscription_rewrites.lock().map_err(|_| {
+                McpError::internal_error("Proxy subscription rewrite lock poisoned")
+            })?;
             drained
                 .updated_uris
                 .into_iter()
@@ -14783,26 +14818,33 @@ impl ProxyClient {
                 return Ok(Some(prepared.into_execution()));
             }
             Ok(None)
-        })? else {
+        })?
+        else {
             return Ok(None);
         };
         parameters
             .as_object_mut()
-            .ok_or_else(|| McpError::invalid_params("Proxy tools/call parameters must be an object"))?
+            .ok_or_else(|| {
+                McpError::invalid_params("Proxy tools/call parameters must be an object")
+            })?
             .insert(
                 "_meta".to_owned(),
                 serde_json::to_value(FinalRequestMeta::new(ClientCapabilities::default()))
                     .map_err(McpError::from)?,
             );
         let request = CoreRequest::decode(ProtocolEra::Modern2026, "tools/call", Some(&parameters))
-            .map_err(|error| McpError::invalid_params(format!("Invalid resumed proxy call: {error}")))?;
+            .map_err(|error| {
+                McpError::invalid_params(format!("Invalid resumed proxy call: {error}"))
+            })?;
         let mut progress_error = None;
         let mut forward_progress = |progress| {
             if let Err(error) = self.relay_final_progress(ctx, progress) {
                 progress_error = Some(error);
             }
         };
-        let result = execution.execute(ctx, request, &mut forward_progress).await?;
+        let result = execution
+            .execute(ctx, request, &mut forward_progress)
+            .await?;
         let result = self.admit_upstream_result("tools/call", result)?;
         if !final_result_retains_task(&result) {
             self.authorize_route(ctx)?;
@@ -14822,7 +14864,8 @@ impl ProxyClient {
     ) -> McpResult<Option<R>> {
         let Some(mut request) = self.with_request_backend(ctx, |backend| {
             backend.start_final_stdio_task_control(ctx, operation)
-        })? else {
+        })?
+        else {
             return Ok(None);
         };
         loop {
@@ -14851,9 +14894,9 @@ impl ProxyClient {
             let operation = ProxyFinalTaskOperation::Get {
                 task_id: task_id.clone(),
             };
-            match self.with_request_backend(ctx, |backend| {
-                backend.start_final_task_request(operation)
-            })? {
+            match self
+                .with_request_backend(ctx, |backend| backend.start_final_task_request(operation))?
+            {
                 Some(request) => {
                     let mut ignore_progress = |_| {};
                     match request.execute(ctx, &mut ignore_progress).await? {
@@ -14897,9 +14940,9 @@ impl ProxyClient {
                 task: task.clone(),
                 input_responses: input_responses.clone(),
             };
-            match self.with_request_backend(ctx, |backend| {
-                backend.start_final_task_request(operation)
-            })? {
+            match self
+                .with_request_backend(ctx, |backend| backend.start_final_task_request(operation))?
+            {
                 Some(request) => {
                     let mut ignore_progress = |_| {};
                     match request.execute(ctx, &mut ignore_progress).await? {
@@ -14942,9 +14985,9 @@ impl ProxyClient {
             let operation = ProxyFinalTaskOperation::Cancel {
                 task_id: task_id.clone(),
             };
-            match self.with_request_backend(ctx, |backend| {
-                backend.start_final_task_request(operation)
-            })? {
+            match self
+                .with_request_backend(ctx, |backend| backend.start_final_task_request(operation))?
+            {
                 Some(request) => {
                     let mut ignore_progress = |_| {};
                     match request.execute(ctx, &mut ignore_progress).await? {
@@ -14995,7 +15038,8 @@ impl ProxyClient {
             if self.with_request_backend(ctx, |backend| {
                 backend.supports_incremental_final_task_listener()
             })? {
-                let child_region = open_owned_proxy_listener_region(ctx.cx(), "final Tasks").await?;
+                let child_region =
+                    open_owned_proxy_listener_region(ctx.cx(), "final Tasks").await?;
                 let cx = child_region.cx().clone();
                 if !self.with_request_backend(ctx, |backend| {
                     backend.start_incremental_final_task_listener(notifications.clone())
@@ -15620,27 +15664,28 @@ impl ProxyClient {
             .upstream_binding
             .map(|binding| binding.era())
             .or(self.observed_protocol_era()?);
-        let Some((era, execution, native_cancellation)) = self.with_request_backend(ctx, |backend| {
-            let Some(era) = backend.async_protocol_era() else {
-                return Ok(None);
-            };
-            if bound_era.is_some_and(|bound| bound != era) {
-                return Err(McpError::invalid_request(
-                    "Proxy async backend era contradicts the selected route",
-                ));
-            }
-            ctx.ensure_capability_live()?;
-            if let Some(request) = backend.prepare_native_memory_request()? {
-                return Ok(Some((era, request.into_execution(), true)));
-            }
-            #[cfg(feature = "websocket")]
-            if let Some(request) = backend.prepare_native_websocket_request()? {
-                return Ok(Some((era, request.into_execution(), true)));
-            }
-            backend
-                .prepare_async_request()
-                .map(|request| request.map(|request| (era, request, false)))
-        })?
+        let Some((era, execution, native_cancellation)) =
+            self.with_request_backend(ctx, |backend| {
+                let Some(era) = backend.async_protocol_era() else {
+                    return Ok(None);
+                };
+                if bound_era.is_some_and(|bound| bound != era) {
+                    return Err(McpError::invalid_request(
+                        "Proxy async backend era contradicts the selected route",
+                    ));
+                }
+                ctx.ensure_capability_live()?;
+                if let Some(request) = backend.prepare_native_memory_request()? {
+                    return Ok(Some((era, request.into_execution(), true)));
+                }
+                #[cfg(feature = "websocket")]
+                if let Some(request) = backend.prepare_native_websocket_request()? {
+                    return Ok(Some((era, request.into_execution(), true)));
+                }
+                backend
+                    .prepare_async_request()
+                    .map(|request| request.map(|request| (era, request, false)))
+            })?
         else {
             return Ok(None);
         };
@@ -17328,11 +17373,8 @@ mod tests {
 
     #[cfg(feature = "tasks")]
     fn relay_test_retention_policy() -> ProxyTaskRetentionPolicy {
-        ProxyTaskRetentionPolicy::new(
-            Duration::from_hours(30 * 24),
-            Duration::from_hours(30 * 24),
-        )
-        .unwrap()
+        ProxyTaskRetentionPolicy::new(Duration::from_hours(30 * 24), Duration::from_hours(30 * 24))
+            .unwrap()
     }
 
     #[cfg(feature = "tasks")]
@@ -18963,7 +19005,8 @@ IFS= read -r end
                     return Ok(final_tool_result_with_open_members());
                 }
                 let mut source = owned_async_result(method, self.input_required);
-                if let OwnedAsyncFault::CatalogScopes(target, first_scope, second_scope) = self.fault
+                if let OwnedAsyncFault::CatalogScopes(target, first_scope, second_scope) =
+                    self.fault
                     && method == target
                 {
                     let mut page: serde_json::Value = serde_json::from_str(&source).unwrap();
@@ -24911,8 +24954,8 @@ IFS= read -r end
                 async move {
                     for catalog in [true, false] {
                         let retirement = McpRequestCancellation::new();
-                        let owner = binding_owner(1)
-                            .with_verification_cancellation(retirement.clone());
+                        let owner =
+                            binding_owner(1).with_verification_cancellation(retirement.clone());
                         let binding = proxy_binding(ProtocolEra::Modern2026);
                         let route = ProxyClient::from_backend_with_upstream_binding(
                             TestBackend {
@@ -24956,7 +24999,10 @@ IFS= read -r end
             assert_eq!(state.incremental_catalog_listener_starts, expected);
             assert_eq!(state.incremental_catalog_listener_cancellations, expected);
             assert_eq!(state.incremental_final_task_listener_starts, expected);
-            assert_eq!(state.incremental_final_task_listener_cancellations, expected);
+            assert_eq!(
+                state.incremental_final_task_listener_cancellations,
+                expected
+            );
         }
     }
 
@@ -28637,151 +28683,152 @@ IFS= read -r end
                 cx.now().saturating_add_nanos(12_000_000_000),
                 async {
                     let plan = ClientProtocolPlan::http(
-                    ProtocolPolicy::ModernOnly,
-                    Some(CanonicalHttpUrl::parse(&format!("http://{address}/mcp")).unwrap()),
-                    None,
-                    None,
-                    subject.clone(),
-                    subject.clone(),
-                    subject,
-                    1,
-                    1,
-                    0,
-                )
-                .unwrap();
-                let capabilities = ClientCapabilities::default();
-                let connection = ClientHttpConnection::connect(
-                    &cx,
-                    plan,
-                    proxy_http_client_info(),
-                    capabilities.clone(),
-                )
-                .await
-                .unwrap();
-                let binding = final_task_relay_binding(ProtocolEra::Modern2026);
-                let proxy = ProxyClient::from_backend_with_upstream_binding(
-                    ProxyHttpClient::new(
-                        binding,
-                        connection,
-                        cx.clone(),
-                        proxy_http_client_info(),
-                        capabilities,
-                    ),
-                    binding,
-                    "2026-07-28",
-                )
-                .unwrap();
-                let proxy = with_relay_test_retention(proxy);
-                let relay = proxy.final_tasks_relay().unwrap().unwrap();
-                let handle =
-                    issue_relay_test_task(&relay, &relay_test_context(cx.clone(), 891), task)
-                        .task
-                        .base()
-                        .task_id
-                        .clone();
-                let server = crate::ServerBuilder::new("mixed-subscription-proxy", "1")
-                    .protocol_policy(ProtocolPolicy::ModernOnly)
-                    .unwrap()
-                    .auth_provider(RelayTestAuthProvider)
-                    .proxy(
-                        proxy,
-                        ProxyCatalog {
-                            tool_catalog_era: Some(ProtocolEra::Modern2026),
-                            final_tools: vec![final_catalog_tool()],
-                            ..ProxyCatalog::default()
-                        },
+                        ProtocolPolicy::ModernOnly,
+                        Some(CanonicalHttpUrl::parse(&format!("http://{address}/mcp")).unwrap()),
+                        None,
+                        None,
+                        subject.clone(),
+                        subject.clone(),
+                        subject,
+                        1,
+                        1,
+                        0,
                     )
-                    .unwrap()
-                    .build();
-                let mut requested = relay_test_filter(vec![handle.clone()]);
-                requested.tools_list_changed = Some(true);
-                let request = fastmcp_protocol::JsonRpcRequest::new(
-                    "subscriptions/listen",
-                    Some(serde_json::json!({
-                        "_meta": {
-                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                            "io.modelcontextprotocol/clientCapabilities": {
-                                "extensions": {fastmcp_protocol::TASKS_EXTENSION: {}}
-                            }
-                        },
-                        "notifications": requested
-                    })),
-                    892_i64,
-                );
-                #[cfg(feature = "legacy-2024-11-05")]
-                let endpoint = server.into_http_endpoint("http://legacy.test").unwrap();
-                #[cfg(not(feature = "legacy-2024-11-05"))]
-                let endpoint = server.into_http_endpoint().unwrap();
-                let mut session = endpoint.open_session(&cx).unwrap();
-                let crate::ServerHttpEndpointResponse::ModernSse(sse) = session
-                    .handle_async(
+                    .unwrap();
+                    let capabilities = ClientCapabilities::default();
+                    let connection = ClientHttpConnection::connect(
                         &cx,
-                        HttpRequest::new(HttpMethod::Post, "/mcp")
-                            .with_header("content-type", "application/json")
-                            .with_header("accept", "text/event-stream")
-                            .with_header("authorization", "Bearer relay-test-token")
-                            .with_header("mcp-protocol-version", "2026-07-28")
-                            .with_header("mcp-method", "subscriptions/listen")
-                            .with_body(serde_json::to_vec(&request).unwrap()),
+                        plan,
+                        proxy_http_client_info(),
+                        capabilities.clone(),
                     )
                     .await
-                    .unwrap()
-                else {
-                    panic!("public modern endpoint opens an owned SSE response");
-                };
-                let deadline = cx.now().saturating_add_nanos(9_000_000_000);
-                let mut notifications = Vec::new();
-                let response = loop {
-                    assert!(
-                        cx.now() < deadline,
-                        "mixed public listen deadline; finish={finish:?}"
+                    .unwrap();
+                    let binding = final_task_relay_binding(ProtocolEra::Modern2026);
+                    let proxy = ProxyClient::from_backend_with_upstream_binding(
+                        ProxyHttpClient::new(
+                            binding,
+                            connection,
+                            cx.clone(),
+                            proxy_http_client_info(),
+                            capabilities,
+                        ),
+                        binding,
+                        "2026-07-28",
+                    )
+                    .unwrap();
+                    let proxy = with_relay_test_retention(proxy);
+                    let relay = proxy.final_tasks_relay().unwrap().unwrap();
+                    let handle =
+                        issue_relay_test_task(&relay, &relay_test_context(cx.clone(), 891), task)
+                            .task
+                            .base()
+                            .task_id
+                            .clone();
+                    let server = crate::ServerBuilder::new("mixed-subscription-proxy", "1")
+                        .protocol_policy(ProtocolPolicy::ModernOnly)
+                        .unwrap()
+                        .auth_provider(RelayTestAuthProvider)
+                        .proxy(
+                            proxy,
+                            ProxyCatalog {
+                                tool_catalog_era: Some(ProtocolEra::Modern2026),
+                                final_tools: vec![final_catalog_tool()],
+                                ..ProxyCatalog::default()
+                            },
+                        )
+                        .unwrap()
+                        .build();
+                    let mut requested = relay_test_filter(vec![handle.clone()]);
+                    requested.tools_list_changed = Some(true);
+                    let request = fastmcp_protocol::JsonRpcRequest::new(
+                        "subscriptions/listen",
+                        Some(serde_json::json!({
+                            "_meta": {
+                                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                "io.modelcontextprotocol/clientCapabilities": {
+                                    "extensions": {fastmcp_protocol::TASKS_EXTENSION: {}}
+                                }
+                            },
+                            "notifications": requested
+                        })),
+                        892_i64,
                     );
-                    let Some(event) = sse.pop_event().unwrap() else {
-                        asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
-                        continue;
+                    #[cfg(feature = "legacy-2024-11-05")]
+                    let endpoint = server.into_http_endpoint("http://legacy.test").unwrap();
+                    #[cfg(not(feature = "legacy-2024-11-05"))]
+                    let endpoint = server.into_http_endpoint().unwrap();
+                    let mut session = endpoint.open_session(&cx).unwrap();
+                    let crate::ServerHttpEndpointResponse::ModernSse(sse) = session
+                        .handle_async(
+                            &cx,
+                            HttpRequest::new(HttpMethod::Post, "/mcp")
+                                .with_header("content-type", "application/json")
+                                .with_header("accept", "text/event-stream")
+                                .with_header("authorization", "Bearer relay-test-token")
+                                .with_header("mcp-protocol-version", "2026-07-28")
+                                .with_header("mcp-method", "subscriptions/listen")
+                                .with_body(serde_json::to_vec(&request).unwrap()),
+                        )
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("public modern endpoint opens an owned SSE response");
                     };
-                    match serde_json::from_str::<JsonRpcMessage>(&event.data).unwrap() {
-                        JsonRpcMessage::Response(response) => break Some(response),
-                        JsonRpcMessage::Request(notification) => {
-                            let method = notification.method.clone();
-                            let value = serde_json::to_value(notification).unwrap();
-                            if method == "notifications/cancelled" {
-                                assert_eq!(value["params"]["requestId"], 892);
-                                assert_eq!(
-                                    value["params"]["_meta"]
-                                        [fastmcp_protocol::FINAL_SUBSCRIPTION_ID_META_KEY],
-                                    892
-                                );
-                                break None;
-                            }
-                            notifications.push(value);
-                            observed.send(method.clone()).unwrap();
-                            if finish == MixedHttpFinish::Cancel
-                                && method == fastmcp_protocol::TASK_STATUS_NOTIFICATION
-                            {
-                                session.close(&cx).await;
-                                assert!(matches!(
-                                    sse.pop_event(),
-                                    Err(crate::ServerHttpEndpointError::Closed)
-                                ));
-                                break None;
+                    let deadline = cx.now().saturating_add_nanos(9_000_000_000);
+                    let mut notifications = Vec::new();
+                    let response = loop {
+                        assert!(
+                            cx.now() < deadline,
+                            "mixed public listen deadline; finish={finish:?}"
+                        );
+                        let Some(event) = sse.pop_event().unwrap() else {
+                            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                            continue;
+                        };
+                        match serde_json::from_str::<JsonRpcMessage>(&event.data).unwrap() {
+                            JsonRpcMessage::Response(response) => break Some(response),
+                            JsonRpcMessage::Request(notification) => {
+                                let method = notification.method.clone();
+                                let value = serde_json::to_value(notification).unwrap();
+                                if method == "notifications/cancelled" {
+                                    assert_eq!(value["params"]["requestId"], 892);
+                                    assert_eq!(
+                                        value["params"]["_meta"]
+                                            [fastmcp_protocol::FINAL_SUBSCRIPTION_ID_META_KEY],
+                                        892
+                                    );
+                                    break None;
+                                }
+                                notifications.push(value);
+                                observed.send(method.clone()).unwrap();
+                                if finish == MixedHttpFinish::Cancel
+                                    && method == fastmcp_protocol::TASK_STATUS_NOTIFICATION
+                                {
+                                    session.close(&cx).await;
+                                    assert!(matches!(
+                                        sse.pop_event(),
+                                        Err(crate::ServerHttpEndpointError::Closed)
+                                    ));
+                                    break None;
+                                }
                             }
                         }
-                    }
-                };
-                session.close(&cx).await;
-                assert!(
-                    endpoint
-                        .server
-                        .final_subscriptions
-                        .inner
-                        .lock()
-                        .unwrap()
-                        .entries
-                        .is_empty()
-                );
-                (notifications, response, handle, requested)
-            }))
+                    };
+                    session.close(&cx).await;
+                    assert!(
+                        endpoint
+                            .server
+                            .final_subscriptions
+                            .inner
+                            .lock()
+                            .unwrap()
+                            .entries
+                            .is_empty()
+                    );
+                    (notifications, response, handle, requested)
+                },
+            ))
             .await
             .expect("mixed native HTTP operation has a finite deadline")
         });
@@ -30367,7 +30414,11 @@ IFS= read -r end
             expires_at,
             "a fresh read of the same task must preserve its authoritative deadline"
         );
-        age_relay_task_mappings(&relay, std::slice::from_ref(&handle), Duration::from_secs(90));
+        age_relay_task_mappings(
+            &relay,
+            std::slice::from_ref(&handle),
+            Duration::from_secs(90),
+        );
         let error = block_on(relay.dispatch_get(&owner, parameters)).unwrap_err();
         assert_eq!(error.code, McpErrorCode::InvalidParams);
         assert_eq!(error.message, "Unknown proxy-relayed final Task handle");
@@ -31420,7 +31471,8 @@ IFS= read -r end
 
         fn upstream_implementation(
             &self,
-        ) -> fastmcp_core::McpResult<Option<fastmcp_protocol::common_types::Implementation>> {
+        ) -> fastmcp_core::McpResult<Option<fastmcp_protocol::common_types::Implementation>>
+        {
             self.record_catalog_component();
             Ok(None)
         }
@@ -32737,12 +32789,13 @@ IFS= read -r end
                                 ),
                             )),
                             Some("") => Ok((
-                                if empty_terminal { Vec::new() } else { vec![2_u8] },
+                                if empty_terminal {
+                                    Vec::new()
+                                } else {
+                                    vec![2_u8]
+                                },
                                 None,
-                                ProxyCatalogCacheHint::new(
-                                    CacheTtl::milliseconds(0),
-                                    second_scope,
-                                ),
+                                ProxyCatalogCacheHint::new(CacheTtl::milliseconds(0), second_scope),
                             )),
                             _ => panic!("the opaque empty cursor must be forwarded unchanged"),
                         }
@@ -32763,7 +32816,10 @@ IFS= read -r end
                         assert_eq!(catalog.cache_hints[0].ttl_ms.as_str(), "100");
                         assert_eq!(catalog.cache_hints[1].ttl_ms.as_str(), "0");
                         assert!(
-                            catalog.cache_hints.iter().all(|hint| hint.cache_scope == first_scope)
+                            catalog
+                                .cache_hints
+                                .iter()
+                                .all(|hint| hint.cache_scope == first_scope)
                         );
                     }
                 }
@@ -32792,20 +32848,32 @@ IFS= read -r end
             .expect_err("an oversized first page cannot establish scope");
         assert!(error.message.contains("byte limit"));
         assert_eq!(
-            (admission.entries, admission.encoded_bytes, admission.cache_scope),
+            (
+                admission.entries,
+                admission.encoded_bytes,
+                admission.cache_scope
+            ),
             (0, 0, None)
         );
 
         admission
             .admit_page("tools/list", &[1_u8], Some(""), Some(&public))
             .unwrap();
-        let before = (admission.entries, admission.encoded_bytes, admission.cache_scope);
+        let before = (
+            admission.entries,
+            admission.encoded_bytes,
+            admission.cache_scope,
+        );
         let error = admission
             .admit_page::<u8>("tools/list", &[], None, Some(&private))
             .expect_err("an empty terminal page cannot change scope");
         assert!(error.message.contains("cacheScope"));
         assert_eq!(
-            (admission.entries, admission.encoded_bytes, admission.cache_scope),
+            (
+                admission.entries,
+                admission.encoded_bytes,
+                admission.cache_scope
+            ),
             before
         );
         admission
@@ -36236,12 +36304,19 @@ expect_request notifications/initialized '' absent
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
                         return stream;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(std::time::Instant::now() < deadline, "legacy proxy peer is bounded");
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "legacy proxy peer is bounded"
+                        );
                         thread::sleep(Duration::from_millis(1));
                     }
                     Err(error) => panic!("legacy proxy accept failed: {error}"),
@@ -36259,7 +36334,11 @@ expect_request notifications/initialized '' absent
         let server = thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let mut sse = accept(&listener, deadline);
-            assert!(read_http_request(&mut sse).head.starts_with("GET /legacy-sse "));
+            assert!(
+                read_http_request(&mut sse)
+                    .head
+                    .starts_with("GET /legacy-sse ")
+            );
             write!(sse,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
             ).unwrap();
@@ -36269,14 +36348,16 @@ expect_request notifications/initialized '' absent
             sse.flush().unwrap();
             for method in ["initialize", "notifications/initialized"] {
                 let mut post = accept(&listener, deadline);
-                let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                let request: serde_json::Value =
+                    serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
                 assert_eq!(request["method"], method);
                 write_http_response(&mut post, 202, "application/json", b"");
             }
             let mut requests = Vec::new();
             for _ in 0..2 {
                 let mut post = accept(&listener, deadline);
-                let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                let request: serde_json::Value =
+                    serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
                 assert_eq!(request["method"], "tools/call");
                 assert_eq!(request["params"]["_meta"]["progressToken"], request["id"]);
                 write_http_response(&mut post, 202, "application/json", b"");
@@ -36290,11 +36371,17 @@ expect_request notifications/initialized '' absent
                         "jsonrpc":"2.0", "method":"notifications/progress",
                         "params":{"progressToken":request["id"], "progress":value, "message":owner}
                     });
-                    write_chunked_sse_event(&mut sse, format!("event: message\ndata: {notification}\n\n").as_bytes());
+                    write_chunked_sse_event(
+                        &mut sse,
+                        format!("event: message\ndata: {notification}\n\n").as_bytes(),
+                    );
                     sse.flush().unwrap();
                     // Both public async callbacks must run before either
                     // terminal response is available to a deferred drain.
-                    assert_eq!(wait_observed.recv_timeout(Duration::from_secs(5)).unwrap(), owner);
+                    assert_eq!(
+                        wait_observed.recv_timeout(Duration::from_secs(5)).unwrap(),
+                        owner
+                    );
                 }
             }
             for request in &requests {
@@ -36302,7 +36389,10 @@ expect_request notifications/initialized '' absent
                     "jsonrpc":"2.0", "id":request["id"],
                     "result":{"content":[{"type":"text", "text":request["params"]["name"]}]}
                 });
-                write_chunked_sse_event(&mut sse, format!("event: message\ndata: {response}\n\n").as_bytes());
+                write_chunked_sse_event(
+                    &mut sse,
+                    format!("event: message\ndata: {response}\n\n").as_bytes(),
+                );
             }
             sse.flush().unwrap();
             wait_done.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -36311,27 +36401,48 @@ expect_request notifications/initialized '' absent
         });
         let cx = caller_runtime_cx();
         let proxy = ProxyClient::from_backend(legacy_http_proxy_client_on(
-            cx.clone(), &sse_target, &message_target, ClientCapabilities::default(),
+            cx.clone(),
+            &sse_target,
+            &message_target,
+            ClientCapabilities::default(),
         ));
         let first_capture = Arc::new(Capture {
-            owner: "first", values: Mutex::new(Vec::new()), observed: observed.clone(),
+            owner: "first",
+            values: Mutex::new(Vec::new()),
+            observed: observed.clone(),
         });
         let second_capture = Arc::new(Capture {
-            owner: "second", values: Mutex::new(Vec::new()), observed,
+            owner: "second",
+            values: Mutex::new(Vec::new()),
+            observed,
         });
         let first_context = McpContext::with_progress(
-            cx.clone(), 901,
-            ProgressReporter::with_marker(serde_json::json!("shared-downstream-token"),
-                Arc::clone(&first_capture) as Arc<dyn NotificationSender>),
+            cx.clone(),
+            901,
+            ProgressReporter::with_marker(
+                serde_json::json!("shared-downstream-token"),
+                Arc::clone(&first_capture) as Arc<dyn NotificationSender>,
+            ),
         );
         let second_context = McpContext::with_progress(
-            cx.clone(), 902,
-            ProgressReporter::with_marker(serde_json::json!("shared-downstream-token"),
-                Arc::clone(&second_capture) as Arc<dyn NotificationSender>),
+            cx.clone(),
+            902,
+            ProgressReporter::with_marker(
+                serde_json::json!("shared-downstream-token"),
+                Arc::clone(&second_capture) as Arc<dyn NotificationSender>,
+            ),
         );
         let (first, second) = poll_on_cx(&cx, async {
-            let mut first = std::pin::pin!(proxy.call_tool_typed_async(&first_context, "first", serde_json::json!({})));
-            let mut second = std::pin::pin!(proxy.call_tool_typed_async(&second_context, "second", serde_json::json!({})));
+            let mut first = std::pin::pin!(proxy.call_tool_typed_async(
+                &first_context,
+                "first",
+                serde_json::json!({})
+            ));
+            let mut second = std::pin::pin!(proxy.call_tool_typed_async(
+                &second_context,
+                "second",
+                serde_json::json!({})
+            ));
             let mut first_result = None;
             let mut second_result = None;
             std::future::poll_fn(|task_cx| {
@@ -36346,11 +36457,15 @@ expect_request notifications/initialized '' absent
                     second_result = Some(result);
                 }
                 if first_result.is_some() && second_result.is_some() {
-                    std::task::Poll::Ready((first_result.take().unwrap(), second_result.take().unwrap()))
+                    std::task::Poll::Ready((
+                        first_result.take().unwrap(),
+                        second_result.take().unwrap(),
+                    ))
                 } else {
                     std::task::Poll::Pending
                 }
-            }).await
+            })
+            .await
         });
         for (owner, result) in [("first", first), ("second", second)] {
             let result = result.unwrap();
@@ -36385,12 +36500,19 @@ expect_request notifications/initialized '' absent
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
                         return stream;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(std::time::Instant::now() < deadline, "legacy proxy peer is bounded");
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "legacy proxy peer is bounded"
+                        );
                         thread::sleep(Duration::from_millis(1));
                     }
                     Err(error) => panic!("legacy proxy accept failed: {error}"),
@@ -36418,12 +36540,14 @@ expect_request notifications/initialized '' absent
                 sse.flush().unwrap();
                 for method in ["initialize", "notifications/initialized"] {
                     let mut post = accept(&listener, deadline);
-                    let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                    let request: serde_json::Value =
+                        serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
                     assert_eq!(request["method"], method);
                     write_http_response(&mut post, 202, "application/json", b"");
                 }
                 let mut post = accept(&listener, deadline);
-                let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                let request: serde_json::Value =
+                    serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
                 assert_eq!(request["method"], "tools/call");
                 let notification = serde_json::json!({
                     "jsonrpc":"2.0", "method":"notifications/progress",
@@ -36447,22 +36571,34 @@ expect_request notifications/initialized '' absent
             });
             let cx = caller_runtime_cx();
             let proxy = ProxyClient::from_backend(legacy_http_proxy_client_on(
-                cx.clone(), &sse_target, &message_target, ClientCapabilities::default(),
+                cx.clone(),
+                &sse_target,
+                &message_target,
+                ClientCapabilities::default(),
             ));
             let cancellation = fastmcp_core::McpRequestCancellation::new();
             let capture = Arc::new(CancelFromProgress {
-                cancellation: cancellation.clone(), seen: AtomicUsize::new(0),
+                cancellation: cancellation.clone(),
+                seen: AtomicUsize::new(0),
             });
             let ctx = McpContext::with_progress(
-                cx.clone(), 903,
-                ProgressReporter::with_marker(serde_json::json!(42),
-                    Arc::clone(&capture) as Arc<dyn NotificationSender>),
-            ).with_request_cancellation(cancellation.clone());
+                cx.clone(),
+                903,
+                ProgressReporter::with_marker(
+                    serde_json::json!(42),
+                    Arc::clone(&capture) as Arc<dyn NotificationSender>,
+                ),
+            )
+            .with_request_cancellation(cancellation.clone());
             let result = if asynchronous {
-                poll_on_cx(&cx, proxy.call_tool_typed_async(&ctx, "terminal", serde_json::json!({})))
+                poll_on_cx(
+                    &cx,
+                    proxy.call_tool_typed_async(&ctx, "terminal", serde_json::json!({})),
+                )
             } else {
                 proxy.call_tool_typed(&ctx, "terminal", serde_json::json!({}))
-            }.expect("an owned HTTP terminal wins cancellation from retained progress");
+            }
+            .expect("an owned HTTP terminal wins cancellation from retained progress");
             let body: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
             assert_eq!(body["content"][0]["text"], "owned terminal");
             assert!(cancellation.is_cancel_requested());
@@ -36479,12 +36615,19 @@ expect_request notifications/initialized '' absent
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
                         return stream;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(std::time::Instant::now() < deadline, "legacy proxy peer is bounded");
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "legacy proxy peer is bounded"
+                        );
                         thread::sleep(Duration::from_millis(1));
                     }
                     Err(error) => panic!("legacy proxy accept failed: {error}"),
@@ -36514,7 +36657,8 @@ expect_request notifications/initialized '' absent
                 sse.flush().unwrap();
                 for method in ["initialize", "notifications/initialized", "tools/call"] {
                     let mut post = accept(&listener, deadline);
-                    let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                    let request: serde_json::Value =
+                        serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
                     assert_eq!(request["method"], method);
                     if method == "tools/call" {
                         assert_eq!(request["id"], 2);
@@ -36526,7 +36670,8 @@ expect_request notifications/initialized '' absent
                     b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[]}}\n\n");
                 sse.flush().unwrap();
                 let mut sibling = accept(&listener, deadline);
-                let request: serde_json::Value = serde_json::from_slice(&read_http_request(&mut sibling).body).unwrap();
+                let request: serde_json::Value =
+                    serde_json::from_slice(&read_http_request(&mut sibling).body).unwrap();
                 assert_eq!(request["method"], "tools/call");
                 assert_eq!(request["id"], 3);
                 write_http_response(&mut sibling, 202, "application/json", b"");
@@ -36537,13 +36682,20 @@ expect_request notifications/initialized '' absent
             });
             let cx = caller_runtime_cx();
             let proxy = ProxyClient::from_backend(legacy_http_proxy_client_on(
-                cx.clone(), &sse_target, &message_target, ClientCapabilities::default(),
+                cx.clone(),
+                &sse_target,
+                &message_target,
+                ClientCapabilities::default(),
             ));
             let base = McpContext::new(cx.clone(), 904);
-            let first = proxy.start_legacy_request_with_context(
-                &base, fastmcp_protocol::methods::TOOLS_CALL,
-                serde_json::json!({"name":"silent", "arguments":{}}),
-            ).unwrap().unwrap();
+            let first = proxy
+                .start_legacy_request_with_context(
+                    &base,
+                    fastmcp_protocol::methods::TOOLS_CALL,
+                    serde_json::json!({"name":"silent", "arguments":{}}),
+                )
+                .unwrap()
+                .unwrap();
             let deadline = cx.now().saturating_add_nanos(80_000_000);
             let context = match mode {
                 0 => base,
@@ -36554,12 +36706,19 @@ expect_request notifications/initialized '' absent
             if mode == 0 {
                 release.send(()).unwrap();
             }
-            let result = poll_on_cx(&cx, asupersync::time::timeout(
-                cx.now(), Duration::from_secs(2),
-                proxy.await_legacy_request_with_context_async(
-                    &context, first, fastmcp_protocol::methods::TOOLS_CALL,
+            let result = poll_on_cx(
+                &cx,
+                asupersync::time::timeout(
+                    cx.now(),
+                    Duration::from_secs(2),
+                    proxy.await_legacy_request_with_context_async(
+                        &context,
+                        first,
+                        fastmcp_protocol::methods::TOOLS_CALL,
+                    ),
                 ),
-            )).expect("the framework guard wakes without an upstream frame");
+            )
+            .expect("the framework guard wakes without an upstream frame");
             if mode == 0 {
                 assert!(result.is_ok());
             } else {
@@ -36569,9 +36728,13 @@ expect_request notifications/initialized '' absent
                 release.send(()).unwrap();
             }
             assert!(cx.checkpoint().is_ok());
-            let sibling = proxy.call_tool_typed(
-                &McpContext::new(cx.clone(), 905), "sibling", serde_json::json!({}),
-            ).unwrap();
+            let sibling = proxy
+                .call_tool_typed(
+                    &McpContext::new(cx.clone(), 905),
+                    "sibling",
+                    serde_json::json!({}),
+                )
+                .unwrap();
             let body: serde_json::Value = serde_json::from_str(&sibling.encode().unwrap()).unwrap();
             assert_eq!(body["content"][0]["text"], "sibling");
             server.join().unwrap();
@@ -37791,7 +37954,9 @@ IFS= read -r end || exit 0
             .unwrap();
         let backend: &mut dyn ProxyBackend = &mut client;
         let results = [
-            backend.call_tool_result("job", serde_json::json!({})).unwrap(),
+            backend
+                .call_tool_result("job", serde_json::json!({}))
+                .unwrap(),
             backend.read_resource_result("db://subject").unwrap(),
             backend.get_prompt_result("ask", HashMap::new()).unwrap(),
         ];
@@ -39120,7 +39285,9 @@ printf '%s\n' '{discovery}'
         template.uri_template = "https://example.test/cities/{city}".to_owned();
         let catalog = super::ProxyTypedCatalog {
             tools: ProxyToolCatalog::Final(ProxyFinalCatalog::new(Vec::new())),
-            prompts: ProxyPromptCatalog::Final(ProxyFinalCatalog::new(vec![final_catalog_prompt()])),
+            prompts: ProxyPromptCatalog::Final(ProxyFinalCatalog::new(
+                vec![final_catalog_prompt()],
+            )),
             resources: ProxyResourceCatalog::Final(ProxyFinalCatalog::new(vec![
                 final_catalog_resource(),
             ])),
@@ -39172,7 +39339,9 @@ printf '%s\n' '{discovery}'
             });
             let fill = context();
             cache.on_request(&fill, &request).unwrap();
-            cache.on_response(&fill, &request, response.clone()).unwrap();
+            cache
+                .on_response(&fill, &request, response.clone())
+                .unwrap();
             assert!(matches!(
                 cache.on_request(&context(), &request).unwrap(),
                 MiddlewareDecision::Respond(_)
@@ -39180,7 +39349,11 @@ printf '%s\n' '{discovery}'
             let lookup = context();
             policy.on_request(&lookup, &request).unwrap();
             let decision = cache.on_request(&lookup, &request).unwrap();
-            assert_eq!(matches!(decision, MiddlewareDecision::Continue), owned, "{uri}");
+            assert_eq!(
+                matches!(decision, MiddlewareDecision::Continue),
+                owned,
+                "{uri}"
+            );
             let result = policy.on_response(&lookup, &request, response).unwrap();
             assert_eq!(result["ttlMs"], if owned { 0 } else { 30_000 });
         }
@@ -39201,12 +39374,12 @@ printf '%s\n' '{discovery}'
                 tools_list_changed: Some(true),
                 ..SubscriptionFilter::default()
             };
+            let error = route.start_catalog_listener(&cx, filter).await.unwrap_err();
+            assert_eq!(error.code, McpErrorCode::ResourceForbidden);
             let error = route
-                .start_catalog_listener(&cx, filter)
+                .next_catalog_listener_event(&cx, &cancel)
                 .await
                 .unwrap_err();
-            assert_eq!(error.code, McpErrorCode::ResourceForbidden);
-            let error = route.next_catalog_listener_event(&cx, &cancel).await.unwrap_err();
             assert_eq!(error.code, McpErrorCode::ResourceForbidden);
             #[cfg(feature = "tasks")]
             {
@@ -39307,11 +39480,17 @@ printf '%s\n' '{discovery}'
         let progress = final_progress_from_wire(
             r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":42,"progress":1}}"#,
         );
-        route.relay_final_progress(&progress_ctx, progress.clone()).unwrap();
-        let denied = route.relay_resource_updated_notifications(&owner).unwrap_err();
+        route
+            .relay_final_progress(&progress_ctx, progress.clone())
+            .unwrap();
+        let denied = route
+            .relay_resource_updated_notifications(&owner)
+            .unwrap_err();
         assert_eq!(denied.code, McpErrorCode::ResourceForbidden);
         assert_eq!(sink.seen.lock().unwrap().as_slice(), ["file://first"]);
-        let denied = route.relay_final_progress(&progress_ctx, progress).unwrap_err();
+        let denied = route
+            .relay_final_progress(&progress_ctx, progress)
+            .unwrap_err();
         assert_eq!(denied.code, McpErrorCode::ResourceForbidden);
         assert_eq!(capture.values.lock().unwrap().len(), 1);
     }
@@ -39363,7 +39542,9 @@ printf '%s\n' '{discovery}'
             MiddlewareDecision::Respond(_)
         ));
 
-        let route = route.bind_private_owner(binding_owner(1), 41).expect("private");
+        let route = route
+            .bind_private_owner(binding_owner(1), 41)
+            .expect("private");
         let policy = registered(&route).expect("private policy");
         let lookup = context();
         policy.on_request(&lookup, &request).expect("exclude");
@@ -39388,17 +39569,26 @@ printf '%s\n' '{discovery}'
                 .with_resource_subscriptions(["file://watched"])
         };
         let owner = listener(1);
-        route.subscribe_resource(&owner, "file://watched").expect("subscribe");
+        route
+            .subscribe_resource(&owner, "file://watched")
+            .expect("subscribe");
         assert!(owner.response_cache_excluded());
         let foreign = listener(2);
-        assert!(route.relay_resource_updated_notifications(&foreign).is_err());
+        assert!(
+            route
+                .relay_resource_updated_notifications(&foreign)
+                .is_err()
+        );
         assert!(observed.0.lock().expect("updates").is_empty());
         assert_eq!(route.subscription_rewrites_for_test().len(), 1);
         let reconnected = listener(1);
         route
             .relay_resource_updated_notifications(&reconnected)
             .expect("owner delivery");
-        assert_eq!(observed.0.lock().expect("updates").as_slice(), ["file://watched"]);
+        assert_eq!(
+            observed.0.lock().expect("updates").as_slice(),
+            ["file://watched"]
+        );
         route
             .unsubscribe_resource(&reconnected, "file://watched")
             .expect("settle");
@@ -39419,9 +39609,12 @@ printf '%s\n' '{discovery}'
             let content = route.call_tool(ctx, "state", args.clone()).expect("call");
             assert!(matches!(&content[..], [Content::Text { text }] if text == "ok"));
         }
-        client.subscribe_resource(&first, "test://r").expect("subscribe");
+        client
+            .subscribe_resource(&first, "test://r")
+            .expect("subscribe");
         assert_eq!(next.subscription_rewrites_for_test().len(), 1);
-        next.unsubscribe_resource(&second, "test://r").expect("unsubscribe");
+        next.unsubscribe_resource(&second, "test://r")
+            .expect("unsubscribe");
         assert!(client.subscription_rewrites_for_test().is_empty());
         let observed = state.lock().expect("state");
         assert_eq!(observed.tool_calls, 2);
@@ -39546,7 +39739,10 @@ printf '%s\n' '{discovery}'
                 ..TestState::default()
             }));
             let route = binding_test_client(&state)
-                .bind_private_owner(binding_owner(1).with_verification_cancellation(retirement), 41)
+                .bind_private_owner(
+                    binding_owner(1).with_verification_cancellation(retirement),
+                    41,
+                )
                 .unwrap();
             let ctx = McpContext::new(Cx::for_testing(), 3).with_auth(binding_owner(1));
             let result = route.call_tool_typed(&ctx, "state", serde_json::json!({}));
@@ -39565,24 +39761,47 @@ printf '%s\n' '{discovery}'
     fn foreign_binding_has_no_effect() {
         let state = Arc::new(Mutex::new(TestState::default()));
         let client = binding_test_client(&state);
-        assert!(client.clone().bind_private_owner(binding_owner(1), 41).is_err());
-        assert!(binding_test_client(&state).bind_private_owner(binding_owner(1), 42).is_err());
+        assert!(
+            client
+                .clone()
+                .bind_private_owner(binding_owner(1), 41)
+                .is_err()
+        );
+        assert!(
+            binding_test_client(&state)
+                .bind_private_owner(binding_owner(1), 42)
+                .is_err()
+        );
         let label = fastmcp_core::AuthContext::with_subject("same-label");
-        assert!(binding_test_client(&state).bind_private_owner(label.clone(), 41).is_err());
+        assert!(
+            binding_test_client(&state)
+                .bind_private_owner(label.clone(), 41)
+                .is_err()
+        );
         let expired = binding_owner(1).with_verification_valid_until(std::time::Instant::now());
-        assert!(binding_test_client(&state).bind_private_owner(expired.clone(), 41).is_err());
+        assert!(
+            binding_test_client(&state)
+                .bind_private_owner(expired.clone(), 41)
+                .is_err()
+        );
         let revocation = McpRequestCancellation::new();
         let owner = binding_owner(1).with_verification_cancellation(revocation.clone());
         let client = client.bind_private_owner(owner, 41).expect("exclusive");
         let first = McpContext::new(Cx::for_testing(), 1).with_auth(binding_owner(1));
         let args = serde_json::json!({"action": "read"});
-        client.call_tool(&first, "state", args.clone()).expect("call");
-        client.subscribe_resource(&first, "test://r").expect("subscribe");
+        client
+            .call_tool(&first, "state", args.clone())
+            .expect("call");
+        client
+            .subscribe_resource(&first, "test://r")
+            .expect("subscribe");
         let retained = client.subscription_rewrites_for_test();
         assert_eq!(retained.len(), 1);
         for auth in [binding_owner(2), label, expired] {
             let other = McpContext::new(Cx::for_testing(), 2).with_auth(auth);
-            let error = client.call_tool(&other, "state", args.clone()).expect_err("private");
+            let error = client
+                .call_tool(&other, "state", args.clone())
+                .expect_err("private");
             assert_eq!(error.code, McpErrorCode::ResourceForbidden);
             assert!(client.read_resource(&other, "test://r").is_err());
             assert!(client.get_prompt(&other, "p", HashMap::new()).is_err());
@@ -39590,7 +39809,9 @@ printf '%s\n' '{discovery}'
             assert!(client.subscribe_resource(&other, "test://other").is_err());
         }
         assert!(revocation.cancel());
-        let error = client.call_tool(&first, "state", args.clone()).expect_err("retired");
+        let error = client
+            .call_tool(&first, "state", args.clone())
+            .expect_err("retired");
         assert_eq!(error.code, McpErrorCode::ResourceForbidden);
         assert_eq!(client.subscription_rewrites_for_test(), retained);
         let observed = state.lock().expect("state");

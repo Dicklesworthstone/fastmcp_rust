@@ -23,7 +23,10 @@ fn protocol_plan(connection: &TaskConnection) -> McpResult<ClientProtocolPlan> {
         ));
     }
     let plan = crate::http_inspect_protocol_plan(
-        connection.http_url.as_deref(), None, None, CliProtocolPolicy::ModernOnly,
+        connection.http_url.as_deref(),
+        None,
+        None,
+        CliProtocolPolicy::ModernOnly,
     )?;
     connection.oauth.discovery_plan(&plan)?;
     Ok(plan)
@@ -38,10 +41,17 @@ pub(crate) fn validate(connection: &TaskConnection, action: &TaskAction) -> McpR
     protocol_plan(connection)?;
     if let TaskAction::Watch { max_events, .. } = action {
         if !(1..=10_000).contains(max_events) {
-            return Err(McpError::invalid_params("Task watch requires 1-10000 changed snapshots"));
+            return Err(McpError::invalid_params(
+                "Task watch requires 1-10000 changed snapshots",
+            ));
         }
     }
-    if let TaskAction::Update { input_file, interactive_input, .. } = action {
+    if let TaskAction::Update {
+        input_file,
+        interactive_input,
+        ..
+    } = action
+    {
         if input_file.is_some() == *interactive_input {
             return Err(McpError::invalid_params(
                 "Task update requires exactly one of --input-file or --interactive",
@@ -68,12 +78,15 @@ pub(crate) async fn run(
     }
     #[cfg(unix)]
     {
-        use fastmcp_core::McpRequestCancellation;
         use crate::{CallTaskMode, OperationBudget, TaskOutput};
+        use fastmcp_core::McpRequestCancellation;
 
         let plan = protocol_plan(connection)?;
         let inputs = match action {
-            TaskAction::Update { input_file: Some(path), .. } => Some(crate::read_task_inputs(path)?),
+            TaskAction::Update {
+                input_file: Some(path),
+                ..
+            } => Some(crate::read_task_inputs(path)?),
             _ => None,
         };
         let method = match action {
@@ -83,46 +96,110 @@ pub(crate) async fn run(
         };
         let operation = serde_json::json!({"method": method, "taskId": task_id.as_str()});
         let mut authorized = super::Connection::open(
-            cx, &connection.oauth, plan, OperationBudget { deadline: budget.deadline },
-            CallTaskMode::Wait, Some(operation),
-        ).await?;
+            cx,
+            &connection.oauth,
+            plan,
+            OperationBudget {
+                deadline: budget.deadline,
+            },
+            CallTaskMode::Wait,
+            Some(operation),
+        )
+        .await?;
         let output = TaskOutput::new(connection, budget);
         let cancellation = McpRequestCancellation::new();
-        if matches!(action, TaskAction::Update { interactive_input: true, .. }) {
-            return authorized.terminal.task_update_with_managed_http(
-                cx, &mut authorized.client, &cancellation, &output, budget, task_id,
-            ).await;
+        if matches!(
+            action,
+            TaskAction::Update {
+                interactive_input: true,
+                ..
+            }
+        ) {
+            return authorized
+                .terminal
+                .task_update_with_managed_http(
+                    cx,
+                    &mut authorized.client,
+                    &cancellation,
+                    &output,
+                    budget,
+                    task_id,
+                )
+                .await;
         }
         let client = &mut authorized.client;
         let operation = async {
             budget.remaining()?;
             if matches!(action, TaskAction::Cancel { .. }) {
-                let result = client.cancel_task_final_with_cancellation(cx, &cancellation, task_id)
-                    .await.map_err(super::managed_error)?;
+                let result = client
+                    .cancel_task_final_with_cancellation(cx, &cancellation, task_id)
+                    .await
+                    .map_err(super::managed_error)?;
                 return output.write_event(cx, "cancellation-acknowledged", &result);
             }
-            if let TaskAction::Watch { poll: false, max_events, .. } = action {
+            if let TaskAction::Watch {
+                poll: false,
+                max_events,
+                ..
+            } = action
+            {
                 return watch_live(
-                    cx, client, &output, budget, task_id, *max_events, &cancellation,
-                ).await;
+                    cx,
+                    client,
+                    &output,
+                    budget,
+                    task_id,
+                    *max_events,
+                    &cancellation,
+                )
+                .await;
             }
-            let task = client.get_task_final_with_cancellation(cx, &cancellation, task_id.clone())
-                .await.map_err(super::managed_error)?.task;
+            let task = client
+                .get_task_final_with_cancellation(cx, &cancellation, task_id.clone())
+                .await
+                .map_err(super::managed_error)?
+                .task;
             match action {
                 TaskAction::Get { .. } => output.write_event(cx, "snapshot", &task),
                 TaskAction::Update { .. } => {
-                    let inputs = inputs.ok_or_else(|| McpError::invalid_params("missing input responses"))?;
+                    let inputs = inputs
+                        .ok_or_else(|| McpError::invalid_params("missing input responses"))?;
                     let mut clock = crate::task_poll::WatchClock::new(budget);
-                    let result = clock.until(cx, &task, client.update_task_final_with_cancellation(
-                        cx, &cancellation, &task, inputs,
-                    )).await?.map_err(super::managed_error)?;
+                    let result = clock
+                        .until(
+                            cx,
+                            &task,
+                            client.update_task_final_with_cancellation(
+                                cx,
+                                &cancellation,
+                                &task,
+                                inputs,
+                            ),
+                        )
+                        .await?
+                        .map_err(super::managed_error)?;
                     output.write_event(cx, "update-acknowledged", &result)
                 }
-                TaskAction::Watch { max_events, .. } => crate::task_poll::watch(
-                    cx, &output, budget, &task_id, task, *max_events,
-                    ManagedPollRead { cx, client, cancellation: &cancellation, task_id: task_id.clone() },
-                ).await,
-                TaskAction::Cancel { .. } => unreachable!("cancel returned without reading a snapshot"),
+                TaskAction::Watch { max_events, .. } => {
+                    crate::task_poll::watch(
+                        cx,
+                        &output,
+                        budget,
+                        &task_id,
+                        task,
+                        *max_events,
+                        ManagedPollRead {
+                            cx,
+                            client,
+                            cancellation: &cancellation,
+                            task_id: task_id.clone(),
+                        },
+                    )
+                    .await
+                }
+                TaskAction::Cancel { .. } => {
+                    unreachable!("cancel returned without reading a snapshot")
+                }
             }
         };
         authorized.terminal.wait(cx, &cancellation, operation).await
@@ -142,10 +219,19 @@ impl crate::task_poll::TaskPollRead for ManagedPollRead<'_> {
     fn read<'a>(
         &'a mut self,
         _remaining: std::time::Duration,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = McpResult<fastmcp_protocol::tasks_extension::Task>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = McpResult<fastmcp_protocol::tasks_extension::Task>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async move {
-            self.client.get_task_final_with_cancellation(self.cx, self.cancellation, self.task_id.clone())
-                .await.map(|result| result.task).map_err(super::managed_error)
+            self.client
+                .get_task_final_with_cancellation(self.cx, self.cancellation, self.task_id.clone())
+                .await
+                .map(|result| result.task)
+                .map_err(super::managed_error)
         })
     }
 }
@@ -189,39 +275,54 @@ impl LiveWatch<'_> {
                 self.last_read = std::time::Instant::now();
                 let Some(previous) = self.latest.as_ref() else {
                     self.clock = crate::task_poll::start(
-                        self.cx, self.output, self.budget, self.expected, task,
+                        self.cx,
+                        self.output,
+                        self.budget,
+                        self.expected,
+                        task,
                     )?;
                     self.latest = Some(task.clone());
                     return Ok(self.clock.is_none());
                 };
-                let clock = self.clock.as_mut().ok_or_else(|| McpError::internal_error(
-                    "OAuth Task watch lost its observation clock",
-                ))?;
+                let clock = self.clock.as_mut().ok_or_else(|| {
+                    McpError::internal_error("OAuth Task watch lost its observation clock")
+                })?;
                 clock.accept(self.cx, previous, task)?;
                 let output = clock.output(self.cx, task, self.output)?;
                 if self.reconnect_ack_pending {
                     output.write_event(
-                        self.cx, "watch-reconnected",
+                        self.cx,
+                        "watch-reconnected",
                         &serde_json::json!({"attempt": self.reconnects, "task": task}),
                     )?;
                     self.reconnect_ack_pending = false;
                 }
                 let finished = crate::reconcile_task_snapshot(
-                    self.cx, &output, previous, task, &mut self.updates, self.max_events,
+                    self.cx,
+                    &output,
+                    previous,
+                    task,
+                    &mut self.updates,
+                    self.max_events,
                 )?;
                 self.latest = Some(task.clone());
                 Ok(finished)
             }
             ManagedTaskWatchEvent::Acknowledged(accepted) => {
                 crate::validate_task_watch_acknowledgement(accepted, self.expected)?;
-                let task = self.latest.as_ref().ok_or_else(|| McpError::invalid_request(
-                    "OAuth Task watch acknowledged before its initial snapshot",
-                ))?;
-                let clock = self.clock.as_mut().ok_or_else(|| McpError::internal_error(
-                    "OAuth Task watch lost its observation clock",
-                ))?;
-                clock.output(self.cx, task, self.output)?
-                    .write_event(self.cx, "watch-acknowledged", accepted)?;
+                let task = self.latest.as_ref().ok_or_else(|| {
+                    McpError::invalid_request(
+                        "OAuth Task watch acknowledged before its initial snapshot",
+                    )
+                })?;
+                let clock = self.clock.as_mut().ok_or_else(|| {
+                    McpError::internal_error("OAuth Task watch lost its observation clock")
+                })?;
+                clock.output(self.cx, task, self.output)?.write_event(
+                    self.cx,
+                    "watch-acknowledged",
+                    accepted,
+                )?;
                 self.reconnect_ack_pending = self.reconnects > 0;
                 Ok(false)
             }
@@ -240,33 +341,52 @@ async fn watch_live(
     cancellation: &fastmcp_core::McpRequestCancellation,
 ) -> McpResult<()> {
     let mut state = LiveWatch {
-        cx, output, budget, expected: &task_id, max_events,
-        latest: None, clock: None, last_read: std::time::Instant::now(),
-        updates: 0, reconnects: 0, reconnect_ack_pending: false,
-        finished: false, error: None,
+        cx,
+        output,
+        budget,
+        expected: &task_id,
+        max_events,
+        latest: None,
+        clock: None,
+        last_read: std::time::Instant::now(),
+        updates: 0,
+        reconnects: 0,
+        reconnect_ack_pending: false,
+        finished: false,
+        error: None,
     };
     loop {
-        let remaining = if let (Some(clock), Some(task)) = (state.clock.as_mut(), state.latest.as_ref()) {
-            let delay = reconnect_delay(task, state.last_read.elapsed())?;
-            if !delay.is_zero() {
-                clock.until(cx, task, crate::wait_for_task_poll_delay(cx, budget, delay)).await??;
-            }
-            // A reconnect cannot spend more than the previous snapshot's live
-            // retention, including renewal/discovery before its first GET.
-            // This conservative outer cap remains fixed for that invocation;
-            // authoritative TTL extensions can only help a later invocation.
-            clock.remaining(cx, task)?
-        } else {
-            budget.remaining()?
-        };
+        let remaining =
+            if let (Some(clock), Some(task)) = (state.clock.as_mut(), state.latest.as_ref()) {
+                let delay = reconnect_delay(task, state.last_read.elapsed())?;
+                if !delay.is_zero() {
+                    clock
+                        .until(cx, task, crate::wait_for_task_poll_delay(cx, budget, delay))
+                        .await??;
+                }
+                // A reconnect cannot spend more than the previous snapshot's live
+                // retention, including renewal/discovery before its first GET.
+                // This conservative outer cap remains fixed for that invocation;
+                // authoritative TTL extensions can only help a later invocation.
+                clock.remaining(cx, task)?
+            } else {
+                budget.remaining()?
+            };
         let result = {
             let mut observer = |event: ManagedTaskWatchEvent<'_>| state.observe(event);
             asupersync::time::timeout(
-                cx.now(), remaining,
+                cx.now(),
+                remaining,
                 Box::pin(client.observe_task_final_with_cancellation(
-                    cx, cancellation, task_id.clone(), 16_384, 128 * 1024 * 1024, &mut observer,
+                    cx,
+                    cancellation,
+                    task_id.clone(),
+                    16_384,
+                    128 * 1024 * 1024,
+                    &mut observer,
                 )),
-            ).await
+            )
+            .await
         };
         if let Some(error) = state.error.take() {
             return Err(error);
@@ -310,8 +430,12 @@ mod tests {
 
     fn parse(arguments: &[&str], global_first: bool) -> (TaskConnection, TaskAction) {
         let flags = [
-            "--http-url", "https://mcp.example/mcp",
-            "--oauth-client-id", "native-client", "--oauth-issuer", "https://issuer.example",
+            "--http-url",
+            "https://mcp.example/mcp",
+            "--oauth-client-id",
+            "native-client",
+            "--oauth-issuer",
+            "https://issuer.example",
         ];
         let mut argv = vec!["fastmcp", "tasks"];
         if global_first {
@@ -321,7 +445,9 @@ mod tests {
         if !global_first {
             argv.extend(flags);
         }
-        let crate::Commands::Tasks { connection, action } = crate::Cli::try_parse_from(argv).unwrap().command else {
+        let crate::Commands::Tasks { connection, action } =
+            crate::Cli::try_parse_from(argv).unwrap().command
+        else {
             panic!("Tasks command");
         };
         (connection, action)
@@ -346,8 +472,15 @@ mod tests {
             }
         }
         // Non-OAuth task commands retain the 30-second default.
-        let crate::Commands::Tasks { connection: plain, .. } = crate::Cli::try_parse_from([
-            "fastmcp", "tasks", "get", "task-1", "--http-url", "https://mcp.example/mcp",
+        let crate::Commands::Tasks {
+            connection: plain, ..
+        } = crate::Cli::try_parse_from([
+            "fastmcp",
+            "tasks",
+            "get",
+            "task-1",
+            "--http-url",
+            "https://mcp.example/mcp",
         ])
         .unwrap()
         .command
@@ -369,18 +502,32 @@ mod tests {
                 3 => connection.websocket_url = Some("wss://other.example/mcp".to_owned()),
                 4 => connection.server_arg.push("unstarted-argument".to_owned()),
                 5 => connection.oauth.oauth_issuer = Some("http://issuer.example".to_owned()),
-                6 => connection.oauth.oauth_scope = vec!["tasks:read".to_owned(), "tasks:read".to_owned()],
+                6 => {
+                    connection.oauth.oauth_scope =
+                        vec!["tasks:read".to_owned(), "tasks:read".to_owned()]
+                }
                 _ => unreachable!(),
             }
-            assert!(validate(&connection, &action).is_err(), "changed authority {change}");
+            assert!(
+                validate(&connection, &action).is_err(),
+                "changed authority {change}"
+            );
         }
         let (connection, _) = parse(&["get", "task-1"], false);
         for (input_file, interactive_input) in [(None, false), (Some("unopened".into()), true)] {
-            let action = TaskAction::Update { task_id: "task-1".to_owned(), input_file, interactive_input };
+            let action = TaskAction::Update {
+                task_id: "task-1".to_owned(),
+                input_file,
+                interactive_input,
+            };
             assert!(validate(&connection, &action).is_err());
         }
         for max_events in [0, 10_001] {
-            let action = TaskAction::Watch { task_id: "task-1".to_owned(), poll: false, max_events };
+            let action = TaskAction::Watch {
+                task_id: "task-1".to_owned(),
+                poll: false,
+                max_events,
+            };
             assert!(validate(&connection, &action).is_err());
         }
     }
@@ -400,8 +547,16 @@ mod tests {
             vec!["--legacy-sse-url", "https://mcp.example/sse"],
         ] {
             let mut arguments = vec![
-                "fastmcp", "tasks", "get", "task-1", "--http-url", "https://mcp.example/mcp",
-                "--oauth-client-id", "native-client", "--oauth-issuer", "https://issuer.example",
+                "fastmcp",
+                "tasks",
+                "get",
+                "task-1",
+                "--http-url",
+                "https://mcp.example/mcp",
+                "--oauth-client-id",
+                "native-client",
+                "--oauth-issuer",
+                "https://issuer.example",
             ];
             arguments.extend(extra);
             assert!(crate::Cli::try_parse_from(arguments).is_err());
@@ -417,12 +572,27 @@ mod tests {
             "lastUpdatedAt":"2090-01-01T00:00:00Z", "ttlMs":null,
         });
         let task = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(reconnect_delay(&task, Duration::ZERO).unwrap(), Duration::from_secs(1));
-        assert_eq!(reconnect_delay(&task, Duration::from_millis(250)).unwrap(), Duration::from_millis(750));
-        assert_eq!(reconnect_delay(&task, Duration::from_secs(2)).unwrap(), Duration::ZERO);
+        assert_eq!(
+            reconnect_delay(&task, Duration::ZERO).unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            reconnect_delay(&task, Duration::from_millis(250)).unwrap(),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            reconnect_delay(&task, Duration::from_secs(2)).unwrap(),
+            Duration::ZERO
+        );
         value["pollIntervalMs"] = serde_json::json!(2500);
         let task = serde_json::from_value(value).unwrap();
-        assert_eq!(reconnect_delay(&task, Duration::from_secs(1)).unwrap(), Duration::from_millis(1500));
-        assert_eq!(reconnect_delay(&task, Duration::from_secs(3)).unwrap(), Duration::ZERO);
+        assert_eq!(
+            reconnect_delay(&task, Duration::from_secs(1)).unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            reconnect_delay(&task, Duration::from_secs(3)).unwrap(),
+            Duration::ZERO
+        );
     }
 }

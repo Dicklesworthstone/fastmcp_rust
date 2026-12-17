@@ -589,12 +589,9 @@ mod construction_tests {
                 // caller-supplied token, so a never-refusing checkpoint leaves
                 // the subject unchanged.
                 let admit = || Ok(());
-                let mut call = std::pin::pin!(handlers.invoke_embedded_input_request_async(
-                    &cx,
-                    "selected",
-                    request,
-                    &admit,
-                ));
+                let mut call = std::pin::pin!(
+                    handlers.invoke_embedded_input_request_async(&cx, "selected", request, &admit,)
+                );
                 let Poll::Ready(Err(error)) =
                     call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
                 else {

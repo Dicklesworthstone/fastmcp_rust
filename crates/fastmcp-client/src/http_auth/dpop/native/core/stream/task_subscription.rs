@@ -474,9 +474,8 @@ impl StreamDecoder<DpopTaskSubscriptionEvent> for TaskSubscriptionDecoder {
                     DpopTaskSubscriptionEvent::Task(notification)
                 } else {
                     let params = source.ok_or(ManagedCoreError::InvalidResponse)?;
-                    let notification =
-                        ServerNotification::decode_with_raw_params(&request, params)
-                            .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
+                    let notification = ServerNotification::decode_with_raw_params(&request, params)
+                        .map_err(|_| ManagedCoreError::UnexpectedNotification)?;
                     let ServerNotification::SubscriptionsAcknowledged(ack) = notification else {
                         return Err(ManagedCoreError::UnexpectedNotification.into());
                     };

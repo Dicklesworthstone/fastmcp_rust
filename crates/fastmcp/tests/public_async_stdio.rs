@@ -2470,28 +2470,43 @@ while IFS= read -r unexpected; do exit 34; done
             respond: F,
         ) -> modern::McpResult<modern::FinalCoreResult>
         where
-            F: for<'a> FnMut(&'a Cx, &'a modern::InputRequiredResult) -> modern::MrtrResponderFuture<'a>,
+            F: for<'a> FnMut(
+                &'a Cx,
+                &'a modern::InputRequiredResult,
+            ) -> modern::MrtrResponderFuture<'a>,
         {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             match method {
                 "tools/call" => {
                     client
                         .call_tool_with_async_mrtr_retry(
-                            cx, cancellation, deadline, "echo", json!({"subject": "retained"}), respond,
+                            cx,
+                            cancellation,
+                            deadline,
+                            "echo",
+                            json!({"subject": "retained"}),
+                            respond,
                         )
                         .await
                 }
                 "resources/read" => {
                     client
                         .read_resource_with_async_mrtr_retry(
-                            cx, cancellation, deadline, "test://retained", respond,
+                            cx,
+                            cancellation,
+                            deadline,
+                            "test://retained",
+                            respond,
                         )
                         .await
                 }
                 "prompts/get" => {
                     client
                         .get_prompt_with_async_mrtr_retry(
-                            cx, cancellation, deadline, "greet",
+                            cx,
+                            cancellation,
+                            deadline,
+                            "greet",
                             HashMap::from([("subject".to_owned(), "retained".to_owned())]),
                             respond,
                         )
@@ -2776,10 +2791,7 @@ while IFS= read -r unexpected; do exit 65; done
         fn responses(input: &modern::InputRequiredResult) -> modern::MrtrInputResponses {
             assert_eq!(input.request_state(), Some("task-continuation"));
             assert!(input.input_requests().unwrap().get("roots-input").is_some());
-            modern::MrtrInputResponses::from([(
-                "roots-input".to_owned(),
-                json!({"roots": []}),
-            )])
+            modern::MrtrInputResponses::from([("roots-input".to_owned(), json!({"roots": []}))])
         }
 
         fn async_response<'a>(
@@ -2821,7 +2833,9 @@ while IFS= read -r unexpected; do exit 65; done
                         "_meta": {"example.test/receipt": "retained"},
                     })
                 };
-                let mut script = [DISCOVER, r#"
+                let mut script = [
+                    DISCOVER,
+                    r#"
 read_request
 case "$request" in *'"method":"tools/call"'*) ;; *) exit 70 ;; esac
 case "$request" in *'"name":"interactive-task"'*) ;; *) exit 71 ;; esac
@@ -2829,9 +2843,12 @@ case "$request" in *'"arguments":{"subject":"retained"}'*) ;; *) exit 72 ;; esac
 case "$request" in *'"io.modelcontextprotocol/tasks":{}'*) ;; *) exit 73 ;; esac
 case "$request" in *'"requestState"'*|*'"inputResponses"'*) exit 74 ;; esac
 printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$3"
-"#].concat();
+"#,
+                ]
+                .concat();
                 if handled {
-                    script.push_str(r#"
+                    script.push_str(
+                        r#"
 read_request
 case "$request" in *'"method":"tools/call"'*) ;; *) exit 75 ;; esac
 case "$request" in *'"name":"interactive-task"'*) ;; *) exit 76 ;; esac
@@ -2840,14 +2857,17 @@ case "$request" in *'"io.modelcontextprotocol/tasks":{}'*) ;; *) exit 78 ;; esac
 case "$request" in *'"requestState":"task-continuation"'*) ;; *) exit 79 ;; esac
 case "$request" in *'"inputResponses":{"roots-input":{"roots":[]}}'*) ;; *) exit 80 ;; esac
 printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$2"
-"#);
+"#,
+                    );
                 }
-                script.push_str(r#"
+                script.push_str(
+                    r#"
 read_request
 case "$request" in *'"method":"server/discover"'*) ;; *) exit 81 ;; esac
 printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"
 while IFS= read -r unexpected; do exit 82; done
-"#);
+"#,
+                );
                 let calls = Arc::new(AtomicUsize::new(0));
                 let mut builder = modern::ClientBuilder::new()
                     .capabilities(serde_json::from_value(json!({"roots": {}})).unwrap());
@@ -2899,18 +2919,20 @@ while IFS= read -r unexpected; do exit 82; done
                 let cancellation = modern::McpRequestCancellation::new();
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 let outcome = match mode {
-                    "sync" => require_send(client.call_tool_outcome_with_mrtr_retry(
-                        &cx,
-                        &cancellation,
-                        deadline,
-                        "interactive-task",
-                        json!({"subject": "retained"}),
-                        |input| {
-                            calls.fetch_add(1, Ordering::AcqRel);
-                            Ok(responses(input))
-                        },
-                    ))
-                    .await,
+                    "sync" => {
+                        require_send(client.call_tool_outcome_with_mrtr_retry(
+                            &cx,
+                            &cancellation,
+                            deadline,
+                            "interactive-task",
+                            json!({"subject": "retained"}),
+                            |input| {
+                                calls.fetch_add(1, Ordering::AcqRel);
+                                Ok(responses(input))
+                            },
+                        ))
+                        .await
+                    }
                     "async" => {
                         let calls = Arc::clone(&calls);
                         require_send(client.call_tool_outcome_with_async_mrtr_retry(
@@ -2919,19 +2941,19 @@ while IFS= read -r unexpected; do exit 82; done
                             deadline,
                             "interactive-task",
                             json!({"subject": "retained"}),
-                            move |caller, input| {
-                                async_response(caller, input, Arc::clone(&calls))
-                            },
+                            move |caller, input| async_response(caller, input, Arc::clone(&calls)),
                         ))
                         .await
                     }
-                    _ => require_send(client.call_tool_outcome_with_handlers(
-                        &cx,
-                        &cancellation,
-                        "interactive-task",
-                        json!({"subject": "retained"}),
-                    ))
-                    .await,
+                    _ => {
+                        require_send(client.call_tool_outcome_with_handlers(
+                            &cx,
+                            &cancellation,
+                            "interactive-task",
+                            json!({"subject": "retained"}),
+                        ))
+                        .await
+                    }
                 }
                 .unwrap();
                 let retained = match outcome {
@@ -2952,10 +2974,12 @@ while IFS= read -r unexpected; do exit 82; done
                     }
                     modern::FinalToolCallOutcome::InputRequired(result) if !handled => {
                         serde_json::from_str(
-                            &fastmcp_rust::CoreResult::Final(modern::FinalCoreResult::ToolsCallInputRequired {
-                                result,
-                                diagnostic: None,
-                            })
+                            &fastmcp_rust::CoreResult::Final(
+                                modern::FinalCoreResult::ToolsCallInputRequired {
+                                    result,
+                                    diagnostic: None,
+                                },
+                            )
                             .encode()
                             .unwrap(),
                         )
@@ -2967,7 +2991,9 @@ while IFS= read -r unexpected; do exit 82; done
                 assert_eq!(calls.load(Ordering::Acquire), usize::from(handled));
                 // This sentinel rejects implicit Task polling, cancellation,
                 // or replay before the caller's independent next operation.
-                require_send(client.ping_with_cx(&cx, &cancellation)).await.unwrap();
+                require_send(client.ping_with_cx(&cx, &cancellation))
+                    .await
+                    .unwrap();
                 client.close_with_cx(&cx).await.unwrap();
                 assert!(cx.checkpoint().is_ok());
             });

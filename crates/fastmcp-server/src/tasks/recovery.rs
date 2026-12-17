@@ -511,7 +511,8 @@ impl FinalTaskSupervisionProbe {
     /// A Task cancellation wake is distinct from storage progress. The active
     /// supervisor retains it while a post-poll proof is suspended or parked.
     pub(super) fn cancellation_notified(&self) -> bool {
-        self.cancellation_notified.load(TaskServiceOrdering::Acquire)
+        self.cancellation_notified
+            .load(TaskServiceOrdering::Acquire)
     }
 
     pub(super) fn poll(
@@ -530,7 +531,9 @@ impl FinalTaskSupervisionProbe {
                 Poll::Ready(Ok(FinalTaskSupervisionState::Active {
                     cancellation_requested: false,
                 }))
-            ) && self.cancellation_notified.load(TaskServiceOrdering::Acquire)
+            ) && self
+                .cancellation_notified
+                .load(TaskServiceOrdering::Acquire)
             {
                 // Intent may have been sampled before the post-read proof
                 // suspended. A cancellation wake invalidates that false
@@ -671,9 +674,7 @@ impl FinalTaskSupervisionProbe {
             return Ok(Some(FinalTaskSupervisionState::Inactive));
         }
         let expected = guard.execution_authorization.as_ref().ok_or_else(|| {
-            McpError::internal_error(
-                "Final task handoff has no execution authorization binding",
-            )
+            McpError::internal_error("Final task handoff has no execution authorization binding")
         })?;
         if guard.execution_revoked.load(TaskServiceOrdering::Acquire)
             || expected
@@ -1004,11 +1005,15 @@ impl FinalTaskRuntime {
         mut snapshot: FinalTaskSnapshot,
     ) -> McpResult<FinalTaskSnapshot> {
         let live = || ctx.ensure_live().map_err(|_| McpError::request_cancelled());
-        if matches!(snapshot.task(), FinalTask::Working(_) | FinalTask::InputRequired { .. }) {
+        if matches!(
+            snapshot.task(),
+            FinalTask::Working(_) | FinalTask::InputRequired { .. }
+        ) {
             live()?;
             let expired = control::await_control_read(
                 ctx,
-                self.store.expire_task_execution_if_current_with_cx(ctx.cx(), &snapshot),
+                self.store
+                    .expire_task_execution_if_current_with_cx(ctx.cx(), &snapshot),
                 live,
             )
             .await?;
@@ -1144,9 +1149,7 @@ impl FinalTaskRuntime {
                 break;
             }
         }
-        if expired_work
-            && let Some(task_id) = recovery_cursor.as_ref()
-        {
+        if expired_work && let Some(task_id) = recovery_cursor.as_ref() {
             self.signal_task_service(task_id.clone());
         }
         // Keep the cursor even when every candidate lost its comparison. The
@@ -1511,7 +1514,10 @@ impl FinalTaskRuntime {
                 break;
             }
             let current = caller
-                .read(self.store.get_task_access_metadata_with_cx(caller.cx(), task_id))
+                .read(
+                    self.store
+                        .get_task_access_metadata_with_cx(caller.cx(), task_id),
+                )
                 .await;
             if !current.is_ok_and(|current| {
                 current.is_some_and(|current| {
@@ -1627,35 +1633,36 @@ impl FinalTaskExecutionGuard {
         CallerContextFuture::new(&caller, async {
             let store = &self.runtime.store;
             let operation = match (settlement, restoration) {
-                (FinalTaskDispatchSettlement::Finish, _) => {
-                    store.finish_handoff_dispatch_for_owner_if_current_with_cx(
+                (FinalTaskDispatchSettlement::Finish, _) => store
+                    .finish_handoff_dispatch_for_owner_if_current_with_cx(
                         &caller,
                         &self.task_id,
                         self.generation,
                         &self.owner_id,
                         fence,
-                    )
-                }
-                (FinalTaskDispatchSettlement::Restore, FinalTaskHandoffRestoration::Initial(work)) => {
-                    store.restore_initial_work_for_owner_if_current_with_cx(
-                        &caller,
-                        &self.task_id,
-                        self.generation,
-                        &self.owner_id,
-                        fence,
-                        work,
-                    )
-                }
-                (FinalTaskDispatchSettlement::Restore, FinalTaskHandoffRestoration::Resumed(inputs)) => {
-                    store.restore_input_for_owner_if_current_with_cx(
-                        &caller,
-                        &self.task_id,
-                        self.generation,
-                        &self.owner_id,
-                        fence,
-                        inputs,
-                    )
-                }
+                    ),
+                (
+                    FinalTaskDispatchSettlement::Restore,
+                    FinalTaskHandoffRestoration::Initial(work),
+                ) => store.restore_initial_work_for_owner_if_current_with_cx(
+                    &caller,
+                    &self.task_id,
+                    self.generation,
+                    &self.owner_id,
+                    fence,
+                    work,
+                ),
+                (
+                    FinalTaskDispatchSettlement::Restore,
+                    FinalTaskHandoffRestoration::Resumed(inputs),
+                ) => store.restore_input_for_owner_if_current_with_cx(
+                    &caller,
+                    &self.task_id,
+                    self.generation,
+                    &self.owner_id,
+                    fence,
+                    inputs,
+                ),
             };
             await_recovery_store_while(&caller, operation, true, || {
                 if FinalTaskLeaseRenewal::expired(self) {
@@ -1861,11 +1868,7 @@ impl FinalTaskHandoffExecutor {
                 // These local checks also run while a retained proof or
                 // renewal is parked. A silent provider cannot hide expiry,
                 // caller cancellation, or an already committed worker write.
-                match std::task::ready!(Self::poll_maintenance_local_checkpoint(
-                    cx,
-                    guard,
-                    task,
-                )) {
+                match std::task::ready!(Self::poll_maintenance_local_checkpoint(cx, guard, task,)) {
                     Ok(true) => {}
                     Ok(false) => return Poll::Ready(Ok(())),
                     Err(error) => return Poll::Ready(Err(error)),
@@ -2005,8 +2008,7 @@ impl FinalTaskHandoffExecutor {
             return Poll::Ready(Err(worker::worker_outcome_unknown()));
         }
         Poll::Ready(
-            FinalTaskSupervisionProbe::terminal(cx, guard)
-                .map(|terminal| terminal.is_none()),
+            FinalTaskSupervisionProbe::terminal(cx, guard).map(|terminal| terminal.is_none()),
         )
     }
 
@@ -2021,21 +2023,19 @@ impl FinalTaskHandoffExecutor {
         supervision: &mut FinalTaskSupervisionProbe,
         task: &mut std::task::Context<'_>,
     ) -> Poll<McpResult<bool>> {
-        match std::task::ready!(Self::poll_maintenance_local_checkpoint(
-            cx,
-            guard,
-            task,
-        )) {
+        match std::task::ready!(Self::poll_maintenance_local_checkpoint(cx, guard, task,)) {
             Ok(true) => {}
             result => return Poll::Ready(result),
         }
-        Poll::Ready(match std::task::ready!(supervision.poll(cx, guard, cancellation_wake, task)) {
-            Ok(FinalTaskSupervisionState::Active {
-                cancellation_requested,
-            }) => Ok(!cancellation_requested),
-            Ok(FinalTaskSupervisionState::Inactive) => Ok(false),
-            Err(error) => Err(error),
-        })
+        Poll::Ready(
+            match std::task::ready!(supervision.poll(cx, guard, cancellation_wake, task)) {
+                Ok(FinalTaskSupervisionState::Active {
+                    cancellation_requested,
+                }) => Ok(!cancellation_requested),
+                Ok(FinalTaskSupervisionState::Inactive) => Ok(false),
+                Err(error) => Err(error),
+            },
+        )
     }
 
     /// Renews only the guard's exact owner/fence and returns its next bounded

@@ -54,7 +54,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for NativeInput<R> {
             // A chunk of spaces alone leaves the previous prefix intact.
             for &byte in buffer.filled().iter().skip(start).rev() {
                 if byte == b'\n' || !byte.is_ascii_whitespace() {
-                    self.partial_document.store(byte != b'\n', Ordering::Relaxed);
+                    self.partial_document
+                        .store(byte != b'\n', Ordering::Relaxed);
                     break;
                 }
             }
@@ -205,7 +206,9 @@ impl ClientSender {
     pub(super) fn outbound_codec(&self) -> Codec {
         let mut codec = Codec::new();
         if let Self::Memory(sender) = self {
-            let limit = sender.max_message_size().min(MAX_CLIENT_TRANSPORT_SOURCE_BYTES);
+            let limit = sender
+                .max_message_size()
+                .min(MAX_CLIENT_TRANSPORT_SOURCE_BYTES);
             codec.set_max_message_size(limit);
         }
         codec

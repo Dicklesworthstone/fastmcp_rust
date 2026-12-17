@@ -29,7 +29,9 @@ use fastmcp_core::persistent::{
 use fastmcp_core::restore::RestoreError;
 use fastmcp_core::runtime::{CallerContextFuture, ProcessBoundToken, ProcessGenerationGuard};
 
-use super::super::identity::{EnterpriseIdentitySnapshotKey, EnterpriseOidcSubjectType, profile_digest};
+use super::super::identity::{
+    EnterpriseIdentitySnapshotKey, EnterpriseOidcSubjectType, profile_digest,
+};
 use super::browser::{
     EnterpriseIdentityAssertionBackend, MAX_BROWSER_SESSION_BYTES, OidcBrowserAuthorizationLaunch,
     OidcBrowserConfiguration, OidcBrowserError, OidcBrowserFlowBinding, OidcBrowserLaunchOutcome,
@@ -37,8 +39,8 @@ use super::browser::{
 };
 use super::{
     ConfiguredTenant, MAX_FIELD_BYTES, MAX_FLOW_LIFETIME, OidcCallbackOutcome,
-    OidcCodeFlowConfiguration, OidcCodeFlowError, OidcCodeGrant, PreparedOidcAuthorization,
-    digest, live, vschar,
+    OidcCodeFlowConfiguration, OidcCodeFlowError, OidcCodeGrant, PreparedOidcAuthorization, digest,
+    live, vschar,
 };
 
 #[cfg(test)]
@@ -59,8 +61,16 @@ const RECORD_BYTES: usize =
     PREFIX.len() + 1 + 32 + 1 + 24 + 64 + 3 * CHALLENGE_BYTES + BROWSER_BINDING_BYTES;
 const AWAITING_RECORD_BYTES: usize = RECORD_BYTES + LAUNCH_RECORD_BYTES;
 const MAX_RECORD_ALLOCATION: usize = 2 * AWAITING_RECORD_BYTES;
-const CODE_RECORD_FIXED_BYTES: usize = PREFIX.len() + 1 + 32 + 36 + 64
-    + 2 * CHALLENGE_BYTES + BROWSER_BINDING_BYTES + LAUNCH_RECORD_BYTES + 32 + 4;
+const CODE_RECORD_FIXED_BYTES: usize = PREFIX.len()
+    + 1
+    + 32
+    + 36
+    + 64
+    + 2 * CHALLENGE_BYTES
+    + BROWSER_BINDING_BYTES
+    + LAUNCH_RECORD_BYTES
+    + 32
+    + 4;
 const MAX_CODE_RECORD_BYTES: usize = CODE_RECORD_FIXED_BYTES + MAX_FIELD_BYTES;
 const MAX_CODE_RECORD_ALLOCATION: usize = 2 * MAX_CODE_RECORD_BYTES;
 const MAX_BINDING_BYTES: usize = 16 * 1024;
@@ -109,11 +119,15 @@ impl fmt::Display for OidcPendingFlowError {
 impl std::error::Error for OidcPendingFlowError {}
 
 impl From<OidcCodeFlowError> for OidcPendingFlowError {
-    fn from(error: OidcCodeFlowError) -> Self { Self::CodeFlow(error) }
+    fn from(error: OidcCodeFlowError) -> Self {
+        Self::CodeFlow(error)
+    }
 }
 
 impl From<OidcBrowserError> for OidcPendingFlowError {
-    fn from(error: OidcBrowserError) -> Self { Self::Browser(error) }
+    fn from(error: OidcBrowserError) -> Self {
+        Self::Browser(error)
+    }
 }
 
 /// Current independent policy, identity snapshot, browser authority and store.
@@ -136,12 +150,22 @@ impl OidcPendingFlowStore {
     ) -> Result<Self, OidcPendingFlowError> {
         let binding = configuration_binding(&configuration, &snapshot, &browser)?;
         let process = ProcessGenerationGuard::installed()
-            .ok_or(OidcPendingFlowError::ProcessChanged)?.token();
-        process.verify().map_err(|_| OidcPendingFlowError::ProcessChanged)?;
+            .ok_or(OidcPendingFlowError::ProcessChanged)?
+            .token();
+        process
+            .verify()
+            .map_err(|_| OidcPendingFlowError::ProcessChanged)?;
         if store.is_quarantined() {
             return Err(OidcPendingFlowError::StoreUnavailable);
         }
-        Ok(Self { configuration, binding, snapshot, store, process, browser })
+        Ok(Self {
+            configuration,
+            binding,
+            snapshot,
+            store,
+            process,
+            browser,
+        })
     }
 
     /// Commits PreparedForLaunch without exposing launch bytes. The embedding
@@ -160,17 +184,33 @@ impl OidcPendingFlowStore {
         let clock = FlowClock::new(now);
         let pending = self.configuration.prepare(cx, now, lifetime)?;
         let browser_binding = Arc::new(self.browser.prepare_binding(
-            browser_session, pending.created_at, pending.expires_at,
+            browser_session,
+            pending.created_at,
+            pending.expires_at,
         )?);
         let custody = self.custody(
-            &clock, pending.created_at, pending.expires_at, browser_binding, None, None,
+            &clock,
+            pending.created_at,
+            pending.expires_at,
+            browser_binding,
+            None,
+            None,
         )?;
         let record = encode_pending(&pending, self.binding, &custody.browser_binding, None)?;
         let deadline = custody.deadline(cx, deadline)?;
-        let revision = self.store.create(cx, record, deadline).await.map_err(store_error)?;
+        let revision = self
+            .store
+            .create(cx, record, deadline)
+            .await
+            .map_err(store_error)?;
         check_runtime(cx)?;
         custody.check()?;
-        Ok(PersistedOidcAuthorization { pending, revision, binding: self.binding, custody })
+        Ok(PersistedOidcAuthorization {
+            pending,
+            revision,
+            binding: self.binding,
+            custody,
+        })
     }
 
     /// Restores an unattempted PreparedForLaunch or verified AwaitingCallback
@@ -184,16 +224,26 @@ impl OidcPendingFlowStore {
         deadline: Time,
     ) -> Result<PersistedOidcAuthorization, OidcPendingFlowError> {
         check_runtime(cx)?;
-        self.process.verify().map_err(|_| OidcPendingFlowError::ProcessChanged)?;
+        self.process
+            .verify()
+            .map_err(|_| OidcPendingFlowError::ProcessChanged)?;
         let clock = FlowClock::new(now);
-        let record = self.store.read(cx, &revision, deadline).await.map_err(store_error)?;
+        let record = self
+            .store
+            .read(cx, &revision, deadline)
+            .await
+            .map_err(store_error)?;
         let (pending, browser_binding, launch) =
             decode_pending(&record, self.binding, &self.configuration)?;
         if let Some(launch) = launch {
             admit_launch_revision(&launch, &revision, 1)?;
             let expected = OidcBrowserAuthorizationLaunch::new(
-                &pending, &self.browser, &browser_binding, launch.capability,
-                self.binding, launch.deadline,
+                &pending,
+                &self.browser,
+                &browser_binding,
+                launch.capability,
+                self.binding,
+                launch.deadline,
             )?;
             if expected.request_digest() != launch.request_digest
                 || launch.target_digest != pending.target_digest
@@ -202,12 +252,21 @@ impl OidcPendingFlowStore {
             }
         }
         let custody = self.custody(
-            &clock, pending.created_at, pending.expires_at,
-            Arc::new(browser_binding), launch, None,
+            &clock,
+            pending.created_at,
+            pending.expires_at,
+            Arc::new(browser_binding),
+            launch,
+            None,
         )?;
         check_runtime(cx)?;
         custody.check()?;
-        Ok(PersistedOidcAuthorization { pending, revision, binding: self.binding, custody })
+        Ok(PersistedOidcAuthorization {
+            pending,
+            revision,
+            binding: self.binding,
+            custody,
+        })
     }
 
     /// Restores CodeReady, including its verified launch and callback receipt
@@ -221,14 +280,21 @@ impl OidcPendingFlowStore {
         deadline: Time,
     ) -> Result<OidcCodeGrant, OidcPendingFlowError> {
         check_runtime(cx)?;
-        self.process.verify().map_err(|_| OidcPendingFlowError::ProcessChanged)?;
+        self.process
+            .verify()
+            .map_err(|_| OidcPendingFlowError::ProcessChanged)?;
         let clock = FlowClock::new(now);
-        let record = self.store.read(cx, &revision, deadline).await.map_err(store_error)?;
+        let record = self
+            .store
+            .read(cx, &revision, deadline)
+            .await
+            .map_err(store_error)?;
         let (mut grant, flow_created_at, browser_binding, launch, callback_receipt) =
             decode_code_ready(&record, self.binding, &self.configuration)?;
         admit_launch_revision(&launch, &revision, 2)?;
         let expected = self.browser.request_digest(
-            &browser_binding, self.configuration.authorization_endpoint.as_str(),
+            &browser_binding,
+            self.configuration.authorization_endpoint.as_str(),
             &OidcBrowserRequestBinding {
                 capability: launch.capability,
                 policy_binding: self.binding,
@@ -244,8 +310,12 @@ impl OidcPendingFlowStore {
         }
         live(grant.created_at, grant.expires_at, clock.now()?)?;
         let custody = self.custody(
-            &clock, flow_created_at, grant.expires_at, Arc::new(browser_binding),
-            Some(launch), Some(callback_receipt),
+            &clock,
+            flow_created_at,
+            grant.expires_at,
+            Arc::new(browser_binding),
+            Some(launch),
+            Some(callback_receipt),
         )?;
         check_runtime(cx)?;
         custody.check()?;
@@ -264,10 +334,14 @@ impl OidcPendingFlowStore {
         callback_receipt: Option<[u8; 32]>,
     ) -> Result<OidcFlowCustodyGuard, OidcPendingFlowError> {
         live(created_at, expires_at, clock.now()?)?;
-        self.browser.admit_binding(&browser_binding, created_at, expires_at)?;
-        let remaining = expires_at.duration_since(clock.wall)
+        self.browser
+            .admit_binding(&browser_binding, created_at, expires_at)?;
+        let remaining = expires_at
+            .duration_since(clock.wall)
             .map_err(|_| OidcPendingFlowError::Expired)?;
-        let valid_until = clock.monotonic.checked_add(remaining)
+        let valid_until = clock
+            .monotonic
+            .checked_add(remaining)
             .ok_or(OidcPendingFlowError::Expired)?;
         Ok(OidcFlowCustodyGuard {
             store: Arc::clone(&self.store),
@@ -297,8 +371,12 @@ pub struct PersistedOidcAuthorization {
 }
 
 impl PersistedOidcAuthorization {
-    pub const fn revision(&self) -> PersistentBlobRevision { self.revision }
-    pub fn expires_at(&self) -> SystemTime { self.pending.expires_at() }
+    pub const fn revision(&self) -> PersistentBlobRevision {
+        self.revision
+    }
+    pub fn expires_at(&self) -> SystemTime {
+        self.pending.expires_at()
+    }
 
     /// Performs at most one external browser start across concurrent owners.
     ///
@@ -319,7 +397,12 @@ impl PersistedOidcAuthorization {
         deadline: Time,
     ) -> Result<Self, OidcPendingFlowError> {
         let clock = FlowClock::new(now);
-        let Self { pending, revision, binding, mut custody } = self;
+        let Self {
+            pending,
+            revision,
+            binding,
+            mut custody,
+        } = self;
         if custody.launch.is_some() {
             return Err(OidcPendingFlowError::ConsumedOrChanged);
         }
@@ -328,16 +411,22 @@ impl PersistedOidcAuthorization {
         let caller = browser_caller(cx, deadline)?;
         // No secret remains in a claimed PreparedForLaunch record. Losing the
         // future after this commit can only abandon this authorization flow.
-        let claimed = custody.store.replace(
-            &caller, &revision, attempted_record(binding)?, deadline,
-        ).await.map_err(store_error)?;
+        let claimed = custody
+            .store
+            .replace(&caller, &revision, attempted_record(binding)?, deadline)
+            .await
+            .map_err(store_error)?;
         let result = async {
             custody.check()?;
             let admitted = browser_caller(&caller, deadline)?;
             live(pending.created_at, pending.expires_at, clock.now()?)?;
             let request = OidcBrowserAuthorizationLaunch::new(
-                &pending, &custody.browser, &custody.browser_binding,
-                claimed, binding, deadline,
+                &pending,
+                &custody.browser,
+                &custody.browser_binding,
+                claimed,
+                binding,
+                deadline,
             )?;
             let request_digest = request.request_digest();
             let future = crate::http_auth::caller::with_caller(&admitted, || {
@@ -350,17 +439,22 @@ impl PersistedOidcAuthorization {
                     return Err(OidcPendingFlowError::LaunchNotCompleted);
                 }
             };
-            let receipt_digest = custody.browser.verify(
-                receipt, &custody.browser_binding, request_digest,
-            )?;
+            let receipt_digest =
+                custody
+                    .browser
+                    .verify(receipt, &custody.browser_binding, request_digest)?;
             custody.check()?;
             browser_caller(&caller, deadline)?;
             live(pending.created_at, pending.expires_at, clock.now()?)?;
             Ok::<_, OidcPendingFlowError>(OidcVerifiedBrowserLaunch {
-                capability: claimed, deadline, target_digest: pending.target_digest,
-                request_digest, receipt_digest,
+                capability: claimed,
+                deadline,
+                target_digest: pending.target_digest,
+                request_digest,
+                receipt_digest,
             })
-        }.await;
+        }
+        .await;
         let launch = match result {
             Ok(launch) => launch,
             Err(error) => {
@@ -368,11 +462,12 @@ impl PersistedOidcAuthorization {
                 return Err(error);
             }
         };
-        let record = encode_pending(
-            &pending, binding, &custody.browser_binding, Some(&launch),
-        )?;
-        let revision = custody.store.replace(&caller, &claimed, record, deadline)
-            .await.map_err(store_error)?;
+        let record = encode_pending(&pending, binding, &custody.browser_binding, Some(&launch))?;
+        let revision = custody
+            .store
+            .replace(&caller, &claimed, record, deadline)
+            .await
+            .map_err(store_error)?;
         let admitted = (|| -> Result<(), OidcPendingFlowError> {
             browser_caller(&caller, deadline)?;
             custody.check()?;
@@ -384,7 +479,12 @@ impl PersistedOidcAuthorization {
             return Err(error);
         }
         custody.launch = Some(launch);
-        Ok(Self { pending, revision, binding, custody })
+        Ok(Self {
+            pending,
+            revision,
+            binding,
+            custody,
+        })
     }
 
     /// Requires a verified launch and the exact selected browser session before
@@ -407,7 +507,12 @@ impl PersistedOidcAuthorization {
         deadline: Time,
     ) -> Result<OidcCallbackOutcome, OidcPendingFlowError> {
         let clock = FlowClock::new(received_at);
-        let Self { pending, revision, binding, mut custody } = self;
+        let Self {
+            pending,
+            revision,
+            binding,
+            mut custody,
+        } = self;
         let deadline = custody.deadline(cx, deadline)?;
         let Some(launch) = custody.launch else {
             custody.consume(cx, &revision, deadline).await?;
@@ -427,14 +532,21 @@ impl PersistedOidcAuthorization {
                 let callback_receipt = callback_receipt_digest(binding, &launch, grant)?;
                 custody.callback_receipt = Some(callback_receipt);
                 encode_code_ready(
-                    grant, flow_created_at, binding, &custody.browser_binding,
-                    &launch, callback_receipt,
+                    grant,
+                    flow_created_at,
+                    binding,
+                    &custody.browser_binding,
+                    &launch,
+                    callback_receipt,
                 )?
             }
             _ => consumed_record(binding)?,
         };
-        let committed = custody.store.replace(cx, &revision, record, deadline)
-            .await.map_err(store_error)?;
+        let committed = custody
+            .store
+            .replace(cx, &revision, record, deadline)
+            .await
+            .map_err(store_error)?;
         check_runtime(cx)?;
         custody.check()?;
         let mut outcome = outcome?;
@@ -484,7 +596,9 @@ impl OidcFlowCustodyGuard {
         Ok(())
     }
 
-    pub(super) fn valid_until(&self) -> Instant { self.valid_until }
+    pub(super) fn valid_until(&self) -> Instant {
+        self.valid_until
+    }
 
     pub(super) fn browser_launch_receipt_digest(&self) -> Option<&[u8; 32]> {
         self.launch.as_ref().map(|launch| &launch.receipt_digest)
@@ -497,9 +611,10 @@ impl OidcFlowCustodyGuard {
     pub(super) fn check(&self) -> Result<(), OidcCodeFlowError> {
         if self.store.is_quarantined()
             || self.process.verify().is_err()
-            || self.browser.admit_binding(
-                &self.browser_binding, self.created_at, self.expires_at,
-            ).is_err()
+            || self
+                .browser
+                .admit_binding(&self.browser_binding, self.created_at, self.expires_at)
+                .is_err()
         {
             return Err(OidcCodeFlowError::PersistentCustodyUnavailable);
         }
@@ -517,15 +632,20 @@ impl OidcFlowCustodyGuard {
         revision: &PersistentBlobRevision,
         deadline: Time,
     ) -> Result<(), OidcPendingFlowError> {
-        let launch = self.launch.as_ref().ok_or(OidcPendingFlowError::LaunchRequired)?;
+        let launch = self
+            .launch
+            .as_ref()
+            .ok_or(OidcPendingFlowError::LaunchRequired)?;
         if self.callback_receipt.is_none() || self.redemption_revision.is_some() {
             return Err(OidcPendingFlowError::InvalidRecord);
         }
         admit_launch_revision(launch, revision, 2)?;
         let deadline = self.deadline(cx, deadline)?;
-        let terminal = self.store.replace(
-            cx, revision, consumed_record(self.binding)?, deadline,
-        ).await.map_err(store_error)?;
+        let terminal = self
+            .store
+            .replace(cx, revision, consumed_record(self.binding)?, deadline)
+            .await
+            .map_err(store_error)?;
         check_runtime(cx)?;
         self.check()?;
         admit_launch_revision(launch, &terminal, 3)?;
@@ -539,15 +659,16 @@ impl OidcFlowCustodyGuard {
     /// response. The resulting guard retains no code, nonce, verifier, session
     /// or temporary credential lease. Signed assertion/exchange deadlines then
     /// govern use; the expired acquisition budget cannot become a new deadline.
-    pub(super) fn into_assertion_custody(
-        self,
-    ) -> Result<OidcAssertionCustody, OidcCodeFlowError> {
+    pub(super) fn into_assertion_custody(self) -> Result<OidcAssertionCustody, OidcCodeFlowError> {
         self.check()?;
-        let terminal_revision = self.redemption_revision
+        let terminal_revision = self
+            .redemption_revision
             .ok_or(OidcCodeFlowError::PersistentCustodyUnavailable)?;
-        let launch = self.launch
+        let launch = self
+            .launch
             .ok_or(OidcCodeFlowError::PersistentCustodyUnavailable)?;
-        let callback_receipt = self.callback_receipt
+        let callback_receipt = self
+            .callback_receipt
             .ok_or(OidcCodeFlowError::PersistentCustodyUnavailable)?;
         admit_launch_revision(&launch, &terminal_revision, 3)
             .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
@@ -556,11 +677,12 @@ impl OidcFlowCustodyGuard {
         flow.extend_from_slice(&terminal_revision.record_id());
         let flow_id = digest(&flow, MAX_BINDING_BYTES)?;
         let session_digest = digest(
-            self.browser_binding.session.as_str().as_bytes(), MAX_BROWSER_SESSION_BYTES,
+            self.browser_binding.session.as_str().as_bytes(),
+            MAX_BROWSER_SESSION_BYTES,
         )?;
-        let flow = super::super::replay::IdentityAssertionFlowEvidence::new(
-            flow_id, session_digest,
-        ).map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
+        let flow =
+            super::super::replay::IdentityAssertionFlowEvidence::new(flow_id, session_digest)
+                .map_err(|_| OidcCodeFlowError::PersistentCustodyUnavailable)?;
         Ok(OidcAssertionCustody {
             store: self.store,
             process: self.process,
@@ -580,8 +702,10 @@ impl OidcFlowCustodyGuard {
         deadline: Time,
     ) -> Result<(), OidcPendingFlowError> {
         let deadline = self.deadline(cx, deadline)?;
-        self.store.replace(cx, revision, consumed_record(self.binding)?, deadline)
-            .await.map_err(store_error)?;
+        self.store
+            .replace(cx, revision, consumed_record(self.binding)?, deadline)
+            .await
+            .map_err(store_error)?;
         check_runtime(cx)?;
         self.check()?;
         Ok(())
@@ -590,12 +714,17 @@ impl OidcFlowCustodyGuard {
     fn deadline(&self, cx: &Cx, requested: Time) -> Result<Time, OidcPendingFlowError> {
         self.check()?;
         let caller = check_runtime(cx)?;
-        let remaining = self.valid_until.checked_duration_since(Instant::now())
+        let remaining = self
+            .valid_until
+            .checked_duration_since(Instant::now())
             .ok_or(OidcPendingFlowError::Expired)?;
-        let nanos = u64::try_from(remaining.as_nanos())
-            .map_err(|_| OidcPendingFlowError::Expired)?;
+        let nanos =
+            u64::try_from(remaining.as_nanos()).map_err(|_| OidcPendingFlowError::Expired)?;
         let deadline = requested.min(caller.now().saturating_add_nanos(nanos));
-        let deadline = caller.budget().deadline.map_or(deadline, |limit| limit.min(deadline));
+        let deadline = caller
+            .budget()
+            .deadline
+            .map_or(deadline, |limit| limit.min(deadline));
         if caller.now() >= deadline || deadline == Time::MAX {
             return Err(OidcPendingFlowError::TimedOut);
         }
@@ -627,8 +756,10 @@ impl OidcFlowCustodyGuard {
                 self.check()?;
                 browser_caller(caller, deadline)?;
                 result.map(Ok)
-            }).await
-        }).await
+            })
+            .await
+        })
+        .await
     }
 }
 
@@ -672,9 +803,16 @@ struct FlowClock {
 }
 
 impl FlowClock {
-    fn new(wall: SystemTime) -> Self { Self { wall, monotonic: Instant::now() } }
+    fn new(wall: SystemTime) -> Self {
+        Self {
+            wall,
+            monotonic: Instant::now(),
+        }
+    }
     fn now(&self) -> Result<SystemTime, OidcPendingFlowError> {
-        self.wall.checked_add(self.monotonic.elapsed()).ok_or(OidcPendingFlowError::Expired)
+        self.wall
+            .checked_add(self.monotonic.elapsed())
+            .ok_or(OidcPendingFlowError::Expired)
     }
 }
 
@@ -687,7 +825,11 @@ fn check_runtime(cx: &Cx) -> Result<Cx, OidcPendingFlowError> {
         if !caller.capabilities().time {
             return Err(OidcPendingFlowError::StoreUnavailable);
         }
-        if caller.budget().deadline.is_some_and(|limit| caller.now() >= limit) {
+        if caller
+            .budget()
+            .deadline
+            .is_some_and(|limit| caller.now() >= limit)
+        {
             return Err(OidcPendingFlowError::TimedOut);
         }
         Ok(caller)
@@ -709,11 +851,17 @@ fn browser_caller(cx: &Cx, deadline: Time) -> Result<Cx, OidcPendingFlowError> {
 fn store_error(error: PersistentEnvelopeError) -> OidcPendingFlowError {
     match error {
         PersistentEnvelopeError::Cancelled
-        | PersistentEnvelopeError::Restore(RestoreError::Cancelled) => OidcPendingFlowError::Cancelled,
+        | PersistentEnvelopeError::Restore(RestoreError::Cancelled) => {
+            OidcPendingFlowError::Cancelled
+        }
         PersistentEnvelopeError::DeadlineExceeded
-        | PersistentEnvelopeError::Restore(RestoreError::DeadlineExceeded) => OidcPendingFlowError::TimedOut,
+        | PersistentEnvelopeError::Restore(RestoreError::DeadlineExceeded) => {
+            OidcPendingFlowError::TimedOut
+        }
         PersistentEnvelopeError::ProcessChanged
-        | PersistentEnvelopeError::Restore(RestoreError::ProcessChanged) => OidcPendingFlowError::ProcessChanged,
+        | PersistentEnvelopeError::Restore(RestoreError::ProcessChanged) => {
+            OidcPendingFlowError::ProcessChanged
+        }
         PersistentEnvelopeError::Conflict => OidcPendingFlowError::ConsumedOrChanged,
         PersistentEnvelopeError::Uncertain => OidcPendingFlowError::Uncertain,
         _ => OidcPendingFlowError::StoreUnavailable,
@@ -744,15 +892,25 @@ fn configuration_binding(
         EnterpriseOidcSubjectType::Pairwise => 2,
     });
     bytes.extend_from_slice(
-        &configuration.subject_namespace.registration_generation().unwrap_or(0).to_be_bytes(),
+        &configuration
+            .subject_namespace
+            .registration_generation()
+            .unwrap_or(0)
+            .to_be_bytes(),
     );
     match configuration.subject_namespace.sector_review_digest() {
-        Some(review) => { bytes.push(1); bytes.extend_from_slice(review.as_bytes()); }
+        Some(review) => {
+            bytes.push(1);
+            bytes.extend_from_slice(review.as_bytes());
+        }
         None => bytes.push(0),
     }
     match &configuration.tenant {
         ConfiguredTenant::SingleTenant => bytes.push(0),
-        ConfiguredTenant::Exact(tenant) => { bytes.push(1); append_text(&mut bytes, tenant)?; }
+        ConfiguredTenant::Exact(tenant) => {
+            bytes.push(1);
+            append_text(&mut bytes, tenant)?;
+        }
     }
     bytes.push(u8::from(configuration.require_callback_issuer));
     for duration in configuration.response_policy.binding_durations() {
@@ -760,7 +918,10 @@ fn configuration_binding(
     }
     match configuration.maximum_authentication_age {
         None => bytes.push(0),
-        Some(age) => { bytes.push(1); append_duration(&mut bytes, age); }
+        Some(age) => {
+            bytes.push(1);
+            append_duration(&mut bytes, age);
+        }
     }
     append_text(&mut bytes, snapshot.id())?;
     bytes.extend_from_slice(&snapshot.generation().to_be_bytes());
@@ -786,7 +947,8 @@ fn append_duration(bytes: &mut Vec<u8>, duration: Duration) {
 }
 
 fn append_time(bytes: &mut Vec<u8>, time: SystemTime) -> Result<(), OidcPendingFlowError> {
-    let duration = time.duration_since(SystemTime::UNIX_EPOCH)
+    let duration = time
+        .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| OidcPendingFlowError::InvalidRecord)?;
     append_duration(bytes, duration);
     Ok(())
@@ -829,11 +991,20 @@ fn encode_pending(
     browser: &OidcBrowserFlowBinding,
     launch: Option<&OidcVerifiedBrowserLaunch>,
 ) -> Result<BoundedPlaintext, OidcPendingFlowError> {
-    let length = if launch.is_some() { AWAITING_RECORD_BYTES } else { RECORD_BYTES };
+    let length = if launch.is_some() {
+        AWAITING_RECORD_BYTES
+    } else {
+        RECORD_BYTES
+    };
     let mut bytes = BoundedPlaintext::new(Vec::with_capacity(length).into())
-        .map_err(store_error)?.into_zeroizing();
+        .map_err(store_error)?
+        .into_zeroizing();
     bytes.extend_from_slice(PREFIX);
-    bytes.push(if launch.is_some() { AWAITING_CALLBACK } else { PENDING });
+    bytes.push(if launch.is_some() {
+        AWAITING_CALLBACK
+    } else {
+        PENDING
+    });
     bytes.extend_from_slice(&binding);
     bytes.push(0); // Unattempted PreparedForLaunch, or verified AwaitingCallback.
     append_time(&mut bytes, pending.created_at)?;
@@ -855,7 +1026,8 @@ fn encode_pending(
 
 fn attempted_record(binding: [u8; 32]) -> Result<BoundedPlaintext, OidcPendingFlowError> {
     let mut bytes = BoundedPlaintext::new(Vec::with_capacity(PREFIX.len() + 1 + 32 + 1).into())
-        .map_err(store_error)?.into_zeroizing();
+        .map_err(store_error)?
+        .into_zeroizing();
     bytes.extend_from_slice(PREFIX);
     bytes.push(PENDING);
     bytes.extend_from_slice(&binding);
@@ -865,7 +1037,8 @@ fn attempted_record(binding: [u8; 32]) -> Result<BoundedPlaintext, OidcPendingFl
 
 fn consumed_record(binding: [u8; 32]) -> Result<BoundedPlaintext, OidcPendingFlowError> {
     let mut bytes = BoundedPlaintext::new(Vec::with_capacity(PREFIX.len() + 1 + 32).into())
-        .map_err(store_error)?.into_zeroizing();
+        .map_err(store_error)?
+        .into_zeroizing();
     bytes.extend_from_slice(PREFIX);
     bytes.push(CONSUMED);
     bytes.extend_from_slice(&binding);
@@ -888,16 +1061,17 @@ fn encode_code_ready(
     {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
-    let lifetime = grant.expires_at.duration_since(flow_created_at)
+    let lifetime = grant
+        .expires_at
+        .duration_since(flow_created_at)
         .map_err(|_| OidcPendingFlowError::InvalidRecord)?;
-    if lifetime.is_zero() || lifetime > MAX_FLOW_LIFETIME
-        || grant.created_at >= grant.expires_at
-    {
+    if lifetime.is_zero() || lifetime > MAX_FLOW_LIFETIME || grant.created_at >= grant.expires_at {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
     let length = CODE_RECORD_FIXED_BYTES + grant.code.as_str().len();
     let mut bytes = BoundedPlaintext::new(Vec::with_capacity(length).into())
-        .map_err(store_error)?.into_zeroizing();
+        .map_err(store_error)?
+        .into_zeroizing();
     bytes.extend_from_slice(PREFIX);
     bytes.push(CODE_READY);
     bytes.extend_from_slice(&binding);
@@ -923,9 +1097,16 @@ fn decode_code_ready(
     record: &BoundedPlaintext,
     binding: [u8; 32],
     configuration: &OidcCodeFlowConfiguration,
-) -> Result<(
-    OidcCodeGrant, SystemTime, OidcBrowserFlowBinding, OidcVerifiedBrowserLaunch, [u8; 32],
-), OidcPendingFlowError> {
+) -> Result<
+    (
+        OidcCodeGrant,
+        SystemTime,
+        OidcBrowserFlowBinding,
+        OidcVerifiedBrowserLaunch,
+        [u8; 32],
+    ),
+    OidcPendingFlowError,
+> {
     let bytes = record.as_bytes();
     if !(CODE_RECORD_FIXED_BYTES + 1..=MAX_CODE_RECORD_BYTES).contains(&bytes.len())
         || record.allocated_bytes() > MAX_CODE_RECORD_ALLOCATION
@@ -941,10 +1122,13 @@ fn decode_code_ready(
     let flow_created_at = read_time(bytes, &mut offset)?;
     let created_at = read_time(bytes, &mut offset)?;
     let expires_at = read_time(bytes, &mut offset)?;
-    let lifetime = expires_at.duration_since(flow_created_at)
+    let lifetime = expires_at
+        .duration_since(flow_created_at)
         .map_err(|_| OidcPendingFlowError::InvalidRecord)?;
-    if lifetime.is_zero() || lifetime > MAX_FLOW_LIFETIME
-        || created_at < flow_created_at || created_at >= expires_at
+    if lifetime.is_zero()
+        || lifetime > MAX_FLOW_LIFETIME
+        || created_at < flow_created_at
+        || created_at >= expires_at
     {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
@@ -956,12 +1140,13 @@ fn decode_code_ready(
     let launch = read_launch(bytes, &mut offset)?;
     let callback_receipt = read_array::<32>(bytes, &mut offset)?;
     let code_length = u32::from_be_bytes(read_array::<4>(bytes, &mut offset)?);
-    let code_bytes = bytes.get(offset..).ok_or(OidcPendingFlowError::InvalidRecord)?;
+    let code_bytes = bytes
+        .get(offset..)
+        .ok_or(OidcPendingFlowError::InvalidRecord)?;
     if usize::try_from(code_length).ok() != Some(code_bytes.len()) {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
-    let code = std::str::from_utf8(code_bytes)
-        .map_err(|_| OidcPendingFlowError::InvalidRecord)?;
+    let code = std::str::from_utf8(code_bytes).map_err(|_| OidcPendingFlowError::InvalidRecord)?;
     if !vschar(code, MAX_FIELD_BYTES) {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
@@ -987,9 +1172,14 @@ fn decode_pending(
     record: &BoundedPlaintext,
     binding: [u8; 32],
     configuration: &OidcCodeFlowConfiguration,
-) -> Result<(
-    PreparedOidcAuthorization, OidcBrowserFlowBinding, Option<OidcVerifiedBrowserLaunch>,
-), OidcPendingFlowError> {
+) -> Result<
+    (
+        PreparedOidcAuthorization,
+        OidcBrowserFlowBinding,
+        Option<OidcVerifiedBrowserLaunch>,
+    ),
+    OidcPendingFlowError,
+> {
     let bytes = record.as_bytes();
     if record.allocated_bytes() > MAX_RECORD_ALLOCATION
         || !bytes.starts_with(PREFIX)
@@ -1014,7 +1204,8 @@ fn decode_pending(
     }
     let created_at = read_time(bytes, &mut offset)?;
     let expires_at = read_time(bytes, &mut offset)?;
-    let lifetime = expires_at.duration_since(created_at)
+    let lifetime = expires_at
+        .duration_since(created_at)
         .map_err(|_| OidcPendingFlowError::InvalidRecord)?;
     if lifetime.is_zero() || lifetime > MAX_FLOW_LIFETIME {
         return Err(OidcPendingFlowError::InvalidRecord);
@@ -1033,7 +1224,8 @@ fn decode_pending(
     if offset != bytes.len() {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
-    let pending = configuration.prepare_from_challenges(state, nonce, verifier, created_at, expires_at)?;
+    let pending =
+        configuration.prepare_from_challenges(state, nonce, verifier, created_at, expires_at)?;
     if pending.url_digest != url_digest || pending.target_digest != target_digest {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
@@ -1055,7 +1247,10 @@ fn append_browser_binding(
         .map_err(|_| OidcPendingFlowError::InvalidRecord)?;
     bytes.extend_from_slice(&length.to_be_bytes());
     bytes.extend_from_slice(binding.session.as_str().as_bytes());
-    bytes.resize(bytes.len() + MAX_BROWSER_SESSION_BYTES - usize::from(length), 0);
+    bytes.resize(
+        bytes.len() + MAX_BROWSER_SESSION_BYTES - usize::from(length),
+        0,
+    );
     Ok(())
 }
 
@@ -1068,16 +1263,20 @@ fn read_browser_binding(
     let retain_until = read_time(bytes, offset)?;
     let length = usize::from(u16::from_be_bytes(read_array::<2>(bytes, offset)?));
     let session = read_array::<MAX_BROWSER_SESSION_BYTES>(bytes, offset)?;
-    if key_generation == 0 || length == 0 || length > MAX_BROWSER_SESSION_BYTES
+    if key_generation == 0
+        || length == 0
+        || length > MAX_BROWSER_SESSION_BYTES
         || session[length..].iter().any(|byte| *byte != 0)
     {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
-    let session = std::str::from_utf8(&session[..length])
-        .map_err(|_| OidcPendingFlowError::InvalidRecord)?;
+    let session =
+        std::str::from_utf8(&session[..length]).map_err(|_| OidcPendingFlowError::InvalidRecord)?;
     validate_session(session)?;
     Ok(OidcBrowserFlowBinding {
-        key_generation, key_digest, retain_until,
+        key_generation,
+        key_digest,
+        retain_until,
         session: SecretString::from_string(session.to_owned()),
     })
 }
@@ -1103,7 +1302,13 @@ fn read_launch(
     if deadline == Time::MAX || deadline.as_nanos() == 0 || capability.generation() < 2 {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
-    Ok(OidcVerifiedBrowserLaunch { capability, deadline, target_digest, request_digest, receipt_digest })
+    Ok(OidcVerifiedBrowserLaunch {
+        capability,
+        deadline,
+        target_digest,
+        request_digest,
+        receipt_digest,
+    })
 }
 
 fn read_time(bytes: &[u8], offset: &mut usize) -> Result<SystemTime, OidcPendingFlowError> {
@@ -1112,7 +1317,8 @@ fn read_time(bytes: &[u8], offset: &mut usize) -> Result<SystemTime, OidcPending
     if nanos >= 1_000_000_000 {
         return Err(OidcPendingFlowError::InvalidRecord);
     }
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::new(seconds, nanos))
         .ok_or(OidcPendingFlowError::InvalidRecord)
 }
 
@@ -1120,22 +1326,33 @@ fn read_array<const N: usize>(
     bytes: &[u8],
     offset: &mut usize,
 ) -> Result<[u8; N], OidcPendingFlowError> {
-    let end = offset.checked_add(N).ok_or(OidcPendingFlowError::InvalidRecord)?;
-    let value = bytes.get(*offset..end).ok_or(OidcPendingFlowError::InvalidRecord)?
-        .try_into().map_err(|_| OidcPendingFlowError::InvalidRecord)?;
+    let end = offset
+        .checked_add(N)
+        .ok_or(OidcPendingFlowError::InvalidRecord)?;
+    let value = bytes
+        .get(*offset..end)
+        .ok_or(OidcPendingFlowError::InvalidRecord)?
+        .try_into()
+        .map_err(|_| OidcPendingFlowError::InvalidRecord)?;
     *offset = end;
     Ok(value)
 }
 
 fn canonical_challenge(bytes: &[u8]) -> bool {
     bytes.len() == CHALLENGE_BYTES
-        && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_'))
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_'))
         && b"AEIMQUYcgkosw048".contains(&bytes[CHALLENGE_BYTES - 1])
 }
 
 fn read_challenge(bytes: &[u8], offset: &mut usize) -> Result<SecretString, OidcPendingFlowError> {
-    let end = offset.checked_add(CHALLENGE_BYTES).ok_or(OidcPendingFlowError::InvalidRecord)?;
-    let field = bytes.get(*offset..end).ok_or(OidcPendingFlowError::InvalidRecord)?;
+    let end = offset
+        .checked_add(CHALLENGE_BYTES)
+        .ok_or(OidcPendingFlowError::InvalidRecord)?;
+    let field = bytes
+        .get(*offset..end)
+        .ok_or(OidcPendingFlowError::InvalidRecord)?;
     if !canonical_challenge(field) {
         return Err(OidcPendingFlowError::InvalidRecord);
     }

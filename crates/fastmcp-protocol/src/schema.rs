@@ -432,8 +432,7 @@ where
         // Serde deserializes the owned form, which custom ToOwned providers
         // may represent differently. Delegate only when both forms are the
         // same type, without requiring a new schema bound on T::Owned.
-        TypeId::of::<T>() == TypeId::of::<T::Owned>()
-            && context.accepts_missing_for::<T>()
+        TypeId::of::<T>() == TypeId::of::<T::Owned>() && context.accepts_missing_for::<T>()
     }
 
     fn schema_body(context: &mut SchemaGenerator) -> Value {
@@ -6530,11 +6529,15 @@ mod tests {
     fn structured_output_preserves_literal_members_and_refuses_nested_duplicates() {
         let literal = BTreeMap::from([("$serde_json::private::Number", "123")]);
         let structured = serialize_tool_output(&literal).unwrap();
-        assert_eq!(structured.as_object().unwrap()["$serde_json::private::Number"], "123");
+        assert_eq!(
+            structured.as_object().unwrap()["$serde_json::private::Number"],
+            "123"
+        );
 
         let duplicate = serde_json::value::RawValue::from_string(
             r#"{"entries":[{"kind":"first","kind":"second"}]}"#.to_owned(),
-        ).unwrap();
+        )
+        .unwrap();
         assert!(encode_tool_output(&duplicate).is_err());
         assert!(serialize_tool_output(&duplicate).is_err());
         for value in [json!(null), json!(true), json!(42), json!([{}, "text"])] {

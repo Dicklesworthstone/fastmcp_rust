@@ -194,7 +194,11 @@ fn async_stdio_task_submission_distinguishes_zero_writes_from_invalid_counts() {
                 "write returned zero",
                 NotDispatched,
             ),
-            (Ok(usize::MAX), "overreported accepted bytes", DeliveryUnknown),
+            (
+                Ok(usize::MAX),
+                "overreported accepted bytes",
+                DeliveryUnknown,
+            ),
             (
                 Err(std::io::Error::other("writer failed")),
                 "writer failed",
@@ -258,7 +262,9 @@ fn assert_early_task(outcome: FinalToolCallOutcome) {
 #[test]
 fn async_stdio_tasks_mrtr_cancellation_only_recovers_a_matched_task() {
     run(|cx| async move {
-        for reply in ["task", "wrong-id", "missing", "invalid", "complete", "input"] {
+        for reply in [
+            "task", "wrong-id", "missing", "invalid", "complete", "input",
+        ] {
             let (mut client, peer) = tasks_client(&cx).await;
             let executor = client.executor.clone();
             let token = McpRequestCancellation::new();
@@ -367,7 +373,10 @@ fn async_stdio_tasks_mrtr_deadline_keeps_a_receipt_from_the_continuation() {
             if task {
                 assert_early_task(result.unwrap());
             } else {
-                assert_eq!(result.unwrap_err().data.unwrap()["timeoutSource"], "absolute");
+                assert_eq!(
+                    result.unwrap_err().data.unwrap()["timeoutSource"],
+                    "absolute"
+                );
             }
             assert_eq!(callbacks, 1);
             assert!(client.is_closed());
@@ -385,14 +394,13 @@ fn async_stdio_tasks_mrtr_installed_handler_retains_a_task_without_late_effects(
         for task in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
             let observed = Arc::clone(&calls);
-            let handlers = crate::ReverseRequestHandlers::new().with_modern_roots_list(
-                move |_, _, _| {
+            let handlers =
+                crate::ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
                     observed.fetch_add(1, Ordering::Relaxed);
                     Box::pin(async {
                         Ok(crate::FinalEmbeddedRootsListResult { roots: Vec::new() })
                     })
-                },
-            );
+                });
             let (mut client, peer) = connect_with(
                 &cx,
                 builder().with_tasks().reverse_request_handlers(handlers),
@@ -633,12 +641,8 @@ fn async_stdio_task_call_preserves_early_receipt_on_flush_failure() {
             let (mut client, peer) = tasks_client(&cx).await;
             let live = McpRequestCancellation::new();
             peer.0.lock().unwrap().hold_flush = true;
-            let mut call = Box::pin(client.call_tool_final_outcome(
-                &cx,
-                &live,
-                "work",
-                serde_json::json!({}),
-            ));
+            let mut call =
+                Box::pin(client.call_tool_final_outcome(&cx, &live, "work", serde_json::json!({})));
             assert!(poll_once(call.as_mut()).await.is_pending());
             if task {
                 early_task_reply(&peer, "2");
@@ -684,7 +688,10 @@ fn async_stdio_ordinary_call_does_not_hide_flush_failure() {
             crate::ExecutionTerminalReason::FinalResponse
         );
         peer.input("{malformed}\n");
-        assert_eq!(call.await.unwrap_err().message, crate::TRANSPORT_CODEC_ERROR);
+        assert_eq!(
+            call.await.unwrap_err().message,
+            crate::TRANSPORT_CODEC_ERROR
+        );
         assert!(client.is_closed());
         assert!(executor.terminal_records().is_empty());
         assert_eq!(peer.messages().len(), 2);

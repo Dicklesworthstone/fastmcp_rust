@@ -2666,7 +2666,10 @@ fn e2e_cli_operations_http_invoke_read_and_prompt_once() {
 #[test]
 fn e2e_cli_operations_refuse_ambiguous_result_values() {
     for (reading, accepted) in [
-        (r#"{"label":"$serde_json::private::Number","amount":1.2300}"#, true),
+        (
+            r#"{"label":"$serde_json::private::Number","amount":1.2300}"#,
+            true,
+        ),
         (r#"{"\u0024serde_json::private::Number":"123"}"#, false),
         (r#"{"$serde_json::private::RawValue":"123"}"#, false),
         (r#"{"a":1,"$serde_json::private::Number":"123"}"#, false),
@@ -3524,7 +3527,12 @@ fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
             "--json",
         ]);
         wait_for_loopback_fixture(fixture, "HTTP connectivity probes");
-        assert_eq!(output.status.success(), !malformed_templates, "{}", stderr_str(&output));
+        assert_eq!(
+            output.status.success(),
+            !malformed_templates,
+            "{}",
+            stderr_str(&output)
+        );
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["schema"], "fastmcp.cli.test/v1");
         assert_eq!(report["success"], !malformed_templates);
@@ -3536,7 +3544,10 @@ fn e2e_cli_test_http_modern_uses_discovery_and_only_advertised_catalogs() {
         assert_eq!(report["tests"].as_array().unwrap().len(), 6);
         assert_eq!(report["tests"][5]["name"], "list_resource_templates");
         for index in 2..6 {
-            assert_eq!(report["tests"][index]["success"], index != 5 || !malformed_templates);
+            assert_eq!(
+                report["tests"][index]["success"],
+                index != 5 || !malformed_templates
+            );
             assert_eq!(
                 report["tests"][index]["skipped"].as_bool().unwrap_or(false),
                 !catalogs

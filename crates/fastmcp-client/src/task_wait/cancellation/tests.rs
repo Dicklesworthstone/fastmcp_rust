@@ -1,7 +1,7 @@
 use super::*;
 use crate::task_wait::{
-    FinalTask, FinalTaskDrivePolicy, FinalTaskHandle, FinalTaskInputResponses,
-    FinalTaskWaitPolicy, FinalUpdateTaskResult,
+    FinalTask, FinalTaskDrivePolicy, FinalTaskHandle, FinalTaskInputResponses, FinalTaskWaitPolicy,
+    FinalUpdateTaskResult,
 };
 use asupersync::cx::cap::{CapMask, CapSet, CapSetRuntimeMask};
 use asupersync::runtime::RuntimeBuilder;
@@ -53,12 +53,8 @@ fn driver() -> FinalTaskDriver {
     .unwrap();
     FinalTaskHandle::new(task).into_driver(
         FinalTaskDrivePolicy::new(
-            FinalTaskWaitPolicy::new(
-                Duration::from_millis(100),
-                4,
-                Duration::from_secs(1),
-            )
-            .unwrap(),
+            FinalTaskWaitPolicy::new(Duration::from_millis(100), 4, Duration::from_secs(1))
+                .unwrap(),
             1,
             4,
             4096,
@@ -116,7 +112,10 @@ impl TaskCancellationTransport for Transport {
         task_id: FinalTaskId,
     ) -> McpResult<()> {
         self.calls += 1;
-        assert_eq!(self.calls, 1, "a cancellation mutation must not be repeated");
+        assert_eq!(
+            self.calls, 1,
+            "a cancellation mutation must not be repeated"
+        );
         assert_eq!(task_id.as_str(), "bounded-cancellation");
         assert_eq!(cx.capabilities().io, self.allowed_io);
         assert_eq!(Cx::current().unwrap().capabilities().io, self.allowed_io);
@@ -226,7 +225,10 @@ fn remote_cancellation_retains_the_initial_effect_ceiling_and_refuses_missing_ti
         // A wider context on the later poll cannot restore IO authority.
         let result = poll_as(driving.as_mut(), &owner);
         if io_allowed {
-            assert!(matches!(result, Poll::Ready(Ok(FinalTaskWaitOutcome::CancellationRequested))));
+            assert!(matches!(
+                result,
+                Poll::Ready(Ok(FinalTaskWaitOutcome::CancellationRequested))
+            ));
         } else {
             assert!(matches!(result, Poll::Ready(Err(_))));
         }

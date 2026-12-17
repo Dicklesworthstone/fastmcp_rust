@@ -1263,7 +1263,11 @@ impl ServerBuilder {
         });
     }
 
-    fn retain_mounted_lifespan(&mut self, hooks: Option<LifespanHooks>, result: &crate::MountResult) {
+    fn retain_mounted_lifespan(
+        &mut self,
+        hooks: Option<LifespanHooks>,
+        result: &crate::MountResult,
+    ) {
         if result.is_success()
             && result.has_components()
             && let Some(hooks) = hooks
@@ -6353,10 +6357,8 @@ mod tests {
                 .on_shutdown(move || stop.store(false, Ordering::Release));
             let child = match variant {
                 "prompts" => child.prompt_completion_handler("test_prompt", provider),
-                "resources" => child.resource_template_completion_handler(
-                    "mcp://duplicate-item/{item}",
-                    provider,
-                ),
+                "resources" => child
+                    .resource_template_completion_handler("mcp://duplicate-item/{item}", provider),
                 _ => child.completion_handler(provider),
             }
             .build();

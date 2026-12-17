@@ -1111,7 +1111,11 @@ fn native_memory_tasks_single_route_publishes_cleanup_before_acknowledgement() {
             };
             assert_eq!(
                 task_subscription_ids(&accepted).unwrap().unwrap(),
-                if accept_task { vec![handle] } else { Vec::new() }
+                if accept_task {
+                    vec![handle]
+                } else {
+                    Vec::new()
+                }
             );
             finish_proxy_task_listener(listener.as_mut()).await;
             let cancelled = receive(&cx, &mut peer, "notifications/cancelled", None).await;

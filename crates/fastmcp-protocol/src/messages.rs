@@ -2213,11 +2213,17 @@ struct FinalSamplingParamsWire {
     temperature: Option<f64>,
     #[serde(default, deserialize_with = "deserialize_present")]
     stop_sequences: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "crate::types::deserialize_optional_wire_object")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::deserialize_optional_wire_object"
+    )]
     model_preferences: Option<crate::types::ModelPreferences>,
     #[serde(default, deserialize_with = "deserialize_optional_string_discriminant")]
     include_context: Option<IncludeContext>,
-    #[serde(default, deserialize_with = "crate::types::deserialize_optional_wire_object")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::deserialize_optional_wire_object"
+    )]
     metadata: Option<serde_json::Map<String, Value>>,
     #[serde(default, deserialize_with = "deserialize_present")]
     tools: Option<Vec<crate::types::FinalTool>>,
@@ -2390,7 +2396,8 @@ impl FinalEmbeddedInputRequest {
     // before binding an answer or admitting a worker's input transition.
     pub(crate) fn validate_for_input_requests(
         &self,
-    ) -> Result<Option<crate::sampling::SamplingToolOffer>, FinalInputResponseCorrelationError> {
+    ) -> Result<Option<crate::sampling::SamplingToolOffer>, FinalInputResponseCorrelationError>
+    {
         match self {
             Self::Sampling(params) => return params.validate_for_input_requests().map(Some),
             Self::Roots(params) => params.validate(),
@@ -2973,7 +2980,9 @@ impl<'de> Deserialize<'de> for FinalEmbeddedInputResponse {
                 .as_array()
                 .is_some_and(|items| items.iter().all(Value::is_object))
             {
-                return Err(serde::de::Error::custom("roots must be an array of objects"));
+                return Err(serde::de::Error::custom(
+                    "roots must be an array of objects",
+                ));
             }
             return serde_json::from_value(value)
                 .map(Self::Roots)
@@ -6660,16 +6669,18 @@ impl TryFrom<CreateMessageParams> for fastmcp_core::SamplingRequest {
                 content: message.content.into(),
             })
             .collect();
-        let model_preferences = params.model_preferences.map(|prefs| SamplingModelPreferences {
-            hints: prefs
-                .hints
-                .into_iter()
-                .map(|hint| SamplingModelHint { name: hint.name })
-                .collect(),
-            cost_priority: prefs.cost_priority,
-            speed_priority: prefs.speed_priority,
-            intelligence_priority: prefs.intelligence_priority,
-        });
+        let model_preferences = params
+            .model_preferences
+            .map(|prefs| SamplingModelPreferences {
+                hints: prefs
+                    .hints
+                    .into_iter()
+                    .map(|hint| SamplingModelHint { name: hint.name })
+                    .collect(),
+                cost_priority: prefs.cost_priority,
+                speed_priority: prefs.speed_priority,
+                intelligence_priority: prefs.intelligence_priority,
+            });
         Ok(Self {
             messages,
             max_tokens,
@@ -7792,7 +7803,10 @@ mod tests {
         let CoreResult::Final(FinalCoreResult::ToolsList { result, .. }) = baseline else {
             panic!("expected the admitted tools/list catalog");
         };
-        assert_eq!(serde_json::to_value(&result.payload.tools[0]).unwrap(), valid);
+        assert_eq!(
+            serde_json::to_value(&result.payload.tools[0]).unwrap(),
+            valid
+        );
     }
 
     #[test]
@@ -8060,7 +8074,10 @@ mod tests {
         let wire = json!({"method":"roots/list","params":valid});
         assert_eq!(serde_json::to_value(&request).unwrap(), wire);
         for (key, value) in [
-            (FINAL_PROTOCOL_VERSION_META_KEY, json!(FINAL_PROTOCOL_VERSION)),
+            (
+                FINAL_PROTOCOL_VERSION_META_KEY,
+                json!(FINAL_PROTOCOL_VERSION),
+            ),
             (FINAL_CLIENT_CAPABILITIES_META_KEY, json!({})),
             ("io.modelcontextprotocol/serverInfo", json!(false)),
             ("io.modelcontextprotocol/future", json!(1)),
@@ -8120,7 +8137,7 @@ mod tests {
         let original = decode(valid.clone()).unwrap();
         assert_eq!(serde_json::to_value(&original).unwrap(), valid);
         for (path, replacement) in [
-            ("/params", json!([[],16])),
+            ("/params", json!([[], 16])),
             (
                 "/params/messages/0",
                 json!(["user",{"type":"text","text":"hello"}]),
@@ -8268,7 +8285,10 @@ mod tests {
         messages.extend(turn);
         assert!(read(&wire).is_err(), "a prior ID cannot start another turn");
         wire["params"]["messages"][2]["content"]["id"] = json!("fresh");
-        assert!(read(&wire).is_err(), "the result still answers the first turn");
+        assert!(
+            read(&wire).is_err(),
+            "the result still answers the first turn"
+        );
         wire["params"]["messages"][3]["content"]["toolUseId"] = json!("fresh");
         assert_eq!(serde_json::to_value(read(&wire).unwrap()).unwrap(), wire);
 
@@ -8278,7 +8298,10 @@ mod tests {
         let unfinished = FinalEmbeddedInputRequest::Sampling(params);
         assert!(serde_json::to_value(&unfinished).is_err());
         assert!(serde_json::to_string(&unfinished).is_err());
-        wire["params"]["messages"].as_array_mut().unwrap().truncate(3);
+        wire["params"]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(3);
         assert!(read(&wire).is_err());
     }
 
@@ -8310,9 +8333,11 @@ mod tests {
                 ]
             }))
             .unwrap();
-            let map =
-                FinalInputResponses::try_from_entries(vec![("sample".to_owned(), response.clone())])
-                    .unwrap();
+            let map = FinalInputResponses::try_from_entries(vec![(
+                "sample".to_owned(),
+                response.clone(),
+            )])
+            .unwrap();
             let expected = if key == json!(9_007_199_254_740_993_u64) {
                 Ok(())
             } else {
@@ -8454,9 +8479,11 @@ mod tests {
                 *mime_type = mime.to_owned();
             }
             let response = FinalEmbeddedInputResponse::Sampling(answer);
-            let entries =
-                FinalInputResponses::try_from_entries(vec![("sample".to_owned(), response.clone())])
-                    .unwrap();
+            let entries = FinalInputResponses::try_from_entries(vec![(
+                "sample".to_owned(),
+                response.clone(),
+            )])
+            .unwrap();
             let expected = if mime == "audio/wav" {
                 Ok(())
             } else {

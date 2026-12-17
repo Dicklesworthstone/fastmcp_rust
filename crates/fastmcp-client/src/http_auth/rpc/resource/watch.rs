@@ -389,7 +389,8 @@ impl ManagedResourceClient {
                             continue;
                         }
                         self.require_generation(&set, generation)?;
-                        let continuing = observer.emit(ManagedResourceWatchEvent::Snapshot(read))?;
+                        let continuing =
+                            observer.emit(ManagedResourceWatchEvent::Snapshot(read))?;
                         check_binding(cx, cancellation, deadline, &binding)?;
                         if !continuing {
                             return Ok(ManagedResourceWatchOutcome::StoppedByHost);

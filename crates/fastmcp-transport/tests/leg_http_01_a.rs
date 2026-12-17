@@ -508,7 +508,9 @@ fn legacy_server_receives_reverse_call_reply_on_its_advertised_post() {
             let message = fastmcp_transport::Codec::new()
                 .decode_complete_message(body.as_bytes())
                 .unwrap();
-            socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+            socket
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
             message
         });
         let server_cx = Cx::for_testing();
@@ -529,7 +531,9 @@ fn legacy_server_receives_reverse_call_reply_on_its_advertised_post() {
 
     let mut socket = TcpStream::connect(address).unwrap();
     socket.set_read_timeout(Some(LOOPBACK_PEER_BOUND)).unwrap();
-    socket.write_all(b"GET /sse HTTP/1.1\r\nHost: loopback\r\n\r\n").unwrap();
+    socket
+        .write_all(b"GET /sse HTTP/1.1\r\nHost: loopback\r\n\r\n")
+        .unwrap();
     let cx = Cx::for_testing();
     let mut client = LegacySseClientTransport::new(socket, LegacySseHttpPostSink::new());
     let Ok(JsonRpcMessage::Request(call)) = client.recv(&cx) else {
@@ -538,10 +542,13 @@ fn legacy_server_receives_reverse_call_reply_on_its_advertised_post() {
     assert_eq!(client.advertised_endpoint(), Some(endpoint.as_str()));
     assert_eq!(call.method, "roots/list");
     client
-        .send(&cx, &JsonRpcMessage::Response(JsonRpcResponse::success(
-            call.id.unwrap(),
-            serde_json::json!({"roots": []}),
-        )))
+        .send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                call.id.unwrap(),
+                serde_json::json!({"roots": []}),
+            )),
+        )
         .unwrap();
     server.join();
 }
@@ -554,13 +561,22 @@ fn legacy_receive_rejects_missing_or_repeated_endpoint_before_delivering_message
         vec![message.clone(), endpoint.clone()],
         vec![endpoint.clone(), endpoint, message],
     ] {
-        let wire: Vec<u8> = events.into_iter().flat_map(|event| event.to_bytes().unwrap()).collect();
-        let mut client = LegacySseClientTransport::new(Cursor::new(wire), LegacySseHttpPostSink::new());
+        let wire: Vec<u8> = events
+            .into_iter()
+            .flat_map(|event| event.to_bytes().unwrap())
+            .collect();
+        let mut client =
+            LegacySseClientTransport::new(Cursor::new(wire), LegacySseHttpPostSink::new());
         let cx = Cx::for_testing();
-        assert!(matches!(client.recv(&cx), Err(TransportError::Io(ref error))
-            if error.kind() == std::io::ErrorKind::InvalidData));
+        assert!(
+            matches!(client.recv(&cx), Err(TransportError::Io(ref error))
+            if error.kind() == std::io::ErrorKind::InvalidData)
+        );
         assert!(matches!(client.recv(&cx), Err(TransportError::Closed)));
-        assert!(matches!(client.send(&cx, &legacy_post_request()), Err(TransportError::Closed)));
+        assert!(matches!(
+            client.send(&cx, &legacy_post_request()),
+            Err(TransportError::Closed)
+        ));
     }
 }
 
@@ -573,13 +589,10 @@ fn split_server_advertises_endpoint_before_waiting_for_its_first_post() {
     invalid.result = None;
     let incoming = [JsonRpcMessage::Response(invalid), legacy_post_request()];
     let cx = Cx::for_testing();
-    let (mut receiver, sender) = SseServerTransport::from_messages(
-        &mut output,
-        incoming.into_iter(),
-        "/messages",
-    )
-    .open_into_split(&cx)
-    .unwrap();
+    let (mut receiver, sender) =
+        SseServerTransport::from_messages(&mut output, incoming.into_iter(), "/messages")
+            .open_into_split(&cx)
+            .unwrap();
     // Seeing the endpoint cannot require an application message in either direction.
     drop(sender);
     assert_eq!(output, SseEvent::endpoint("/messages").to_bytes().unwrap());

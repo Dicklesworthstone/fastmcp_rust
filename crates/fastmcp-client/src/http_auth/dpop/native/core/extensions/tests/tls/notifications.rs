@@ -542,26 +542,25 @@ fn notification_local_owner_direction_proof_and_bounds_fail_before_any_connectio
                     (
                         Rejection::Version,
                         DpopCoreError::Protocol(ManagedCoreError::InvalidRequest),
-                    )
-                    | (
+                    ) | (
                         Rejection::RequestLimit,
                         DpopCoreError::Protocol(ManagedCoreError::RequestTooLarge),
-                    )
-                    | (Rejection::Cancelled, DpopCoreError::Transport(DpopHttpError::Cancelled))
-                    | (
+                    ) | (
+                        Rejection::Cancelled,
+                        DpopCoreError::Transport(DpopHttpError::Cancelled)
+                    ) | (
                         Rejection::Revoked,
                         DpopCoreError::Transport(DpopHttpError::Authorization(_)),
-                    )
-                    | (
+                    ) | (
                         Rejection::Owner
-                        | Rejection::UnknownOwner
-                        | Rejection::Disabled
-                        | Rejection::Direction
-                        | Rejection::MissingProof
-                        | Rejection::Method
-                        | Rejection::ProofConflict
-                        | Rejection::MalformedProof
-                        | Rejection::BaseCapabilities,
+                            | Rejection::UnknownOwner
+                            | Rejection::Disabled
+                            | Rejection::Direction
+                            | Rejection::MissingProof
+                            | Rejection::Method
+                            | Rejection::ProofConflict
+                            | Rejection::MalformedProof
+                            | Rejection::BaseCapabilities,
                         DpopCoreError::Protocol(ManagedCoreError::UnsupportedRequest),
                     )
                 );

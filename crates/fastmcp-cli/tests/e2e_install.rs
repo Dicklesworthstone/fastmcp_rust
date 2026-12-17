@@ -805,7 +805,9 @@ fn preview_transport(output: &Output, target: &str) -> serde_json::Value {
     let stdout = stdout_str(output);
     let (_, snippet) = stdout.split_once("\n\n").expect("preview JSON");
     let document: serde_json::Value = serde_json::from_str(snippet).unwrap();
-    let registry = document["mcpServers"].as_object().expect("preview registry");
+    let registry = document["mcpServers"]
+        .as_object()
+        .expect("preview registry");
     assert_eq!(registry.len(), 1);
     let entry = &registry["probe"];
     let transport = if target == "cline" {
@@ -859,7 +861,11 @@ fn install_list_roundtrip_three_targets() {
     for (target, client_path) in CLIENTS {
         let (home, path) = private_registry(target, client_path);
         let install = run_cli_with_home(&home, &install_args(target));
-        assert!(install.status.success(), "{target}: {}", stderr_str(&install));
+        assert!(
+            install.status.success(),
+            "{target}: {}",
+            stderr_str(&install)
+        );
         let document: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
         let entry = &document["mcpServers"]["probe"];
         let transport = if target == "cline" {
@@ -894,7 +900,12 @@ fn install_list_roundtrip_three_targets() {
             let servers = result["servers"].as_array().unwrap();
             assert_eq!(servers.len(), if explicit { 1 } else { 2 }, "{target}");
             let installed = servers.iter().find(|s| s["name"] == "probe").unwrap();
-            assert!(installed["source"].as_str().unwrap().eq_ignore_ascii_case(target));
+            assert!(
+                installed["source"]
+                    .as_str()
+                    .unwrap()
+                    .eq_ignore_ascii_case(target)
+            );
             assert_eq!(installed["env"]["FASTMCP_PROTOCOL_POLICY"], "<redacted>");
             assert_eq!(servers.iter().any(|s| s["name"] == "local"), !explicit);
         }
@@ -989,7 +1000,14 @@ fn list_loads_installed_cline_stdio_and_refuses_conflicting_commands() {
     assert_eq!(local.cwd.as_deref(), Some("Montréal office"));
     assert_eq!(local.env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
 
-    let custom = ["list", "--config", path.to_str().unwrap(), "-f", "json", "--verbose"];
+    let custom = [
+        "list",
+        "--config",
+        path.to_str().unwrap(),
+        "-f",
+        "json",
+        "--verbose",
+    ];
     let targeted = ["list", "--target", "cline", "-f", "json", "--verbose"];
     for args in [custom, targeted] {
         let output = run_cli_with_home(&home, &args);
@@ -1189,7 +1207,10 @@ fn check_installed_server_call(target: &str, client_path: ClientPath) {
         serde_json::from_slice::<Value>(&output.stdout).expect("call emits one tool result")
     };
 
-    let message = format!("Cargo.toml — fastmcp-cli\n{}", include_str!("../Cargo.toml"));
+    let message = format!(
+        "Cargo.toml — fastmcp-cli\n{}",
+        include_str!("../Cargo.toml")
+    );
     let refused = call(json!([message]), false);
     assert_eq!(refused["isError"], true);
     assert_eq!(
@@ -1321,7 +1342,11 @@ fn install_list_malformed_preserves_state() {
         write_secure_config_fixture(&path, r#"{"mcpServers":{"probe":"private-canary""#);
         let before = registry_snapshot(&path);
         let preview = run_cli_with_home(&home, &preview_args(target));
-        assert_eq!(registry_snapshot(&path), before, "{target} preview wrote files");
+        assert_eq!(
+            registry_snapshot(&path),
+            before,
+            "{target} preview wrote files"
+        );
         let install = run_cli_with_home(&home, &install_args(target));
         let list = run_cli_with_home(
             &home,
@@ -1332,7 +1357,11 @@ fn install_list_malformed_preserves_state() {
             assert!(output.stdout.is_empty(), "{target}");
             assert!(!stderr_str(&output).contains("private-canary"));
         }
-        assert_eq!(registry_snapshot(&path), before, "{target} registry changed");
+        assert_eq!(
+            registry_snapshot(&path),
+            before,
+            "{target} registry changed"
+        );
     }
 }
 
@@ -1563,7 +1592,13 @@ fn install_and_preview_refuse_fifo_without_a_writer() {
     let (home, path) = private_registry("cursor", cursor_path);
     let parent = path.parent().unwrap();
     create_secure_fixture_directory(&home, parent);
-    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
     let before = path.symlink_metadata().unwrap();
     let preview = preview_args("cursor");
     let list = ["list", "--target", "cursor", "-f", "json"];
@@ -1587,8 +1622,7 @@ fn install_preview_checks_merged_size_without_rewriting_unchanged_files() {
         let (home, path) = private_registry(target, client_path);
         let mut args = install_args(target);
         assert!(run_cli_with_home(&home, &args).status.success());
-        let mut document: serde_json::Value =
-            serde_json::from_str(&read_to_string(&path)).unwrap();
+        let mut document: serde_json::Value = serde_json::from_str(&read_to_string(&path)).unwrap();
         document["padding"] = "".into();
         let padding = LIMIT - document.to_string().len();
         document["padding"] = "x".repeat(padding).into();
@@ -1685,7 +1719,10 @@ fn install_and_preview_refuse_invalid_sibling_launch_without_writing() {
         let install = install_args(target);
         let list = ["list", "--target", target, "-f", "json", "--verbose"];
         for (name, environment) in [
-            ("private-sibling", json!({"FASTMCP_PROTOCOL_POLICY":"private-typo"})),
+            (
+                "private-sibling",
+                json!({"FASTMCP_PROTOCOL_POLICY":"private-typo"}),
+            ),
             ("private-sibling", Value::Null),
             ("probe", Value::Null),
         ] {
@@ -1872,7 +1909,10 @@ fn flat_cline_oauth_metadata_survives_install_and_is_redacted_by_list() {
     let saved = registry_snapshot(&path);
     let document: Value = serde_json::from_slice(&saved.0).unwrap();
     assert_eq!(document["mcpServers"]["remote"], remote);
-    assert_eq!(document["mcpServers"]["probe"]["transport"]["type"], "stdio");
+    assert_eq!(
+        document["mcpServers"]["probe"]["transport"]["type"],
+        "stdio"
+    );
     for format in ["json", "yaml", "table"] {
         let output = run_cli_with_home(
             &home,
@@ -1884,9 +1924,11 @@ fn flat_cline_oauth_metadata_survives_install_and_is_redacted_by_list() {
         assert!(!rendered.contains("private-"));
         assert!(!stderr_str(&output).contains("private-"));
         if format == "table" {
-            assert!(rendered.lines().any(|line| {
-                line.contains("remote | sse") && line.ends_with("| configured")
-            }));
+            assert!(
+                rendered.lines().any(|line| {
+                    line.contains("remote | sse") && line.ends_with("| configured")
+                })
+            );
         } else {
             let catalog: Value = if format == "json" {
                 serde_json::from_str(&rendered).unwrap()
@@ -2017,7 +2059,13 @@ fn install_list_preserves_unambiguous_json() {
         }
         let project = run_cli_with_home(
             &home,
-            &["list", "--config", path.to_str().unwrap(), "--format", "json"],
+            &[
+                "list",
+                "--config",
+                path.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
         );
         assert!(project.status.success(), "{target}");
         let result: serde_json::Value = serde_json::from_slice(&project.stdout).unwrap();
@@ -2032,7 +2080,10 @@ fn install_rejects_unreadable_output() {
         create_secure_fixture_directory(&home, path.parent().unwrap());
         write_secure_config_fixture(&path, r#"{"mcpServers":{}}"#);
         let before = registry_snapshot(&path);
-        for name in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+        for name in [
+            "$serde_json::private::Number",
+            "$serde_json::private::RawValue",
+        ] {
             let mut args = install_args(target);
             args[5] = name;
             let mut preview = args.to_vec();
@@ -2055,7 +2106,13 @@ fn list_custom_toml_respects_client_registry_precedence() {
         &path,
         "[servers.local]\ncommand='/bin/echo'\n[mcpServers.installed]\ncommand='/bin/echo'",
     );
-    let base = ["list", "--config", path.to_str().unwrap(), "--format", "json"];
+    let base = [
+        "list",
+        "--config",
+        path.to_str().unwrap(),
+        "--format",
+        "json",
+    ];
     for expected in ["local", "installed"] {
         let mut args = base.to_vec();
         if expected == "installed" {
@@ -2112,7 +2169,14 @@ fn list_round_trips_native_client_transports() {
             write_secure_config_fixture(&path, source);
             let before = registry_snapshot(&path);
             for format in ["json", "table"] {
-                let args = ["list", "--config", path.to_str().unwrap(), "-v", "-f", format];
+                let args = [
+                    "list",
+                    "--config",
+                    path.to_str().unwrap(),
+                    "-v",
+                    "-f",
+                    format,
+                ];
                 let output = run_cli_with_home(&home, &args);
                 assert!(output.status.success(), "{file}: {}", stderr_str(&output));
                 assert_eq!(registry_snapshot(&path), before);
@@ -2167,7 +2231,10 @@ fn list_rejects_invalid_native_bundles() {
     let path = home.join("native.json");
     for (key, value) in [
         ("legacyMessagePost", serde_json::Value::Null),
-        ("modernPost", "https://user:private-canary@modern.example/".into()),
+        (
+            "modernPost",
+            "https://user:private-canary@modern.example/".into(),
+        ),
         ("modernPost", "https://post.example/private-canary".into()),
         ("legacySse", "https://legacy.example/#private-canary".into()),
         ("policy", "invalid".into()),
@@ -2193,7 +2260,15 @@ fn list_rejects_invalid_native_bundles() {
     for (target, _) in CLIENTS {
         let output = run_cli_with_home(
             &home,
-            &["list", "--config", path.to_str().unwrap(), "--target", target, "-f", "json"],
+            &[
+                "list",
+                "--config",
+                path.to_str().unwrap(),
+                "--target",
+                target,
+                "-f",
+                "json",
+            ],
         );
         assert!(!output.status.success(), "{target}");
         assert!(output.stdout.is_empty());
@@ -2264,7 +2339,10 @@ fn list_recognizes_client_file_dialects() {
         if transport == "stdio" {
             assert_eq!(entry["command"], "/bin/echo");
         } else {
-            assert_eq!(entry["endpoint"], "https://example.invalid/<redacted-route>");
+            assert_eq!(
+                entry["endpoint"],
+                "https://example.invalid/<redacted-route>"
+            );
         }
     }
 }
@@ -2276,7 +2354,10 @@ fn list_refuses_ambiguous_dialect_controls() {
     for (file, source) in [
         ("native.toml", "[mcp_servers]\n[mcpServers]"),
         ("native.json", r#"{"mcp_servers":{},"mcpServers":{}}"#),
-        ("native.json", r#"{"servers":{/*comment*/"probe":{"command":"s"}}}"#),
+        (
+            "native.json",
+            r#"{"servers":{/*comment*/"probe":{"command":"s"}}}"#,
+        ),
         ("native.jsonc", r#"{"servers":{}/*private-canary"#),
         (
             "native.jsonc",
@@ -2290,7 +2371,10 @@ fn list_refuses_ambiguous_dialect_controls() {
             ".vscode/mcp.json",
             r#"{"servers":{"probe":{"command":"\u0024{input:private-canary}"}}}"#,
         ),
-        (".vscode/mcp.json", r#"{"servers":{},"inputs":[{"id":"private-canary"}]}"#),
+        (
+            ".vscode/mcp.json",
+            r#"{"servers":{},"inputs":[{"id":"private-canary"}]}"#,
+        ),
     ] {
         let path = home.join(file);
         write_secure_config_fixture(&path, source);
@@ -2306,7 +2390,13 @@ fn list_refuses_ambiguous_dialect_controls() {
         if file == ".vscode/mcp.json" {
             let targeted = run_cli_with_home(
                 &home,
-                &["list", "--config", path.to_str().unwrap(), "--target", "cursor"],
+                &[
+                    "list",
+                    "--config",
+                    path.to_str().unwrap(),
+                    "--target",
+                    "cursor",
+                ],
             );
             assert!(!targeted.status.success());
             assert!(targeted.stdout.is_empty());
@@ -2319,7 +2409,10 @@ fn list_refuses_ambiguous_dialect_controls() {
     for (target, client_path) in CLIENTS {
         let (home, path) = private_registry(target, client_path);
         create_secure_fixture_directory(&home, path.parent().unwrap());
-        for source in [r#"{"mcp_servers":{}}"#, r#"{"mcp_servers":{},"mcpServers":{}}"#] {
+        for source in [
+            r#"{"mcp_servers":{}}"#,
+            r#"{"mcp_servers":{},"mcpServers":{}}"#,
+        ] {
             write_secure_config_fixture(&path, source);
             let before = registry_snapshot(&path);
             let install = install_args(target);
@@ -2374,7 +2467,15 @@ fn list_targeted_toml_uses_the_selected_client_profile() {
             let before = registry_snapshot(file);
             let output = run_cli_with_home(
                 &home,
-                &["list", "--config", file.to_str().unwrap(), "--target", target, "-f", "json"],
+                &[
+                    "list",
+                    "--config",
+                    file.to_str().unwrap(),
+                    "--target",
+                    target,
+                    "-f",
+                    "json",
+                ],
             );
             assert_eq!(registry_snapshot(file), before);
             assert!(!stdout_str(&output).contains("private-canary"));
@@ -2417,7 +2518,15 @@ fn list_targeted_toml_rejects_lossy_or_invalid_entries() {
         let before = registry_snapshot(&path);
         let output = run_cli_with_home(
             &home,
-            &["list", "--config", path.to_str().unwrap(), "--target", target, "-f", "json"],
+            &[
+                "list",
+                "--config",
+                path.to_str().unwrap(),
+                "--target",
+                target,
+                "-f",
+                "json",
+            ],
         );
         assert!(!output.status.success(), "{target} accepted {extra}");
         assert!(output.stdout.is_empty());
@@ -2557,10 +2666,7 @@ fn install_and_list_require_process_representable_environment_entries() {
             } else {
                 transport
             };
-            write_secure_config_fixture(
-                &path,
-                json!({"mcpServers": {"probe": entry}}).to_string(),
-            );
+            write_secure_config_fixture(&path, json!({"mcpServers": {"probe": entry}}).to_string());
         };
         let list = ["list", "--target", target, "--format", "json", "--verbose"];
         let install = install_args(target);
@@ -2579,7 +2685,10 @@ fn install_and_list_require_process_representable_environment_entries() {
                 assert!(output.stdout.is_empty(), "{target} {}", args[0]);
                 let error = stderr_str(&output);
                 assert!(!error.contains("private-"));
-                assert!(error.contains("invalid stdio environment entry"), "{target}");
+                assert!(
+                    error.contains("invalid stdio environment entry"),
+                    "{target}"
+                );
                 assert_eq!(registry_snapshot(&path), before, "{target} {}", args[0]);
             }
         }
@@ -2627,7 +2736,14 @@ fn list_refuses_invalid_stdio_policy_until_install_repairs_it() {
         let before = registry_snapshot(&path);
         let error = McpConfig::from_file(&path).unwrap_err();
         assert!(!error.to_string().contains("private-"));
-        let custom = ["list", "--config", path.to_str().unwrap(), "-f", "json", "--verbose"];
+        let custom = [
+            "list",
+            "--config",
+            path.to_str().unwrap(),
+            "-f",
+            "json",
+            "--verbose",
+        ];
         let targeted = ["list", "--target", target, "-f", "json", "--verbose"];
         for args in [custom, targeted] {
             let output = run_cli_with_home(&home, &args);
@@ -2650,7 +2766,10 @@ fn list_refuses_invalid_stdio_policy_until_install_repairs_it() {
         assert!(!stderr_str(&installed).contains("private-"));
         let saved = registry_snapshot(&path);
         let document: Value = serde_json::from_slice(&saved.0).unwrap();
-        assert_eq!(document["mcpServers"]["first"], registry["mcpServers"]["first"]);
+        assert_eq!(
+            document["mcpServers"]["first"],
+            registry["mcpServers"]["first"]
+        );
         let config = McpConfig::from_file(&path).unwrap();
         let server = config.get_server("probe").unwrap();
         assert_eq!(server.env["FASTMCP_PROTOCOL_POLICY"], "modern-only");
@@ -2748,8 +2867,7 @@ fn install_cline_merges_disjoint_environment_and_refuses_conflicts() {
                 serde_json::json!({"FLAT":"a","NESTED":"b","SHARED":"private-value",
                     "FASTMCP_PROTOCOL_POLICY":"modern-only"})
             );
-            let list =
-                run_cli_with_home(&home, &["list", "--target", "cline", "--format", "json"]);
+            let list = run_cli_with_home(&home, &["list", "--target", "cline", "--format", "json"]);
             assert!(list.status.success());
         }
     }
@@ -2933,8 +3051,14 @@ fn list_discovers_client_project_registries_without_changing_explicit_selection(
         assert_eq!(row["transport"], transport);
         assert_eq!(row["enabled"], name != "both");
     }
-    assert_eq!(rows[3]["endpoint"], "https://modern.example/<redacted-route>");
-    assert_eq!(rows[4]["endpoint"], "https://legacy.example/<redacted-route>");
+    assert_eq!(
+        rows[3]["endpoint"],
+        "https://modern.example/<redacted-route>"
+    );
+    assert_eq!(
+        rows[4]["endpoint"],
+        "https://legacy.example/<redacted-route>"
+    );
     assert_eq!(rows[5]["env"]["TOKEN"], "<redacted>");
     assert_eq!(rows[7]["command"], "/bin/sh");
     assert_eq!(result["redacted"], true);
@@ -3023,7 +3147,13 @@ fn list_skips_unreadable_project_paths_without_opening_a_fifo() {
     let home = mktemp_home("project-special");
     let fifo = home.join(".mcp/config.json");
     create_secure_fixture_directory(&home, fifo.parent().unwrap());
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     let shared = home.join("shared");
     create_secure_fixture_directory(&home, &shared);
     write_secure_config_fixture(
@@ -3136,10 +3266,7 @@ fn list_isolates_redirected_installed_registries() {
         write_secure_config_fixture(&path, document.to_string());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
         let project = home.join("mcp.json");
-        write_secure_config_fixture(
-            &project,
-            r#"{"servers":{"local":{"command":"/bin/echo"}}}"#,
-        );
+        write_secure_config_fixture(&project, r#"{"servers":{"local":{"command":"/bin/echo"}}}"#);
         let before = registry_snapshot(&path);
         let list = ["list", "--target", target, "-f", "json"];
         let direct = run_cli_with_home(&home, &list);
@@ -3188,7 +3315,10 @@ fn list_isolates_redirected_installed_registries() {
             assert_eq!(result["servers"][0]["name"], "local");
             let actual = location.join(path.file_name().unwrap());
             assert_eq!(registry_snapshot(&actual), before);
-            assert_eq!(actual.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+            assert_eq!(
+                actual.metadata().unwrap().permissions().mode() & 0o777,
+                0o400
+            );
             assert_eq!(std::fs::read_link(parent).unwrap(), moved);
         }
         assert!(!moved.exists());

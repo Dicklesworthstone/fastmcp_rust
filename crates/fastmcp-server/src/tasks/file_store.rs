@@ -740,14 +740,21 @@ impl FileFinalTaskStore {
             };
             page.inspected_records += 1;
             if operation.is_registered()
-                || state.expires_at.get(task_id).is_some_and(|deadline| *deadline <= now)
+                || state
+                    .expires_at
+                    .get(task_id)
+                    .is_some_and(|deadline| *deadline <= now)
             {
                 last_inspected = Some(task_id);
                 continue;
             }
-            let charge = state.payload_accounting.records.get(task_id).ok_or_else(|| {
-                McpError::internal_error("Task reauthorization inventory lost a payload charge")
-            })?;
+            let charge = state
+                .payload_accounting
+                .records
+                .get(task_id)
+                .ok_or_else(|| {
+                    McpError::internal_error("Task reauthorization inventory lost a payload charge")
+                })?;
             if charge.total > Self::MAX_REAUTHORIZATION_PAGE_PAYLOAD_BYTES {
                 // A future per-Task limit change must not silently make a
                 // retained record undiscoverable or cause an empty-page loop.
@@ -755,8 +762,8 @@ impl FileFinalTaskStore {
                     "Task exceeds the reauthorization inventory payload ceiling",
                 ));
             }
-            let remaining = Self::MAX_REAUTHORIZATION_PAGE_PAYLOAD_BYTES
-                - page.retained_payload_bytes;
+            let remaining =
+                Self::MAX_REAUTHORIZATION_PAGE_PAYLOAD_BYTES - page.retained_payload_bytes;
             if charge.total > remaining {
                 // This eligible record was inspected but not consumed. Resume
                 // after the previous record so the next page returns it.
@@ -764,7 +771,9 @@ impl FileFinalTaskStore {
                 return Ok(page);
             }
             page.snapshots
-                .push(super::committed_in_memory_final_task_snapshot(&state, task_id)?);
+                .push(super::committed_in_memory_final_task_snapshot(
+                    &state, task_id,
+                )?);
             page.retained_payload_bytes += charge.total;
             last_inspected = Some(task_id);
         }
@@ -1550,7 +1559,9 @@ impl FileFinalTaskStore {
                     state.set_retention_deadline(task_id.clone(), expires_at);
                 }
 
-                let left_total_ms = record.execution_remaining_total_ms.saturating_sub(elapsed_ms);
+                let left_total_ms = record
+                    .execution_remaining_total_ms
+                    .saturating_sub(elapsed_ms);
                 let total_deadline = now
                     .checked_add(StdDuration::from_millis(left_total_ms))
                     .ok_or_else(|| {
@@ -2629,7 +2640,10 @@ mod tests {
         assert_eq!(page.snapshots().len(), 5);
         assert_eq!(page.inspected_records(), 5);
         assert!(page.next_after().is_none());
-        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_disk);
+        assert_eq!(
+            std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+            before_disk
+        );
         assert_eq!(store.retained_payload_bytes(), before_charge);
         let debug = format!("{page:?}");
         assert!(debug.contains("snapshot_count: 5"));
@@ -2656,7 +2670,11 @@ mod tests {
                 creation_generations[id.as_str()]
             );
             assert!(!reviewed.original_operation().unwrap().is_registered());
-            assert!(runtime.task_for_request(&ctx, id, TaskAccessAction::Get).is_err());
+            assert!(
+                runtime
+                    .task_for_request(&ctx, id, TaskAccessAction::Get)
+                    .is_err()
+            );
             let budget = store
                 .task_execution_budget_if_current(reviewed)
                 .unwrap()
@@ -2666,7 +2684,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(admitted.generation() > reviewed.generation());
-            assert_eq!(admitted.creation_generation(), reviewed.creation_generation());
+            assert_eq!(
+                admitted.creation_generation(),
+                reviewed.creation_generation()
+            );
             assert_eq!(admitted.authenticated_principal(), principal);
             assert!(
                 super::super::final_tasks_match_exactly(admitted.task(), reviewed.task()).unwrap()
@@ -2681,7 +2702,11 @@ mod tests {
             if matches!(admitted.task(), FinalTask::Working(_)) {
                 assert_eq!(retained_budget.attempts(), 1);
             }
-            assert!(runtime.task_for_request(&ctx, id, TaskAccessAction::Get).is_err());
+            assert!(
+                runtime
+                    .task_for_request(&ctx, id, TaskAccessAction::Get)
+                    .is_err()
+            );
         }
         assert_eq!(store.retained_payload_bytes(), before_charge);
         runtime
@@ -2774,7 +2799,10 @@ mod tests {
             .unwrap();
         let blocked_page = store.reauthorization_page(first.next_after(), 1).unwrap();
         assert_eq!(blocked_page.snapshots().len(), 1);
-        assert_eq!(blocked_page.snapshots()[0].generation(), blocked.generation());
+        assert_eq!(
+            blocked_page.snapshots()[0].generation(),
+            blocked.generation()
+        );
         assert!(
             server
                 .reauthorize_file_task(&store, &blocked_page.snapshots()[0])
@@ -2815,12 +2843,24 @@ mod tests {
         let charge = store.retained_payload_bytes();
         let server = inventory_server();
         assert!(
-            server.reauthorize_file_task(&store, reviewed).unwrap().is_none()
+            server
+                .reauthorize_file_task(&store, reviewed)
+                .unwrap()
+                .is_none()
         );
         assert_reauthorization_preserves_state(&store, current, &dir, &before_disk, charge);
-        assert!(server.reauthorize_file_task(&store, current).unwrap().is_some());
         assert!(
-            store.reauthorization_page(None, 1).unwrap().snapshots().is_empty()
+            server
+                .reauthorize_file_task(&store, current)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .reauthorization_page(None, 1)
+                .unwrap()
+                .snapshots()
+                .is_empty()
         );
     }
 
@@ -2837,16 +2877,15 @@ mod tests {
                     &dir,
                     FileFinalTaskStoreConfig::default(),
                     Arc::new(move || {
-                        origin + StdDuration::from_millis(
-                            monotonic_elapsed.load(AtomicOrdering::SeqCst),
-                        )
+                        origin
+                            + StdDuration::from_millis(
+                                monotonic_elapsed.load(AtomicOrdering::SeqCst),
+                            )
                     }),
-                    Arc::new(|| {
-                        Ok(FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap())
-                    }),
-                    Arc::new(move || {
-                        Ok(1_000_000 + persisted_elapsed.load(AtomicOrdering::SeqCst))
-                    }),
+                    Arc::new(|| Ok(FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap())),
+                    Arc::new(
+                        move || Ok(1_000_000 + persisted_elapsed.load(AtomicOrdering::SeqCst)),
+                    ),
                 )
                 .unwrap()
             };
@@ -2896,8 +2935,13 @@ mod tests {
             let expired_page = store.reauthorization_page(None, 1).unwrap();
             assert!(expired_page.snapshots().is_empty());
             assert_eq!(expired_page.inspected_records(), 1);
-            assert_eq!(expired_page.next_after().unwrap().as_str(), "inventory-a-expiring");
-            let retained_page = store.reauthorization_page(expired_page.next_after(), 1).unwrap();
+            assert_eq!(
+                expired_page.next_after().unwrap().as_str(),
+                "inventory-a-expiring"
+            );
+            let retained_page = store
+                .reauthorization_page(expired_page.next_after(), 1)
+                .unwrap();
             assert_eq!(retained_page.snapshots().len(), 1);
             assert_eq!(
                 retained_page.snapshots()[0].task().base().task_id.as_str(),
@@ -2906,14 +2950,25 @@ mod tests {
             assert!(retained_page.next_after().is_none());
             let server = inventory_server();
             assert!(
-                server.reauthorize_file_task(&store, &before.snapshots()[0]).unwrap().is_none()
+                server
+                    .reauthorize_file_task(&store, &before.snapshots()[0])
+                    .unwrap()
+                    .is_none()
             );
             for expected in before.snapshots() {
                 assert_reauthorization_preserves_state(
-                    &store, expected, &dir, &before_disk, charge,
+                    &store,
+                    expected,
+                    &dir,
+                    &before_disk,
+                    charge,
                 );
             }
-            assert_eq!(store.task_count(), 2, "inventory must not reclaim expired state");
+            assert_eq!(
+                store.task_count(),
+                2,
+                "inventory must not reclaim expired state"
+            );
             assert!(
                 server
                     .reauthorize_file_task(&store, &retained_page.snapshots()[0])
@@ -2929,12 +2984,18 @@ mod tests {
         {
             let store = FileFinalTaskStore::open(&dir).unwrap();
             let registration = Arc::new(());
-            for (idx, id) in ["inventory-large-a", "inventory-large-b", "inventory-large-c"]
-                .into_iter()
-                .enumerate()
+            for (idx, id) in [
+                "inventory-large-a",
+                "inventory-large-b",
+                "inventory-large-c",
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let (task, notification) = make_working_task(id, Some(60_000));
-                let owner = Some(Sha256Digest::from_bytes([u8::try_from(idx + 1).unwrap(); 32]));
+                let owner = Some(Sha256Digest::from_bytes(
+                    [u8::try_from(idx + 1).unwrap(); 32],
+                ));
                 let created = store
                     .create_task_with_operation(
                         task,
@@ -3020,13 +3081,20 @@ mod tests {
                 .message
                 .contains("uncertain")
         );
-        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), after_disk);
+        assert_eq!(
+            std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+            after_disk
+        );
         drop(store);
         store = FileFinalTaskStore::open(&dir).unwrap();
         let recovered = store.reauthorization_page(None, 1).unwrap();
         assert_eq!(recovered.snapshots().len(), 1);
         assert_eq!(
-            recovered.snapshots()[0].task().base().status_message.as_deref(),
+            recovered.snapshots()[0]
+                .task()
+                .base()
+                .status_message
+                .as_deref(),
             Some("commit outcome uncertain")
         );
         let original_process = store.inner.process;
@@ -3100,7 +3168,10 @@ mod tests {
             before_generation
         );
         assert_eq!(store.write_seq.load(AtomicOrdering::Relaxed), before_writes);
-        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_disk);
+        assert_eq!(
+            std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+            before_disk
+        );
         assert!(!*store.tx_lock.lock().unwrap());
 
         // A refusal in the current process rolls back normally; it must not
@@ -3126,7 +3197,10 @@ mod tests {
         let valid_process_backup = backup.clone();
         let (staged, staged_notification) = make_working_task("staged", None);
         let staged_id = staged.base().task_id.clone();
-        store.inner.create_task(staged, staged_notification).unwrap();
+        store
+            .inner
+            .create_task(staged, staged_notification)
+            .unwrap();
 
         let original_process = store.inner.process;
         let generation = original_process.generation;
@@ -3163,17 +3237,25 @@ mod tests {
             .expect("rollback worker released the store");
         store.inner.process = original_process;
         assert!(store.get_task(&staged_id).unwrap().is_some());
-        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_disk);
+        assert_eq!(
+            std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+            before_disk
+        );
 
         // The same backup remains usable when only the recorded process
         // identity is restored. The denied attempt never rewrote retained state.
         let transaction = store.healthy_transaction().unwrap();
-        store.restore_uncommitted_state(valid_process_backup).unwrap();
+        store
+            .restore_uncommitted_state(valid_process_backup)
+            .unwrap();
         drop(transaction);
         assert!(store.get_task(&retained_id).unwrap().is_some());
         assert!(store.get_task(&staged_id).unwrap().is_none());
         assert_eq!(store.task_count(), 1);
-        assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_disk);
+        assert_eq!(
+            std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+            before_disk
+        );
     }
 
     #[test]
@@ -4187,7 +4269,9 @@ mod tests {
             let path = damaged.join(STATE_FILE_NAME);
             let bytes = serde_json::to_vec(&envelope).unwrap();
             std::fs::write(&path, &bytes).unwrap();
-            let error = open_with_test_clocks(&damaged, &now, &unix_ms).err().unwrap();
+            let error = open_with_test_clocks(&damaged, &now, &unix_ms)
+                .err()
+                .unwrap();
             let expected = match defect {
                 "version" => "unsupported",
                 "checksum" => "integrity check failed",
@@ -4271,9 +4355,7 @@ mod tests {
             dir,
             FileFinalTaskStoreConfig::default(),
             Arc::new(move || base + StdDuration::from_millis(timer.load(AtomicOrdering::SeqCst))),
-            Arc::new(|| {
-                Ok(FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap())
-            }),
+            Arc::new(|| Ok(FinalTaskTimestamp::parse("2090-07-28T12:00:00.000Z").unwrap())),
             Arc::new(move || Ok(1_000 + wall.load(AtomicOrdering::SeqCst))),
         )
         .unwrap();
@@ -4299,7 +4381,9 @@ mod tests {
         store.create_task(short, notification).unwrap();
         let (task, notification) = make_working_task("worker", Some(60_000));
         let work = FinalTaskWorkDescriptor::new(json!({"job":"restart"})).unwrap();
-        let snapshot = store.create_task_with_work(task, notification, work).unwrap();
+        let snapshot = store
+            .create_task_with_work(task, notification, work)
+            .unwrap();
         let id = &snapshot.task().base().task_id;
         let _claim = store
             .take_initial_work_handoff_for_owner_if_current(&snapshot, "old")
@@ -4326,22 +4410,42 @@ mod tests {
         assert_eq!(snapshot.creation_generation(), 3);
         assert_eq!(snapshot.generation(), 4);
         assert_eq!(store.task_count(), 1);
-        assert!(store.get_task(&FinalTaskId::parse("short").unwrap()).unwrap().is_none());
+        assert!(
+            store
+                .get_task(&FinalTaskId::parse("short").unwrap())
+                .unwrap()
+                .is_none()
+        );
         assert!(!store.is_cancellation_requested(&id).unwrap());
         assert!(store.next_initial_work_snapshot().unwrap().is_none());
         let notification = store.latest_notification(&id).unwrap();
         ensure_final_task_notification_matches_task(snapshot.task(), &notification).unwrap();
         assert_eq!(
-            store.task_retention_deadline_if_current(&id, snapshot.generation()).unwrap(),
-            Some(FinalTaskRetentionDeadline::Finite(base + StdDuration::from_millis(29_999))),
+            store
+                .task_retention_deadline_if_current(&id, snapshot.generation())
+                .unwrap(),
+            Some(FinalTaskRetentionDeadline::Finite(
+                base + StdDuration::from_millis(29_999)
+            )),
         );
-        let budget = store.task_execution_budget_if_current(&snapshot).unwrap().unwrap();
+        let budget = store
+            .task_execution_budget_if_current(&snapshot)
+            .unwrap()
+            .unwrap();
         assert_eq!(budget.attempts(), 1);
-        assert_eq!(budget.total_deadline(), base + StdDuration::from_millis(86_369_999));
-        let audit = store.task_retention_audit(&Cx::for_testing(), None, 2).unwrap();
+        assert_eq!(
+            budget.total_deadline(),
+            base + StdDuration::from_millis(86_369_999)
+        );
+        let audit = store
+            .task_retention_audit(&Cx::for_testing(), None, 2)
+            .unwrap();
         assert_eq!(audit.records().len(), 1);
         assert_eq!(audit.records()[0].sequence(), 1);
-        assert_eq!(audit.records()[0].reason(), TaskRetentionReason::OperatorRequest);
+        assert_eq!(
+            audit.records()[0].reason(),
+            TaskRetentionReason::OperatorRequest
+        );
         let bytes = std::fs::read(dir.join(STATE_FILE_NAME)).unwrap();
         let charge = store.retained_payload_bytes();
         assert!(charge > 0);
@@ -4351,7 +4455,10 @@ mod tests {
         drop(store);
         let again = open_with_test_clocks(dir, &now, &wall).unwrap();
         assert_eq!(again.retained_payload_bytes(), charge);
-        assert_eq!(again.get_task_snapshot(&id).unwrap().unwrap().generation(), 4);
+        assert_eq!(
+            again.get_task_snapshot(&id).unwrap().unwrap().generation(),
+            4
+        );
         assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), bytes);
     }
 
@@ -4438,7 +4545,10 @@ mod tests {
         ] {
             let root = private_store_dir(checkpoint);
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tasks::file_store::tests::task_process_death_boundaries"])
+                .args([
+                    "--exact",
+                    "tasks::file_store::tests::task_process_death_boundaries",
+                ])
                 .env(CHILD, &root)
                 .env(CHECKPOINT, checkpoint)
                 .stdin(std::process::Stdio::null())
@@ -4509,7 +4619,12 @@ mod tests {
                 snapshot.generation()
             );
             assert!(store.latest_notification(&id).is_some());
-            assert!(store.work_descriptor_if_current(&snapshot).unwrap().is_some());
+            assert!(
+                store
+                    .work_descriptor_if_current(&snapshot)
+                    .unwrap()
+                    .is_some()
+            );
             assert!(
                 store
                     .task_execution_budget_if_current(&snapshot)
@@ -4601,7 +4716,10 @@ mod tests {
             if notification_first {
                 let notification = store.latest_notification(&id).unwrap();
                 assert!(matches!(notification.params.task, FinalTask::Cancelled(_)));
-                assert_ne!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), before_bytes);
+                assert_ne!(
+                    std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(),
+                    before_bytes
+                );
             }
             let observed = store.get_task_snapshot(&id).unwrap().unwrap();
             assert!(observed.generation() > before_generation);
@@ -4907,7 +5025,10 @@ mod tests {
             .expect("a future-dated snapshot must not regain its saved lifetimes");
         assert!(error.message.contains("wall clock"));
         assert_eq!(std::fs::read(dir.join(STATE_FILE_NAME)).unwrap(), committed);
-        assert_eq!(std::fs::read(&orphan).unwrap(), b"preserve-on-clock-refusal");
+        assert_eq!(
+            std::fs::read(&orphan).unwrap(),
+            b"preserve-on-clock-refusal"
+        );
 
         // Equality is valid, and the rejected attempt neither rewrites the
         // timestamp nor retains the exclusive lock.
@@ -5121,7 +5242,9 @@ mod tests {
             let store = open_with_test_clocks(&dir, &now, &unix_ms).unwrap();
             let (task, notification) = make_working_task(id.as_str(), Some(10_000));
             let work = FinalTaskWorkDescriptor::new(json!({"job":"restart"})).unwrap();
-            let snapshot = store.create_task_with_work(task, notification, work).unwrap();
+            let snapshot = store
+                .create_task_with_work(task, notification, work)
+                .unwrap();
             let _claim = store
                 .take_initial_work_handoff_for_owner_if_current(&snapshot, "crashed-worker")
                 .unwrap()
@@ -5164,7 +5287,10 @@ mod tests {
         {
             let state = reopened.inner.state.lock().unwrap();
             assert_eq!(state.expires_at[&id], original_retention);
-            assert_eq!(state.execution_budgets[&id].total_deadline(), original_execution);
+            assert_eq!(
+                state.execution_budgets[&id].total_deadline(),
+                original_execution
+            );
             assert_eq!(state.execution_budgets[&id].attempts(), 1);
             assert_eq!(state.generations[&id], snapshot.generation());
         }
@@ -5484,7 +5610,11 @@ mod tests {
                     .unwrap();
             assert_eq!(reopened.task_count(), 1);
             assert_eq!(
-                reopened.get_task_snapshot(&id).unwrap().unwrap().generation(),
+                reopened
+                    .get_task_snapshot(&id)
+                    .unwrap()
+                    .unwrap()
+                    .generation(),
                 generation
             );
             assert!(FileFinalTaskStore::open(&dir).is_err());
@@ -5512,7 +5642,11 @@ mod tests {
                 let saved_path = dir.join(&saved_name);
                 std::fs::rename(dir.join(file_name), &saved_path).unwrap();
                 let target_before = std::fs::read(&saved_path).unwrap();
-                let target = if dangling { "absent-target" } else { &saved_name };
+                let target = if dangling {
+                    "absent-target"
+                } else {
+                    &saved_name
+                };
                 std::os::unix::fs::symlink(target, dir.join(file_name)).unwrap();
                 let orphan = dir.join(format!("{STATE_TMP_PREFIX}99999.keep"));
                 std::fs::write(&orphan, b"retain-on-refusal").unwrap();
@@ -5618,7 +5752,10 @@ mod tests {
             );
             // The marker proves the selected test ran; a zero-test child
             // process exiting successfully is not evidence of refusal.
-            assert_eq!(std::fs::read(dir.join(COMPLETED_MARKER)).unwrap(), b"refused");
+            assert_eq!(
+                std::fs::read(dir.join(COMPLETED_MARKER)).unwrap(),
+                b"refused"
+            );
             assert!(
                 std::fs::symlink_metadata(dir.join(file_name))
                     .unwrap()

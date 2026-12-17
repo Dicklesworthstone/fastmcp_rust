@@ -1199,7 +1199,13 @@ fn run(
     expected: Result<FinalTaskWaitOutcome, ()>,
 ) -> (FinalTask, Vec<Duration>) {
     run_http_wait(
-        initial, replies, policy, cancellation, cancel_after, None, expected,
+        initial,
+        replies,
+        policy,
+        cancellation,
+        cancel_after,
+        None,
+        expected,
     )
 }
 
@@ -1246,9 +1252,11 @@ fn run_http_wait(
                 })
             });
             let result = match maximum_retries {
-                Some(limit) => handle
-                    .wait_with_http_recovery(&cx, &mut client, &cancellation, policy, limit)
-                    .await,
+                Some(limit) => {
+                    handle
+                        .wait_with_http_recovery(&cx, &mut client, &cancellation, policy, limit)
+                        .await
+                }
                 None => handle.wait(&cx, &mut client, &cancellation, policy).await,
             };
             match expected {
@@ -1569,7 +1577,8 @@ fn run_http_task_body_failure(failure: BodyFailure, automatic_driver: bool) -> F
             None,
             Some(2),
             expected,
-        ).0
+        )
+        .0
     }
 }
 
@@ -1619,12 +1628,16 @@ fn public_http_task_driver_read_recovery_never_replays_callbacks_or_updates() {
             assert_eq!(request["method"], "tasks/update");
             assert_eq!(request["id"], 3);
             assert_eq!(request["params"]["taskId"], "wait-task");
-            assert_eq!(request["params"]["inputResponses"], json!({"roots":{"roots":[]}}));
+            assert_eq!(
+                request["params"]["inputResponses"],
+                json!({"roots":{"roots":[]}})
+            );
             if !lose_update_ack {
                 write(
                     &mut update,
                     &json!({"jsonrpc":"2.0","id":3,"result":{"resultType":"complete"}}),
-                ).unwrap();
+                )
+                .unwrap();
             }
             drop(update);
 
@@ -1642,7 +1655,9 @@ fn public_http_task_driver_read_recovery_never_replays_callbacks_or_updates() {
                 let request = read(&mut repeated);
                 assert_eq!(request["method"], "tasks/get");
                 assert_eq!(request["id"], 5);
-                assert!(failed_at.elapsed() + Duration::from_millis(2) >= Duration::from_millis(120));
+                assert!(
+                    failed_at.elapsed() + Duration::from_millis(2) >= Duration::from_millis(120)
+                );
                 // This is the same answered key after a failed read. The
                 // lifetime ledger must prevent a second callback and update.
                 write(&mut repeated, &response(5, task("input_required", Some(1)))).unwrap();
@@ -1662,7 +1677,8 @@ fn public_http_task_driver_read_recovery_never_replays_callbacks_or_updates() {
                 &json!({"jsonrpc":"2.0","id":sibling_id,"result":{
                     "resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"
                 }}),
-            ).unwrap();
+            )
+            .unwrap();
         });
 
         let callbacks = Arc::new(AtomicUsize::new(0));
@@ -1673,12 +1689,13 @@ fn public_http_task_driver_read_recovery_never_replays_callbacks_or_updates() {
             .block_on(async {
                 let cx = Cx::current().unwrap();
                 let calls = callbacks.clone();
-                let handlers = crate::ReverseRequestHandlers::new().with_modern_roots_list(
-                    move |_, _, _| {
+                let handlers =
+                    crate::ReverseRequestHandlers::new().with_modern_roots_list(move |_, _, _| {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        Box::pin(async { Ok(crate::FinalEmbeddedRootsListResult { roots: vec![] }) })
-                    },
-                );
+                        Box::pin(async {
+                            Ok(crate::FinalEmbeddedRootsListResult { roots: vec![] })
+                        })
+                    });
                 let mut client = crate::ClientBuilder::new()
                     .protocol_plan(plan(&target))
                     .reverse_request_handlers(handlers)
@@ -1763,56 +1780,59 @@ fn task_driver_recovery_backoff_preserves_cancellation_drop_and_deadline() {
     }
 
     for stop in ["cancel", "drop", "deadline"] {
-        RuntimeBuilder::current_thread().build().unwrap().block_on(async {
-            let cx = Cx::current().unwrap();
-            let local = McpRequestCancellation::new();
-            let reads = Cell::new(0);
-            let mut transport = Disconnected(&reads);
-            let mut driver = FinalTaskHandle::new(snapshot(&task("working", Some(1))))
-                .into_driver(
-                    FinalTaskDrivePolicy::new(policy(50, 4, 1), 1, 4, 4096, 8192)
-                        .unwrap()
-                        .with_http_poll_recovery(3),
+        RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let local = McpRequestCancellation::new();
+                let reads = Cell::new(0);
+                let mut transport = Disconnected(&reads);
+                let mut driver = FinalTaskHandle::new(snapshot(&task("working", Some(1))))
+                    .into_driver(
+                        FinalTaskDrivePolicy::new(policy(50, 4, 1), 1, 4, 4096, 8192)
+                            .unwrap()
+                            .with_http_poll_recovery(3),
+                    );
+                let outcome = {
+                    let mut drive =
+                        std::pin::pin!(drive_task(&mut driver, &cx, &mut transport, &local,));
+                    std::future::poll_fn(|task_cx| {
+                        let result = drive.as_mut().poll(task_cx);
+                        if result.is_pending() && reads.get() == 1 {
+                            if stop == "drop" {
+                                return Poll::Ready(None);
+                            }
+                            if stop == "cancel" && !local.is_cancel_requested() {
+                                local.cancel();
+                                task_cx.waker().wake_by_ref();
+                            }
+                        }
+                        result.map(Some)
+                    })
+                    .await
+                };
+                match stop {
+                    "drop" => assert!(outcome.is_none()),
+                    "cancel" => assert_eq!(
+                        outcome.unwrap().unwrap(),
+                        FinalTaskWaitOutcome::ObservationCancelled,
+                    ),
+                    _ => assert_eq!(
+                        outcome.unwrap().unwrap(),
+                        FinalTaskWaitOutcome::DeadlineElapsed,
+                    ),
+                }
+                assert_eq!(reads.get(), 1);
+                assert!(driver.reconcile_before_input);
+                assert!(!driver.input_resolution_interrupted());
+                assert!(matches!(driver.task(), FinalTask::Working(_)));
+                assert_eq!(
+                    driver.cancellation_handle().state(),
+                    FinalTaskCancellationState::Ready
                 );
-            let outcome = {
-                let mut drive = std::pin::pin!(drive_task(
-                    &mut driver,
-                    &cx,
-                    &mut transport,
-                    &local,
-                ));
-                std::future::poll_fn(|task_cx| {
-                    let result = drive.as_mut().poll(task_cx);
-                    if result.is_pending() && reads.get() == 1 {
-                        if stop == "drop" {
-                            return Poll::Ready(None);
-                        }
-                        if stop == "cancel" && !local.is_cancel_requested() {
-                            local.cancel();
-                            task_cx.waker().wake_by_ref();
-                        }
-                    }
-                    result.map(Some)
-                }).await
-            };
-            match stop {
-                "drop" => assert!(outcome.is_none()),
-                "cancel" => assert_eq!(
-                    outcome.unwrap().unwrap(),
-                    FinalTaskWaitOutcome::ObservationCancelled,
-                ),
-                _ => assert_eq!(
-                    outcome.unwrap().unwrap(),
-                    FinalTaskWaitOutcome::DeadlineElapsed,
-                ),
-            }
-            assert_eq!(reads.get(), 1);
-            assert!(driver.reconcile_before_input);
-            assert!(!driver.input_resolution_interrupted());
-            assert!(matches!(driver.task(), FinalTask::Working(_)));
-            assert_eq!(driver.cancellation_handle().state(), FinalTaskCancellationState::Ready);
-            assert!(cx.checkpoint().is_ok());
-        });
+                assert!(cx.checkpoint().is_ok());
+            });
     }
 }
 
@@ -1836,32 +1856,46 @@ fn cancelling_during_task_recovery_backoff_stops_before_another_read() {
         }
     }
 
-    RuntimeBuilder::current_thread().build().unwrap().block_on(async {
-        let cx = Cx::current().unwrap();
-        let cancellation = McpRequestCancellation::new();
-        let reads = Cell::new(0);
-        let mut transport = Disconnected(&reads);
-        let mut handle = FinalTaskHandle::new(snapshot(&task("working", Some(1))));
-        let outcome = {
-            let mut wait = std::pin::pin!(wait_for_task_with_retries(
-                &mut handle, &cx, &mut transport, &cancellation, policy(5000, 3, 1), 2, |_| true,
-            ));
-            std::future::poll_fn(|task_cx| {
-                let result = wait.as_mut().poll(task_cx);
-                if result.is_pending() && reads.get() == 1 && !cancellation.is_cancel_requested() {
-                    // The failed read returned synchronously; the wait just
-                    // yielded on its recovery timer. Cancel at that boundary.
-                    cancellation.cancel();
-                    task_cx.waker().wake_by_ref();
-                }
-                result
-            }).await.unwrap()
-        };
-        assert_eq!(outcome, FinalTaskWaitOutcome::ObservationCancelled);
-        assert_eq!(reads.get(), 1);
-        assert!(matches!(handle.task(), FinalTask::Working(_)));
-        assert!(cx.checkpoint().is_ok());
-    });
+    RuntimeBuilder::current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let cx = Cx::current().unwrap();
+            let cancellation = McpRequestCancellation::new();
+            let reads = Cell::new(0);
+            let mut transport = Disconnected(&reads);
+            let mut handle = FinalTaskHandle::new(snapshot(&task("working", Some(1))));
+            let outcome = {
+                let mut wait = std::pin::pin!(wait_for_task_with_retries(
+                    &mut handle,
+                    &cx,
+                    &mut transport,
+                    &cancellation,
+                    policy(5000, 3, 1),
+                    2,
+                    |_| true,
+                ));
+                std::future::poll_fn(|task_cx| {
+                    let result = wait.as_mut().poll(task_cx);
+                    if result.is_pending()
+                        && reads.get() == 1
+                        && !cancellation.is_cancel_requested()
+                    {
+                        // The failed read returned synchronously; the wait just
+                        // yielded on its recovery timer. Cancel at that boundary.
+                        cancellation.cancel();
+                        task_cx.waker().wake_by_ref();
+                    }
+                    result
+                })
+                .await
+                .unwrap()
+            };
+            assert_eq!(outcome, FinalTaskWaitOutcome::ObservationCancelled);
+            assert_eq!(reads.get(), 1);
+            assert!(matches!(handle.task(), FinalTask::Working(_)));
+            assert!(cx.checkpoint().is_ok());
+        });
 }
 
 #[test]
@@ -2368,7 +2402,11 @@ fn http_drive_interruption(case: WatchInterruption, fallback: bool, failed_reads
         assert_eq!(read(&mut attach)["method"], "tasks/get");
         // This retained input is stale across the listen gap. It must never
         // trigger a callback or an update before an authoritative read.
-        write(&mut attach, &response(2, task("input_required", Some(interval)))).unwrap();
+        write(
+            &mut attach,
+            &response(2, task("input_required", Some(interval))),
+        )
+        .unwrap();
         let initial_receipt = Instant::now();
 
         let mut stream = accept(&listener);
@@ -2447,7 +2485,8 @@ fn http_drive_interruption(case: WatchInterruption, fallback: bool, failed_reads
             &json!({"jsonrpc":"2.0","id":sibling_id,"result":{
                 "resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"
             }}),
-        ).unwrap();
+        )
+        .unwrap();
     });
 
     RuntimeBuilder::current_thread()
@@ -2459,32 +2498,49 @@ fn http_drive_interruption(case: WatchInterruption, fallback: bool, failed_reads
             let mut client = HttpClient::connect(
                 &cx,
                 plan(&target),
-                ClientInfo { name: "http-watch-recovery".to_owned(), version: "1".to_owned() },
+                ClientInfo {
+                    name: "http-watch-recovery".to_owned(),
+                    version: "1".to_owned(),
+                },
                 ClientCapabilities::default(),
-            ).await.unwrap();
-            let handle = client.attach_final_task(
-                &cx, FinalTaskId::parse("wait-task").unwrap()
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
+            let handle = client
+                .attach_final_task(&cx, FinalTaskId::parse("wait-task").unwrap())
+                .await
+                .unwrap();
             let mut policy = FinalTaskDrivePolicy::new(
-                policy(5000, 1 + usize::from(failed_reads), 1), 1, 4, 4096, 8192
-            ).unwrap().with_http_poll_recovery(failed_reads);
+                policy(5000, 1 + usize::from(failed_reads), 1),
+                1,
+                4,
+                4096,
+                8192,
+            )
+            .unwrap()
+            .with_http_poll_recovery(failed_reads);
             if fallback {
                 policy = policy.with_http_poll_fallback();
             }
             let mut driver = handle.into_driver(policy);
-            let outcome = driver.drive_watching(
-                &cx,
-                &mut client,
-                &McpRequestCancellation::new(),
-                crate::sse::SseLimits::new(4096, 8192, 8).unwrap(),
-            ).await;
+            let outcome = driver
+                .drive_watching(
+                    &cx,
+                    &mut client,
+                    &McpRequestCancellation::new(),
+                    crate::sse::SseLimits::new(4096, 8192, 8).unwrap(),
+                )
+                .await;
             if recovers {
                 assert_eq!(outcome.unwrap(), FinalTaskWaitOutcome::Completed);
                 assert!(matches!(driver.task(), FinalTask::Completed { .. }));
             } else {
-                assert!(matches!(outcome, Err(HttpClientError::Connection(
-                    crate::ClientHttpConnectionError::SubscriptionsListen(_)
-                ))));
+                assert!(matches!(
+                    outcome,
+                    Err(HttpClientError::Connection(
+                        crate::ClientHttpConnectionError::SubscriptionsListen(_)
+                    ))
+                ));
                 assert!(matches!(driver.task(), FinalTask::InputRequired { .. }));
             }
             assert!(!driver.input_resolution_interrupted());
@@ -2495,14 +2551,20 @@ fn http_drive_interruption(case: WatchInterruption, fallback: bool, failed_reads
 
 #[test]
 fn public_http_driver_reconciles_an_acknowledged_watch_interruption_by_polling() {
-    for case in [WatchInterruption::BoundaryEof, WatchInterruption::BrokenBody] {
+    for case in [
+        WatchInterruption::BoundaryEof,
+        WatchInterruption::BrokenBody,
+    ] {
         http_drive_interruption(case, true, 0);
     }
 }
 
 #[test]
 fn public_http_task_driver_recovers_reads_after_watch_fallback() {
-    for case in [WatchInterruption::BoundaryEof, WatchInterruption::BrokenBody] {
+    for case in [
+        WatchInterruption::BoundaryEof,
+        WatchInterruption::BrokenBody,
+    ] {
         http_drive_interruption(case, true, 1);
     }
 }
@@ -3551,9 +3613,8 @@ fn tasks_http_mrtr_peer(
             assert_eq!(request["id"], index + 2);
             assert_eq!(request["params"]["name"], "start-work");
             assert_eq!(request["params"]["arguments"], json!({"value": 7}));
-            let extensions =
-                &request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
-                    ["extensions"];
+            let extensions = &request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+                ["extensions"];
             if expect_tasks {
                 assert_eq!(extensions[fastmcp_protocol::TASKS_EXTENSION], json!({}));
             } else {
@@ -3590,10 +3651,9 @@ fn tasks_http_mrtr_answers(
     input: &fastmcp_protocol::InputRequiredResult,
 ) -> crate::MrtrInputResponses {
     match input.request_state() {
-        Some("first:opaque/state") => std::collections::BTreeMap::from([(
-            "roots".to_owned(),
-            json!({"roots": []}),
-        )]),
+        Some("first:opaque/state") => {
+            std::collections::BTreeMap::from([("roots".to_owned(), json!({"roots": []}))])
+        }
         Some("second:state-only") => {
             assert!(input.input_requests().is_none());
             std::collections::BTreeMap::new()
@@ -3601,7 +3661,6 @@ fn tasks_http_mrtr_answers(
         _ => panic!("the current peer request state must reach the local responder"),
     }
 }
-
 
 #[test]
 fn public_http_tasks_mrtr_json_and_sse_preserve_outcomes_and_original_metadata() {
@@ -3762,23 +3821,31 @@ fn public_http_tasks_mrtr_json_and_sse_preserve_outcomes_and_original_metadata()
                     requests[2]["params"].get("inputResponses").is_none(),
                     "a state-only continuation must not replay an earlier batch's answers"
                 );
-                assert_eq!(requests[1]["params"]["_meta"], requests[0]["params"]["_meta"]);
-                assert_eq!(requests[2]["params"]["_meta"], requests[0]["params"]["_meta"]);
+                assert_eq!(
+                    requests[1]["params"]["_meta"],
+                    requests[0]["params"]["_meta"]
+                );
+                assert_eq!(
+                    requests[2]["params"]["_meta"],
+                    requests[0]["params"]["_meta"]
+                );
             }
         }
     }
 }
 
-
 #[test]
 fn public_http_tasks_mrtr_refusals_do_not_run_callbacks_or_allocate_continuations() {
-    for case in ["unhandled", "unadvertised", "missing", "extra", "resolver_error", "cancel"] {
+    for case in [
+        "unhandled",
+        "unadvertised",
+        "missing",
+        "extra",
+        "resolver_error",
+        "cancel",
+    ] {
         let input = tasks_http_mrtr_input();
-        let (target, peer) = tasks_http_mrtr_peer(
-            discovery(),
-            vec![(input.clone(), false)],
-            true,
-        );
+        let (target, peer) = tasks_http_mrtr_peer(discovery(), vec![(input.clone(), false)], true);
         RuntimeBuilder::current_thread()
             .with_reactor(create_reactor().unwrap())
             .build()
@@ -3988,13 +4055,15 @@ fn public_http_ordinary_mrtr_still_rejects_task_results_without_tasks_advertisem
                         |_callback_cx, _input| panic!("a Task receipt is not an input batch"),
                     )
                     .await;
-                assert!(result.is_err(), "ordinary MRTR must retain its Tasks refusal");
+                assert!(
+                    result.is_err(),
+                    "ordinary MRTR must retain its Tasks refusal"
+                );
                 client.list_tools(&cx, None).await.unwrap();
             });
         assert_eq!(peer.join().unwrap().len(), 1);
     }
 }
-
 
 #[test]
 fn public_http_tasks_mrtr_cancellation_and_drop_close_pending_body_without_replay() {
@@ -4029,7 +4098,10 @@ fn public_http_tasks_mrtr_cancellation_and_drop_close_pending_body_without_repla
             assert_eq!(request["id"], 3);
             assert_eq!(request["params"]["_meta"], original["params"]["_meta"]);
             assert_eq!(request["params"]["requestState"], "first:opaque/state");
-            assert_eq!(request["params"]["inputResponses"], json!({"roots": {"roots": []}}));
+            assert_eq!(
+                request["params"]["inputResponses"],
+                json!({"roots": {"roots": []}})
+            );
             // Leave the correlated response body incomplete. A local stop
             // must close this owned read, never replay its uncertain effect.
             continuation
@@ -4127,7 +4199,6 @@ fn public_http_tasks_mrtr_cancellation_and_drop_close_pending_body_without_repla
         peer.join().unwrap();
     }
 }
-
 
 #[path = "task_wait/cancellation/http_tests.rs"]
 mod cancellation_tests;

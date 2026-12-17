@@ -1216,11 +1216,12 @@ impl<R: Read + AsFd> StdioRecvHalf<R> {
                 .partial_frame_deadline
                 .is_none_or(|hard| deadline.is_some_and(|deadline| deadline < hard));
         let terminal = Arc::clone(&self.terminal);
-        let result = self
-            .transport
-            .recv_until_or_stopped_with_policy(cx, deadline, retain_on_slice_expiry, || {
-                terminal.load(Ordering::Acquire)
-            });
+        let result = self.transport.recv_until_or_stopped_with_policy(
+            cx,
+            deadline,
+            retain_on_slice_expiry,
+            || terminal.load(Ordering::Acquire),
+        );
         if !self.transport.line_in_progress || self.transport.is_closed() {
             self.partial_frame_deadline = None;
         }
@@ -2611,7 +2612,8 @@ mod tests {
         let cx = Cx::for_testing();
         let start = Instant::now();
         let hard = start + Duration::from_secs(2);
-        peer.write_all(br#"{"jsonrpc":"2.0","id":7,"result":1."#).unwrap();
+        peer.write_all(br#"{"jsonrpc":"2.0","id":7,"result":1."#)
+            .unwrap();
         assert!(
             reader
                 .recv_slice_with_source(&cx, start + Duration::from_millis(5), Some(hard))

@@ -1821,14 +1821,13 @@ mod tests {
             "https://app.example/oauth/return#fragment".to_owned(),
             format!("https://app.example/{}", "a".repeat(MAX_CODE_BYTES)),
         ] {
-            let mut flow = std::pin::pin!(client.authorize_with_redirect_driver(
-                &cx,
-                url(&redirect),
-                |_| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    std::future::ready(Err(OAuthError::AuthorizationDenied))
-                },
-            ));
+            let mut flow =
+                std::pin::pin!(
+                    client.authorize_with_redirect_driver(&cx, url(&redirect), |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(Err(OAuthError::AuthorizationDenied))
+                    },)
+                );
             assert!(matches!(
                 flow.as_mut().poll(&mut task),
                 Poll::Ready(Err(OAuthError::InvalidConfiguration))

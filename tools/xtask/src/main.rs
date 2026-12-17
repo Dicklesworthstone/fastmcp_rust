@@ -93,7 +93,9 @@ fn main() -> ExitCode {
         };
         match flag {
             "--reservations-json" if snapshot_source.is_none() => snapshot_source = Some(value),
-            "--declaration-json" if declaration_source.is_none() => declaration_source = Some(value),
+            "--declaration-json" if declaration_source.is_none() => {
+                declaration_source = Some(value)
+            }
             "--claimed-at" if claimed_at.is_none() => match value.parse::<i64>() {
                 Ok(seconds) => claimed_at = Some(seconds),
                 Err(error) => {
@@ -211,7 +213,11 @@ fn main() -> ExitCode {
             eprintln!("requested issue is absent from the tracker export");
             requested_issue_matches = false;
         }
-        if inputs.declaration.as_ref().is_none_or(|d| d.issue_id != issue) {
+        if inputs
+            .declaration
+            .as_ref()
+            .is_none_or(|d| d.issue_id != issue)
+        {
             eprintln!("ownership declaration does not match the requested issue");
             requested_issue_matches = false;
         }

@@ -3541,19 +3541,23 @@ mod tests {
                     }
                 })
                 .await;
-                Ok(self.inner.inner.get_task_access_metadata(id)?.map(|metadata| {
-                    if self.replace_incarnation.load(Ordering::SeqCst) {
-                        FinalTaskAccessMetadata::new(
-                            id.clone(),
-                            metadata.generation() + 1,
-                            metadata.creation_generation() + 1,
-                            metadata.authenticated_principal(),
-                            metadata.original_operation().cloned(),
-                        )
-                    } else {
-                        metadata
-                    }
-                }))
+                Ok(self
+                    .inner
+                    .inner
+                    .get_task_access_metadata(id)?
+                    .map(|metadata| {
+                        if self.replace_incarnation.load(Ordering::SeqCst) {
+                            FinalTaskAccessMetadata::new(
+                                id.clone(),
+                                metadata.generation() + 1,
+                                metadata.creation_generation() + 1,
+                                metadata.authenticated_principal(),
+                                metadata.original_operation().cloned(),
+                            )
+                        } else {
+                            metadata
+                        }
+                    }))
             })
         }
 
@@ -3613,7 +3617,9 @@ mod tests {
             task: FinalTask,
             notification: FinalTaskStatusNotification,
         ) -> McpResult<bool> {
-            self.inner.inner.replace_task_if_current(expected, task, notification)
+            self.inner
+                .inner
+                .replace_task_if_current(expected, task, notification)
         }
 
         fn request_cancellation(&self, id: &FinalTaskId) -> McpResult<()> {
@@ -3637,7 +3643,9 @@ mod tests {
             id: &FinalTaskId,
             generation: u64,
         ) -> McpResult<Option<FinalTaskRetentionDeadline>> {
-            self.inner.inner.task_retention_deadline_if_current(id, generation)
+            self.inner
+                .inner
+                .task_retention_deadline_if_current(id, generation)
         }
     }
 
@@ -3660,7 +3668,9 @@ mod tests {
             FinalTaskRuntimeConfig::new(60_000, None).unwrap(),
             Arc::new(|_| {}),
         );
-        runtime.install_access_authorizer(Arc::new(policy())).unwrap();
+        runtime
+            .install_access_authorizer(Arc::new(policy()))
+            .unwrap();
         (store, runtime, id, registration)
     }
 
@@ -3676,12 +3686,12 @@ mod tests {
         .unwrap();
         assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
         let event = store.inner.inner.latest_notification(&id).unwrap();
-        assert!(ready_task_control(runtime.notification_matches_task_access_async(
-            &caller,
-            &admitted,
-            &event,
-        ))
-        .unwrap());
+        assert!(
+            ready_task_control(
+                runtime.notification_matches_task_access_async(&caller, &admitted, &event,)
+            )
+            .unwrap()
+        );
         let mut newer = event.params.task.clone();
         match &mut newer {
             FinalTask::Working(base) => base.status_message = Some("new state".to_owned()),
@@ -3692,18 +3702,20 @@ mod tests {
             .inner
             .replace_task(newer.clone(), final_task_notification(&newer))
             .unwrap();
-        assert!(!ready_task_control(runtime.notification_matches_task_access_async(
-            &caller,
-            &admitted,
-            &event,
-        ))
-        .unwrap());
-        assert!(ready_task_control(runtime.notification_matches_task_access_async(
-            &caller,
-            &admitted,
-            &store.inner.inner.latest_notification(&id).unwrap(),
-        ))
-        .unwrap());
+        assert!(
+            !ready_task_control(
+                runtime.notification_matches_task_access_async(&caller, &admitted, &event,)
+            )
+            .unwrap()
+        );
+        assert!(
+            ready_task_control(runtime.notification_matches_task_access_async(
+                &caller,
+                &admitted,
+                &store.inner.inner.latest_notification(&id).unwrap(),
+            ))
+            .unwrap()
+        );
     }
 
     #[test]
@@ -3718,17 +3730,17 @@ mod tests {
         .unwrap();
         store.replace_incarnation.store(true, Ordering::SeqCst);
         let event = store.inner.inner.latest_notification(&id).unwrap();
-        let error = ready_task_control(runtime.notification_matches_task_access_async(
-            &caller,
-            &admitted,
-            &event,
-        ))
+        let error = ready_task_control(
+            runtime.notification_matches_task_access_async(&caller, &admitted, &event),
+        )
         .unwrap_err();
         assert_eq!(error.message, "Task not found");
         assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
         let mut current = std::pin::pin!(runtime.task_access_is_current_async(&caller, &admitted));
         assert!(matches!(
-            current.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+            current
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
             std::task::Poll::Ready(false),
         ));
     }
@@ -3768,11 +3780,9 @@ mod tests {
         .unwrap();
         let event = store.inner.inner.latest_notification(&id).unwrap();
         store.block_payload.store(true, Ordering::SeqCst);
-        let mut pending = std::pin::pin!(runtime.notification_matches_task_access_async(
-            &caller,
-            &admitted,
-            &event,
-        ));
+        let mut pending = std::pin::pin!(
+            runtime.notification_matches_task_access_async(&caller, &admitted, &event,)
+        );
         let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(pending.as_mut().poll(&mut poll).is_pending());
         policy.0.store(true, Ordering::SeqCst);
@@ -3825,7 +3835,10 @@ mod tests {
         let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(checking.as_mut().poll(&mut poll).is_pending());
         store.block_metadata.store(false, Ordering::SeqCst);
-        assert!(matches!(checking.as_mut().poll(&mut poll), std::task::Poll::Ready(true)));
+        assert!(matches!(
+            checking.as_mut().poll(&mut poll),
+            std::task::Poll::Ready(true)
+        ));
     }
 
     #[cfg(feature = "proxy")]
@@ -3998,7 +4011,11 @@ mod tests {
         let metadata_reads = store.inner.metadata_reads.load(Ordering::SeqCst);
         assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), 0);
         assert_eq!(
-            endpoint.server.final_subscriptions.publish_owned_task(original.clone(), principal).unwrap(),
+            endpoint
+                .server
+                .final_subscriptions
+                .publish_owned_task(original.clone(), principal)
+                .unwrap(),
             1,
         );
         assert_eq!(
@@ -4029,11 +4046,19 @@ mod tests {
 
         let latest = change_async_subscription_status(&store, &id, "current-state");
         assert_eq!(
-            endpoint.server.final_subscriptions.publish_owned_task(original, principal).unwrap(),
+            endpoint
+                .server
+                .final_subscriptions
+                .publish_owned_task(original, principal)
+                .unwrap(),
             1,
         );
         assert_eq!(
-            endpoint.server.final_subscriptions.publish_owned_task(latest.clone(), principal).unwrap(),
+            endpoint
+                .server
+                .final_subscriptions
+                .publish_owned_task(latest.clone(), principal)
+                .unwrap(),
             1,
         );
         let next = ready_subscription_future(crate::pop_async_guarded_sse_body_event(
@@ -4051,15 +4076,21 @@ mod tests {
             serde_json::from_value(serde_json::to_value(next).unwrap()).unwrap();
         assert!(final_tasks_match_exactly(&decoded.params.task, &latest.params.task).unwrap());
         assert!(!outbox.response.request_cancellation.is_cancel_requested());
-        assert!(ready_subscription_future(crate::pop_async_guarded_sse_body_event(
-            &outbox.response.inner,
-            &outbox.response.terminal_delivery,
-        ))
-        .unwrap()
-        .is_none());
+        assert!(
+            ready_subscription_future(crate::pop_async_guarded_sse_body_event(
+                &outbox.response.inner,
+                &outbox.response.terminal_delivery,
+            ))
+            .unwrap()
+            .is_none()
+        );
 
         assert_eq!(
-            endpoint.server.final_subscriptions.publish_owned_task(latest, principal).unwrap(),
+            endpoint
+                .server
+                .final_subscriptions
+                .publish_owned_task(latest, principal)
+                .unwrap(),
             1,
         );
         store.block_payload.store(true, Ordering::SeqCst);
@@ -4072,8 +4103,14 @@ mod tests {
         let retained_metadata_reads = store.inner.metadata_reads.load(Ordering::SeqCst);
         let retained_payload_reads = store.inner.payload_reads.load(Ordering::SeqCst);
         assert!(pending.as_mut().poll(&mut poll).is_pending());
-        assert_eq!(store.inner.metadata_reads.load(Ordering::SeqCst), retained_metadata_reads);
-        assert_eq!(store.inner.payload_reads.load(Ordering::SeqCst), retained_payload_reads);
+        assert_eq!(
+            store.inner.metadata_reads.load(Ordering::SeqCst),
+            retained_metadata_reads
+        );
+        assert_eq!(
+            store.inner.payload_reads.load(Ordering::SeqCst),
+            retained_payload_reads
+        );
         store.block_payload.store(false, Ordering::SeqCst);
         assert!(matches!(
             pending.as_mut().poll(&mut poll),
@@ -4100,7 +4137,11 @@ mod tests {
             let notification = store.inner.inner.latest_notification(&id).unwrap();
             let principal = task_request_principal(&target.context).unwrap();
             assert_eq!(
-                endpoint.server.final_subscriptions.publish_owned_task(notification, principal).unwrap(),
+                endpoint
+                    .server
+                    .final_subscriptions
+                    .publish_owned_task(notification, principal)
+                    .unwrap(),
                 2,
             );
             store.block_payload.store(true, Ordering::SeqCst);
@@ -4143,11 +4184,27 @@ mod tests {
             ));
             drop(target);
             assert_eq!(
-                endpoint.server.final_subscriptions.inner.lock().unwrap().entries.len(),
+                endpoint
+                    .server
+                    .final_subscriptions
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .len(),
                 1,
             );
             drop(sibling);
-            assert!(endpoint.server.final_subscriptions.inner.lock().unwrap().entries.is_empty());
+            assert!(
+                endpoint
+                    .server
+                    .final_subscriptions
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
             assert!(executor.shutdown_timeout(StdDuration::from_secs(2)));
         }
     }
@@ -4166,10 +4223,14 @@ mod tests {
             let outbox = async_task_http_outbox(&endpoint, &cx, &id, 94);
             let principal = task_request_principal(&outbox.context).unwrap();
             assert_eq!(
-                endpoint.server.final_subscriptions.publish_owned_task(
-                    store.inner.inner.latest_notification(&id).unwrap(),
-                    principal,
-                ).unwrap(),
+                endpoint
+                    .server
+                    .final_subscriptions
+                    .publish_owned_task(
+                        store.inner.inner.latest_notification(&id).unwrap(),
+                        principal,
+                    )
+                    .unwrap(),
                 1,
             );
             let event = ready_subscription_future(crate::pop_async_guarded_sse_body_event(
@@ -4200,7 +4261,10 @@ mod tests {
             assert!(pending.as_mut().poll(&mut poll).is_pending());
             let metadata_reads = store.inner.metadata_reads.load(Ordering::SeqCst);
             assert!(pending.as_mut().poll(&mut poll).is_pending());
-            assert_eq!(store.inner.metadata_reads.load(Ordering::SeqCst), metadata_reads);
+            assert_eq!(
+                store.inner.metadata_reads.load(Ordering::SeqCst),
+                metadata_reads
+            );
             assert_eq!(write_polls.load(Ordering::SeqCst), 1);
             match change {
                 0 => {

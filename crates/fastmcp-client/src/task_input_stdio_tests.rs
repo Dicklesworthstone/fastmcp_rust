@@ -209,9 +209,12 @@ case "$call" in *'"requestState":"first-state"'*) ;; *) exit 111 ;; esac
 case "$call" in *'"inputResponses":{"roots":{"roots":[]}}'*) ;; *) exit 112 ;; esac
 case "$call" in *'"roots":{'*) ;; *) exit 113 ;; esac
 "#,
-                        mrtr_reply(3, &json!({
-                            "resultType":"input_required", "requestState":"second-state"
-                        })),
+                        mrtr_reply(
+                            3,
+                            &json!({
+                                "resultType":"input_required", "requestState":"second-state"
+                            })
+                        ),
                         mrtr_call(4),
                         r#"
 case "$call" in *'"requestState":"second-state"'*) ;; *) exit 114 ;; esac
@@ -235,47 +238,53 @@ case "$call" in *'"roots":{'*) ;; *) exit 116 ;; esac
                     let observed = Arc::clone(&local_calls);
                     let deadline = Instant::now() + Duration::from_secs(2);
                     let outcome = match mode {
-                        "installed" => client
-                            .call_tool_final_outcome_with_handlers_with_cx(
-                                &caller,
-                                &cancellation,
-                                "interactive",
-                                json!({"text":"résumé 東京"}),
-                            )
-                            .await,
-                        "sync" => client
-                            .call_tool_final_outcome_with_mrtr_retry_with_cx(
-                                &caller,
-                                &cancellation,
-                                deadline,
-                                "interactive",
-                                json!({"text":"résumé 東京"}),
-                                move |input| {
-                                    assert!(!Cx::current().unwrap().capabilities().spawn);
-                                    observed.fetch_add(1, Ordering::SeqCst);
-                                    Ok(mrtr_answers(input))
-                                },
-                            )
-                            .await,
-                        _ => client
-                            .call_tool_final_outcome_with_async_mrtr_retry_with_cx(
-                                &caller,
-                                &cancellation,
-                                deadline,
-                                "interactive",
-                                json!({"text":"résumé 東京"}),
-                                move |caller, input| {
-                                    let observed = Arc::clone(&observed);
-                                    Box::pin(async move {
-                                        assert!(!caller.capabilities().spawn);
+                        "installed" => {
+                            client
+                                .call_tool_final_outcome_with_handlers_with_cx(
+                                    &caller,
+                                    &cancellation,
+                                    "interactive",
+                                    json!({"text":"résumé 東京"}),
+                                )
+                                .await
+                        }
+                        "sync" => {
+                            client
+                                .call_tool_final_outcome_with_mrtr_retry_with_cx(
+                                    &caller,
+                                    &cancellation,
+                                    deadline,
+                                    "interactive",
+                                    json!({"text":"résumé 東京"}),
+                                    move |input| {
                                         assert!(!Cx::current().unwrap().capabilities().spawn);
                                         observed.fetch_add(1, Ordering::SeqCst);
-                                        asupersync::runtime::yield_now().await;
                                         Ok(mrtr_answers(input))
-                                    })
-                                },
-                            )
-                            .await,
+                                    },
+                                )
+                                .await
+                        }
+                        _ => {
+                            client
+                                .call_tool_final_outcome_with_async_mrtr_retry_with_cx(
+                                    &caller,
+                                    &cancellation,
+                                    deadline,
+                                    "interactive",
+                                    json!({"text":"résumé 東京"}),
+                                    move |caller, input| {
+                                        let observed = Arc::clone(&observed);
+                                        Box::pin(async move {
+                                            assert!(!caller.capabilities().spawn);
+                                            assert!(!Cx::current().unwrap().capabilities().spawn);
+                                            observed.fetch_add(1, Ordering::SeqCst);
+                                            asupersync::runtime::yield_now().await;
+                                            Ok(mrtr_answers(input))
+                                        })
+                                    },
+                                )
+                                .await
+                        }
                     }
                     .unwrap();
                     let source = match outcome {
@@ -792,8 +801,8 @@ fn public_stdio_tasks_mrtr_only_admitted_task_receipts_survive_a_late_stop() {
                     let calls = Arc::new(AtomicUsize::new(0));
                     let observed = Arc::clone(&calls);
                     let deadline = Instant::now() + Duration::from_secs(2);
-                    let mut operation = Box::pin(
-                        client.call_tool_final_outcome_with_mrtr_retry_with_cx(
+                    let mut operation =
+                        Box::pin(client.call_tool_final_outcome_with_mrtr_retry_with_cx(
                             &cx,
                             &cancellation,
                             deadline,
@@ -803,21 +812,21 @@ fn public_stdio_tasks_mrtr_only_admitted_task_receipts_survive_a_late_stop() {
                                 observed.fetch_add(1, Ordering::SeqCst);
                                 Ok(mrtr_answers(input))
                             },
-                        ),
-                    );
+                        ));
                     loop {
-                        let pending = std::future::poll_fn(|task| {
-                            Poll::Ready(operation.as_mut().poll(task))
-                        })
-                        .await;
+                        let pending =
+                            std::future::poll_fn(|task| Poll::Ready(operation.as_mut().poll(task)))
+                                .await;
                         assert!(
                             pending.is_pending(),
                             "the receive slice yields before its owner consumes the result"
                         );
                         if next_id.load(Ordering::SeqCst) == 4
-                            && !executor.executor.pending_records().iter().any(|record| {
-                                record.request_id == RequestId::Number(3)
-                            })
+                            && !executor
+                                .executor
+                                .pending_records()
+                                .iter()
+                                .any(|record| record.request_id == RequestId::Number(3))
                         {
                             break;
                         }
@@ -841,20 +850,13 @@ fn public_stdio_tasks_mrtr_only_admitted_task_receipts_survive_a_late_stop() {
                             panic!("an admitted durable Task must remain addressable");
                         };
                         assert_eq!(serde_json::to_value(&receipt).unwrap(), result);
-                        assert!(
-                            serde_json::to_string(&receipt)
-                                .unwrap()
-                                .contains("1.20e+4")
-                        );
+                        assert!(serde_json::to_string(&receipt).unwrap().contains("1.20e+4"));
                     } else {
                         let error = outcome.unwrap_err();
                         if stop == "cancel" {
                             assert_eq!(error.code, McpErrorCode::RequestCancelled);
                         } else {
-                            assert_eq!(
-                                error.data.as_ref().unwrap()["timeoutSource"],
-                                "absolute"
-                            );
+                            assert_eq!(error.data.as_ref().unwrap()["timeoutSource"], "absolute");
                         }
                     }
                     assert_eq!(
@@ -899,16 +901,15 @@ fn public_stdio_tasks_mrtr_pending_continuation_preserves_cleanup_failures() {
                 let next_id = Arc::clone(&client.next_id);
                 let sender = Arc::clone(&client.response_sender);
                 let cancellation = McpRequestCancellation::new();
-                let mut operation = Box::pin(
-                    client.call_tool_final_outcome_with_mrtr_retry_with_cx(
+                let mut operation =
+                    Box::pin(client.call_tool_final_outcome_with_mrtr_retry_with_cx(
                         &cx,
                         &cancellation,
                         Instant::now() + Duration::from_secs(2),
                         "interactive",
                         json!({"text":"résumé 東京"}),
                         |input| Ok(mrtr_answers(input)),
-                    ),
-                );
+                    ));
                 loop {
                     std::future::poll_fn(|task| {
                         assert!(operation.as_mut().poll(task).is_pending());

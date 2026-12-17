@@ -262,7 +262,11 @@ fn discovery_refuses_special_files_and_dangling_links_before_fallback() {
     for name in ["directory.json", "linked.json", "dangling.json"] {
         let path = scratch.path(name);
         let loader = ConfigLoader::from_path(&path).with_path(&valid);
-        for result in [McpConfig::from_file(&path), loader.load(), loader.load_all()] {
+        for result in [
+            McpConfig::from_file(&path),
+            loader.load(),
+            loader.load_all(),
+        ] {
             assert!(matches!(result, Err(ConfigError::ReadError(_))), "{name}");
         }
     }

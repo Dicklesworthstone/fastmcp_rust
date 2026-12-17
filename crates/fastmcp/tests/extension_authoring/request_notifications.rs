@@ -700,99 +700,108 @@ fn typed_http_endpoint_elects_after_admission_and_owns_the_pending_producer() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(10), async {
-            let registration = builder()
-                .typed_request_notification::<ScaleResponse>(EVENT, "request-scaled-v1", OWNER)
-                .unwrap()
-                .typed_request(
-                    METHOD,
-                    "scale-params-v1",
-                    "scale-result-v1",
-                    PendingProducer(Arc::clone(&refused)),
-                )
-                .unwrap()
-                .build()
-                .unwrap();
-            // The endpoint adapter is an advanced lower-crate API; native
-            // producer/client coverage above uses only the pinned facade.
-            let server = fastmcp_server::ServerBuilder::new("owned-notice-endpoint", "1")
-                .protocol_policy(fastmcp_rust::ProtocolPolicy::ModernOnly)
-                .unwrap()
-                .middleware(HttpNoticeAdmission)
-                .extension(registration)
-                .unwrap()
-                .try_build()
-                .unwrap();
-            #[cfg(feature = "legacy-2024-11-05")]
-            let endpoint = server.into_http_endpoint("http://127.0.0.1").unwrap();
-            #[cfg(not(feature = "legacy-2024-11-05"))]
-            let endpoint = server.into_http_endpoint().unwrap();
-            let mut session = endpoint.open_session(&cx).unwrap();
-            let wire_request = |id, value, accept: &str| {
-                HttpRequest::new(HttpMethod::Post, "/mcp")
-                    .with_header("content-type", "application/json")
-                    .with_header("accept", accept)
-                    .with_header("mcp-protocol-version", "2026-07-28")
-                    .with_header("mcp-method", METHOD)
-                    .with_body(
-                        serde_json::to_vec(&request(id, Some(json!({"version": 1})), json!(value)))
-                            .unwrap(),
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(10),
+            async {
+                let registration = builder()
+                    .typed_request_notification::<ScaleResponse>(EVENT, "request-scaled-v1", OWNER)
+                    .unwrap()
+                    .typed_request(
+                        METHOD,
+                        "scale-params-v1",
+                        "scale-result-v1",
+                        PendingProducer(Arc::clone(&refused)),
                     )
-            };
-            let response = session
-                .handle_async(&cx, wire_request(1, 7, "application/json"))
-                .await
-                .unwrap();
-            let ServerHttpEndpointResponse::Immediate(response) = response else {
-                panic!("a declared notification producer requires an SSE-capable Accept");
-            };
-            assert_eq!(response.status, HttpStatus::NOT_ACCEPTABLE);
-            let response = session
-                .handle_async(
-                    &cx,
-                    wire_request(2, 13, "application/json, text/event-stream"),
-                )
-                .await
-                .unwrap();
-            let ServerHttpEndpointResponse::Immediate(response) = response else {
-                panic!("canonical pre-handler refusal must not commit SSE 200");
-            };
-            assert_eq!(response.status, HttpStatus::BAD_REQUEST);
-            let response: JsonRpcResponse = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(response.error.unwrap().code.as_i32(), Some(-32021));
-            assert_eq!(refused.load(Ordering::SeqCst), 0);
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                // The endpoint adapter is an advanced lower-crate API; native
+                // producer/client coverage above uses only the pinned facade.
+                let server = fastmcp_server::ServerBuilder::new("owned-notice-endpoint", "1")
+                    .protocol_policy(fastmcp_rust::ProtocolPolicy::ModernOnly)
+                    .unwrap()
+                    .middleware(HttpNoticeAdmission)
+                    .extension(registration)
+                    .unwrap()
+                    .try_build()
+                    .unwrap();
+                #[cfg(feature = "legacy-2024-11-05")]
+                let endpoint = server.into_http_endpoint("http://127.0.0.1").unwrap();
+                #[cfg(not(feature = "legacy-2024-11-05"))]
+                let endpoint = server.into_http_endpoint().unwrap();
+                let mut session = endpoint.open_session(&cx).unwrap();
+                let wire_request = |id, value, accept: &str| {
+                    HttpRequest::new(HttpMethod::Post, "/mcp")
+                        .with_header("content-type", "application/json")
+                        .with_header("accept", accept)
+                        .with_header("mcp-protocol-version", "2026-07-28")
+                        .with_header("mcp-method", METHOD)
+                        .with_body(
+                            serde_json::to_vec(&request(
+                                id,
+                                Some(json!({"version": 1})),
+                                json!(value),
+                            ))
+                            .unwrap(),
+                        )
+                };
+                let response = session
+                    .handle_async(&cx, wire_request(1, 7, "application/json"))
+                    .await
+                    .unwrap();
+                let ServerHttpEndpointResponse::Immediate(response) = response else {
+                    panic!("a declared notification producer requires an SSE-capable Accept");
+                };
+                assert_eq!(response.status, HttpStatus::NOT_ACCEPTABLE);
+                let response = session
+                    .handle_async(
+                        &cx,
+                        wire_request(2, 13, "application/json, text/event-stream"),
+                    )
+                    .await
+                    .unwrap();
+                let ServerHttpEndpointResponse::Immediate(response) = response else {
+                    panic!("canonical pre-handler refusal must not commit SSE 200");
+                };
+                assert_eq!(response.status, HttpStatus::BAD_REQUEST);
+                let response: JsonRpcResponse = serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(response.error.unwrap().code.as_i32(), Some(-32021));
+                assert_eq!(refused.load(Ordering::SeqCst), 0);
 
-            let response = session
-                .handle_async(
-                    &cx,
-                    wire_request(3, 7, "application/json, text/event-stream"),
-                )
-                .await
-                .unwrap();
-            let ServerHttpEndpointResponse::ModernSse(body) = response else {
-                panic!("the admitted pending producer owns its streaming response");
-            };
-            let event = loop {
-                if let Some(event) = body.pop_event().unwrap() {
-                    break event;
+                let response = session
+                    .handle_async(
+                        &cx,
+                        wire_request(3, 7, "application/json, text/event-stream"),
+                    )
+                    .await
+                    .unwrap();
+                let ServerHttpEndpointResponse::ModernSse(body) = response else {
+                    panic!("the admitted pending producer owns its streaming response");
+                };
+                let event = loop {
+                    if let Some(event) = body.pop_event().unwrap() {
+                        break event;
+                    }
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                };
+                let JsonRpcMessage::Request(notification) =
+                    serde_json::from_str(&event.data).unwrap()
+                else {
+                    panic!("the pending producer publishes before returning a result");
+                };
+                assert_eq!(notification.method, EVENT);
+                assert_eq!(notification.params, Some(json!({"value": 21})));
+                assert!(!body.is_finished());
+                drop(body);
+                while refused.load(Ordering::SeqCst) == 0 {
+                    asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
                 }
-                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
-            };
-            let JsonRpcMessage::Request(notification) = serde_json::from_str(&event.data).unwrap()
-            else {
-                panic!("the pending producer publishes before returning a result");
-            };
-            assert_eq!(notification.method, EVENT);
-            assert_eq!(notification.params, Some(json!({"value": 21})));
-            assert!(!body.is_finished());
-            drop(body);
-            while refused.load(Ordering::SeqCst) == 0 {
-                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
-            }
-            assert_eq!(refused.load(Ordering::SeqCst), 1);
-            session.close(&cx).await;
-            assert!(cx.checkpoint().is_ok());
-        }))
+                assert_eq!(refused.load(Ordering::SeqCst), 1);
+                session.close(&cx).await;
+                assert!(cx.checkpoint().is_ok());
+            },
+        ))
         .await
         .expect("endpoint admission and owned body cancellation stay bounded");
     });

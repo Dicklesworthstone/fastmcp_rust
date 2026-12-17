@@ -402,7 +402,10 @@ fn managed_task_listen_contains_observer_panics_without_replay_or_login_closure(
                 assert!(result.unwrap().is_none());
             }
             assert_eq!(observations, 1, "a stopped observer sees no buffered event");
-            assert_eq!(client.cached_credential_generation(), (!panics).then_some(1));
+            assert_eq!(
+                client.cached_credential_generation(),
+                (!panics).then_some(1)
+            );
             assert!(session.check(&cx, &McpRequestCancellation::new()).is_ok());
             assert!(!cx.is_cancel_requested());
             peer.no_more(&cx).await;
@@ -413,8 +416,13 @@ fn managed_task_listen_contains_observer_panics_without_replay_or_login_closure(
                 if panics {
                     peer.discovery("access-one", true).await;
                 }
-                peer.rpc("tasks/get", "access-one", task("working", "complete"), false)
-                    .await;
+                peer.rpc(
+                    "tasks/get",
+                    "access-one",
+                    task("working", "complete"),
+                    false,
+                )
+                .await;
             })
             .await;
             assert!(next.is_ok());

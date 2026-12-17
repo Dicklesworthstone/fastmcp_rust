@@ -189,9 +189,10 @@ fn legacy_proxy_progress_streams_and_cancelled_response_cannot_complete_next_cal
 fn legacy_proxy_progress_refuses_rounding_before_emitting_a_notification() {
     run(|cx| async move {
         let capture = Arc::new(Progress::default());
-        let context = McpContext::new(cx, 1).with_progress_reporter(
-            ProgressReporter::with_marker(json!("legacy-progress"), capture.clone()),
-        );
+        let context = McpContext::new(cx, 1).with_progress_reporter(ProgressReporter::with_marker(
+            json!("legacy-progress"),
+            capture.clone(),
+        ));
         for source in [
             r#"{"progressToken":"legacy-progress","progress":1.0}"#,
             r#"{"progressToken":"legacy-progress","progress":9007199254740992,"total":9007199254740992}"#,
@@ -207,8 +208,8 @@ fn legacy_proxy_progress_refuses_rounding_before_emitting_a_notification() {
             r#"{"progressToken":"legacy-progress","progress":-9007199254740993}"#,
             r#"{"progressToken":"legacy-progress","progress":1,"total":9007199254740993}"#,
         ] {
-            let error =
-                forward_legacy_progress(&context, serde_json::from_str(source).unwrap()).unwrap_err();
+            let error = forward_legacy_progress(&context, serde_json::from_str(source).unwrap())
+                .unwrap_err();
             assert_eq!(error.code, McpErrorCode::InvalidRequest);
             assert_eq!(capture.values.lock().unwrap().len(), 2);
         }

@@ -45,13 +45,13 @@
 //! tests and is not part of the shipped API.
 
 mod authorization;
+#[cfg(test)]
+mod clock_tests;
 mod control;
 mod creation;
 mod file_store;
 mod recovery;
 mod worker;
-#[cfg(test)]
-mod clock_tests;
 pub use authorization::{
     FinalTaskAccessMetadata, FinalTaskOperation, TaskAccessAction, TaskAccessAuthorizer,
     TaskExecutionAuthorizer,
@@ -2431,7 +2431,6 @@ pub trait FinalTaskStore: Send + Sync {
         })
     }
 
-
     /// Retires one exact elected handoff through caller-owned asynchronous I/O.
     ///
     /// Cancellation and authorization loss are framework transitions, not a
@@ -3414,7 +3413,10 @@ impl InMemoryFinalTaskState {
     /// absent from both, so expiry discovery never scans the result corpus.
     fn refresh_execution_expiry(&mut self, task_id: &FinalTaskId) {
         let task = self.tasks.get(task_id).filter(|task| {
-            matches!(task, FinalTask::Working(_) | FinalTask::InputRequired { .. })
+            matches!(
+                task,
+                FinalTask::Working(_) | FinalTask::InputRequired { .. }
+            )
         });
         let budget = task.and_then(|_| self.execution_budgets.get(task_id));
         let deadline = budget.map(|budget| {
@@ -3434,11 +3436,13 @@ impl InMemoryFinalTaskState {
 
         if self.execution_deadlines.get(task_id).copied() != deadline {
             if let Some(previous) = self.execution_deadlines.remove(task_id) {
-                self.execution_expirations.remove(&(previous, task_id.clone()));
+                self.execution_expirations
+                    .remove(&(previous, task_id.clone()));
             }
             if let Some(deadline) = deadline {
                 self.execution_deadlines.insert(task_id.clone(), deadline);
-                self.execution_expirations.insert((deadline, task_id.clone()));
+                self.execution_expirations
+                    .insert((deadline, task_id.clone()));
             }
         }
         if exhausted_attempts {
@@ -3450,7 +3454,8 @@ impl InMemoryFinalTaskState {
 
     fn remove_execution_expiry(&mut self, task_id: &FinalTaskId) {
         if let Some(deadline) = self.execution_deadlines.remove(task_id) {
-            self.execution_expirations.remove(&(deadline, task_id.clone()));
+            self.execution_expirations
+                .remove(&(deadline, task_id.clone()));
         }
         self.exhausted_execution_attempts.remove(task_id);
     }
@@ -5696,10 +5701,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(task_id) = next_in_memory_final_task_recovery_id(
-            &state.initial_work,
-            after_task_id,
-            |task_id| {
+        let Some(task_id) =
+            next_in_memory_final_task_recovery_id(&state.initial_work, after_task_id, |task_id| {
                 matches!(state.tasks.get(task_id), Some(FinalTask::Working(_)))
                     && !state.cancellation_requests.contains(task_id)
                     && !state.handoff_leases.contains_key(task_id)
@@ -5709,8 +5712,8 @@ impl FinalTaskStore for InMemoryFinalTaskStore {
                         task_id,
                         state.authenticated_principals.get(task_id).copied(),
                     )
-            },
-        ) else {
+            })
+        else {
             return Ok(None);
         };
         drop(admission);
@@ -6409,9 +6412,9 @@ fn final_task_transition_matches_receipt(
     prepared: &FinalTask,
     committed: &FinalTask,
 ) -> McpResult<bool> {
-    prepared.wire_values_equal(committed, true).map_err(|_| {
-        McpError::internal_error("Could not encode final task for receipt validation")
-    })
+    prepared
+        .wire_values_equal(committed, true)
+        .map_err(|_| McpError::internal_error("Could not encode final task for receipt validation"))
 }
 
 fn validate_final_task_runtime_durations(task: &FinalTask) -> McpResult<()> {
@@ -6851,10 +6854,7 @@ fn reclaim_expired_in_memory_final_tasks(
             // identifies the retiring owner. If a checked transition fails,
             // retaining the fence is safer than exposing working+cancellation.
             let _ = terminalize_expired_in_memory_final_task_cancellation(
-                state,
-                &task_id,
-                now,
-                timestamp,
+                state, &task_id, now, timestamp,
             );
             continue;
         }
@@ -7010,7 +7010,9 @@ fn insert_in_memory_final_task_handoff_lease(
             "In-memory final task store overwrote a live handoff lease",
         ));
     }
-    state.handoff_expirations.insert((expires_at, task_id.clone()));
+    state
+        .handoff_expirations
+        .insert((expires_at, task_id.clone()));
     state.refresh_execution_expiry(&task_id);
     Ok(Some(Arc::downgrade(&execution_permit)))
 }
@@ -10659,10 +10661,7 @@ impl FinalTaskRuntime {
     /// Concurrent writers can still overtake the callback after this probe;
     /// this is not a cross-runtime ordered notification stream. No application
     /// callback runs while a backend transaction or record lock is retained.
-    fn emit_committed(
-        &self,
-        committed: &FinalTaskSnapshot,
-    ) {
+    fn emit_committed(&self, committed: &FinalTaskSnapshot) {
         let task_id = &committed.task().base().task_id;
         let current = self
             .store
@@ -12213,10 +12212,12 @@ impl FinalTaskHandoffExecutor {
             // Awaiting another bulk probe here could hide cancellation grace.
             let backend_heartbeat_interval = guard.bounded_heartbeat_interval()?;
             let heartbeat_interval =
-                cx.budget().deadline.map_or(backend_heartbeat_interval, |deadline| {
-                    backend_heartbeat_interval
-                        .min(StdDuration::from_nanos(deadline.duration_since(cx.now())))
-                });
+                cx.budget()
+                    .deadline
+                    .map_or(backend_heartbeat_interval, |deadline| {
+                        backend_heartbeat_interval
+                            .min(StdDuration::from_nanos(deadline.duration_since(cx.now())))
+                    });
             let mut heartbeat = Box::pin(asupersync::time::sleep(cx.now(), heartbeat_interval));
             let mut renewal = recovery::FinalTaskLeaseRenewal::default();
             let mut supervision = recovery::FinalTaskSupervisionProbe::default();
@@ -12233,11 +12234,17 @@ impl FinalTaskHandoffExecutor {
             let mut observed_application: Option<std::task::Poll<McpResult<()>>> = None;
             let completed = std::future::poll_fn(|task_context| {
                 application_wake.register_parent(task_context.waker());
-                if guard.pending_write.poll_settlement(task_context, false).is_pending() {
+                if guard
+                    .pending_write
+                    .poll_settlement(task_context, false)
+                    .is_pending()
+                {
                     return std::task::Poll::Pending;
                 }
                 loop {
-                    let committed = guard.transition_committed.load(TaskServiceOrdering::Acquire);
+                    let committed = guard
+                        .transition_committed
+                        .load(TaskServiceOrdering::Acquire);
                     let committed_ready = committed
                         && matches!(&observed_application, Some(std::task::Poll::Ready(_)));
                     match guard.application_checkpoint(cx, committed_ready) {
@@ -12274,7 +12281,9 @@ impl FinalTaskHandoffExecutor {
                             ))));
                         };
                         if let Err(error) = guard.runtime.authorize_task_execution(expected) {
-                            guard.execution_revoked.store(true, TaskServiceOrdering::Release);
+                            guard
+                                .execution_revoked
+                                .store(true, TaskServiceOrdering::Release);
                             return std::task::Poll::Ready(Some(Err(error)));
                         }
                         false
@@ -12286,7 +12295,9 @@ impl FinalTaskHandoffExecutor {
                                     cancellation_requested,
                                 },
                             )) => cancellation_requested,
-                            std::task::Poll::Ready(Ok(recovery::FinalTaskSupervisionState::Inactive)) => {
+                            std::task::Poll::Ready(Ok(
+                                recovery::FinalTaskSupervisionState::Inactive,
+                            )) => {
                                 return std::task::Poll::Ready(Some(Ok(())));
                             }
                             std::task::Poll::Ready(Err(error)) => {
@@ -12319,7 +12330,9 @@ impl FinalTaskHandoffExecutor {
                             )));
                             // One immediate cooperative poll is due, even if
                             // the application's own future did not wake.
-                            application_wake.ready.store(true, TaskServiceOrdering::Release);
+                            application_wake
+                                .ready
+                                .store(true, TaskServiceOrdering::Release);
                         }
                     }
                     if cancellation_grace
@@ -12333,20 +12346,26 @@ impl FinalTaskHandoffExecutor {
                             std::task::Poll::Pending => return std::task::Poll::Pending,
                             std::task::Poll::Ready(Ok(true)) => stage = Stage::AfterRenewal,
                             std::task::Poll::Ready(Ok(false)) => {
-                                return std::task::Poll::Ready(Some(Err(McpError::internal_error(
-                                    FINAL_TASK_DISPATCH_LEASE_LOST_MESSAGE,
-                                ))));
+                                return std::task::Poll::Ready(Some(Err(
+                                    McpError::internal_error(
+                                        FINAL_TASK_DISPATCH_LEASE_LOST_MESSAGE,
+                                    ),
+                                )));
                             }
                             std::task::Poll::Ready(Err(error)) => {
                                 return std::task::Poll::Ready(Some(Err(error)));
                             }
                         },
                         Stage::AfterRenewal => {
-                            application_wake.ready.store(false, TaskServiceOrdering::Release);
+                            application_wake
+                                .ready
+                                .store(false, TaskServiceOrdering::Release);
                             supervisor_started = true;
-                            observed_application = Some(supervisor.as_mut().poll(
-                                &mut std::task::Context::from_waker(&application_waker),
-                            ));
+                            observed_application = Some(
+                                supervisor
+                                    .as_mut()
+                                    .poll(&mut std::task::Context::from_waker(&application_waker)),
+                            );
                             stage = Stage::AfterApplication;
                             // An admitted worker write owns its exact result.
                             // Settle that provider before reading a consumed
@@ -12356,7 +12375,10 @@ impl FinalTaskHandoffExecutor {
                             }
                         }
                         Stage::AfterApplication => {
-                            match observed_application.take().expect("application poll is retained") {
+                            match observed_application
+                                .take()
+                                .expect("application poll is retained")
+                            {
                                 std::task::Poll::Ready(result) => {
                                     return std::task::Poll::Ready(Some(result));
                                 }
@@ -13019,9 +13041,12 @@ impl FinalTaskExecutionGuard {
             McpError::internal_error("Final task handoff has no execution authorization binding")
         })?;
         if self.execution_revoked.load(TaskServiceOrdering::Acquire)
-            || expected.original_operation().is_some_and(|operation| !operation.is_registered())
+            || expected
+                .original_operation()
+                .is_some_and(|operation| !operation.is_registered())
         {
-            self.execution_revoked.store(true, TaskServiceOrdering::Release);
+            self.execution_revoked
+                .store(true, TaskServiceOrdering::Release);
             return Err(authorization::task_execution_denied());
         }
         Ok(true)
@@ -13031,7 +13056,9 @@ impl FinalTaskExecutionGuard {
         self.execution_budget.is_some_and(|budget| {
             let now = self.runtime.retention_clock_now();
             now >= budget.total_deadline
-                || budget.attempt_deadline.is_some_and(|deadline| now >= deadline)
+                || budget
+                    .attempt_deadline
+                    .is_some_and(|deadline| now >= deadline)
         })
     }
 
@@ -13111,7 +13138,8 @@ impl FinalTaskExecutionGuard {
         // revoked. Preserve the exact claim for restoration or lease recovery.
         recovery::recovery_checkpoint(cx, cycle)?;
         if result.is_err() && cx.checkpoint().is_ok() {
-            self.execution_revoked.store(true, TaskServiceOrdering::Release);
+            self.execution_revoked
+                .store(true, TaskServiceOrdering::Release);
         }
         result
     }
@@ -13270,7 +13298,8 @@ impl FinalTaskExecutionGuard {
                 let committed = self
                     .runtime
                     .validate_committed_transition(&current, &task, committed)?;
-                self.transition_committed.store(true, TaskServiceOrdering::Release);
+                self.transition_committed
+                    .store(true, TaskServiceOrdering::Release);
                 // Publication is best effort after the exact commit receipt;
                 // late cancellation cannot turn it into an uncommitted write.
                 if let Some(cycle) = cycle {
@@ -13340,7 +13369,9 @@ impl FinalTaskExecutionGuard {
         }
         Ok(!recovery::await_recovery_store(
             cx,
-            self.runtime.store.is_cancellation_requested_with_cx(cx, &self.task_id),
+            self.runtime
+                .store
+                .is_cancellation_requested_with_cx(cx, &self.task_id),
             false,
         )
         .await?)
@@ -14022,7 +14053,9 @@ mod tests {
                 })
                 .await;
                 if task_id.is_some_and(|id| id.as_str() == PRIMARY) {
-                    self.gate.wait(self.application_polls.load(AtomicOrdering::SeqCst)).await;
+                    self.gate
+                        .wait(self.application_polls.load(AtomicOrdering::SeqCst))
+                        .await;
                 }
                 cx.checkpoint().map_err(|_| McpError::request_cancelled())
             }
@@ -14050,19 +14083,41 @@ mod tests {
             fn get_task_snapshot(&self, _: &FinalTaskId) -> McpResult<Option<FinalTaskSnapshot>> {
                 self.synchronous()
             }
-            fn get_task_access_metadata(&self, _: &FinalTaskId) -> McpResult<Option<FinalTaskAccessMetadata>> {
+            fn get_task_access_metadata(
+                &self,
+                _: &FinalTaskId,
+            ) -> McpResult<Option<FinalTaskAccessMetadata>> {
                 self.synchronous()
             }
-            fn get_handoff_access_metadata(&self, _: &FinalTaskId, _: u64, _: &str, _: u64) -> McpResult<Option<FinalTaskAccessMetadata>> {
+            fn get_handoff_access_metadata(
+                &self,
+                _: &FinalTaskId,
+                _: u64,
+                _: &str,
+                _: u64,
+            ) -> McpResult<Option<FinalTaskAccessMetadata>> {
                 self.synchronous()
             }
             fn replace_task(&self, _: FinalTask, _: FinalTaskStatusNotification) -> McpResult<()> {
                 self.synchronous()
             }
-            fn replace_task_if_current(&self, _: &FinalTaskSnapshot, _: FinalTask, _: FinalTaskStatusNotification) -> McpResult<bool> {
+            fn replace_task_if_current(
+                &self,
+                _: &FinalTaskSnapshot,
+                _: FinalTask,
+                _: FinalTaskStatusNotification,
+            ) -> McpResult<bool> {
                 self.synchronous()
             }
-            fn replace_task_and_clear_input_for_handoff_if_current(&self, _: &FinalTaskSnapshot, _: &str, _: u64, _: bool, _: FinalTask, _: FinalTaskStatusNotification) -> McpResult<Option<FinalTaskSnapshot>> {
+            fn replace_task_and_clear_input_for_handoff_if_current(
+                &self,
+                _: &FinalTaskSnapshot,
+                _: &str,
+                _: u64,
+                _: bool,
+                _: FinalTask,
+                _: FinalTaskStatusNotification,
+            ) -> McpResult<Option<FinalTaskSnapshot>> {
                 self.synchronous()
             }
             fn request_cancellation(&self, _: &FinalTaskId) -> McpResult<()> {
@@ -14074,137 +14129,282 @@ mod tests {
             fn is_cancellation_requested(&self, _: &FinalTaskId) -> McpResult<bool> {
                 self.synchronous()
             }
-            fn task_retention_deadline_if_current(&self, _: &FinalTaskId, _: u64) -> McpResult<Option<FinalTaskRetentionDeadline>> {
+            fn task_retention_deadline_if_current(
+                &self,
+                _: &FinalTaskId,
+                _: u64,
+            ) -> McpResult<Option<FinalTaskRetentionDeadline>> {
                 self.synchronous()
             }
 
-            fn get_task_snapshot_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            fn get_task_snapshot_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                id: &'a FinalTaskId,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
                 Box::pin(async move {
                     self.enter(cx, Some(id)).await?;
                     self.inner.get_task_snapshot(id)
                 })
             }
-            fn get_task_snapshot_with_context<'a>(&'a self, ctx: &'a McpContext, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            fn get_task_snapshot_with_context<'a>(
+                &'a self,
+                ctx: &'a McpContext,
+                id: &'a FinalTaskId,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
                 self.get_task_snapshot_with_cx(ctx.cx(), id)
             }
-            fn get_task_access_metadata_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
+            fn get_task_access_metadata_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                id: &'a FinalTaskId,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
                 Box::pin(async move {
                     self.enter(cx, Some(id)).await?;
                     self.inner.get_task_access_metadata(id)
                 })
             }
-            fn get_task_access_metadata_with_context<'a>(&'a self, ctx: &'a McpContext, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
+            fn get_task_access_metadata_with_context<'a>(
+                &'a self,
+                ctx: &'a McpContext,
+                id: &'a FinalTaskId,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
                 self.get_task_access_metadata_with_cx(ctx.cx(), id)
             }
-            fn get_handoff_access_metadata_with_context<'a>(&'a self, ctx: &'a McpContext, id: &'a FinalTaskId, generation: u64, owner: &'a str, fence: u64) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
+            fn get_handoff_access_metadata_with_context<'a>(
+                &'a self,
+                ctx: &'a McpContext,
+                id: &'a FinalTaskId,
+                generation: u64,
+                owner: &'a str,
+                fence: u64,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskAccessMetadata>> {
                 Box::pin(async move {
                     self.enter(ctx.cx(), Some(id)).await?;
-                    self.inner.get_handoff_access_metadata(id, generation, owner, fence)
+                    self.inner
+                        .get_handoff_access_metadata(id, generation, owner, fence)
                 })
             }
-            fn is_cancellation_requested_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, bool> {
+            fn is_cancellation_requested_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                id: &'a FinalTaskId,
+            ) -> FinalTaskStoreFuture<'a, bool> {
                 Box::pin(async move {
                     self.enter(cx, Some(id)).await?;
                     self.inner.is_cancellation_requested(id)
                 })
             }
-            fn is_cancellation_requested_with_context<'a>(&'a self, ctx: &'a McpContext, id: &'a FinalTaskId) -> FinalTaskStoreFuture<'a, bool> {
+            fn is_cancellation_requested_with_context<'a>(
+                &'a self,
+                ctx: &'a McpContext,
+                id: &'a FinalTaskId,
+            ) -> FinalTaskStoreFuture<'a, bool> {
                 self.is_cancellation_requested_with_cx(ctx.cx(), id)
             }
-            fn next_initial_work_snapshot_after_with_cx<'a>(&'a self, cx: &'a Cx, after: Option<&'a FinalTaskId>) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            fn next_initial_work_snapshot_after_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                after: Option<&'a FinalTaskId>,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
                 Box::pin(async move {
                     self.enter(cx, None).await?;
                     self.inner.next_initial_work_snapshot_after(after)
                 })
             }
-            fn next_accepted_input_snapshot_after_with_cx<'a>(&'a self, cx: &'a Cx, after: Option<&'a FinalTaskId>) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            fn next_accepted_input_snapshot_after_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                after: Option<&'a FinalTaskId>,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
                 Box::pin(async move {
                     self.enter(cx, None).await?;
                     self.inner.next_accepted_input_snapshot_after(after)
                 })
             }
-            fn next_expired_execution_snapshot_with_cx<'a>(&'a self, cx: &'a Cx) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            fn next_expired_execution_snapshot_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
                 Box::pin(async move {
                     self.enter(cx, None).await?;
                     self.inner.next_expired_execution_snapshot()
                 })
             }
-            fn expire_task_execution_if_current_with_cx<'a>(&'a self, cx: &'a Cx, expected: &'a FinalTaskSnapshot) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            fn expire_task_execution_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                expected: &'a FinalTaskSnapshot,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
                 Box::pin(async move {
-                    self.enter(cx, Some(&expected.task().base().task_id)).await?;
+                    self.enter(cx, Some(&expected.task().base().task_id))
+                        .await?;
                     self.inner.expire_task_execution_if_current(expected)
                 })
             }
-            fn take_initial_work_handoff_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, expected: &'a FinalTaskSnapshot, owner: &'a str) -> FinalTaskStoreFuture<'a, Option<FinalTaskInitialWorkClaim>> {
+            fn take_initial_work_handoff_for_owner_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                expected: &'a FinalTaskSnapshot,
+                owner: &'a str,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskInitialWorkClaim>> {
                 Box::pin(async move {
-                    self.enter(cx, Some(&expected.task().base().task_id)).await?;
-                    self.inner.take_initial_work_handoff_for_owner_if_current(expected, owner)
+                    self.enter(cx, Some(&expected.task().base().task_id))
+                        .await?;
+                    self.inner
+                        .take_initial_work_handoff_for_owner_if_current(expected, owner)
                 })
             }
-            fn take_input_handoff_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, expected: &'a FinalTaskSnapshot, owner: &'a str) -> FinalTaskStoreFuture<'a, Option<FinalTaskAcceptedInputClaim>> {
+            fn take_input_handoff_for_owner_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                expected: &'a FinalTaskSnapshot,
+                owner: &'a str,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskAcceptedInputClaim>> {
                 Box::pin(async move {
-                    self.enter(cx, Some(&expected.task().base().task_id)).await?;
-                    self.inner.take_input_handoff_for_owner_if_current(expected, owner)
+                    self.enter(cx, Some(&expected.task().base().task_id))
+                        .await?;
+                    self.inner
+                        .take_input_handoff_for_owner_if_current(expected, owner)
                 })
             }
-            fn task_execution_budget_if_current_with_cx<'a>(&'a self, cx: &'a Cx, expected: &'a FinalTaskSnapshot) -> FinalTaskStoreFuture<'a, Option<FinalTaskExecutionBudget>> {
+            fn task_execution_budget_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                expected: &'a FinalTaskSnapshot,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskExecutionBudget>> {
                 Box::pin(async move {
-                    self.enter(cx, Some(&expected.task().base().task_id)).await?;
+                    self.enter(cx, Some(&expected.task().base().task_id))
+                        .await?;
                     self.inner.task_execution_budget_if_current(expected)
                 })
             }
-            fn task_retention_deadline_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64) -> FinalTaskStoreFuture<'a, Option<FinalTaskRetentionDeadline>> {
+            fn task_retention_deadline_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                id: &'a FinalTaskId,
+                generation: u64,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskRetentionDeadline>> {
                 Box::pin(async move {
                     self.enter(cx, Some(id)).await?;
-                    self.inner.task_retention_deadline_if_current(id, generation)
+                    self.inner
+                        .task_retention_deadline_if_current(id, generation)
                 })
             }
-            fn begin_handoff_dispatch_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64, owner: &'a str) -> FinalTaskStoreFuture<'a, Option<u64>> {
+            fn begin_handoff_dispatch_for_owner_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                id: &'a FinalTaskId,
+                generation: u64,
+                owner: &'a str,
+            ) -> FinalTaskStoreFuture<'a, Option<u64>> {
                 Box::pin(async move {
                     self.enter(cx, Some(id)).await?;
-                    self.inner.begin_handoff_dispatch_for_owner_if_current(id, generation, owner)
+                    self.inner
+                        .begin_handoff_dispatch_for_owner_if_current(id, generation, owner)
                 })
             }
-            fn renew_handoff_dispatch_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64, owner: &'a str, fence: u64) -> FinalTaskStoreFuture<'a, bool> {
+            fn renew_handoff_dispatch_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                id: &'a FinalTaskId,
+                generation: u64,
+                owner: &'a str,
+                fence: u64,
+            ) -> FinalTaskStoreFuture<'a, bool> {
                 Box::pin(async move {
                     self.enter(cx, Some(id)).await?;
-                    self.inner.renew_handoff_dispatch_if_current(id, generation, owner, fence)
+                    self.inner
+                        .renew_handoff_dispatch_if_current(id, generation, owner, fence)
                 })
             }
-            fn replace_task_and_clear_input_for_handoff_with_context<'a>(&'a self, admission: FinalTaskWorkerAdmission<'a>, task: FinalTask, notification: FinalTaskStatusNotification) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            fn replace_task_and_clear_input_for_handoff_with_context<'a>(
+                &'a self,
+                admission: FinalTaskWorkerAdmission<'a>,
+                task: FinalTask,
+                notification: FinalTaskStatusNotification,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
                 Box::pin(async move {
-                    self.enter(admission.context().cx(), Some(&admission.expected().task().base().task_id)).await?;
-                    admission.checkpoint_before_write()?;
-                    self.inner.replace_task_and_clear_input_for_handoff_if_current(
-                        admission.expected(), admission.owner_id(), admission.dispatch_fence(),
-                        admission.cancellation_required(), task, notification,
+                    self.enter(
+                        admission.context().cx(),
+                        Some(&admission.expected().task().base().task_id),
                     )
+                    .await?;
+                    admission.checkpoint_before_write()?;
+                    self.inner
+                        .replace_task_and_clear_input_for_handoff_if_current(
+                            admission.expected(),
+                            admission.owner_id(),
+                            admission.dispatch_fence(),
+                            admission.cancellation_required(),
+                            task,
+                            notification,
+                        )
                 })
             }
-            fn retire_handoff_with_context<'a>(&'a self, admission: FinalTaskRetirementAdmission<'a>, task: FinalTask, notification: FinalTaskStatusNotification) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
+            fn retire_handoff_with_context<'a>(
+                &'a self,
+                admission: FinalTaskRetirementAdmission<'a>,
+                task: FinalTask,
+                notification: FinalTaskStatusNotification,
+            ) -> FinalTaskStoreFuture<'a, Option<FinalTaskSnapshot>> {
                 Box::pin(async move {
-                    self.enter(admission.context(), Some(&admission.expected().task().base().task_id)).await?;
+                    self.enter(
+                        admission.context(),
+                        Some(&admission.expected().task().base().task_id),
+                    )
+                    .await?;
                     admission.checkpoint_before_write()?;
-                    let committed = self.inner.replace_task_and_clear_input_for_handoff_if_current(
-                        admission.expected(), admission.owner_id(), admission.dispatch_fence(),
-                        admission.cancellation_required(), task, notification,
-                    )?;
+                    let committed = self
+                        .inner
+                        .replace_task_and_clear_input_for_handoff_if_current(
+                            admission.expected(),
+                            admission.owner_id(),
+                            admission.dispatch_fence(),
+                            admission.cancellation_required(),
+                            task,
+                            notification,
+                        )?;
                     if committed.is_some() && self.cancel_after_retirement {
-                        admission.context().cancel_with(asupersync::types::CancelKind::User, None);
+                        admission
+                            .context()
+                            .cancel_with(asupersync::types::CancelKind::User, None);
                     }
                     Ok(committed)
                 })
             }
-            fn finish_handoff_dispatch_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64, owner: &'a str, fence: u64) -> FinalTaskStoreFuture<'a, bool> {
+            fn finish_handoff_dispatch_for_owner_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                id: &'a FinalTaskId,
+                generation: u64,
+                owner: &'a str,
+                fence: u64,
+            ) -> FinalTaskStoreFuture<'a, bool> {
                 Box::pin(async move {
                     self.enter(cx, Some(id)).await?;
-                    self.inner.finish_handoff_dispatch_for_owner_if_current(id, generation, owner, fence)
+                    self.inner
+                        .finish_handoff_dispatch_for_owner_if_current(id, generation, owner, fence)
                 })
             }
-            fn restore_initial_work_for_owner_if_current_with_cx<'a>(&'a self, cx: &'a Cx, id: &'a FinalTaskId, generation: u64, owner: &'a str, fence: u64, descriptor: FinalTaskWorkDescriptor) -> FinalTaskStoreFuture<'a, bool> {
+            fn restore_initial_work_for_owner_if_current_with_cx<'a>(
+                &'a self,
+                cx: &'a Cx,
+                id: &'a FinalTaskId,
+                generation: u64,
+                owner: &'a str,
+                fence: u64,
+                descriptor: FinalTaskWorkDescriptor,
+            ) -> FinalTaskStoreFuture<'a, bool> {
                 Box::pin(async move {
                     self.enter(cx, Some(id)).await?;
-                    self.inner.restore_initial_work_for_owner_if_current(id, generation, owner, Some(fence), descriptor)
+                    self.inner.restore_initial_work_for_owner_if_current(
+                        id,
+                        generation,
+                        owner,
+                        Some(fence),
+                        descriptor,
+                    )
                 })
             }
         }
@@ -14215,8 +14415,7 @@ mod tests {
 
         impl TaskExecutionAuthorizer for Policy {
             fn authorize(&self, task: &FinalTaskAccessMetadata) -> McpResult<()> {
-                if task.task_id().as_str() == PRIMARY
-                    && !self.allowed.load(AtomicOrdering::SeqCst)
+                if task.task_id().as_str() == PRIMARY && !self.allowed.load(AtomicOrdering::SeqCst)
                 {
                     Err(authorization::task_execution_denied())
                 } else {
@@ -14248,31 +14447,37 @@ mod tests {
                     if primary {
                         let started = Arc::clone(&self.child_started);
                         let dropped = Arc::clone(&self.child_dropped);
-                        child = Some(cx.spawn(move |child_cx| async move {
-                            let _drop = DropSignal(dropped);
-                            started.store(true, AtomicOrdering::SeqCst);
-                            std::future::poll_fn(|_| {
-                                if child_cx.checkpoint().is_err() {
-                                    Poll::Ready(())
-                                } else {
-                                    Poll::Pending
-                                }
+                        child = Some(
+                            cx.spawn(move |child_cx| async move {
+                                let _drop = DropSignal(dropped);
+                                started.store(true, AtomicOrdering::SeqCst);
+                                std::future::poll_fn(|_| {
+                                    if child_cx.checkpoint().is_err() {
+                                        Poll::Ready(())
+                                    } else {
+                                        Poll::Pending
+                                    }
+                                })
+                                .await;
                             })
-                            .await;
-                        }).map_err(|_| McpError::internal_error("test child admission failed"))?);
+                            .map_err(|_| McpError::internal_error("test child admission failed"))?,
+                        );
                         std::future::poll_fn(|poll| {
                             let previous = self.polls.fetch_add(1, AtomicOrdering::SeqCst);
                             *self.waker.lock().unwrap() = Some(poll.waker().clone());
                             if self.case == Case::ReadyError {
                                 assert_eq!(previous, 0, "a Ready application was polled twice");
-                                return Poll::Ready(Err(McpError::internal_error("retained Ready result")));
+                                return Poll::Ready(Err(McpError::internal_error(
+                                    "retained Ready result",
+                                )));
                             }
                             if self.ready.load(AtomicOrdering::SeqCst) {
                                 Poll::Ready(Ok(()))
                             } else {
                                 Poll::Pending
                             }
-                        }).await?;
+                        })
+                        .await?;
                     }
                     let result: FinalTaskCallToolResult = serde_json::from_value(
                         serde_json::json!({"content":[{"type":"text","text":"asynchronous completion"}]}),
@@ -14330,14 +14535,20 @@ mod tests {
                     Arc::new(|_| {}),
                 );
                 let allowed = Arc::new(AtomicBool::new(true));
-                runtime.install_execution_authorizer(Arc::new(Policy {
-                    allowed: Arc::clone(&allowed),
-                })).unwrap();
+                runtime
+                    .install_execution_authorizer(Arc::new(Policy {
+                        allowed: Arc::clone(&allowed),
+                    }))
+                    .unwrap();
                 for name in [PRIMARY, SIBLING] {
                     let task = final_working_task_with_ttl(name, 7_200_000);
-                    inner.create_task_with_work(
-                        task.clone(), final_task_notification(&task), final_test_work_descriptor(),
-                    ).unwrap();
+                    inner
+                        .create_task_with_work(
+                            task.clone(),
+                            final_task_notification(&task),
+                            final_test_work_descriptor(),
+                        )
+                        .unwrap();
                 }
                 let primary = FinalTaskId::parse(PRIMARY).unwrap();
                 let sibling = FinalTaskId::parse(SIBLING).unwrap();
@@ -14350,36 +14561,62 @@ mod tests {
                     child_started: Arc::new(AtomicBool::new(false)),
                     child_dropped: Arc::new(AtomicBool::new(false)),
                 });
-                let runner = runtime.install_task_service(4, supervisor.clone()).unwrap()
-                    .with_max_concurrent_handoffs(2).unwrap();
-                let mut running = cx.spawn(move |caller| async move { runner.run(&caller).await }).unwrap();
+                let runner = runtime
+                    .install_task_service(4, supervisor.clone())
+                    .unwrap()
+                    .with_max_concurrent_handoffs(2)
+                    .unwrap();
+                let mut running = cx
+                    .spawn(move |caller| async move { runner.run(&caller).await })
+                    .unwrap();
 
                 if case != Case::CommitThenCancel {
                     wait_until(&cx, || gate.parked.load(AtomicOrdering::SeqCst) >= 1).await;
                     assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
                     // The same real Task service completes another worker while
                     // the target's post-application storage proof is parked.
-                    wait_until(&cx, || matches!(inner.get_task(&sibling).unwrap(), Some(FinalTask::Completed { .. }))).await;
+                    wait_until(&cx, || {
+                        matches!(
+                            inner.get_task(&sibling).unwrap(),
+                            Some(FinalTask::Completed { .. })
+                        )
+                    })
+                    .await;
                     assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
                     assert_eq!(store.synchronous_calls.load(AtomicOrdering::SeqCst), 0);
                     match case {
                         Case::Wake => {
                             supervisor.ready.store(true, AtomicOrdering::SeqCst);
-                            supervisor.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
+                            supervisor
+                                .waker
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .wake_by_ref();
                             let mut sibling = cx.spawn(|_| async { 41usize }).unwrap();
                             assert_eq!(sibling.join(&cx).await.unwrap(), 41);
                             assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
                             gate.release(usize::MAX);
                         }
                         Case::ReadyError => {
-                            supervisor.waker.lock().unwrap().as_ref().unwrap().wake_by_ref();
+                            supervisor
+                                .waker
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .wake_by_ref();
                             let mut sibling = cx.spawn(|_| async { 43usize }).unwrap();
                             assert_eq!(sibling.join(&cx).await.unwrap(), 43);
                             assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
                             gate.release(usize::MAX);
                         }
                         Case::Cancel => {
-                            wait_until(&cx, || supervisor.child_started.load(AtomicOrdering::SeqCst)).await;
+                            wait_until(&cx, || {
+                                supervisor.child_started.load(AtomicOrdering::SeqCst)
+                            })
+                            .await;
                             // Model the durable cancellation and its normal
                             // runtime wake arriving from a separate request.
                             inner.request_cancellation(&primary).unwrap();
@@ -14390,18 +14627,27 @@ mod tests {
                             // grace deadline; descendants must still quiesce
                             // before terminal storage is allowed to finish.
                             wait_until(&cx, || gate.parked.load(AtomicOrdering::SeqCst) >= 2).await;
-                            wait_until(&cx, || supervisor.body_dropped.load(AtomicOrdering::SeqCst)
-                                && supervisor.child_dropped.load(AtomicOrdering::SeqCst)).await;
+                            wait_until(&cx, || {
+                                supervisor.body_dropped.load(AtomicOrdering::SeqCst)
+                                    && supervisor.child_dropped.load(AtomicOrdering::SeqCst)
+                            })
+                            .await;
                             assert_eq!(polls.load(AtomicOrdering::SeqCst), 2);
                             gate.release(usize::MAX);
                         }
                         Case::Expire => {
-                            wait_until(&cx, || supervisor.child_started.load(AtomicOrdering::SeqCst)).await;
+                            wait_until(&cx, || {
+                                supervisor.child_started.load(AtomicOrdering::SeqCst)
+                            })
+                            .await;
                             *clock.lock().unwrap() += StdDuration::from_hours(1);
                             // The original backend deadline remains effective
                             // while the proof's provider never wakes.
-                            wait_until(&cx, || supervisor.body_dropped.load(AtomicOrdering::SeqCst)
-                                && supervisor.child_dropped.load(AtomicOrdering::SeqCst)).await;
+                            wait_until(&cx, || {
+                                supervisor.body_dropped.load(AtomicOrdering::SeqCst)
+                                    && supervisor.child_dropped.load(AtomicOrdering::SeqCst)
+                            })
+                            .await;
                             assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
                             gate.release(usize::MAX);
                         }
@@ -14416,38 +14662,100 @@ mod tests {
                     let result = running.join(&cx).await.unwrap().unwrap_err();
                     assert!(result.message.contains("retained Ready result"));
                     assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
-                    assert!(matches!(inner.get_task(&primary).unwrap(), Some(FinalTask::Working(_))));
-                    assert_eq!(inner.next_initial_work_snapshot_after(None).unwrap().unwrap().task().base().task_id, primary);
+                    assert!(matches!(
+                        inner.get_task(&primary).unwrap(),
+                        Some(FinalTask::Working(_))
+                    ));
+                    assert_eq!(
+                        inner
+                            .next_initial_work_snapshot_after(None)
+                            .unwrap()
+                            .unwrap()
+                            .task()
+                            .base()
+                            .task_id,
+                        primary
+                    );
                 } else {
                     wait_until(&cx, || {
                         inner.get_task(&primary).unwrap().is_some_and(|task| {
-                            matches!(task, FinalTask::Completed { .. } | FinalTask::Cancelled(_) | FinalTask::Failed { .. })
+                            matches!(
+                                task,
+                                FinalTask::Completed { .. }
+                                    | FinalTask::Cancelled(_)
+                                    | FinalTask::Failed { .. }
+                            )
                         })
-                    }).await;
-                    wait_until(&cx, || inner.execution_admission.state.lock().unwrap().reservations.is_empty()).await;
+                    })
+                    .await;
+                    wait_until(&cx, || {
+                        inner
+                            .execution_admission
+                            .state
+                            .lock()
+                            .unwrap()
+                            .reservations
+                            .is_empty()
+                    })
+                    .await;
                     let task = inner.get_task(&primary).unwrap().unwrap();
                     match case {
                         Case::Wake => {
                             assert!(matches!(task, FinalTask::Completed { .. }));
-                            assert_eq!(polls.load(AtomicOrdering::SeqCst), 2, "application wake must survive its pending post-proof");
+                            assert_eq!(
+                                polls.load(AtomicOrdering::SeqCst),
+                                2,
+                                "application wake must survive its pending post-proof"
+                            );
                         }
-                        Case::CommitThenCancel => assert!(matches!(task, FinalTask::Completed { .. })),
-                        Case::Cancel => assert!(matches!(task, FinalTask::Cancelled(_)), "late receipt cancellation cannot erase the terminal commit"),
+                        Case::CommitThenCancel => {
+                            assert!(matches!(task, FinalTask::Completed { .. }))
+                        }
+                        Case::Cancel => assert!(
+                            matches!(task, FinalTask::Cancelled(_)),
+                            "late receipt cancellation cannot erase the terminal commit"
+                        ),
                         Case::Expire => assert!(matches!(task, FinalTask::Failed { .. })),
                         Case::Revoke => {
-                            assert!(matches!(&task, FinalTask::Failed { error, .. } if error.message == "Task execution is no longer authorized"));
-                            assert_eq!(polls.load(AtomicOrdering::SeqCst), 1, "revoked work must not receive another application poll");
+                            assert!(
+                                matches!(&task, FinalTask::Failed { error, .. } if error.message == "Task execution is no longer authorized")
+                            );
+                            assert_eq!(
+                                polls.load(AtomicOrdering::SeqCst),
+                                1,
+                                "revoked work must not receive another application poll"
+                            );
                         }
                         Case::ReadyError => unreachable!(),
                     }
-                    assert_eq!(task.base().ttl_ms, Some(final_task_duration(7_200_000).unwrap()));
-                    assert!(matches!(inner.get_task(&sibling).unwrap(), Some(FinalTask::Completed { .. })));
-                    running.abort_with_reason(CancelReason::user("async supervisor regression finished"));
+                    assert_eq!(
+                        task.base().ttl_ms,
+                        Some(final_task_duration(7_200_000).unwrap())
+                    );
+                    assert!(matches!(
+                        inner.get_task(&sibling).unwrap(),
+                        Some(FinalTask::Completed { .. })
+                    ));
+                    running.abort_with_reason(CancelReason::user(
+                        "async supervisor regression finished",
+                    ));
                     let _ = running.join(&cx).await;
                 }
                 assert!(store.asynchronous_calls.load(AtomicOrdering::SeqCst) > 0);
-                assert_eq!(store.synchronous_calls.load(AtomicOrdering::SeqCst), 0, "{case:?}");
-                assert!(inner.execution_admission.state.lock().unwrap().reservations.is_empty());
+                assert_eq!(
+                    store.synchronous_calls.load(AtomicOrdering::SeqCst),
+                    0,
+                    "{case:?}"
+                );
+                assert!(
+                    inner
+                        .execution_admission
+                        .state
+                        .lock()
+                        .unwrap()
+                        .reservations
+                        .is_empty()
+                );
                 assert_final_task_payload_accounting(&inner);
             });
             assert!(
@@ -14470,7 +14778,6 @@ mod tests {
             }
         }
     }
-
 
     mod task_operator_tests {
         use super::*;
@@ -15591,14 +15898,11 @@ mod tests {
             ] {
                 let cursor = cursor.map(|id| FinalTaskId::parse(id).unwrap());
                 let mut examined = Vec::new();
-                let selected = next_in_memory_final_task_recovery_id(
-                    &tasks,
-                    cursor.as_ref(),
-                    |id| {
+                let selected =
+                    next_in_memory_final_task_recovery_id(&tasks, cursor.as_ref(), |id| {
                         examined.push(id.as_str().to_owned());
                         true
-                    },
-                );
+                    });
                 assert_eq!(selected.unwrap().as_str(), expected);
                 assert_eq!(examined, [expected]);
             }
@@ -15620,14 +15924,10 @@ mod tests {
             let cursor = FinalTaskId::parse("cursor-c").unwrap();
             for admit_cursor in [true, false] {
                 let mut examined = Vec::new();
-                let selected = next_in_memory_final_task_recovery_id(
-                    &tasks,
-                    Some(&cursor),
-                    |id| {
-                        examined.push(id.as_str().to_owned());
-                        admit_cursor && id == &cursor
-                    },
-                );
+                let selected = next_in_memory_final_task_recovery_id(&tasks, Some(&cursor), |id| {
+                    examined.push(id.as_str().to_owned());
+                    admit_cursor && id == &cursor
+                });
                 assert_eq!(selected, admit_cursor.then(|| cursor.clone()));
                 assert_eq!(examined, ["cursor-e", "cursor-a", "cursor-c"]);
                 assert_eq!(tasks, index(), "discovery never consumes queued work");
@@ -15646,14 +15946,10 @@ mod tests {
                 .collect();
             let cursor = FinalTaskId::parse("cursor-04090").unwrap();
             let mut examined = 0;
-            let selected = next_in_memory_final_task_recovery_id(
-                &tasks,
-                Some(&cursor),
-                |_| {
-                    examined += 1;
-                    true
-                },
-            );
+            let selected = next_in_memory_final_task_recovery_id(&tasks, Some(&cursor), |_| {
+                examined += 1;
+                true
+            });
             assert_eq!(selected.unwrap().as_str(), "cursor-04091");
             assert_eq!(examined, 1);
 
@@ -16526,7 +16822,9 @@ mod tests {
                     .unwrap();
                     for task in [&waiting, &other] {
                         let id = &task.task().base().task_id;
-                        runtime.require_input(id, final_roots_request(), None).unwrap();
+                        runtime
+                            .require_input(id, final_roots_request(), None)
+                            .unwrap();
                         runtime.update_task(id, &inputs).unwrap();
                     }
                 }
@@ -16564,7 +16862,10 @@ mod tests {
                     Some(&waiting.task().base().task_id),
                     Some(&other.task().base().task_id),
                 ] {
-                    assert_eq!(next(cursor).task().base().task_id, other.task().base().task_id);
+                    assert_eq!(
+                        next(cursor).task().base().task_id,
+                        other.task().base().task_id
+                    );
                     assert_eq!(retained_state(), before);
                     assert_eq!(store.active_task_count(), 1);
                 }
@@ -16580,11 +16881,18 @@ mod tests {
                         .unwrap()
                 );
                 assert_eq!(
-                    next(Some(&first.task().base().task_id)).task().base().task_id,
+                    next(Some(&first.task().base().task_id))
+                        .task()
+                        .base()
+                        .task_id,
                     waiting.task().base().task_id,
                     "releasing only the owner's slot makes the same queued task eligible"
                 );
-                assert_eq!(store.active_task_count(), 0, "discovery never claims a slot");
+                assert_eq!(
+                    store.active_task_count(),
+                    0,
+                    "discovery never claims a slot"
+                );
             }
         }
 
@@ -20331,7 +20639,8 @@ mod tests {
                 }))
                 .unwrap();
                 let mut edited = valid.clone();
-                let FinalEmbeddedInputRequest::Roots(params) = edited.get_mut("next-roots").unwrap()
+                let FinalEmbeddedInputRequest::Roots(params) =
+                    edited.get_mut("next-roots").unwrap()
                 else {
                     unreachable!();
                 };
@@ -20347,7 +20656,10 @@ mod tests {
                 assert!(matches!(accepted, FinalTask::InputRequired { .. }));
                 let wire = serde_json::to_value(&accepted).unwrap();
                 assert_eq!(wire["inputRequests"]["next-roots"]["method"], "roots/list");
-                assert_eq!(serde_json::to_value(fixture.snapshot().task()).unwrap(), wire);
+                assert_eq!(
+                    serde_json::to_value(fixture.snapshot().task()).unwrap(),
+                    wire
+                );
                 let events = fixture.events.lock().unwrap();
                 assert_eq!(events.len(), 1);
                 assert_eq!(serde_json::to_value(&events[0]).unwrap(), wire);
@@ -22063,23 +22375,27 @@ mod tests {
 
         let mut unequal = base.clone();
         unequal.last_updated_at = prepared.base().last_updated_at.clone();
-        assert!(runtime
-            .validate_committed_new_task(
-                &prepared,
-                None,
-                None,
-                FinalTaskSnapshot::new(FinalTask::Working(unequal), 7),
-            )
-            .is_err());
+        assert!(
+            runtime
+                .validate_committed_new_task(
+                    &prepared,
+                    None,
+                    None,
+                    FinalTaskSnapshot::new(FinalTask::Working(unequal), 7),
+                )
+                .is_err()
+        );
         base.status_message = Some("substituted application metadata".to_owned());
-        assert!(runtime
-            .validate_committed_new_task(
-                &prepared,
-                None,
-                None,
-                FinalTaskSnapshot::new(FinalTask::Working(base), 7),
-            )
-            .is_err());
+        assert!(
+            runtime
+                .validate_committed_new_task(
+                    &prepared,
+                    None,
+                    None,
+                    FinalTaskSnapshot::new(FinalTask::Working(base), 7),
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -22126,14 +22442,16 @@ mod tests {
             unreachable!();
         };
         base.created_at = base.last_updated_at.clone();
-        assert!(runtime
-            .validate_committed_transition(
-                &expected,
-                &intended,
-                FinalTaskSnapshot::new(changed_creation, committed.generation())
-                    .with_creation_generation(expected.creation_generation()),
-            )
-            .is_err());
+        assert!(
+            runtime
+                .validate_committed_transition(
+                    &expected,
+                    &intended,
+                    FinalTaskSnapshot::new(changed_creation, committed.generation())
+                        .with_creation_generation(expected.creation_generation()),
+                )
+                .is_err()
+        );
         let mut wire = serde_json::to_value(&stamped).unwrap();
         wire["result"]["application"]["lastUpdatedAt"] = serde_json::json!("substituted");
         let changed_payload: FinalTask = serde_json::from_value(wire).unwrap();
@@ -22785,10 +23103,11 @@ mod tests {
                             .unwrap(),
                             input_requests: final_roots_request(),
                         };
-                        runtime.persist_fenced_handoff_transition_clearing_input(
-                            &initial, OWNER, fence, false, awaiting,
-                        )
-                        .map(|_| ())
+                        runtime
+                            .persist_fenced_handoff_transition_clearing_input(
+                                &initial, OWNER, fence, false, awaiting,
+                            )
+                            .map(|_| ())
                     }
                     AtomicTaskCommitPhase::Create => unreachable!(),
                 }
@@ -26476,11 +26795,7 @@ mod tests {
             .store
             .create_task(working.clone(), final_task_notification(&working))
             .unwrap();
-        let initial = probe
-            .store
-            .get_task_snapshot(&task_id)
-            .unwrap()
-            .unwrap();
+        let initial = probe.store.get_task_snapshot(&task_id).unwrap().unwrap();
         let cancelled = FinalTask::Cancelled(
             transition_terminal_final_task_base(
                 initial.task().base().clone(),
@@ -26787,7 +27102,9 @@ mod tests {
             }
             let runtime = final_task_runtime(store.clone(), Arc::new(AtomicBool::new(false)));
             let id = &original.task().base().task_id;
-            runtime.require_input(id, final_roots_request(), None).unwrap();
+            runtime
+                .require_input(id, final_roots_request(), None)
+                .unwrap();
             runtime.update_task(id, &inputs()).unwrap();
             store.get_task_snapshot(id).unwrap().unwrap()
         }
@@ -26969,8 +27286,8 @@ mod tests {
                         true,
                     );
                 } else {
-                    *clock.lock().unwrap() = started
-                        + StdDuration::from_millis(total_ms.min(attempt_ms) - 1);
+                    *clock.lock().unwrap() =
+                        started + StdDuration::from_millis(total_ms.min(attempt_ms) - 1);
                     assert!(store.next_expired_execution_snapshot().unwrap().is_none());
                 }
                 *clock.lock().unwrap() = started + StdDuration::from_millis(query_ms);
@@ -27003,10 +27320,8 @@ mod tests {
                             expected.generation(),
                             OWNER,
                             None,
-                            serde_json::from_value(
-                                serde_json::json!({"other": {"roots": []}}),
-                            )
-                            .unwrap(),
+                            serde_json::from_value(serde_json::json!({"other": {"roots": []}}))
+                                .unwrap(),
                         )
                     } else {
                         store.restore_initial_work_for_owner_if_current(
@@ -27056,11 +27371,7 @@ mod tests {
                 let id = &expected.task().base().task_id;
                 claim(&store, &expected, resumed);
                 let fence = store
-                    .begin_handoff_dispatch_for_owner_if_current(
-                        id,
-                        expected.generation(),
-                        OWNER,
-                    )
+                    .begin_handoff_dispatch_for_owner_if_current(id, expected.generation(), OWNER)
                     .unwrap()
                     .unwrap();
                 assert!(
@@ -27091,7 +27402,9 @@ mod tests {
             let id = &expected.task().base().task_id;
             claim(&store, &expected, false);
             let runtime = final_task_runtime(store.clone(), Arc::new(AtomicBool::new(false)));
-            runtime.require_input(id, final_roots_request(), None).unwrap();
+            runtime
+                .require_input(id, final_roots_request(), None)
+                .unwrap();
             assert_entry(
                 &store,
                 id,
@@ -27166,11 +27479,7 @@ mod tests {
             let stale = FinalTaskSnapshot::new(expected.task().clone(), expected.generation() + 1);
             assert!(
                 !store
-                    .replace_task_if_current(
-                        &stale,
-                        task.clone(),
-                        final_task_notification(&task),
-                    )
+                    .replace_task_if_current(&stale, task.clone(), final_task_notification(&task),)
                     .unwrap()
             );
             assert_eq!(final_task_restoration_snapshot(&store, id), retained);
@@ -27914,7 +28223,10 @@ mod tests {
             .expire_task_execution_if_current(&forged)
             .unwrap()
             .unwrap();
-        assert_eq!(expired.task().base().created_at, snapshot.task().base().created_at);
+        assert_eq!(
+            expired.task().base().created_at,
+            snapshot.task().base().created_at
+        );
         assert_eq!(expired.task().base().ttl_ms, task.base().ttl_ms);
         assert!(matches!(expired.task(), FinalTask::Failed { .. }));
         assert!(store.retained_payload_bytes() <= store.max_payload_bytes());
@@ -36784,7 +37096,9 @@ mod tests {
                 .base()
                 .task_id
                 .clone();
-            runtime.require_input(&id, final_roots_request(), None).unwrap();
+            runtime
+                .require_input(&id, final_roots_request(), None)
+                .unwrap();
             let submit = |responses: &FinalTaskInputResponses| {
                 if through_dispatch {
                     let mut params = final_task_method_parameters(&id);
@@ -36816,7 +37130,10 @@ mod tests {
 
             responses.remove("excess");
             assert_eq!(responses.len(), MAX_TASK_INPUT_MAP_ENTRIES);
-            assert_eq!(submit(&responses).unwrap(), json!({"resultType":"complete"}));
+            assert_eq!(
+                submit(&responses).unwrap(),
+                json!({"resultType":"complete"})
+            );
             let handoff = runtime.take_accepted_input(&id).unwrap().unwrap();
             assert_eq!(handoff.input_responses(), &expected);
             assert!(runtime.take_accepted_input(&id).unwrap().is_none());

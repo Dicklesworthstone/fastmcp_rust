@@ -15,17 +15,16 @@ use std::time::{Duration, Instant};
 
 use asupersync::runtime::{RuntimeBuilder, reactor::create_reactor};
 use fastmcp_rust::{
-    ApplicationTaskSupervisor, AsyncStdioClient, AuthContext, AuthProvider, AuthRequest, ClientInfo,
-    Cx, FileFinalTaskStore, FileFinalTaskStoreConfig, FinalTask, FinalTaskAccessMetadata,
-    FinalTaskCallToolResult, FinalTaskId, FinalTaskOperation, FinalTaskRetentionDeadline,
-    FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskStore,
+    ApplicationTaskSupervisor, AsyncStdioClient, AuthContext, AuthProvider, AuthRequest,
+    ClientInfo, Cx, FileFinalTaskStore, FileFinalTaskStoreConfig, FinalTask,
+    FinalTaskAccessMetadata, FinalTaskCallToolResult, FinalTaskId, FinalTaskOperation,
+    FinalTaskRetentionDeadline, FinalTaskRuntime, FinalTaskRuntimeConfig, FinalTaskStore,
     FinalTaskSubmissionError, FinalTaskSubmissionEvent, FinalTaskSubmissionState,
     FinalTaskSupervisorFuture, FinalTaskSupervisorHandoff, FinalTaskTimestamp,
-    FinalTaskWorkDescriptor, FinalToolCallOutcome, InMemoryFinalTaskStore,
-    McpContext, McpError, McpErrorCode, McpRequestCancellation, McpResult,
-    MemorySubscriptionEvent, MemorySubscriptionExecution, Sha256Digest, SubscriptionFilter,
-    TaskAccessAction, TaskAccessAuthorizer, TaskExecutionAuthorizer, create_native_pipe, json,
-    modern, tool,
+    FinalTaskWorkDescriptor, FinalToolCallOutcome, InMemoryFinalTaskStore, McpContext, McpError,
+    McpErrorCode, McpRequestCancellation, McpResult, MemorySubscriptionEvent,
+    MemorySubscriptionExecution, Sha256Digest, SubscriptionFilter, TaskAccessAction,
+    TaskAccessAuthorizer, TaskExecutionAuthorizer, create_native_pipe, json, modern, tool,
 };
 use sha2::{Digest, Sha256};
 
@@ -74,114 +73,121 @@ fn public_native_task_submission_retains_real_accepted_work_after_response_aband
         .unwrap();
     runtime.block_on(async {
         let cx = Cx::current().unwrap();
-        Box::pin(asupersync::time::timeout(cx.now(), Duration::from_secs(8), async {
-            let tasks = FinalTaskRuntime::in_memory(
-                FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
-                Arc::new(|_| {}),
-            );
-            let started = Arc::new(Mutex::new(Vec::new()));
-            let server = modern::ServerBuilder::new("owned-task-peer", "1")
-                .tool(SubmittedBackground)
-                .final_tasks(tasks.clone())
-                .unwrap()
-                .task_supervisor(Arc::new(CompleteSubmittedTask(Arc::clone(&started))))
-                .build();
-            let (server_input, client_output) = create_native_pipe(&cx).unwrap();
-            let (client_input, server_output) = create_native_pipe(&cx).unwrap();
-            let mut serving = cx
-                .spawn(move |server_cx| async move {
-                    server
-                        .serve_stdio_io(&server_cx, server_input, server_output)
-                        .await
-                })
-                .unwrap();
-            let mut client = AsyncStdioClient::builder(ClientInfo {
-                name: "owned-task-consumer".to_owned(),
-                version: "1".to_owned(),
-            })
-            .with_tasks()
-            .connect_stdio_io(&cx, client_input, client_output)
-            .await
-            .unwrap();
-            let live = McpRequestCancellation::new();
-            for (index, abandon) in [false, true].into_iter().enumerate() {
-                let mut submission: modern::FinalTaskSubmission = client
-                    .prepare_task_submission(
-                        "submitted_background",
-                        json!({"label":"retained result"}),
-                    )
+        Box::pin(asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(8),
+            async {
+                let tasks = FinalTaskRuntime::in_memory(
+                    FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+                    Arc::new(|_| {}),
+                );
+                let started = Arc::new(Mutex::new(Vec::new()));
+                let server = modern::ServerBuilder::new("owned-task-peer", "1")
+                    .tool(SubmittedBackground)
+                    .final_tasks(tasks.clone())
+                    .unwrap()
+                    .task_supervisor(Arc::new(CompleteSubmittedTask(Arc::clone(&started))))
+                    .build();
+                let (server_input, client_output) = create_native_pipe(&cx).unwrap();
+                let (client_input, server_output) = create_native_pipe(&cx).unwrap();
+                let mut serving = cx
+                    .spawn(move |server_cx| async move {
+                        server
+                            .serve_stdio_io(&server_cx, server_input, server_output)
+                            .await
+                    })
                     .unwrap();
-                let _: fastmcp_rust::prelude::FinalTaskSubmissionState = submission.state();
-                submission.send(&mut client, &cx, &live).await.unwrap();
-                let task_id = if abandon {
-                    // The worker's actual entry proves the store accepted the
-                    // Task. Discard local response observation before reading
-                    // the handle, as after loss of an application waiter.
+                let mut client = AsyncStdioClient::builder(ClientInfo {
+                    name: "owned-task-consumer".to_owned(),
+                    version: "1".to_owned(),
+                })
+                .with_tasks()
+                .connect_stdio_io(&cx, client_input, client_output)
+                .await
+                .unwrap();
+                let live = McpRequestCancellation::new();
+                for (index, abandon) in [false, true].into_iter().enumerate() {
+                    let mut submission: modern::FinalTaskSubmission = client
+                        .prepare_task_submission(
+                            "submitted_background",
+                            json!({"label":"retained result"}),
+                        )
+                        .unwrap();
+                    let _: fastmcp_rust::prelude::FinalTaskSubmissionState = submission.state();
+                    submission.send(&mut client, &cx, &live).await.unwrap();
+                    let task_id = if abandon {
+                        // The worker's actual entry proves the store accepted the
+                        // Task. Discard local response observation before reading
+                        // the handle, as after loss of an application waiter.
+                        loop {
+                            if started.lock().unwrap().len() > index {
+                                break;
+                            }
+                            asupersync::runtime::yield_now().await;
+                        }
+                        submission.close();
+                        assert_eq!(
+                            submission.state(),
+                            FinalTaskSubmissionState::DeliveryUnknown
+                        );
+                        assert!(matches!(
+                            submission.next_event(&mut client, &cx).await,
+                            Err(FinalTaskSubmissionError::TaskCreationDeliveryUnknown(_))
+                        ));
+                        assert!(matches!(
+                            submission.send(&mut client, &cx, &live).await,
+                            Err(FinalTaskSubmissionError::TaskCreationDeliveryUnknown(_))
+                        ));
+                        // This is an independent trusted application observation,
+                        // never a handle invented by the client after uncertainty.
+                        started.lock().unwrap()[index].clone()
+                    } else {
+                        loop {
+                            match submission.next_event(&mut client, &cx).await.unwrap() {
+                                Some(FinalTaskSubmissionEvent::Result(result)) => {
+                                    let FinalToolCallOutcome::Task(created) = *result else {
+                                        panic!("the typed result must retain the Task family");
+                                    };
+                                    assert_eq!(
+                                        submission.state(),
+                                        FinalTaskSubmissionState::Resolved
+                                    );
+                                    break created.task.base().task_id.clone();
+                                }
+                                Some(FinalTaskSubmissionEvent::Notification(_)) => {}
+                                None => panic!("accepted work must retain its Task receipt"),
+                            }
+                        }
+                    };
                     loop {
-                        if started.lock().unwrap().len() > index {
+                        if matches!(
+                            tasks.get_task(&task_id).unwrap().task,
+                            FinalTask::Completed { .. }
+                        ) {
                             break;
                         }
                         asupersync::runtime::yield_now().await;
                     }
-                    submission.close();
-                    assert_eq!(
-                        submission.state(),
-                        FinalTaskSubmissionState::DeliveryUnknown
+                    let attached = client.attach_final_task(&cx, &live, task_id).await.unwrap();
+                    assert!(matches!(attached.task(), FinalTask::Completed { .. }));
+                    assert!(
+                        serde_json::to_string(attached.task())
+                            .unwrap()
+                            .contains("retained result")
                     );
-                    assert!(matches!(
-                        submission.next_event(&mut client, &cx).await,
-                        Err(FinalTaskSubmissionError::TaskCreationDeliveryUnknown(_))
-                    ));
-                    assert!(matches!(
-                        submission.send(&mut client, &cx, &live).await,
-                        Err(FinalTaskSubmissionError::TaskCreationDeliveryUnknown(_))
-                    ));
-                    // This is an independent trusted application observation,
-                    // never a handle invented by the client after uncertainty.
-                    started.lock().unwrap()[index].clone()
-                } else {
-                    loop {
-                        match submission.next_event(&mut client, &cx).await.unwrap() {
-                            Some(FinalTaskSubmissionEvent::Result(result)) => {
-                                let FinalToolCallOutcome::Task(created) = *result else {
-                                    panic!("the typed result must retain the Task family");
-                                };
-                                assert_eq!(submission.state(), FinalTaskSubmissionState::Resolved);
-                                break created.task.base().task_id.clone();
-                            }
-                            Some(FinalTaskSubmissionEvent::Notification(_)) => {}
-                            None => panic!("accepted work must retain its Task receipt"),
-                        }
-                    }
-                };
-                loop {
-                    if matches!(
-                        tasks.get_task(&task_id).unwrap().task,
-                        FinalTask::Completed { .. }
-                    ) {
-                        break;
-                    }
-                    asupersync::runtime::yield_now().await;
+                    assert_eq!(
+                        started.lock().unwrap().len(),
+                        index + 1,
+                        "no automatic replay or remote Task cancellation"
+                    );
+                    client.list_tools(&cx, &live, None).await.unwrap();
                 }
-                let attached = client.attach_final_task(&cx, &live, task_id).await.unwrap();
-                assert!(matches!(attached.task(), FinalTask::Completed { .. }));
-                assert!(
-                    serde_json::to_string(attached.task())
-                        .unwrap()
-                        .contains("retained result")
-                );
-                assert_eq!(
-                    started.lock().unwrap().len(),
-                    index + 1,
-                    "no automatic replay or remote Task cancellation"
-                );
-                client.list_tools(&cx, &live, None).await.unwrap();
-            }
-            client.close(&cx).unwrap();
-            serving.join(&cx).await.unwrap().unwrap();
-            assert!(cx.checkpoint().is_ok());
-            assert!(!tasks.is_task_service_ready());
-        }))
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+                assert!(cx.checkpoint().is_ok());
+                assert!(!tasks.is_task_service_ready());
+            },
+        ))
         .await
         .expect("Task submission must stay on the caller's bounded runtime");
     });
@@ -271,7 +277,11 @@ fn assert_committed_clock_snapshot(
     assert_eq!(serde_json::to_value(stored).unwrap(), expected);
     assert_eq!(
         serde_json::to_value(
-            store.latest_notification(&task.base().task_id).unwrap().params.task,
+            store
+                .latest_notification(&task.base().task_id)
+                .unwrap()
+                .params
+                .task,
         )
         .unwrap(),
         expected,
@@ -331,173 +341,174 @@ fn public_native_task_timestamps_follow_store_commits_through_inputs_and_cancell
             Duration::from_secs(8),
             async {
                 // These UTC samples deliberately differ from the runtime's wall
-            // clock. Execution and retention still use their monotonic clock.
-            let wall = Arc::new(Mutex::new(Some(committed_time(0))));
-            let sampled_wall = Arc::clone(&wall);
-            let store = Arc::new(
-                InMemoryFinalTaskStore::new(4)
+                // clock. Execution and retention still use their monotonic clock.
+                let wall = Arc::new(Mutex::new(Some(committed_time(0))));
+                let sampled_wall = Arc::clone(&wall);
+                let store = Arc::new(
+                    InMemoryFinalTaskStore::new(4)
+                        .unwrap()
+                        .with_wall_clock(Arc::new(move || {
+                            sampled_wall.lock().unwrap().clone().ok_or_else(|| {
+                                McpError::internal_error("test storage clock unavailable")
+                            })
+                        }))
+                        .unwrap(),
+                );
+                let emitted = Arc::new(Mutex::new(Vec::new()));
+                let observer = Arc::clone(&emitted);
+                let tasks = FinalTaskRuntime::new(
+                    store.clone(),
+                    FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+                    Arc::new(move |notification| {
+                        observer.lock().unwrap().push(notification.params.task);
+                    }),
+                );
+                let stage = Arc::new(AtomicUsize::new(0));
+                let receipts = Arc::new(Mutex::new(Vec::new()));
+                let server = modern::ServerBuilder::new("store-clock-peer", "1")
+                    .tool(SubmittedBackground)
+                    .final_tasks(tasks.clone())
                     .unwrap()
-                    .with_wall_clock(Arc::new(move || {
-                        sampled_wall.lock().unwrap().clone().ok_or_else(|| {
-                            McpError::internal_error("test storage clock unavailable")
-                        })
+                    .task_supervisor(Arc::new(ClockedTaskSupervisor {
+                        stage: Arc::clone(&stage),
+                        receipts: Arc::clone(&receipts),
                     }))
-                    .unwrap(),
-            );
-            let emitted = Arc::new(Mutex::new(Vec::new()));
-            let observer = Arc::clone(&emitted);
-            let tasks = FinalTaskRuntime::new(
-                store.clone(),
-                FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
-                Arc::new(move |notification| {
-                    observer.lock().unwrap().push(notification.params.task);
-                }),
-            );
-            let stage = Arc::new(AtomicUsize::new(0));
-            let receipts = Arc::new(Mutex::new(Vec::new()));
-            let server = modern::ServerBuilder::new("store-clock-peer", "1")
-                .tool(SubmittedBackground)
-                .final_tasks(tasks.clone())
-                .unwrap()
-                .task_supervisor(Arc::new(ClockedTaskSupervisor {
-                    stage: Arc::clone(&stage),
-                    receipts: Arc::clone(&receipts),
-                }))
-                .build();
-            let (server_input, client_output) = create_native_pipe(&cx).unwrap();
-            let (client_input, server_output) = create_native_pipe(&cx).unwrap();
-            let mut serving = cx
-                .spawn(move |server_cx| async move {
-                    server
-                        .serve_stdio_io(&server_cx, server_input, server_output)
-                        .await
+                    .build();
+                let (server_input, client_output) = create_native_pipe(&cx).unwrap();
+                let (client_input, server_output) = create_native_pipe(&cx).unwrap();
+                let mut serving = cx
+                    .spawn(move |server_cx| async move {
+                        server
+                            .serve_stdio_io(&server_cx, server_input, server_output)
+                            .await
+                    })
+                    .unwrap();
+                let mut client = AsyncStdioClient::builder(ClientInfo {
+                    name: "store-clock-consumer".to_owned(),
+                    version: "1".to_owned(),
                 })
-                .unwrap();
-            let mut client = AsyncStdioClient::builder(ClientInfo {
-                name: "store-clock-consumer".to_owned(),
-                version: "1".to_owned(),
-            })
-            .capabilities(serde_json::from_value(json!({"roots": {}})).unwrap())
-            .with_tasks()
-            .connect_stdio_io(&cx, client_input, client_output)
-            .await
-            .unwrap();
-            let cancellation = McpRequestCancellation::new();
-            let FinalToolCallOutcome::Task(created) = client
-                .call_tool_final_outcome(
-                    &cx,
-                    &cancellation,
-                    "submitted_background",
-                    json!({"label": "committed storage time"}),
-                )
+                .capabilities(serde_json::from_value(json!({"roots": {}})).unwrap())
+                .with_tasks()
+                .connect_stdio_io(&cx, client_input, client_output)
                 .await
-                .unwrap()
-            else {
-                panic!("the real tool must create a supervised Task");
-            };
-            let task_id = created.task.base().task_id.clone();
-            assert_committed_clock_snapshot(&store, &emitted, &created.task, 0);
-            let original = store.get_task_snapshot(&task_id).unwrap().unwrap();
-            let filter: SubscriptionFilter = serde_json::from_value(json!({
-                "taskIds": [task_id.as_str()],
-            }))
-            .unwrap();
-            let mut observation = client.subscribe(&cx, &cancellation, filter).await.unwrap();
-            assert!(matches!(
-                client
-                    .next_subscription_event(&cx, &cancellation, &mut observation)
+                .unwrap();
+                let cancellation = McpRequestCancellation::new();
+                let FinalToolCallOutcome::Task(created) = client
+                    .call_tool_final_outcome(
+                        &cx,
+                        &cancellation,
+                        "submitted_background",
+                        json!({"label": "committed storage time"}),
+                    )
                     .await
-                    .unwrap(),
-                Some(MemorySubscriptionEvent::Acknowledged { .. }),
-            ));
+                    .unwrap()
+                else {
+                    panic!("the real tool must create a supervised Task");
+                };
+                let task_id = created.task.base().task_id.clone();
+                assert_committed_clock_snapshot(&store, &emitted, &created.task, 0);
+                let original = store.get_task_snapshot(&task_id).unwrap().unwrap();
+                let filter: SubscriptionFilter = serde_json::from_value(json!({
+                    "taskIds": [task_id.as_str()],
+                }))
+                .unwrap();
+                let mut observation = client.subscribe(&cx, &cancellation, filter).await.unwrap();
+                assert!(matches!(
+                    client
+                        .next_subscription_event(&cx, &cancellation, &mut observation)
+                        .await
+                        .unwrap(),
+                    Some(MemorySubscriptionEvent::Acknowledged { .. }),
+                ));
 
-            for step in 1..=2 {
-                *wall.lock().unwrap() = Some(committed_time(step));
-                stage.store(step, Ordering::Release);
-                while receipts.lock().unwrap().len() < step {
+                for step in 1..=2 {
+                    *wall.lock().unwrap() = Some(committed_time(step));
+                    stage.store(step, Ordering::Release);
+                    while receipts.lock().unwrap().len() < step {
+                        asupersync::runtime::yield_now().await;
+                    }
+                    let task = receipts.lock().unwrap()[step - 1].clone();
+                    assert_committed_clock_snapshot(&store, &emitted, &task, step);
+                    assert_wire_clock_snapshot(&cx, &mut client, &mut observation, &task, step)
+                        .await;
+                }
+                let waiting = client
+                    .get_task_final(&cx, &cancellation, task_id.clone())
+                    .await
+                    .unwrap()
+                    .task;
+                assert!(matches!(waiting, FinalTask::InputRequired { .. }));
+                *wall.lock().unwrap() = Some(committed_time(3));
+                client
+                    .update_task_final(
+                        &cx,
+                        &cancellation,
+                        &waiting,
+                        serde_json::from_value(json!({"first": {"roots": []}})).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let working = client
+                    .get_task_final(&cx, &cancellation, task_id.clone())
+                    .await
+                    .unwrap()
+                    .task;
+                assert!(matches!(working, FinalTask::Working(_)));
+                assert_committed_clock_snapshot(&store, &emitted, &working, 3);
+                assert_wire_clock_snapshot(&cx, &mut client, &mut observation, &working, 3).await;
+
+                *wall.lock().unwrap() = Some(committed_time(4));
+                stage.store(3, Ordering::Release);
+                while receipts.lock().unwrap().len() < 3 {
                     asupersync::runtime::yield_now().await;
                 }
-                let task = receipts.lock().unwrap()[step - 1].clone();
-                assert_committed_clock_snapshot(&store, &emitted, &task, step);
-                assert_wire_clock_snapshot(&cx, &mut client, &mut observation, &task, step).await;
-            }
-            let waiting = client
-                .get_task_final(&cx, &cancellation, task_id.clone())
-                .await
-                .unwrap()
-                .task;
-            assert!(matches!(waiting, FinalTask::InputRequired { .. }));
-            *wall.lock().unwrap() = Some(committed_time(3));
-            client
-                .update_task_final(
-                    &cx,
-                    &cancellation,
-                    &waiting,
-                    serde_json::from_value(json!({"first": {"roots": []}})).unwrap(),
-                )
-                .await
-                .unwrap();
-            let working = client
-                .get_task_final(&cx, &cancellation, task_id.clone())
-                .await
-                .unwrap()
-                .task;
-            assert!(matches!(working, FinalTask::Working(_)));
-            assert_committed_clock_snapshot(&store, &emitted, &working, 3);
-            assert_wire_clock_snapshot(&cx, &mut client, &mut observation, &working, 3).await;
+                let waiting = receipts.lock().unwrap()[2].clone();
+                assert!(matches!(waiting, FinalTask::InputRequired { .. }));
+                assert_committed_clock_snapshot(&store, &emitted, &waiting, 4);
+                assert_wire_clock_snapshot(&cx, &mut client, &mut observation, &waiting, 4).await;
 
-            *wall.lock().unwrap() = Some(committed_time(4));
-            stage.store(3, Ordering::Release);
-            while receipts.lock().unwrap().len() < 3 {
-                asupersync::runtime::yield_now().await;
-            }
-            let waiting = receipts.lock().unwrap()[2].clone();
-            assert!(matches!(waiting, FinalTask::InputRequired { .. }));
-            assert_committed_clock_snapshot(&store, &emitted, &waiting, 4);
-            assert_wire_clock_snapshot(&cx, &mut client, &mut observation, &waiting, 4).await;
-
-            *wall.lock().unwrap() = Some(committed_time(5));
-            client
-                .cancel_task_final(&cx, &cancellation, task_id.clone())
-                .await
-                .unwrap();
-            let cancelled = client
-                .get_task_final(&cx, &cancellation, task_id.clone())
-                .await
-                .unwrap()
-                .task;
-            assert!(matches!(cancelled, FinalTask::Cancelled(_)));
-            assert_committed_clock_snapshot(&store, &emitted, &cancelled, 5);
-            assert_wire_clock_snapshot(&cx, &mut client, &mut observation, &cancelled, 5).await;
-            let final_snapshot = store.get_task_snapshot(&task_id).unwrap().unwrap();
-            assert_eq!(
-                final_snapshot.creation_generation(),
-                original.creation_generation(),
-            );
-            assert_eq!(
-                final_snapshot.original_operation(),
-                original.original_operation(),
-            );
-            assert_eq!(
-                final_snapshot.authenticated_principal(),
-                original.authenticated_principal(),
-            );
-            client.cancel_subscription(&cx, &mut observation).unwrap();
-            assert_eq!(
+                *wall.lock().unwrap() = Some(committed_time(5));
                 client
-                    .next_subscription_event(&cx, &cancellation, &mut observation)
+                    .cancel_task_final(&cx, &cancellation, task_id.clone())
                     .await
-                    .unwrap_err()
-                    .code,
-                McpErrorCode::RequestCancelled,
-            );
-            // Synchronize one ordinary request after cancelling the subscription
-            // so the server finishes retiring its listen child before pipe EOF.
-            client.list_tools(&cx, &cancellation, None).await.unwrap();
-            client.close(&cx).unwrap();
-            serving.join(&cx).await.unwrap().unwrap();
-            assert!(!tasks.is_task_service_ready());
-            assert!(cx.checkpoint().is_ok());
+                    .unwrap();
+                let cancelled = client
+                    .get_task_final(&cx, &cancellation, task_id.clone())
+                    .await
+                    .unwrap()
+                    .task;
+                assert!(matches!(cancelled, FinalTask::Cancelled(_)));
+                assert_committed_clock_snapshot(&store, &emitted, &cancelled, 5);
+                assert_wire_clock_snapshot(&cx, &mut client, &mut observation, &cancelled, 5).await;
+                let final_snapshot = store.get_task_snapshot(&task_id).unwrap().unwrap();
+                assert_eq!(
+                    final_snapshot.creation_generation(),
+                    original.creation_generation(),
+                );
+                assert_eq!(
+                    final_snapshot.original_operation(),
+                    original.original_operation(),
+                );
+                assert_eq!(
+                    final_snapshot.authenticated_principal(),
+                    original.authenticated_principal(),
+                );
+                client.cancel_subscription(&cx, &mut observation).unwrap();
+                assert_eq!(
+                    client
+                        .next_subscription_event(&cx, &cancellation, &mut observation)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    McpErrorCode::RequestCancelled,
+                );
+                // Synchronize one ordinary request after cancelling the subscription
+                // so the server finishes retiring its listen child before pipe EOF.
+                client.list_tools(&cx, &cancellation, None).await.unwrap();
+                client.close(&cx).unwrap();
+                serving.join(&cx).await.unwrap().unwrap();
+                assert!(!tasks.is_task_service_ready());
+                assert!(cx.checkpoint().is_ok());
             },
         ))
         .await
@@ -599,76 +610,76 @@ fn public_file_final_task_store_survives_full_server_restart() {
             Duration::from_secs(8),
             async {
                 let reopened = Arc::new(FileFinalTaskStore::open(&dir).unwrap());
-            assert_eq!(
-                reopened
-                    .persisted_original_operation_tool_name(&created_task_id)
-                    .unwrap()
-                    .as_deref(),
-                Some("submitted_background")
-            );
-            let tasks = FinalTaskRuntime::new(
-                reopened.clone(),
-                FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
-                Arc::new(|_| {}),
-            );
-            for reauthorize in [false, true] {
-                let server = modern::ServerBuilder::new("durable-peer-2", "1")
-                    .tool(SubmittedBackground)
-                    .final_tasks(tasks.clone())
-                    .unwrap()
-                    .build();
-                if reauthorize {
-                    let reviewed = reopened
-                        .get_task_snapshot(&created_task_id)
+                assert_eq!(
+                    reopened
+                        .persisted_original_operation_tool_name(&created_task_id)
                         .unwrap()
-                        .unwrap();
-                    let rebound = server
-                        .reauthorize_file_task(&reopened, &reviewed)
+                        .as_deref(),
+                    Some("submitted_background")
+                );
+                let tasks = FinalTaskRuntime::new(
+                    reopened.clone(),
+                    FinalTaskRuntimeConfig::new(60_000, Some(5)).unwrap(),
+                    Arc::new(|_| {}),
+                );
+                for reauthorize in [false, true] {
+                    let server = modern::ServerBuilder::new("durable-peer-2", "1")
+                        .tool(SubmittedBackground)
+                        .final_tasks(tasks.clone())
                         .unwrap()
-                        .expect("exact reviewed Task is reauthorized");
-                    assert!(rebound.generation() > reviewed.generation());
-                    assert_eq!(
-                        rebound.creation_generation(),
-                        reviewed.creation_generation()
-                    );
-                }
-                let (server_input, client_output) = create_native_pipe(&cx).unwrap();
-                let (client_input, server_output) = create_native_pipe(&cx).unwrap();
-                let mut serving = cx
-                    .spawn(move |server_cx| async move {
-                        server
-                            .serve_stdio_io(&server_cx, server_input, server_output)
-                            .await
-                    })
-                    .unwrap();
-                let mut client = AsyncStdioClient::builder(ClientInfo {
-                    name: "durable-consumer-2".to_owned(),
-                    version: "1".to_owned(),
-                })
-                .with_tasks()
-                .connect_stdio_io(&cx, client_input, client_output)
-                .await
-                .unwrap();
-                let live = McpRequestCancellation::new();
-                let response = client
-                    .get_task_final(&cx, &live, created_task_id.clone())
-                    .await;
-                if reauthorize {
-                    let fetched = response.unwrap();
-                    assert!(matches!(fetched.task, FinalTask::Completed { .. }));
-                    assert!(
-                        serde_json::to_string(&fetched.task)
+                        .build();
+                    if reauthorize {
+                        let reviewed = reopened
+                            .get_task_snapshot(&created_task_id)
                             .unwrap()
-                            .contains("survives-restart")
-                    );
-                } else {
-                    let denied = response.unwrap_err();
-                    assert_eq!(denied.code, McpErrorCode::InvalidParams);
-                    assert_eq!(denied.message, "Task not found");
+                            .unwrap();
+                        let rebound = server
+                            .reauthorize_file_task(&reopened, &reviewed)
+                            .unwrap()
+                            .expect("exact reviewed Task is reauthorized");
+                        assert!(rebound.generation() > reviewed.generation());
+                        assert_eq!(
+                            rebound.creation_generation(),
+                            reviewed.creation_generation()
+                        );
+                    }
+                    let (server_input, client_output) = create_native_pipe(&cx).unwrap();
+                    let (client_input, server_output) = create_native_pipe(&cx).unwrap();
+                    let mut serving = cx
+                        .spawn(move |server_cx| async move {
+                            server
+                                .serve_stdio_io(&server_cx, server_input, server_output)
+                                .await
+                        })
+                        .unwrap();
+                    let mut client = AsyncStdioClient::builder(ClientInfo {
+                        name: "durable-consumer-2".to_owned(),
+                        version: "1".to_owned(),
+                    })
+                    .with_tasks()
+                    .connect_stdio_io(&cx, client_input, client_output)
+                    .await
+                    .unwrap();
+                    let live = McpRequestCancellation::new();
+                    let response = client
+                        .get_task_final(&cx, &live, created_task_id.clone())
+                        .await;
+                    if reauthorize {
+                        let fetched = response.unwrap();
+                        assert!(matches!(fetched.task, FinalTask::Completed { .. }));
+                        assert!(
+                            serde_json::to_string(&fetched.task)
+                                .unwrap()
+                                .contains("survives-restart")
+                        );
+                    } else {
+                        let denied = response.unwrap_err();
+                        assert_eq!(denied.code, McpErrorCode::InvalidParams);
+                        assert_eq!(denied.message, "Task not found");
+                    }
+                    client.close(&cx).unwrap();
+                    serving.join(&cx).await.unwrap().unwrap();
                 }
-                client.close(&cx).unwrap();
-                serving.join(&cx).await.unwrap().unwrap();
-            }
             },
         ))
         .await
@@ -896,7 +907,10 @@ async fn check_restart_access(
             .unwrap()
             .unwrap();
         assert!(rebound.generation() > snapshot.generation());
-        assert_eq!(rebound.creation_generation(), snapshot.creation_generation());
+        assert_eq!(
+            rebound.creation_generation(),
+            snapshot.creation_generation()
+        );
         assert!(
             server
                 .reauthorize_file_task(store, &snapshot)
@@ -958,7 +972,10 @@ async fn check_restart_access(
 
 fn run_exit_writer(root: &Path) -> std::io::Result<()> {
     let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "process_exit_recovery_preserves_acknowledged_work"])
+        .args([
+            "--exact",
+            "process_exit_recovery_preserves_acknowledged_work",
+        ])
         .env(WRITER_ROOT, root)
         .stdin(std::process::Stdio::null())
         .stdout(File::create_new(root.join("stdout"))?)
@@ -967,7 +984,12 @@ fn run_exit_writer(root: &Path) -> std::io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(status) = child.try_wait()? {
-            assert_eq!(status.code(), Some(74), "writer failed in {}", root.display());
+            assert_eq!(
+                status.code(),
+                Some(74),
+                "writer failed in {}",
+                root.display()
+            );
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -1003,12 +1025,24 @@ async fn read_after_exit(cx: &Cx, root: &Path, package: &str, owner: RestartOwne
         saved.authenticated_principal(),
         Some(FinalTaskAccessMetadata::principal_for_auth(&OWNER.auth()).unwrap()),
     );
-    assert!(store.task_retention_deadline_if_current(&id, old).unwrap().is_none());
-    assert_eq!(
-        store.task_retention_deadline_if_current(&id, saved.generation()).unwrap(),
-        Some(FinalTaskRetentionDeadline::Finite(start + Duration::from_secs(53))),
+    assert!(
+        store
+            .task_retention_deadline_if_current(&id, old)
+            .unwrap()
+            .is_none()
     );
-    let budget = store.task_execution_budget_if_current(&saved).unwrap().unwrap();
+    assert_eq!(
+        store
+            .task_retention_deadline_if_current(&id, saved.generation())
+            .unwrap(),
+        Some(FinalTaskRetentionDeadline::Finite(
+            start + Duration::from_secs(53)
+        )),
+    );
+    let budget = store
+        .task_execution_budget_if_current(&saved)
+        .unwrap()
+        .unwrap();
     assert_eq!(budget.attempts(), 1);
     assert_eq!(budget.total_deadline(), start + Duration::from_secs(86_393));
     let retired = store.get_task_snapshot(&other).unwrap().unwrap();
@@ -1029,7 +1063,10 @@ async fn read_after_exit(cx: &Cx, root: &Path, package: &str, owner: RestartOwne
         if step == RestartStep::Execute && owner.0 != OWNER.0 {
             break;
         }
-        Box::pin(check_restart_access(cx, &store, &id, owner, step, &effects, &path)).await;
+        Box::pin(check_restart_access(
+            cx, &store, &id, owner, step, &effects, &path,
+        ))
+        .await;
     }
     let count = effects.lock().unwrap().len();
     assert_eq!(count, usize::from(owner.0 == OWNER.0));
@@ -1039,10 +1076,17 @@ async fn read_after_exit(cx: &Cx, root: &Path, package: &str, owner: RestartOwne
     let reopened = restart_store(&dir, start, 7_000);
     assert_eq!(reopened.retained_payload_bytes(), charge);
     assert_eq!(
-        reopened.get_task_snapshot(&id).unwrap().unwrap().generation(),
+        reopened
+            .get_task_snapshot(&id)
+            .unwrap()
+            .unwrap()
+            .generation(),
         settled.generation()
     );
-    assert_eq!(reopened.next_initial_work_snapshot().unwrap().is_some(), count == 0);
+    assert_eq!(
+        reopened.next_initial_work_snapshot().unwrap().is_some(),
+        count == 0
+    );
     eprintln!(
         "checkpoint=ack writer={package} snapshot={digest} wall_ms=8000 elapsed_ms=7000 ttl_left_ms=53000 generation={old}->{} effects={count}",
         settled.generation(),
@@ -1087,7 +1131,10 @@ fn process_exit_recovery(owner: RestartOwner) -> std::io::Result<()> {
         let root = archive.expect("standalone writer needs a fresh FASTMCP_V015_TASK_FIXTURE");
         std::fs::DirBuilder::new().mode(0o700).create(&root)?;
         run_exit_writer(&root)?;
-        eprintln!("snapshot={}", restart_digest(&root.join("store/state.v1.json")));
+        eprintln!(
+            "snapshot={}",
+            restart_digest(&root.join("store/state.v1.json"))
+        );
         assert!(runtime.shutdown_timeout(Duration::from_secs(1)));
         return Ok(());
     }
@@ -1097,7 +1144,9 @@ fn process_exit_recovery(owner: RestartOwner) -> std::io::Result<()> {
     if let Some(source) = archive {
         let copy = scratch.join("published");
         std::fs::DirBuilder::new().mode(0o700).create(&copy)?;
-        std::fs::DirBuilder::new().mode(0o700).create(copy.join("store"))?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(copy.join("store"))?;
         for name in ["ack", "store/state.v1.json"] {
             assert!(std::fs::symlink_metadata(source.join(name))?.is_file());
             let mut input = File::open(source.join(name))?.take(1_048_577);
@@ -1106,7 +1155,9 @@ fn process_exit_recovery(owner: RestartOwner) -> std::io::Result<()> {
         }
         writers.push(("task-writer-v015", copy));
     }
-    std::fs::DirBuilder::new().mode(0o700).create(scratch.join("current"))?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(scratch.join("current"))?;
     run_exit_writer(&scratch.join("current"))?;
     for (package, root) in writers {
         eprintln!("checkpoint=reader root={} writer={package}", root.display());

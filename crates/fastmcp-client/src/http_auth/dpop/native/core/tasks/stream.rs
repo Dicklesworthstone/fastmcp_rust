@@ -12,8 +12,7 @@ use asupersync::Cx;
 use fastmcp_core::McpRequestCancellation;
 use fastmcp_protocol::common_types::ExactNonNegativeJsonNumber;
 use fastmcp_protocol::{
-    FinalRequestMeta, JsonRpcMessage, RequestId, ServerNotification,
-    decode_strict_jsonrpc_message,
+    FinalRequestMeta, JsonRpcMessage, RequestId, ServerNotification, decode_strict_jsonrpc_message,
 };
 
 use super::super::stream::budget::{Budgeted, SharedStreamBudget};
@@ -160,7 +159,10 @@ pub(super) fn notification_options(
     let JsonRpcMessage::Request(request) = message else {
         return Err(ManagedCoreError::InvalidRequest.into());
     };
-    let params = request.params.as_ref().ok_or(ManagedCoreError::InvalidRequest)?;
+    let params = request
+        .params
+        .as_ref()
+        .ok_or(ManagedCoreError::InvalidRequest)?;
     Ok(HttpNotificationOptions::from_params(params)?)
 }
 
@@ -638,7 +640,9 @@ mod tests {
                     options,
                 )
                 .unwrap();
-                decoder.admit(&progress(json!("work"), "1.00"), true).unwrap();
+                decoder
+                    .admit(&progress(json!("work"), "1.00"), true)
+                    .unwrap();
                 let before = snapshot(&decoder);
                 let event = decoder.admit(log, true);
                 if floor == Some("alert") {

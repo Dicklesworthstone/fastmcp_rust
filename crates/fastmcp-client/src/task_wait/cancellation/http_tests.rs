@@ -111,7 +111,10 @@ fn check_native_cancellation(mode: &'static str) {
             let outcome = driver.drive(&cx, &mut client, &local).await;
             trigger.join().unwrap();
             if acknowledged {
-                assert_eq!(outcome.unwrap(), FinalTaskWaitOutcome::CancellationRequested);
+                assert_eq!(
+                    outcome.unwrap(),
+                    FinalTaskWaitOutcome::CancellationRequested
+                );
                 assert_eq!(control.state(), FinalTaskCancellationState::Acknowledged);
             } else if remote {
                 assert!(outcome.is_err());

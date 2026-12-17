@@ -412,8 +412,7 @@ fn doc_01_b_public_binary_planted_negative() {
     }
 
     let normalized = normalized_stdout(&long_help);
-    let completion_command =
-        "complete Complete one prompt argument or resource-template variable ";
+    let completion_command = "complete Complete one prompt argument or resource-template variable ";
     assert!(normalized.contains(completion_command));
     let completion_command_mutation = PublicHelpCandidate {
         oracle: baseline.oracle,

@@ -1496,7 +1496,9 @@ mod tests {
             let ctx = McpContext::new(cx.clone(), 82);
             for key in ["taskIds", "com.example/notifications"] {
                 let mut filter = catalog_filter();
-                filter.additional.insert(key.to_owned(), json!(["unrelated"]));
+                filter
+                    .additional
+                    .insert(key.to_owned(), json!(["unrelated"]));
                 let error = match proxy.open_catalog_listener_async(&ctx, filter).await {
                     Ok(_) => panic!("extension filter must not enter a core listener"),
                     Err(error) => error,
@@ -1558,14 +1560,20 @@ mod tests {
                 .await
                 .unwrap();
             assert!(matches!(
-                sibling.next_async(&cx, &sibling_cancellation).await.unwrap(),
+                sibling
+                    .next_async(&cx, &sibling_cancellation)
+                    .await
+                    .unwrap(),
                 ProxyCatalogListenerEvent::Acknowledged(_)
             ));
             receive(&cx, &mut peer, "subscriptions/listen", Some(3)).await;
             let mut waiting = Box::pin(listener.next_async(&cx, &cancellation));
             pending(waiting.as_mut()).await;
             cancellation.cancel();
-            assert_eq!(waiting.await.unwrap_err().code, McpErrorCode::RequestCancelled);
+            assert_eq!(
+                waiting.await.unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
             finish_proxy_catalog_listener(listener.as_mut()).await;
             finish_proxy_catalog_listener(listener.as_mut()).await;
             let cancelled = receive(&cx, &mut peer, "notifications/cancelled", None).await;
@@ -1596,7 +1604,10 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(
-                sibling.next_async(&cx, &sibling_cancellation).await.unwrap(),
+                sibling
+                    .next_async(&cx, &sibling_cancellation)
+                    .await
+                    .unwrap(),
                 ProxyCatalogListenerEvent::Notification(ServerNotification::ResourceUpdated(_))
             ));
             peer.send_async(
@@ -1609,7 +1620,10 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(
-                sibling.next_async(&cx, &sibling_cancellation).await.unwrap(),
+                sibling
+                    .next_async(&cx, &sibling_cancellation)
+                    .await
+                    .unwrap(),
                 ProxyCatalogListenerEvent::Terminal
             ));
             finish_proxy_catalog_listener(sibling.as_mut()).await;
@@ -1841,7 +1855,10 @@ mod tests {
                 .await
                 .unwrap();
             assert!(matches!(
-                sibling.next_async(&cx, &sibling_cancellation).await.unwrap(),
+                sibling
+                    .next_async(&cx, &sibling_cancellation)
+                    .await
+                    .unwrap(),
                 ProxyCatalogListenerEvent::Acknowledged(_)
             ));
             receive(&cx, &mut peer, "subscriptions/listen", Some(3)).await;
@@ -2000,8 +2017,7 @@ mod tests {
                 pending(creation.as_mut()).await;
                 let sent = receive(&cx, &mut peer, "tools/call", Some(3)).await;
                 assert_eq!(
-                    sent.params.unwrap()["_meta"]
-                        ["io.modelcontextprotocol/clientCapabilities"]["extensions"],
+                    sent.params.unwrap()["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"],
                     json!({(fastmcp_protocol::TASKS_EXTENSION):{}})
                 );
                 assert!(backend.client.try_lock_owned().is_err());
@@ -2009,11 +2025,14 @@ mod tests {
                 drop(listener);
                 peer.send_async(
                     &cx,
-                    &response(3, json!({
-                        "resultType":"task", "taskId":"retained-task", "status":"working",
-                        "createdAt":"2026-11-20T00:00:00Z",
-                        "lastUpdatedAt":"2026-11-20T00:00:00Z", "ttlMs":1000
-                    })),
+                    &response(
+                        3,
+                        json!({
+                            "resultType":"task", "taskId":"retained-task", "status":"working",
+                            "createdAt":"2026-11-20T00:00:00Z",
+                            "lastUpdatedAt":"2026-11-20T00:00:00Z", "ttlMs":1000
+                        }),
+                    ),
                 )
                 .await
                 .unwrap();
@@ -2147,7 +2166,9 @@ mod tests {
             let mut peer = writer.peer.lock().unwrap();
             peer.output.extend_from_slice(bytes);
             for &byte in bytes {
-                if byte == b'\n' && let Some(batch) = writer.batches.next() {
+                if byte == b'\n'
+                    && let Some(batch) = writer.batches.next()
+                {
                     peer.input.extend(batch.into_bytes());
                 }
             }
@@ -2231,11 +2252,8 @@ mod tests {
         run(|cx| async move {
             let discovery_batch = format!(
                 "{}\n",
-                serde_json::to_string(&response(
-                    1,
-                    discovery(json!({"tools":{},"resources":{}})),
-                ))
-                .unwrap(),
+                serde_json::to_string(&response(1, discovery(json!({"tools":{},"resources":{}})),))
+                    .unwrap(),
             );
             let listener_batch = format!(
                 "{}\n{}\n",

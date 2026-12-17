@@ -539,7 +539,9 @@ impl TaskExecutionAuthorizer for GenerationPolicy {
         if self.allowed.load(TaskServiceOrdering::SeqCst) && metadata.generation() >= self.minimum {
             Ok(())
         } else {
-            Err(McpError::invalid_request("worker generation is not authorized"))
+            Err(McpError::invalid_request(
+                "worker generation is not authorized",
+            ))
         }
     }
 }
@@ -1425,12 +1427,14 @@ fn async_worker_continuity_policy_uses_current_status_generation() {
                 fixture.store.reads.load(TaskServiceOrdering::SeqCst),
                 reads + 1
             );
-            assert!(!fixture
-                .guard
-                .as_ref()
-                .unwrap()
-                .execution_revoked
-                .load(TaskServiceOrdering::Acquire));
+            assert!(
+                !fixture
+                    .guard
+                    .as_ref()
+                    .unwrap()
+                    .execution_revoked
+                    .load(TaskServiceOrdering::Acquire)
+            );
 
             fixture.store.read_gate.release();
             assert!(!ready(poll_once(pending.as_mut())).unwrap());
@@ -1446,7 +1450,10 @@ fn async_worker_continuity_policy_uses_current_status_generation() {
             assert_eq!(fixture.store.committed.load(TaskServiceOrdering::SeqCst), 2);
             assert_eq!(fixture.notifications.lock().unwrap().len(), 2);
             assert_eq!(
-                fixture.store.synchronous_calls.load(TaskServiceOrdering::SeqCst),
+                fixture
+                    .store
+                    .synchronous_calls
+                    .load(TaskServiceOrdering::SeqCst),
                 0
             );
         }
@@ -1498,7 +1505,10 @@ fn async_worker_continuity_rejects_changed_identity_and_revoked_policy() {
 
                 assert_eq!(fixture.retained_facts(), before);
                 assert_eq!(fixture.notifications.lock().unwrap().len(), notifications);
-                assert_eq!(fixture.store.transitions.load(TaskServiceOrdering::SeqCst), 0);
+                assert_eq!(
+                    fixture.store.transitions.load(TaskServiceOrdering::SeqCst),
+                    0
+                );
                 assert_eq!(fixture.store.committed.load(TaskServiceOrdering::SeqCst), 1);
                 // Rejection precedes the payload read and provider factory.
                 assert_eq!(
@@ -1521,7 +1531,10 @@ fn async_worker_continuity_rejects_changed_identity_and_revoked_policy() {
                     !substitute
                 );
                 assert_eq!(
-                    fixture.store.synchronous_calls.load(TaskServiceOrdering::SeqCst),
+                    fixture
+                        .store
+                        .synchronous_calls
+                        .load(TaskServiceOrdering::SeqCst),
                     0
                 );
             }
@@ -1578,11 +1591,17 @@ fn async_worker_pending_continuity_checks_local_lifetime_without_policy() {
                     fixture.store.reads.load(TaskServiceOrdering::SeqCst),
                     reads + 1
                 );
-                assert_eq!(fixture.store.transitions.load(TaskServiceOrdering::SeqCst), 0);
+                assert_eq!(
+                    fixture.store.transitions.load(TaskServiceOrdering::SeqCst),
+                    0
+                );
                 assert_eq!(fixture.store.committed.load(TaskServiceOrdering::SeqCst), 0);
                 assert!(fixture.notifications.lock().unwrap().is_empty());
                 assert_eq!(
-                    fixture.store.synchronous_calls.load(TaskServiceOrdering::SeqCst),
+                    fixture
+                        .store
+                        .synchronous_calls
+                        .load(TaskServiceOrdering::SeqCst),
                     0
                 );
             }

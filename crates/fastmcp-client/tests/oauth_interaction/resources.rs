@@ -1,13 +1,13 @@
 //! Resource reads and cache ownership through the public OAuth/TLS APIs.
 //! Included in oauth_interaction; no new transport, certificate or parser fixture.
 use super::*;
-use fastmcp_client::http_auth::rpc::resource::{
-    ManagedResourceClient, ManagedResourceError as ReadError, ManagedResourceLimits,
-};
 use fastmcp_client::http_auth::rpc::resource::watch::{
     ManagedResourceWatchControl as WatchControl, ManagedResourceWatchError as WatchError,
     ManagedResourceWatchEvent as WatchEvent, ManagedResourceWatchLimits,
     ManagedResourceWatchOutcome as WatchOutcome,
+};
+use fastmcp_client::http_auth::rpc::resource::{
+    ManagedResourceClient, ManagedResourceError as ReadError, ManagedResourceLimits,
 };
 use fastmcp_protocol::{
     ClientCapabilities, FINAL_SUBSCRIPTION_ID_META_KEY, FinalRequestMeta, JsonRpcRequest,

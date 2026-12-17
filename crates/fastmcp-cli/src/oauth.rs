@@ -43,7 +43,12 @@ pub(super) struct Arguments {
     /// Explicit requested scope (repeatable). Discovery validates these against
     /// resource and issuer metadata; omission sends no scope parameter. Peer
     /// challenges cannot widen this selection or trigger automatic relogin.
-    #[arg(long, global = true, value_name = "SCOPE", requires = "oauth_client_id")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "SCOPE",
+        requires = "oauth_client_id"
+    )]
     oauth_scope: Vec<String>,
 }
 
@@ -74,10 +79,8 @@ impl Arguments {
             .and_then(|value| CanonicalHttpUrl::parse(value).ok())
             .filter(|url| url.scheme() == "https")
             .ok_or_else(invalid)?;
-        let issuer = TrustedOAuthIssuer::new(
-            self.oauth_issuer.as_deref().ok_or_else(invalid)?,
-        )
-        .map_err(|_| invalid())?;
+        let issuer = TrustedOAuthIssuer::new(self.oauth_issuer.as_deref().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
         OAuthDiscoveryPlan::new(
             resource,
             vec![issuer],
@@ -140,11 +143,13 @@ fn platform_unavailable() -> McpError {
 pub(super) fn managed_error(
     error: fastmcp_client::http_auth::managed::client::ManagedHttpClientError,
 ) -> McpError {
-    use fastmcp_client::http_auth::managed::client::ManagedHttpClientError;
     use fastmcp_client::http_auth::managed::OAuthSessionError;
+    use fastmcp_client::http_auth::managed::client::ManagedHttpClientError;
 
     match error {
-        ManagedHttpClientError::Session(OAuthSessionError::Cancelled) => McpError::request_cancelled(),
+        ManagedHttpClientError::Session(OAuthSessionError::Cancelled) => {
+            McpError::request_cancelled()
+        }
         ManagedHttpClientError::Request { code: Some(code) } => McpError::new(
             code,
             "authenticated MCP request failed; no action was retried",
@@ -173,9 +178,15 @@ impl Connection {
         operation: Option<serde_json::Value>,
     ) -> McpResult<Self> {
         Self::open_with_capabilities(
-            cx, arguments, plan, budget, mode, operation,
+            cx,
+            arguments,
+            plan,
+            budget,
+            mode,
+            operation,
             fastmcp_protocol::ClientCapabilities::default(),
-        ).await
+        )
+        .await
     }
 
     async fn open_with_capabilities(
@@ -187,8 +198,8 @@ impl Connection {
         operation: Option<serde_json::Value>,
         capabilities: fastmcp_protocol::ClientCapabilities,
     ) -> McpResult<Self> {
-        use std::time::Duration;
         use fastmcp_client::http_auth::managed::client::ManagedHttpClient;
+        use std::time::Duration;
 
         let discovery = arguments
             .discovery_plan(&plan)?
@@ -216,13 +227,21 @@ impl Connection {
         } else {
             builder
         };
-        let client = ManagedHttpClient::new(session.clone(), builder, remaining)
-            .map_err(managed_error)?;
+        let client =
+            ManagedHttpClient::new(session.clone(), builder, remaining).map_err(managed_error)?;
         #[cfg(feature = "tasks")]
-        let client = if mode == CallTaskMode::Core { client } else { client.with_tasks() };
+        let client = if mode == CallTaskMode::Core {
+            client
+        } else {
+            client.with_tasks()
+        };
         #[cfg(not(feature = "tasks"))]
         let _ = mode;
-        Ok(Self { terminal, client, session })
+        Ok(Self {
+            terminal,
+            client,
+            session,
+        })
     }
 }
 
@@ -253,51 +272,104 @@ pub(super) async fn operation(
         use serde_json::json;
 
         let plan = super::http_inspect_protocol_plan(
-            connection.http_url.as_deref(), None, None, connection.protocol_policy,
+            connection.http_url.as_deref(),
+            None,
+            None,
+            connection.protocol_policy,
         )?;
         let identity = json!({
             "method": method,
             "target": parameters.get("name").or_else(|| parameters.get("uri")),
         });
         let mut authorized = Connection::open_with_capabilities(
-            cx, &connection.oauth, plan, budget, mode, Some(identity),
+            cx,
+            &connection.oauth,
+            plan,
+            budget,
+            mode,
+            Some(identity),
             super::operation_input_capabilities(&connection.input_capability),
-        ).await?;
+        )
+        .await?;
         let cancellation = McpRequestCancellation::new();
         #[cfg(feature = "tasks")]
         if method == "tools/call" && mode != CallTaskMode::Core {
-            return task_call(cx, &mut authorized, connection, &parameters, budget, mode, &cancellation).await;
+            return task_call(
+                cx,
+                &mut authorized,
+                connection,
+                &parameters,
+                budget,
+                mode,
+                &cancellation,
+            )
+            .await;
         }
         if connection.interactive_input {
-            return authorized.terminal.managed_operation(
-                cx, &mut authorized.client, &cancellation, method, parameters,
-            ).await.map(Some);
+            return authorized
+                .terminal
+                .managed_operation(
+                    cx,
+                    &mut authorized.client,
+                    &cancellation,
+                    method,
+                    parameters,
+                )
+                .await
+                .map(Some);
         }
         let client = &mut authorized.client;
         let action = async {
             budget.remaining(cx)?;
-            let target = |field| parameters.get(field).and_then(serde_json::Value::as_str)
-                .ok_or_else(|| McpError::invalid_params("invalid authenticated MCP operation"));
+            let target = |field| {
+                parameters
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| McpError::invalid_params("invalid authenticated MCP operation"))
+            };
             let result = match method {
-                "tools/call" => client.call_tool_with_cancellation(
-                    cx, &cancellation, target("name")?,
-                    parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
-                ).await,
-                "resources/read" => client.read_resource_with_cancellation(
-                    cx, &cancellation, target("uri")?,
-                ).await,
+                "tools/call" => {
+                    client
+                        .call_tool_with_cancellation(
+                            cx,
+                            &cancellation,
+                            target("name")?,
+                            parameters
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| json!({})),
+                        )
+                        .await
+                }
+                "resources/read" => {
+                    client
+                        .read_resource_with_cancellation(cx, &cancellation, target("uri")?)
+                        .await
+                }
                 "prompts/get" => {
                     let arguments = serde_json::from_value(
-                        parameters.get("arguments").cloned().unwrap_or_else(|| json!({})),
-                    ).map_err(|_| McpError::invalid_params("prompt arguments must be strings"))?;
-                    client.get_prompt_with_cancellation(cx, &cancellation, target("name")?, arguments).await
+                        parameters
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| json!({})),
+                    )
+                    .map_err(|_| McpError::invalid_params("prompt arguments must be strings"))?;
+                    client
+                        .get_prompt_with_cancellation(cx, &cancellation, target("name")?, arguments)
+                        .await
                 }
                 "completion/complete" => {
                     let params = serde_json::from_value(parameters.clone())
                         .map_err(|_| McpError::invalid_params("invalid completion arguments"))?;
-                    client.complete_with_cancellation(cx, &cancellation, params).await
+                    client
+                        .complete_with_cancellation(cx, &cancellation, params)
+                        .await
                 }
-                _ => return Err(McpError::invalid_params("unsupported authenticated MCP operation")),
+                _ => {
+                    return Err(McpError::invalid_params(
+                        "unsupported authenticated MCP operation",
+                    ));
+                }
             };
             result.map(Some).map_err(managed_error)
         };
@@ -315,21 +387,31 @@ async fn task_call(
     mode: CallTaskMode,
     cancellation: &fastmcp_core::McpRequestCancellation,
 ) -> McpResult<Option<fastmcp_protocol::CoreResult>> {
-    let name = parameters.get("name").and_then(serde_json::Value::as_str)
+    let name = parameters
+        .get("name")
+        .and_then(serde_json::Value::as_str)
         .ok_or_else(|| McpError::invalid_params("task observation requires a tool name"))?;
-    let arguments = parameters.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let arguments = parameters
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
     let created = if connection.interactive_input {
-        authorized.terminal.managed_task_call(
-            cx, &mut authorized.client, cancellation, parameters,
-        ).await?
+        authorized
+            .terminal
+            .managed_task_call(cx, &mut authorized.client, cancellation, parameters)
+            .await?
     } else {
         let client = &mut authorized.client;
-        authorized.terminal.wait(cx, cancellation, async {
-            budget.remaining(cx)?;
-            client.call_tool_final_outcome_with_cancellation(
-                cx, cancellation, name, arguments,
-            ).await.map_err(managed_error)
-        }).await?
+        authorized
+            .terminal
+            .wait(cx, cancellation, async {
+                budget.remaining(cx)?;
+                client
+                    .call_tool_final_outcome_with_cancellation(cx, cancellation, name, arguments)
+                    .await
+                    .map_err(managed_error)
+            })
+            .await?
     };
     // Retain the exact admitted creation before publication consumes its
     // envelope. A later authoritative read cannot substitute another identity
@@ -347,18 +429,23 @@ async fn task_call(
     };
     // A terminal creation is already settled. Publish its outcome without
     // consulting a later command budget or acquiring another credential.
-    if !matches!(task.task(),
+    if !matches!(
+        task.task(),
         fastmcp_protocol::tasks_extension::Task::Working(_)
             | fastmcp_protocol::tasks_extension::Task::InputRequired { .. }
     ) {
         return super::emitted_operation_task_outcome(task.task()).map(|()| None);
     }
     if let Some(created) = accepted {
-        let driver = budget.remaining(cx)
+        let driver = budget
+            .remaining(cx)
             .and_then(super::operation_task_drive_policy)
-            .and_then(|policy| authorized.client.task_driver_from_created(
-                cx, &created, policy,
-            ).map_err(managed_error));
+            .and_then(|policy| {
+                authorized
+                    .client
+                    .task_driver_from_created(cx, &created, policy)
+                    .map_err(managed_error)
+            });
         let mut driver = match driver {
             Ok(driver) => driver,
             Err(error) => {
@@ -369,23 +456,42 @@ async fn task_call(
         // The driver owns the lifetime input ledger outside the cancellable
         // wait. Managed HTTP guards terminal callbacks with the same credential
         // as their update and reconciles the creation before new Host effects.
-        let outcome = authorized.terminal.wait(cx, cancellation, async {
-            authorized.client.drive_task_final_with_cancellation(
-                cx, cancellation, &mut driver,
-            ).await.map_err(managed_error)
-        }).await;
+        let outcome = authorized
+            .terminal
+            .wait(cx, cancellation, async {
+                authorized
+                    .client
+                    .drive_task_final_with_cancellation(cx, cancellation, &mut driver)
+                    .await
+                    .map_err(managed_error)
+            })
+            .await;
         super::finish_operation_task_wait(connection, driver.task(), outcome)?;
         return Ok(None);
     }
-    if !matches!(task.task(), fastmcp_protocol::tasks_extension::Task::Working(_)) {
+    if !matches!(
+        task.task(),
+        fastmcp_protocol::tasks_extension::Task::Working(_)
+    ) {
         return super::emitted_operation_task_outcome(task.task()).map(|()| None);
     }
     // Keep the snapshot outside the cancellable future so a timeout, signal,
     // expired credential or failed read still publishes the latest receipt.
     let mut latest = task.task().clone();
-    let outcome = authorized.terminal.wait(cx, cancellation, wait_task(
-        cx, &mut authorized.client, &mut latest, budget, cancellation,
-    )).await;
+    let outcome = authorized
+        .terminal
+        .wait(
+            cx,
+            cancellation,
+            wait_task(
+                cx,
+                &mut authorized.client,
+                &mut latest,
+                budget,
+                cancellation,
+            ),
+        )
+        .await;
     super::finish_operation_task_wait(connection, &latest, outcome)?;
     Ok(None)
 }
@@ -401,20 +507,37 @@ async fn wait_task(
     use fastmcp_client::FinalTaskWaitOutcome;
     use fastmcp_protocol::tasks_extension::Task;
 
-    let command = super::TaskCommandBudget { deadline: budget.deadline };
+    let command = super::TaskCommandBudget {
+        deadline: budget.deadline,
+    };
     let mut clock = super::task_poll::WatchClock::new(command);
     for _ in 0..4096 {
         let delay = super::task_poll::interval(latest)?;
-        clock.until(cx, latest, super::wait_for_task_poll_delay(cx, command, delay)).await??;
+        clock
+            .until(
+                cx,
+                latest,
+                super::wait_for_task_poll_delay(cx, command, delay),
+            )
+            .await??;
         // Each read reuses this session and may renew its credential before
         // dispatch. A failure never retries the creating call or the read.
         let remaining = clock.remaining(cx, latest)?;
-        let read = asupersync::time::timeout(cx.now(), remaining, Box::pin(
-            client.get_task_final_with_cancellation(cx, cancellation, latest.base().task_id.clone()),
-        )).await;
+        let read = asupersync::time::timeout(
+            cx.now(),
+            remaining,
+            Box::pin(client.get_task_final_with_cancellation(
+                cx,
+                cancellation,
+                latest.base().task_id.clone(),
+            )),
+        )
+        .await;
         clock.remaining(cx, latest)?;
-        let next = read.map_err(|_| OperationBudget::timeout_error())?
-            .map_err(managed_error)?.task;
+        let next = read
+            .map_err(|_| OperationBudget::timeout_error())?
+            .map_err(managed_error)?
+            .task;
         clock.accept(cx, latest, &next)?;
         *latest = next;
         let outcome = match latest {
@@ -449,29 +572,54 @@ pub(super) async fn inspect(
     {
         let budget = OperationBudget::new(timeout)?;
         let acquisition = async {
-            let mut authorized = Connection::open(cx, arguments, plan, budget, CallTaskMode::Core, None).await?;
+            let mut authorized =
+                Connection::open(cx, arguments, plan, budget, CallTaskMode::Core, None).await?;
             let cancellation = fastmcp_core::McpRequestCancellation::new();
             let client = &mut authorized.client;
             let catalogs = async {
-                let discovery = client.server_discovery_with_cancellation(cx, &cancellation)
-                    .await.map_err(managed_error)?;
+                let discovery = client
+                    .server_discovery_with_cancellation(cx, &cancellation)
+                    .await
+                    .map_err(managed_error)?;
                 let server_info = super::InspectIdentity::from_discovery(None, Some(&discovery));
-                let capabilities = super::InspectCapabilities::final_from_discovery(discovery.capabilities());
+                let capabilities =
+                    super::InspectCapabilities::final_from_discovery(discovery.capabilities());
                 let (truncated, tools, resources, templates, prompts) = super::inspect_catalogs(
-                    cx, &mut super::InspectClient::OAuth(client), &capabilities, max_pages,
-                ).await?;
-                Ok((server_info, capabilities, truncated, tools, resources, templates, prompts))
+                    cx,
+                    &mut super::InspectClient::OAuth(client),
+                    &capabilities,
+                    max_pages,
+                )
+                .await?;
+                Ok((
+                    server_info,
+                    capabilities,
+                    truncated,
+                    tools,
+                    resources,
+                    templates,
+                    prompts,
+                ))
             };
             authorized.terminal.wait(cx, &cancellation, catalogs).await
         };
         let (server_info, capabilities, truncated, tools, resources, templates, prompts) =
             super::bounded_http_inspect(cx, timeout, acquisition).await?;
         let status = super::InspectProtocolStatus::new(
-            super::CliProtocolPolicy::ModernOnly, fastmcp_protocol::FINAL_PROTOCOL_VERSION,
+            super::CliProtocolPolicy::ModernOnly,
+            fastmcp_protocol::FINAL_PROTOCOL_VERSION,
         )?;
         super::write_inspect_report(
-            server_info.as_ref(), &capabilities, &tools, &resources, &templates,
-            &prompts, truncated, status, format, output,
+            server_info.as_ref(),
+            &capabilities,
+            &tools,
+            &resources,
+            &templates,
+            &prompts,
+            truncated,
+            status,
+            format,
+            output,
         )
     }
 }
@@ -483,12 +631,21 @@ mod tests {
 
     fn parse_operation(extra: &[&str]) -> OperationConnection {
         let mut arguments = vec![
-            "fastmcp", "call", "echo", "--http-url", "https://mcp.example/mcp",
-            "--oauth-client-id", "native-client", "--oauth-issuer", "https://issuer.example",
+            "fastmcp",
+            "call",
+            "echo",
+            "--http-url",
+            "https://mcp.example/mcp",
+            "--oauth-client-id",
+            "native-client",
+            "--oauth-issuer",
+            "https://issuer.example",
         ];
         arguments.extend_from_slice(extra);
         let super::super::Commands::Call { connection, .. } =
-            super::super::Cli::try_parse_from(arguments).unwrap().command
+            super::super::Cli::try_parse_from(arguments)
+                .unwrap()
+                .command
         else {
             panic!("call command");
         };
@@ -498,14 +655,32 @@ mod tests {
     #[test]
     fn oauth_selection_defaults_to_modern_and_admits_exact_https_policy() {
         let connection = parse_operation(&["--oauth-scope", "tools:read"]);
-        assert_eq!(connection.protocol_policy, super::super::CliProtocolPolicy::ModernOnly);
+        assert_eq!(
+            connection.protocol_policy,
+            super::super::CliProtocolPolicy::ModernOnly
+        );
         assert_eq!(connection.timeout, 300);
-        assert_eq!(validate_operation(&connection, CallTaskMode::Core).is_ok(), cfg!(unix));
+        assert_eq!(
+            validate_operation(&connection, CallTaskMode::Core).is_ok(),
+            cfg!(unix)
+        );
         let cli = super::super::Cli::try_parse_from([
-            "fastmcp", "inspect", "--http-url", "https://mcp.example/mcp",
-            "--oauth-client-id", "native-client", "--oauth-issuer", "https://issuer.example",
-        ]).unwrap();
-        let super::super::Commands::Inspect { oauth, protocol_policy, .. } = cli.command else {
+            "fastmcp",
+            "inspect",
+            "--http-url",
+            "https://mcp.example/mcp",
+            "--oauth-client-id",
+            "native-client",
+            "--oauth-issuer",
+            "https://issuer.example",
+        ])
+        .unwrap();
+        let super::super::Commands::Inspect {
+            oauth,
+            protocol_policy,
+            ..
+        } = cli.command
+        else {
             panic!("inspect command");
         };
         assert!(oauth.enabled());
@@ -524,13 +699,22 @@ mod tests {
                 4 => connection.interactive_input = true,
                 5 => connection.server = Some("server-must-not-be-started".to_owned()),
                 6 => connection.protocol_policy = super::super::CliProtocolPolicy::Auto,
-                7 => connection.input_capability.push(super::super::OperationInputCapability::Roots),
+                7 => connection
+                    .input_capability
+                    .push(super::super::OperationInputCapability::Roots),
                 8 => connection.resume_result_file = Some("continuation-must-not-be-opened".into()),
                 9 => connection.input_responses_file = Some("answers-must-not-be-opened".into()),
                 _ => unreachable!(),
             }
-            for mode in [CallTaskMode::Core, CallTaskMode::Receipt, CallTaskMode::Wait] {
-                assert!(validate_operation(&connection, mode).is_err(), "case {change}");
+            for mode in [
+                CallTaskMode::Core,
+                CallTaskMode::Receipt,
+                CallTaskMode::Wait,
+            ] {
+                assert!(
+                    validate_operation(&connection, mode).is_err(),
+                    "case {change}"
+                );
             }
         }
     }
@@ -538,8 +722,12 @@ mod tests {
     #[test]
     fn oauth_interactive_input_requires_explicit_safe_capabilities_and_tasks_selection() {
         for capability in ["roots", "sampling", "elicitation-form"] {
-            let connection = parse_operation(&["--interactive-input", "--input-capability", capability]);
-            assert_eq!(validate_operation(&connection, CallTaskMode::Core).is_ok(), cfg!(unix));
+            let connection =
+                parse_operation(&["--interactive-input", "--input-capability", capability]);
+            assert_eq!(
+                validate_operation(&connection, CallTaskMode::Core).is_ok(),
+                cfg!(unix)
+            );
             for mode in [CallTaskMode::Receipt, CallTaskMode::Wait] {
                 assert_eq!(
                     validate_operation(&connection, mode).is_ok(),
@@ -547,7 +735,11 @@ mod tests {
                 );
             }
         }
-        let url = parse_operation(&["--interactive-input", "--input-capability", "elicitation-url"]);
+        let url = parse_operation(&[
+            "--interactive-input",
+            "--input-capability",
+            "elicitation-url",
+        ]);
         assert!(validate_operation(&url, CallTaskMode::Core).is_err());
     }
 
@@ -555,14 +747,20 @@ mod tests {
     fn oauth_task_modes_require_tasks_and_keep_exact_authority_admission() {
         let connection = parse_operation(&[]);
         for mode in [CallTaskMode::Receipt, CallTaskMode::Wait] {
-            assert_eq!(validate_operation(&connection, mode).is_ok(), cfg!(all(unix, feature = "tasks")));
+            assert_eq!(
+                validate_operation(&connection, mode).is_ok(),
+                cfg!(all(unix, feature = "tasks"))
+            );
         }
     }
 
     #[test]
     fn oauth_clap_rejects_mixed_credentials_and_preserves_explicit_policy() {
         let explicit = parse_operation(&["--protocol-policy", "auto"]);
-        assert_eq!(explicit.protocol_policy, super::super::CliProtocolPolicy::Auto);
+        assert_eq!(
+            explicit.protocol_policy,
+            super::super::CliProtocolPolicy::Auto
+        );
         assert!(validate_operation(&explicit, CallTaskMode::Core).is_err());
         for command in ["inspect", "call"] {
             let mut args = vec!["fastmcp", command];
@@ -570,8 +768,14 @@ mod tests {
                 args.push("echo");
             }
             args.extend([
-                "--http-url", "https://mcp.example/mcp", "--oauth-client-id", "native-client",
-                "--oauth-issuer", "https://issuer.example", "--bearer-token-file", "unopened",
+                "--http-url",
+                "https://mcp.example/mcp",
+                "--oauth-client-id",
+                "native-client",
+                "--oauth-issuer",
+                "https://issuer.example",
+                "--bearer-token-file",
+                "unopened",
             ]);
             assert!(super::super::Cli::try_parse_from(args).is_err());
         }

@@ -611,23 +611,19 @@ impl ManagedHttpClient {
         // not leave its discovery, catalog cache or cursor custody reusable.
         // Invalid cursor preflight below remains non-consuming for an active
         // owner; lifecycle refusal must be handled before that distinction.
-        let deadline = match self
-            .session
-            .check(cx, cancellation)
-            .and_then(|()| {
-                let timeout = match &call {
-                    Call::Mrtr(request) => request.remaining_timeout(self.operation_timeout)?,
-                    Call::CoreListenRecovery(request) => request
-                        .deadline()
-                        .checked_duration_since(std::time::Instant::now())
-                        .filter(|remaining| !remaining.is_zero())
-                        .map(|remaining| remaining.min(self.operation_timeout))
-                        .ok_or(OAuthSessionError::TimedOut)?,
-                    _ => self.operation_timeout,
-                };
-                deadline_after(cx, timeout)
-            })
-        {
+        let deadline = match self.session.check(cx, cancellation).and_then(|()| {
+            let timeout = match &call {
+                Call::Mrtr(request) => request.remaining_timeout(self.operation_timeout)?,
+                Call::CoreListenRecovery(request) => request
+                    .deadline()
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                    .map(|remaining| remaining.min(self.operation_timeout))
+                    .ok_or(OAuthSessionError::TimedOut)?,
+                _ => self.operation_timeout,
+            };
+            deadline_after(cx, timeout)
+        }) {
             Ok(deadline) => deadline,
             Err(error) => {
                 self.connection = None;
@@ -663,10 +659,8 @@ impl ManagedHttpClient {
             deadline,
             None,
             Box::pin(require_send(async {
-                let snapshot = require_send(
-                    session.credential_with_cancellation(cx, cancellation),
-                )
-                .await?;
+                let snapshot =
+                    require_send(session.credential_with_cancellation(cx, cancellation)).await?;
                 let generation = snapshot.generation();
                 if continuation
                     && previous

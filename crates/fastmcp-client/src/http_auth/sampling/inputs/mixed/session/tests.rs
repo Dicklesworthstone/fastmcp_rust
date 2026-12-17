@@ -303,17 +303,18 @@ fn session_requested_tokens_survive_successors_and_exclude_omissions() {
         for maximum in [0, 31, 32] {
             let mut policy = limits(4, 2, 4, 4096);
             policy.sampling.run = policy.sampling.run.with_max_requested_tokens(maximum);
-            let mut session = CoreInputSession::new(
-                &cx,
-                &McpRequestCancellation::new(),
-                original(),
-                policy,
-                3,
-            )
-            .unwrap();
+            let mut session =
+                CoreInputSession::new(&cx, &McpRequestCancellation::new(), original(), policy, 3)
+                    .unwrap();
             let mut host = Host::default();
             let reply = session
-                .resolve_selected(&cx, mixed.clone(), RequestId::Number(1), &["root"], &mut host)
+                .resolve_selected(
+                    &cx,
+                    mixed.clone(),
+                    RequestId::Number(1),
+                    &["root"],
+                    &mut host,
+                )
                 .await
                 .unwrap();
             assert_eq!(reply.input_responses.unwrap().len(), 1);
@@ -340,7 +341,10 @@ fn session_requested_tokens_survive_successors_and_exclude_omissions() {
                 }
                 assert_eq!(result.unwrap().input_responses.unwrap().len(), 1);
                 assert_eq!(&host.calls[calls.len()..], ["approve-inputs", "model"]);
-                assert_eq!(session.usage().requested_tokens, before.requested_tokens + 16);
+                assert_eq!(
+                    session.usage().requested_tokens,
+                    before.requested_tokens + 16
+                );
             }
             assert_eq!(session.usage().requested_tokens, maximum / 16 * 16);
         }
@@ -453,7 +457,9 @@ fn required_sampling_uses_only_selected_and_unspent_session_capacity() {
             if let Some(error) = error {
                 assert_eq!(
                     result.err(),
-                    Some(CoreInputSessionError::Input(CoreInputError::Sampling(error)))
+                    Some(CoreInputSessionError::Input(CoreInputError::Sampling(
+                        error
+                    )))
                 );
                 assert!(host.calls.is_empty());
                 let after = session.usage();
@@ -484,7 +490,11 @@ fn session_parallel_tools_obey_approval_and_cumulative_limits() {
         for (tools, capacity, refusal) in [
             (6, 2 * bytes, None),
             (5, 2 * bytes, Some(SamplingInputError::ToolCallLimit)),
-            (6, 2 * bytes - 1, Some(SamplingInputError::ToolResultByteLimit)),
+            (
+                6,
+                2 * bytes - 1,
+                Some(SamplingInputError::ToolResultByteLimit),
+            ),
         ] {
             let mut policy = limits(4, tools, 2, 4096);
             policy.sampling.run.tool_result_bytes = capacity;
@@ -510,7 +520,9 @@ fn session_parallel_tools_obey_approval_and_cumulative_limits() {
             if let Some(error) = refusal {
                 assert_eq!(
                     second.err(),
-                    Some(CoreInputSessionError::Input(CoreInputError::Sampling(error)))
+                    Some(CoreInputSessionError::Input(CoreInputError::Sampling(
+                        error
+                    )))
                 );
                 assert_eq!(host.calls, ["approve-inputs", "model"]);
                 assert_eq!(session.usage().tool_calls, 3);
@@ -518,11 +530,17 @@ fn session_parallel_tools_obey_approval_and_cumulative_limits() {
                 assert!(session.is_closed());
             } else {
                 assert_eq!(second.unwrap().input_responses.unwrap().len(), 1);
-                assert_eq!(host.calls, ["approve-inputs", "model", "approve-tools", "model"]);
+                assert_eq!(
+                    host.calls,
+                    ["approve-inputs", "model", "approve-tools", "model"]
+                );
                 assert_eq!(session.usage().tool_calls, 6);
                 assert_eq!(session.usage().tool_result_bytes, 2 * bytes);
             }
-            assert_eq!(host.starts.load(Ordering::SeqCst), session.usage().tool_calls);
+            assert_eq!(
+                host.starts.load(Ordering::SeqCst),
+                session.usage().tool_calls
+            );
         }
     });
 }
@@ -993,8 +1011,7 @@ fn revoked_owner_stops_parallel_siblings_in_the_same_poll() {
             let cancel = McpRequestCancellation::new();
             let owner = McpRequestCancellation::new();
             let mut session =
-                CoreInputSession::new(&cx, &cancel, original(), limits(2, 3, 1, 4096), 1)
-                    .unwrap();
+                CoreInputSession::new(&cx, &cancel, original(), limits(2, 3, 1, 4096), 1).unwrap();
             let mut host = Host {
                 looping: true,
                 parallel: true,
@@ -1023,7 +1040,10 @@ fn revoked_owner_stops_parallel_siblings_in_the_same_poll() {
                 assert_eq!(host.starts.load(Ordering::SeqCst), 3);
                 assert_eq!(session.usage().tool_calls, 3);
             }
-            assert_eq!(host.drops.load(Ordering::SeqCst), session.usage().tool_calls);
+            assert_eq!(
+                host.drops.load(Ordering::SeqCst),
+                session.usage().tool_calls
+            );
             assert!(!cancel.is_cancel_requested());
         }
     });

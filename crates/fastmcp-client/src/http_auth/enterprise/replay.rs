@@ -464,15 +464,21 @@ impl IdentityAssertionReplay {
         if !assertion.matches_profile(profile) {
             return Err(IdentityAssertionReplayError::InvalidAssertion);
         }
-        assertion.check_assertion_binding()
+        assertion
+            .check_assertion_binding()
             .map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
         let origin = assertion.authorization_code_guard();
-        if origin.as_ref().is_some_and(|origin| origin.flow_evidence() != flow) {
+        if origin
+            .as_ref()
+            .is_some_and(|origin| origin.flow_evidence() != flow)
+        {
             return Err(IdentityAssertionReplayError::InvalidAssertion);
         }
         let check_origin = || {
             if let Some(origin) = &origin {
-                origin.check().map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
+                origin
+                    .check()
+                    .map_err(|_| IdentityAssertionReplayError::InvalidAssertion)?;
             }
             Ok(())
         };
@@ -893,7 +899,9 @@ impl IdentityAssertionExchangeGuard {
     }
 
     pub(super) fn idp_credential(&self) -> Option<&EnterpriseCredentialProvenance> {
-        self.authorization_code_evidence.as_ref().map(|origin| origin.idp_credential())
+        self.authorization_code_evidence
+            .as_ref()
+            .map(|origin| origin.idp_credential())
     }
 
     pub(super) fn identity_deadline(&self) -> Instant {

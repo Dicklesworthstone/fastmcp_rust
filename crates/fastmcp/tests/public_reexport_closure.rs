@@ -1304,7 +1304,11 @@ fn facade_modern_client_builder_connects_over_private_ca_tls_and_enforces_plante
             }
         }
 
-        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+        fn call(
+            &self,
+            _ctx: &McpContext,
+            _arguments: serde_json::Value,
+        ) -> McpResult<Vec<Content>> {
             Ok(vec![Content::Text {
                 text: "pong-tls".to_owned(),
             }])
@@ -1323,15 +1327,15 @@ fn facade_modern_client_builder_connects_over_private_ca_tls_and_enforces_plante
         ClientAuth::Required(RootCertStore::empty()),
         ClientAuth::Required(_)
     ));
-    let sub_policy = SubscriptionTimeoutPolicy::new(Duration::from_secs(15), Duration::from_mins(5))
-        .expect("valid subscription timeout policy");
+    let sub_policy =
+        SubscriptionTimeoutPolicy::new(Duration::from_secs(15), Duration::from_mins(5))
+            .expect("valid subscription timeout policy");
 
     // PLANTED NEGATIVE 1 (RH-5): cleartext http:// root-cert binding is rejected.
     let cleartext = CanonicalHttpUrl::parse("http://127.0.0.1:8080/mcp").unwrap();
     assert!(
         matches!(
-            ClientBuilder::new()
-                .http_resource_root_certificate(cleartext.clone(), root.clone()),
+            ClientBuilder::new().http_resource_root_certificate(cleartext.clone(), root.clone()),
             Err(ModernHttpExecutorError::InvalidResourceTlsTrust)
         ),
         "cleartext http:// must be refused for private-CA root binding"
@@ -1365,8 +1369,8 @@ fn facade_modern_client_builder_connects_over_private_ca_tls_and_enforces_plante
             .application_retry_config(1, 10)
             .http_resource_root_certificate(first_https, root.clone())
             .expect("auto builder binds private-CA root for modern HTTPS");
-        let _legacy_ok = fastmcp_rust::legacy_2024::ClientBuilder::new()
-            .application_retry_config(1, 10);
+        let _legacy_ok =
+            fastmcp_rust::legacy_2024::ClientBuilder::new().application_retry_config(1, 10);
     }
 
     // Spin up a real modern::Server fronted by a loopback TLS acceptor on an
@@ -1433,13 +1437,12 @@ fn facade_modern_client_builder_connects_over_private_ca_tls_and_enforces_plante
                     let Ok(mut tls) = acceptor.accept(socket).await else {
                         return;
                     };
-                    let Ok(mut plain) =
-                        asupersync::net::TcpStream::connect(upstream_addr).await
+                    let Ok(mut plain) = asupersync::net::TcpStream::connect(upstream_addr).await
                     else {
                         return;
                     };
-                    let _ = Box::pin(asupersync::io::copy_bidirectional(&mut tls, &mut plain))
-                        .await;
+                    let _ =
+                        Box::pin(asupersync::io::copy_bidirectional(&mut tls, &mut plain)).await;
                 });
             }
             let _ = operator.begin_drain();
@@ -1655,8 +1658,8 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
             ServerHttpEndpointError::InvalidConfiguration(_)
         ));
 
-        let legacy_srv = fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-ep", "1.0.0")
-            .build();
+        let legacy_srv =
+            fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-ep", "1.0.0").build();
         assert!(legacy_srv.stats().is_some() && legacy_srv.stats_collector().is_some());
         let _: ServerHttpEndpoint = legacy_srv
             .into_http_endpoint("http://127.0.0.1")
@@ -1695,7 +1698,11 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
     )
     .expect("valid mismatched HttpSecurityPolicy");
 
-    let make_post = |host: &str, origin: Option<&str>, method: &str, name: Option<&str>, body: serde_json::Value| {
+    let make_post = |host: &str,
+                     origin: Option<&str>,
+                     method: &str,
+                     name: Option<&str>,
+                     body: serde_json::Value| {
         let mut req = HttpRequest::new(HttpMethod::Post, "/mcp")
             .with_header("host", host)
             .with_header("content-type", "application/json")
@@ -1955,13 +1962,9 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
             TraceContext::try_from_fields(Some(traceparent), None, None).expect("valid trace");
         let src = TraceEndpoint::local(TraceTransport::Stdio, "cli-agent", "acme", "prod")
             .expect("source endpoint");
-        let dst = TraceEndpoint::network(
-            TraceTransport::Http,
-            endpoint_url.as_str(),
-            "acme",
-            "prod",
-        )
-        .expect("HTTP destination endpoint");
+        let dst =
+            TraceEndpoint::network(TraceTransport::Http, endpoint_url.as_str(), "acme", "prod")
+                .expect("HTTP destination endpoint");
         let policy = OutboundTracePolicy::new(7)
             .expect("trace policy")
             .with_rule(TracePropagationRule::new(src.clone(), dst.clone()).with_traceparent())
@@ -1991,9 +1994,8 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
 
         // PLANTED NEGATIVE 5 (RH-5): Stdio-targeted trace decision is rejected by
         // modern::HttpClient and leaves the active HTTP decision intact.
-        let wrong_dst =
-            TraceEndpoint::local(TraceTransport::Stdio, "other-stdio", "acme", "prod")
-                .expect("stdio destination");
+        let wrong_dst = TraceEndpoint::local(TraceTransport::Stdio, "other-stdio", "acme", "prod")
+            .expect("stdio destination");
         let wrong_policy = OutboundTracePolicy::new(8)
             .expect("wrong trace policy")
             .with_rule(TracePropagationRule::new(src.clone(), wrong_dst.clone()).with_traceparent())
@@ -2001,7 +2003,9 @@ fn facade_server_http_endpoint_stats_subscriptions_and_trace_context_closure() {
         let wrong_decision =
             wrong_policy.evaluate(&src, &wrong_dst, &inbound_trace, FINAL_PROTOCOL_VERSION);
         assert!(
-            client.set_outbound_trace_context(Some(wrong_decision)).is_err(),
+            client
+                .set_outbound_trace_context(Some(wrong_decision))
+                .is_err(),
             "HTTP client must reject a Stdio-targeted OutboundTraceDecision"
         );
         assert_eq!(
@@ -2039,9 +2043,7 @@ fn facade_enterprise_auth_provider_end_to_end_over_live_secured_https() {
         ServerBuilder, ToolHandler, TraceContext, TraceEndpoint, TracePropagationRule,
         TraceTransport,
     };
-    use fastmcp_rust::tls::{
-        Certificate, CertificateChain, PrivateKey, TlsAcceptorBuilder,
-    };
+    use fastmcp_rust::tls::{Certificate, CertificateChain, PrivateKey, TlsAcceptorBuilder};
     use fastmcp_rust::{
         BoundBearerCredential, CanonicalResourceId, CanonicalResourceIdPolicy, Content,
         FINAL_PROTOCOL_VERSION, HttpAdmissionLimits, HttpSecurityPolicy, HttpServerConfig,
@@ -2108,7 +2110,13 @@ fn facade_enterprise_auth_provider_end_to_end_over_live_secured_https() {
         out
     }
 
-    fn sign_rs256_jwt(issuer: &str, audience: &str, subject: &str, scope: &str, jti: &str) -> String {
+    fn sign_rs256_jwt(
+        issuer: &str,
+        audience: &str,
+        subject: &str,
+        scope: &str,
+        jti: &str,
+    ) -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock")
@@ -2131,8 +2139,8 @@ fn facade_enterprise_auth_provider_end_to_end_over_live_secured_https() {
         }))
         .expect("encode claims");
         let signing_input = format!("{}.{}", b64url_encode(&header), b64url_encode(&claims));
-        let key = RsaKeyPair::from_pkcs8(&b64_decode(TEST_RSA_PKCS8_B64))
-            .expect("parse test RSA PKCS#8");
+        let key =
+            RsaKeyPair::from_pkcs8(&b64_decode(TEST_RSA_PKCS8_B64)).expect("parse test RSA PKCS#8");
         let mut signature = vec![0_u8; key.public().modulus_len()];
         key.sign(
             &RSA_PKCS1_SHA256,
@@ -2152,7 +2160,9 @@ fn facade_enterprise_auth_provider_end_to_end_over_live_secured_https() {
         fn definition(&self) -> Tool {
             Tool {
                 name: "whoami".to_owned(),
-                description: Some("returns authenticated enterprise principal and trace".to_owned()),
+                description: Some(
+                    "returns authenticated enterprise principal and trace".to_owned(),
+                ),
                 input_schema: json!({"type": "object"}),
                 output_schema: None,
                 icon: None,
@@ -2271,8 +2281,7 @@ fn facade_enterprise_auth_provider_end_to_end_over_live_secured_https() {
                 let admission_limits = HttpAdmissionLimits::new(64, 16 * 1024, 1024 * 1024)
                     .expect("valid admission limits");
                 let security_policy = HttpSecurityPolicy::new(
-                    HttpEndpointConfig::new("/mcp", admission_limits)
-                        .expect("valid /mcp endpoint"),
+                    HttpEndpointConfig::new("/mcp", admission_limits).expect("valid /mcp endpoint"),
                     &origin,
                     vec![],
                 )
@@ -2577,7 +2586,9 @@ fn facade_modern_http_reviewed_parameter_headers_end_to_end_closure() {
         fn definition(&self) -> Tool {
             Tool {
                 name: "region_lookup".to_owned(),
-                description: Some("looks up region with reviewed Mcp-Param-Region mirror".to_owned()),
+                description: Some(
+                    "looks up region with reviewed Mcp-Param-Region mirror".to_owned(),
+                ),
                 input_schema: self.schema.clone(),
                 output_schema: None,
                 icon: None,
@@ -2673,8 +2684,7 @@ fn facade_modern_http_reviewed_parameter_headers_end_to_end_closure() {
 
     // PLANTED NEGATIVE 1 (RH-5): ReviewedToolHeaders::new refuses cleartext http://.
     assert_eq!(
-        ReviewedToolHeaders::new(endpoint.clone(), "region_lookup", schema.clone(), |_| true)
-            .err(),
+        ReviewedToolHeaders::new(endpoint.clone(), "region_lookup", schema.clone(), |_| true).err(),
         Some(ToolHeaderDispatchError::InvalidBinding),
         "ReviewedToolHeaders::new must refuse cleartext HTTP"
     );
@@ -2745,7 +2755,12 @@ fn facade_modern_http_reviewed_parameter_headers_end_to_end_closure() {
         // PLANTED NEGATIVE 4 (RH-5): calling the annotated tool WITHOUT the reviewed
         // Mcp-Param-Region mirror fails closed before invoking the tool handler.
         let unmirrored = client
-            .call_tool_with_cancellation(&cx, &cancel, "region_lookup", json!({"region": "us-east"}))
+            .call_tool_with_cancellation(
+                &cx,
+                &cancel,
+                "region_lookup",
+                json!({"region": "us-east"}),
+            )
             .await;
         assert!(
             unmirrored.is_err(),
@@ -2799,12 +2814,7 @@ fn facade_modern_http_reviewed_parameter_headers_end_to_end_closure() {
 
         // POSITIVE 3: multi-round call_tool_with_reviewed_headers succeeds.
         let FinalCoreResult::ToolsCall { result, .. } = client
-            .call_tool_with_reviewed_headers(
-                &cx,
-                json!({"region": "ap-south"}),
-                &reviewed,
-                &review,
-            )
+            .call_tool_with_reviewed_headers(&cx, json!({"region": "ap-south"}), &reviewed, &review)
             .await
             .expect("call_tool_with_reviewed_headers must succeed")
         else {
@@ -2901,12 +2911,9 @@ fn facade_server_scope_and_operation_authorization_end_to_end_closure() {
     let adapted_request_policy =
         ScopeRequestPolicy::for_operations(operation_policy.clone()).expect("adapted policy");
 
-    let revalidation = SseRevalidationPolicy::new(
-        Duration::from_millis(50),
-        Duration::from_millis(25),
-        8,
-    )
-    .expect("valid SSE revalidation policy");
+    let revalidation =
+        SseRevalidationPolicy::new(Duration::from_millis(50), Duration::from_millis(25), 8)
+            .expect("valid SSE revalidation policy");
     let base_security = HttpSecurityPolicy::new(
         HttpEndpointConfig::new(
             "/mcp",
@@ -2952,7 +2959,11 @@ fn facade_server_scope_and_operation_authorization_end_to_end_closure() {
             }
         }
 
-        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+        fn call(
+            &self,
+            _ctx: &McpContext,
+            _arguments: serde_json::Value,
+        ) -> McpResult<Vec<Content>> {
             let count = self.invocations.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(vec![Content::Text {
                 text: format!("{}:{count}", self.name),
@@ -3303,11 +3314,11 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
         ElicitationCapability, ExtensionSettings, ExtensionSettingsCompatibilityResolver,
         FinalCallToolResult, FinalElicitationContextExt, FinalEmbeddedRootsListParams,
         FinalEmbeddedRootsListResult, FinalRootsContextExt, FinalToolOutcome, McpContext,
-        McpOutcome, McpResult, MrtrCompletedInputs, Outcome,
-        RejectingExtensionNegotiationResolver, ResultMeta, ReverseRequestCancellation,
-        ReverseRequestFuture, ReverseRequestHandlers, Root, RootsCapability, SamplingCapability,
-        SchemaAdmissionError, SchemaRegistryError, SchemaRegistryLimits, SchemaResourceRegistry,
-        ServerBuilder, ToolHandler, admit_final_form_schema,
+        McpOutcome, McpResult, MrtrCompletedInputs, Outcome, RejectingExtensionNegotiationResolver,
+        ResultMeta, ReverseRequestCancellation, ReverseRequestFuture, ReverseRequestHandlers, Root,
+        RootsCapability, SamplingCapability, SchemaAdmissionError, SchemaRegistryError,
+        SchemaRegistryLimits, SchemaResourceRegistry, ServerBuilder, ToolHandler,
+        admit_final_form_schema,
     };
     use fastmcp_rust::{
         Content, HttpServerConfig, OperatorLifecycle, OperatorSnapshotSource, Tool, json,
@@ -3343,7 +3354,10 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
     let limits = SchemaRegistryLimits::new(1, 1_024, 4_096).expect("valid schema registry limits");
     let mut registry = SchemaResourceRegistry::new(limits);
     registry
-        .insert("https://example.test/schemas/deploy/v1", valid_form.schema().clone())
+        .insert(
+            "https://example.test/schemas/deploy/v1",
+            valid_form.schema().clone(),
+        )
         .expect("first schema within limits must be admitted");
     assert_eq!(registry.len(), 1);
     let _compiled = registry
@@ -3356,7 +3370,11 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
         )
         .expect_err("exceeding max_schemas=1 must fail closed");
     assert_eq!(overflow_err, SchemaRegistryError::ResourceLimit);
-    assert_eq!(registry.len(), 1, "rejected insert must not mutate registry");
+    assert_eq!(
+        registry.len(),
+        1,
+        "rejected insert must not mutate registry"
+    );
 
     // RH-5 PLANTED NEGATIVE 2: `RejectingExtensionNegotiationResolver` refuses
     // extension compatibility negotiation fail-closed.
@@ -3424,7 +3442,11 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
             }
         }
 
-        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+        fn call(
+            &self,
+            _ctx: &McpContext,
+            _arguments: serde_json::Value,
+        ) -> McpResult<Vec<Content>> {
             Ok(vec![])
         }
 
@@ -3489,7 +3511,11 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
             }
         }
 
-        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+        fn call(
+            &self,
+            _ctx: &McpContext,
+            _arguments: serde_json::Value,
+        ) -> McpResult<Vec<Content>> {
             Ok(vec![])
         }
 
@@ -3508,11 +3534,7 @@ fn facade_modern_reverse_handlers_elicitation_and_form_schema_end_to_end_closure
                                 .roots
                                 .iter()
                                 .map(|root| {
-                                    format!(
-                                        "{}:{}",
-                                        root.name.as_deref().unwrap_or(""),
-                                        root.uri
-                                    )
+                                    format!("{}:{}", root.name.as_deref().unwrap_or(""), root.uri)
                                 })
                                 .collect::<Vec<_>>()
                                 .join(",");
@@ -3799,7 +3821,10 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
     let debug_server = ServerBuilder::new("modern-log-debug", "1.0.0")
         .log_level(logging::Level::Debug)
         .build();
-    assert_eq!(debug_server.logging_config().level, logging::LevelFilter::Debug);
+    assert_eq!(
+        debug_server.logging_config().level,
+        logging::LevelFilter::Debug
+    );
     assert_eq!(
         debug_server.console_config().log_level,
         logging::LevelFilter::Debug
@@ -3811,7 +3836,10 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
         .log_level(logging::Level::Trace)
         .log_level_filter(logging::LevelFilter::Off)
         .build();
-    assert_eq!(silent_server.logging_config().level, logging::LevelFilter::Off);
+    assert_eq!(
+        silent_server.logging_config().level,
+        logging::LevelFilter::Off
+    );
     assert_eq!(
         silent_server.console_config().log_level,
         logging::LevelFilter::Off
@@ -3843,10 +3871,9 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
             fastmcp_rust::auto::logging::LevelFilter::Off
         );
 
-        let legacy_err =
-            fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-error", "1.0.0")
-                .log_level(fastmcp_rust::legacy_2024::logging::Level::Error)
-                .build();
+        let legacy_err = fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-error", "1.0.0")
+            .log_level(fastmcp_rust::legacy_2024::logging::Level::Error)
+            .build();
         assert_eq!(
             legacy_err.logging_config().level,
             fastmcp_rust::legacy_2024::logging::LevelFilter::Error
@@ -3855,11 +3882,10 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
             legacy_err.console_config().log_level,
             fastmcp_rust::legacy_2024::logging::LevelFilter::Error
         );
-        let legacy_off =
-            fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-off", "1.0.0")
-                .log_level(fastmcp_rust::legacy_2024::logging::Level::Debug)
-                .log_level_filter(fastmcp_rust::legacy_2024::logging::LevelFilter::Off)
-                .build();
+        let legacy_off = fastmcp_rust::legacy_2024::ServerBuilder::new("legacy-log-off", "1.0.0")
+            .log_level(fastmcp_rust::legacy_2024::logging::Level::Debug)
+            .log_level_filter(fastmcp_rust::legacy_2024::logging::LevelFilter::Off)
+            .build();
         assert_eq!(
             legacy_off.logging_config().level,
             fastmcp_rust::legacy_2024::logging::LevelFilter::Off
@@ -3888,7 +3914,11 @@ fn facade_server_log_level_config_inspection_and_mount_uri_preservation_closure(
             }
         }
 
-        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+        fn call(
+            &self,
+            _ctx: &McpContext,
+            _arguments: serde_json::Value,
+        ) -> McpResult<Vec<Content>> {
             Ok(vec![Content::Text {
                 text: "child-pong".to_owned(),
             }])
@@ -4027,7 +4057,9 @@ fn facade_server_capability_inspection_extension_receipt_and_display_stats_closu
         RejectingExtensionNegotiationResolver, ResourceHandler, ServerBuilder,
         ServerExtensionDiscovery, ToolHandler,
     };
-    use fastmcp_rust::{Content, Prompt, PromptMessage, Resource, ResourceContent, Role, Tool, json};
+    use fastmcp_rust::{
+        Content, Prompt, PromptMessage, Resource, ResourceContent, Role, Tool, json,
+    };
 
     let build_inspect_descriptors = || {
         let id = ExtensionId::parse("com.example/inspect").expect("inspect extension ID is valid");
@@ -4078,7 +4110,11 @@ fn facade_server_capability_inspection_extension_receipt_and_display_stats_closu
             }
         }
 
-        fn call(&self, _ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
+        fn call(
+            &self,
+            _ctx: &McpContext,
+            _arguments: serde_json::Value,
+        ) -> McpResult<Vec<Content>> {
             Ok(vec![Content::Text {
                 text: "ok".to_owned(),
             }])
