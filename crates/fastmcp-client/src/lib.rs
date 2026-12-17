@@ -24147,6 +24147,22 @@ impl Client {
             .collect()
     }
 
+    /// Drains the multiplexed stdio executor's buffered unmatched responses
+    /// in arrival order, including duplicates of completed requests.
+    ///
+    /// This performs no I/O and returns an empty vector if no executor is
+    /// installed. IDs outside the executor's ownership still go through the
+    /// sequential registry, which discards unknown replies. Treat the returned
+    /// peer payloads as sensitive.
+    #[must_use]
+    pub fn take_uncorrelated_responses(&mut self) -> Vec<JsonRpcResponse> {
+        self.multiplexed_executor
+            .as_ref()
+            .map_or_else(Vec::new, |executor| {
+                executor.executor.take_uncorrelated_responses()
+            })
+    }
+
     /// Pops one exact-2024 server notification retained by the stdio receive
     /// pump. Modern sessions never retain values here.
     #[must_use]
@@ -72977,6 +72993,54 @@ IFS= read -r second || exit 91
         assert_eq!(first_response.id, Some(RequestId::Number(2)));
         assert_eq!(first_source.as_deref(), Some(first_raw_result));
         client.close().expect("reordered stdio client cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplexed_stdio_diagnostics_belong_to_the_connection_reader() {
+        let script = r#"
+            IFS= read -r first || exit 1
+            IFS= read -r second || exit 1
+            reply() {
+                printf '{"jsonrpc":"2.0","id":%s,"result":' "$1"
+                printf '{"resultType":"complete","tools":[],"ttlMs":%s,"cacheScope":"private"}}\n' "$2"
+            }
+            reply 2 10
+            reply 999 20
+            reply 2 30
+            reply 3 40
+            while IFS= read -r remaining; do :; done
+        "#;
+        let mut client = make_shell_scripted_initialized_client_for_version(
+            script,
+            Duration::from_secs(2),
+            MODERN_PROTOCOL_VERSION,
+        );
+        let cx = Cx::for_request();
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let mut first = executor
+            .execute(&cx, "tools/list", Some(serde_json::json!({})))
+            .unwrap();
+        let mut second = executor
+            .clone()
+            .execute(&cx, "tools/list", Some(serde_json::json!({})))
+            .unwrap();
+        assert_eq!(first.request_id(), &RequestId::Number(2));
+        assert_eq!(second.request_id(), &RequestId::Number(3));
+        assert!(client.take_uncorrelated_responses().is_empty());
+
+        let reply = client.wait_multiplexed_request(&cx, &mut second).unwrap();
+        assert_eq!(reply.result.unwrap()["ttlMs"], 40);
+        // Only the retired ID goes through the multiplexed executor. The
+        // sequential registry discards 999 and the first result stays owned.
+        let replies = client.take_uncorrelated_responses();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, Some(RequestId::Number(2)));
+        assert_eq!(replies[0].result.as_ref().unwrap()["ttlMs"], 30);
+        assert!(client.take_uncorrelated_responses().is_empty());
+        let reply = executor.try_take_response(&mut first).unwrap().unwrap();
+        assert_eq!(reply.result.unwrap()["ttlMs"], 10);
+        client.close().unwrap();
     }
 
     #[cfg(unix)]

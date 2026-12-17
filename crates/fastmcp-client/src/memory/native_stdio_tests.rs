@@ -224,6 +224,73 @@ fn tools() -> Value {
 }
 
 #[test]
+fn async_stdio_client_drains_only_unowned_and_duplicate_results() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut first = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        peer.result(2, tools());
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut first).await,
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+        let mut cancelled = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        client.cancel(&cx, &mut cancelled).unwrap();
+        let mut current = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(cancelled.request_id(), &RequestId::Number(3));
+        assert_eq!(current.request_id(), &RequestId::Number(4));
+
+        // 2.00 aliases a completed ID. The string "4" has no owner.
+        peer.input(concat!(
+            r#"{"jsonrpc":"2.0","id":2.00,"result":{"kind":"private-duplicate"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":"4","error":{"code":-32601,"message":"foreign"}}"#,
+            "\n",
+        ));
+        peer.result(3, tools());
+        peer.result(4, tools());
+        assert!(client.take_uncorrelated_responses().is_empty());
+        assert!(matches!(
+            final_result(&cx, &mut client, &mut current).await,
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+        assert!(!format!("{current:?}").contains("private-duplicate"));
+        let replies = client.take_uncorrelated_responses();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0].id, Some(RequestId::Integer("2.00".to_owned())));
+        assert_eq!(
+            replies[0].result.as_ref().unwrap()["kind"],
+            "private-duplicate"
+        );
+        assert_eq!(replies[1].id, Some(RequestId::String("4".to_owned())));
+        assert_eq!(replies[1].error.as_ref().unwrap().message, "foreign");
+        assert!(client.take_uncorrelated_responses().is_empty());
+        let error = client
+            .next_event(&cx, &live, &mut cancelled)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert!(
+            client
+                .next_event(&cx, &live, &mut cancelled)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        client.close(&cx).unwrap();
+    });
+}
+
+#[test]
 fn async_stdio_client_multiplexes_exact_results_progress_and_subscriptions() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;

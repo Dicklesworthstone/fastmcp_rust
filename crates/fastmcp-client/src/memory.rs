@@ -1631,6 +1631,17 @@ impl MemoryClient {
         self.executor.take_notifications()
     }
 
+    /// Drains buffered unmatched responses in arrival order without reading
+    /// the transport or consuming any request's result.
+    ///
+    /// Unknown IDs and duplicates of completed requests can appear here.
+    /// Late replies to cancelled requests are discarded while their tombstones
+    /// remain active. A further unmatched reply when this bounded queue is
+    /// full fails the connection. Treat returned peer payloads as sensitive.
+    pub fn take_uncorrelated_responses(&mut self) -> Vec<JsonRpcResponse> {
+        self.executor.take_uncorrelated_responses()
+    }
+
     /// Flushes deferred cancellation controls on the caller's runtime.
     ///
     /// Use this after retiring an execution when cancellation must reach the
@@ -2977,6 +2988,72 @@ mod tests {
             assert!(client.take_cancellation_events().is_empty());
             let _peer = server.join(&cx).await.unwrap();
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_client_draining_uncorrelated_responses_releases_capacity() {
+        use crate::execution::MAX_RETAINED_PEER_ACTIVITY;
+
+        fn assert_full(batch: &[JsonRpcResponse]) {
+            assert_eq!(batch.len(), MAX_RETAINED_PEER_ACTIVITY);
+            for reply in batch {
+                assert_eq!(reply.id, Some(RequestId::Number(777)));
+            }
+        }
+
+        run(|cx| async move {
+            for drain in [false, true] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let live = McpRequestCancellation::new();
+                let mut owner = client
+                    .execute_core(&cx, &live, "tools/list", json!({}))
+                    .await
+                    .unwrap();
+                receive(&cx, &mut peer, "tools/list", Some(2)).await;
+                let pending = client.executor.pending_records();
+                let foreign = response(777, json!({}));
+                for _ in 0..MAX_RETAINED_PEER_ACTIVITY {
+                    peer.send_async(&cx, &foreign).await.unwrap();
+                    client.drive_once(&cx, &live).await.unwrap();
+                }
+                if drain {
+                    assert_full(&client.take_uncorrelated_responses());
+                    assert!(client.take_uncorrelated_responses().is_empty());
+                }
+                assert!(!client.is_closed());
+                assert_eq!(client.executor.pending_records(), pending);
+
+                peer.send_async(&cx, &response(778, json!({}))).await.unwrap();
+                client.drive_once(&cx, &live).await.unwrap();
+                let retained = client.take_uncorrelated_responses();
+                if drain {
+                    assert_eq!(retained.len(), 1);
+                    assert_eq!(retained[0].id, Some(RequestId::Number(778)));
+                    assert_eq!(client.executor.pending_records(), pending);
+                    peer.send_async(&cx, &response(2, tools())).await.unwrap();
+                    assert!(matches!(
+                        result(&cx, &mut client, &mut owner).await,
+                        CoreResult::Final(FinalCoreResult::ToolsList { .. })
+                    ));
+                    assert!(!client.is_closed());
+                } else {
+                    assert_full(&retained);
+                    let error = client.next_event(&cx, &live, &mut owner).await.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert_eq!(error.message, "Client uncorrelated-response queue is full");
+                    assert!(client.is_closed());
+                }
+                assert!(
+                    client
+                        .next_event(&cx, &live, &mut owner)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(client.take_uncorrelated_responses().is_empty());
+                client.close(&cx).unwrap();
+            }
         });
     }
 

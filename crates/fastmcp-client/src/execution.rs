@@ -100,7 +100,7 @@ pub const DEFAULT_MAX_RESPONSE_CORRELATIONS: usize = 4_096;
 /// Default period for retaining a retired execution's exact response ID.
 pub const DEFAULT_TOMBSTONE_RETENTION: Duration = Duration::from_mins(10);
 
-const MAX_RETAINED_PEER_ACTIVITY: usize = 1_024;
+pub(super) const MAX_RETAINED_PEER_ACTIVITY: usize = 1_024;
 
 // Task data can contain a complete result; it is not a small lifetime-control
 // message. Bound both one listener and all listeners sharing this executor.
@@ -1166,8 +1166,15 @@ impl OwnerDropped {
 /// negotiated stdio client uses its own sole ingress arbiter and shared
 /// response registry; this wrapper removes the old `Rc<RefCell<_>>` ownership
 /// from public request handles.
-#[derive(Debug)]
 struct SharedExecutorState<T>(Arc<Mutex<ExecutorState<T>>>);
+
+impl<T> std::fmt::Debug for SharedExecutorState<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A single request handle must not print its siblings' results,
+        // uncorrelated replies, or the connection's transport.
+        f.debug_struct("SharedExecutorState").finish_non_exhaustive()
+    }
+}
 
 impl<T> Clone for SharedExecutorState<T> {
     fn clone(&self) -> Self {
@@ -4355,8 +4362,10 @@ where
 
     /// Removes and returns unmatched final responses in arrival order.
     ///
-    /// Unknown, duplicate, and expired-owner response IDs are retained as
-    /// bounded diagnostics instead of being guessed as another owner's result.
+    /// Drains only buffered diagnostics, without reading the transport. These
+    /// can include unknown IDs and duplicates of completed requests. Late
+    /// responses to cancelled requests are discarded while their tombstones
+    /// remain active. Treat returned peer payloads as sensitive.
     pub fn take_uncorrelated_responses(&self) -> Vec<JsonRpcResponse> {
         self.state
             .borrow_mut()
@@ -12861,6 +12870,8 @@ mod tests {
             )
             .expect("changing only the late final ID targets the retired owner");
         assert_eq!(executor.pending_records(), pending_before_late_duplicate);
+        assert!(!format!("{executor:?}").contains("resultType"));
+        assert!(!format!("{adjacent:#?}").contains("resultType"));
         executor
             .route_response_with_raw_result(
                 &cx,
@@ -12881,6 +12892,10 @@ mod tests {
         let late_duplicates = executor.take_uncorrelated_responses();
         assert_eq!(late_duplicates.len(), 1);
         assert_eq!(late_duplicates[0].id, Some(RequestId::Number(86)));
+        assert_eq!(
+            late_duplicates[0].result.as_ref().unwrap()["resultType"],
+            "complete"
+        );
     }
 
     #[test]

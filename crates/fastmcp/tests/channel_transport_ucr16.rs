@@ -462,6 +462,19 @@ fn ucr16_bidirectional_versioned_requests_mismatched_reply_id_and_cancel_on_loss
             );
             let end = client.next_event(&cx, &live, &mut exec).await.unwrap();
             assert!(end.is_none());
+            let mismatches = client.take_uncorrelated_responses();
+            assert_eq!(mismatches.len(), 2);
+            assert_eq!(mismatches[0].id, Some(RequestId::String(call_id.to_string())));
+            assert_eq!(
+                mismatches[0].result.as_ref().unwrap()["content"][0]["text"],
+                "spoofed"
+            );
+            assert_eq!(mismatches[1].id, Some(RequestId::Number(999)));
+            assert_eq!(
+                mismatches[1].result.as_ref().unwrap()["content"][0]["text"],
+                "nerve-ok"
+            );
+            assert!(client.take_uncorrelated_responses().is_empty());
 
             // 3. Bidirectional versioned request: server initiates sampling
             //    input-required round back to client over the same channels.
