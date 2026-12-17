@@ -21462,21 +21462,38 @@ pub struct StdioRequestExecution {
 
 /// One source-preserving final core request on the shared stdio ingress.
 /// The retained decoder is bound to the exact parameters committed upstream.
-#[derive(Debug)]
 pub struct StdioFinalMrtrExecution {
     request: CoreRequest,
     execution: StdioRequestExecution,
     allow_tasks: bool,
 }
 
+impl std::fmt::Debug for StdioFinalMrtrExecution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StdioFinalMrtrExecution")
+            .field("execution", &self.execution)
+            .field("allow_tasks", &self.allow_tasks)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One Tasks control request on the shared stdio ingress, retaining the
 /// method and task identity used to validate its response.
 #[cfg(feature = "tasks")]
-#[derive(Debug)]
 pub struct StdioFinalTaskExecution {
     execution: StdioRequestExecution,
     method: &'static str,
     task_id: FinalTaskId,
+}
+
+#[cfg(feature = "tasks")]
+impl std::fmt::Debug for StdioFinalTaskExecution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StdioFinalTaskExecution")
+            .field("execution", &self.execution)
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One incrementally driven final Tasks subscription on a stdio client.
@@ -81514,6 +81531,10 @@ while IFS= read -r unexpected; do exit 19; done
                 true,
             )
             .unwrap();
+        for rendered in [format!("{execution:?}"), format!("{execution:#?}")] {
+            assert!(rendered.contains("request_id"));
+            assert!(!rendered.contains("durable-tool"));
+        }
         // The peer sends exactly one frame. Route it before signalling
         // cancellation, with no scheduler or sleep deciding the ordering.
         client.drive_multiplexed_stdio(&cx).unwrap();
@@ -81832,6 +81853,10 @@ IFS= read -r end
             let mut request = client
                 .start_yielding_final_task_request(&cx, TASK_UPDATE, params.clone(), Some(&task))
                 .unwrap();
+            for rendered in [format!("{request:?}"), format!("{request:#?}")] {
+                assert!(rendered.contains(TASK_UPDATE));
+                assert!(!rendered.contains("update-task"));
+            }
             let result = loop {
                 if let Some(result) = client
                     .try_take_yielding_final_task_source(&mut request, false)

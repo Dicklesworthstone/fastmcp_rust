@@ -392,6 +392,11 @@ fn memory_extensions_preserve_owned_progress_exact_source_and_reordered_siblings
             .unwrap();
         assert_eq!(result["resultType"], RESULT);
         let source = extension.raw_result_source().unwrap();
+        for rendered in [format!("{extension:?}"), format!("{extension:#?}")] {
+            assert!(rendered.contains("request_id"));
+            assert!(!rendered.contains(RESULT));
+            assert!(!rendered.contains("123456789012345678901234567890"));
+        }
         for exact in ["1.20e+4", "-0", "123456789012345678901234567890"] {
             assert!(source.contains(exact), "exact number source {exact}");
         }

@@ -5666,7 +5666,6 @@ fn validate_task_subscription_filter(
 /// queues its one bounded cancellation notification. The next executor
 /// operation owns the transport send, so `Drop` never performs I/O while it
 /// holds the shared executor state.
-#[derive(Debug)]
 pub struct RequestExecution<T> {
     request_id: RequestId,
     generation: u64,
@@ -5685,6 +5684,16 @@ pub struct RequestExecution<T> {
     task_operation: Option<TaskExecutionOperation>,
     tombstone_retention: Duration,
     completed: bool,
+}
+
+impl<T> std::fmt::Debug for RequestExecution<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Unlike the local generation, a wire ID can be arbitrary caller text.
+        f.debug_struct("RequestExecution")
+            .field("generation", &self.generation)
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> RequestExecution<T> {
@@ -12831,6 +12840,28 @@ mod tests {
     }
 
     #[test]
+    fn request_execution_debug_omits_caller_supplied_ids() {
+        let cx = Cx::for_testing();
+        let id = RequestId::String("private-correlation".to_owned());
+        let executor = RequestExecutor::new(ScriptedTransport::new(std::iter::empty()));
+        let request = JsonRpcRequest::new("ping", Some(serde_json::json!({})), id.clone());
+        let mut owner = executor.execute(&cx, request).unwrap();
+        for rendered in [format!("{owner:?}"), format!("{owner:#?}")] {
+            assert!(rendered.contains("generation"));
+            assert!(!rendered.contains("private-correlation"));
+        }
+        assert_eq!(owner.request_id(), &id);
+        executor
+            .route_response_with_raw_result(
+                &cx,
+                JsonRpcResponse::success(id.clone(), serde_json::json!({})),
+                Some("{}".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(executor.wait(&cx, &mut owner).unwrap().id, Some(id));
+    }
+
+    #[test]
     fn normal_terminal_late_duplicate_negative_cannot_complete_an_adjacent_owner() {
         let cx = Cx::for_testing();
         let executor = RequestExecutor::with_result_peer_era(
@@ -13679,6 +13710,10 @@ mod tests {
         let mut execution = executor
             .execute_task_tool_call(&cx, task_tool_call_request(72))
             .expect("final tools/call commits before source-aware Task ingress");
+        for rendered in [format!("{execution:?}"), format!("{execution:#?}")] {
+            assert!(rendered.contains("generation"));
+            assert!(!rendered.contains("long-running-tool"));
+        }
 
         let frame = ReceivedTransportFrame::admit(
             format!(r#"{{"jsonrpc":"2.0","id":72,"result":{raw_result}}}"#)

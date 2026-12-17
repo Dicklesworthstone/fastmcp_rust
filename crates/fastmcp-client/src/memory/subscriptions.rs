@@ -87,12 +87,20 @@ impl Drop for SubscriptionEventReservation {
 /// The handle retains partial ingress when its event future is dropped. Dropping
 /// the handle itself cancels only this listen request and queues its cancellation
 /// control for the next drive. No background task or second reader is created.
-#[derive(Debug)]
 pub struct MemorySubscriptionExecution {
     owner: Arc<()>,
     request_id: RequestId,
     state: Arc<Mutex<SubscriptionState>>,
     executor: MemoryExecutor,
+}
+
+impl std::fmt::Debug for MemorySubscriptionExecution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never lock the listener or expose its queued events and results.
+        f.debug_struct("MemorySubscriptionExecution")
+            .field("request_id", self.request_id())
+            .finish_non_exhaustive()
+    }
 }
 
 impl MemorySubscriptionExecution {
@@ -1630,7 +1638,7 @@ mod tests {
                 &response(
                     2,
                     json!({
-                        "resultType": "complete", "receipt": "retained",
+                        "resultType": "complete", "receipt": "private-receipt",
                         "_meta": {"io.modelcontextprotocol/subscriptionId": 2},
                     }),
                 ),
@@ -1644,7 +1652,21 @@ mod tests {
                     .unwrap(),
                 Some(MemorySubscriptionEvent::Terminal)
             ));
-            assert!(owner.terminal_result().is_some());
+            for rendered in [format!("{owner:?}"), format!("{owner:#?}")] {
+                assert!(rendered.contains("request_id"));
+                assert!(!rendered.contains("private-receipt"));
+            }
+            let result = owner.terminal_result().unwrap();
+            let receipt = result
+                .extras
+                .members()
+                .iter()
+                .find(|member| member.name == "receipt")
+                .expect("the owner retains the terminal receipt");
+            assert_eq!(
+                receipt.value,
+                fastmcp_protocol::ExactJsonValue::String("private-receipt".to_owned())
+            );
             assert!(
                 client
                     .next_subscription_event(&cx, &token, &mut owner)

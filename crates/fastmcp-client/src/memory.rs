@@ -130,7 +130,6 @@ type MemoryExecutor = RequestExecutor<ExternalMemoryTransport>;
 /// bounded cancellation control is committed on the next client drive before
 /// new application work; Drop itself never waits for capacity. The exact late
 /// response remains owned by a tombstone and cannot complete a sibling.
-#[derive(Debug)]
 pub struct MemoryRequestExecution {
     owner: Arc<()>,
     inner: RequestExecution<ExternalMemoryTransport>,
@@ -139,6 +138,15 @@ pub struct MemoryRequestExecution {
     allow_tasks: bool,
     received_at: Option<Instant>,
     finished: bool,
+}
+
+impl std::fmt::Debug for MemoryRequestExecution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryRequestExecution")
+            .field("request_id", self.request_id())
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MemoryRequestExecution {
@@ -164,13 +172,21 @@ pub enum MemoryRequestEvent {
 /// The handle retains the exact extension owner and result authority installed
 /// before publication. Dropping an unfinished handle cancels only that request;
 /// its deferred control follows the same bounded path as ordinary core work.
-#[derive(Debug)]
 pub struct MemoryExtensionExecution {
     owner: Arc<()>,
     inner: RequestExecution<ExternalMemoryTransport>,
     notifications: VecDeque<JsonRpcRequest>,
     raw_result_source: Option<String>,
     finished: bool,
+}
+
+impl std::fmt::Debug for MemoryExtensionExecution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryExtensionExecution")
+            .field("request_id", self.request_id())
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MemoryExtensionExecution {
@@ -2756,8 +2772,10 @@ mod tests {
             let mut server = cx
                 .spawn(move |peer_cx| async move {
                     let call = receive(&peer_cx, &mut peer, "tools/call", Some(2)).await;
+                    let params = call.params.unwrap();
+                    assert_eq!(params["arguments"]["note"], "private-call");
                     assert_eq!(
-                        call.params.unwrap()["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+                        params["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
                         "typed-memory-client"
                     );
                     receive(&peer_cx, &mut peer, "tools/list", Some(3)).await;
@@ -2794,9 +2812,26 @@ mod tests {
                 })
                 .unwrap();
             let cancellation = McpRequestCancellation::new();
-            let mut call = client.execute_core(&cx, &cancellation, "tools/call", json!({
-                "name":"echo", "arguments":{}, "_meta":{"progressToken":"owned", "io.modelcontextprotocol/clientInfo":{"name":"spoof","version":"9"}}
-            })).await.unwrap();
+            let mut call = client
+                .execute_core(
+                    &cx,
+                    &cancellation,
+                    "tools/call",
+                    json!({
+                        "name":"echo", "arguments":{"note":"private-call"},
+                        "_meta":{
+                            "progressToken":"owned",
+                            "io.modelcontextprotocol/clientInfo":{"name":"spoof","version":"9"}
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+            for rendered in [format!("{call:?}"), format!("{call:#?}")] {
+                assert!(rendered.contains("request_id"));
+                assert!(!rendered.contains("private-call"));
+                assert!(!rendered.contains("owned"));
+            }
             let mut list = client
                 .execute_core(&cx, &cancellation, "tools/list", json!({}))
                 .await
