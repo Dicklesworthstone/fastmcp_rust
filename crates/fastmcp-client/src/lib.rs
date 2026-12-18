@@ -435,11 +435,122 @@ pub type ModernElicitationRequestHandler = Arc<
         + Sync,
 >;
 
+// Exact-2024 reverse frames carry no parent request ID. Only a single
+// downstream call can own the forwarding callbacks on a connection.
+type InboundLegacySlot = Arc<Mutex<Option<Arc<InboundLegacyCall>>>>;
+
+struct InboundLegacyCall {
+    ctx: McpContext,
+    retired: McpRequestCancellation,
+}
+
+impl InboundLegacyCall {
+    // Snapshot at frame dispatch, before the callback task can be queued.
+    // A missing caller must stay missing even if another call starts.
+    fn capture(slot: &InboundLegacySlot) -> McpResult<Arc<Self>> {
+        slot.lock()
+            .map_err(|_| McpError::internal_error("Legacy reverse binding lock poisoned"))?
+            .clone()
+            .ok_or_else(|| {
+                McpError::invalid_request("Legacy reverse callback has no active caller")
+            })
+    }
+
+    async fn forward<T>(
+        &self,
+        cx: &Cx,
+        cancellation: &ReverseRequestCancellation,
+        operation: impl Future<Output = McpResult<T>>,
+    ) -> McpResult<T> {
+        use std::task::Poll;
+
+        let mut retired = std::pin::pin!(self.retired.cancelled());
+        let mut operation = std::pin::pin!(operation);
+        std::future::poll_fn(|task| {
+            cancellation.checkpoint()?;
+            if cx.checkpoint().is_err() || retired.as_mut().poll(task).is_ready() {
+                return Poll::Ready(Err(McpError::request_cancelled()));
+            }
+            self.ctx.ensure_capability_live()?;
+            let result = operation.as_mut().poll(task);
+            cancellation.checkpoint()?;
+            if self.retired.is_cancel_requested() {
+                return Poll::Ready(Err(McpError::request_cancelled()));
+            }
+            result
+        })
+        .await
+    }
+}
+
+#[derive(Clone)]
+enum LegacyCallback<H> {
+    Direct(H),
+    Forward(InboundLegacySlot),
+}
+
+impl LegacyCallback<SamplingRequestHandler> {
+    fn for_dispatch(&self) -> SamplingRequestHandler {
+        let inbound = match self {
+            Self::Direct(handler) => return Arc::clone(handler),
+            Self::Forward(slot) => InboundLegacyCall::capture(slot),
+        };
+        Arc::new(move |cx, cancellation, params| {
+            let inbound = inbound.clone();
+            Box::pin(async move {
+                let caller = inbound?;
+                let response = caller
+                    .forward(
+                        cx,
+                        &cancellation,
+                        caller.ctx.sample_with_request(params.try_into()?),
+                    )
+                    .await?;
+                let stop_reason = response.stop_reason.as_wire_value().map(str::to_owned);
+                Ok(CreateMessageResult {
+                    role: response.role.into(),
+                    content: response.content.into(),
+                    model: response.model,
+                    stop_reason,
+                    meta: None,
+                })
+            })
+        })
+    }
+}
+
+impl LegacyCallback<RootsRequestHandler> {
+    fn for_dispatch(&self) -> RootsRequestHandler {
+        let inbound = match self {
+            Self::Direct(handler) => return Arc::clone(handler),
+            Self::Forward(slot) => InboundLegacyCall::capture(slot),
+        };
+        Arc::new(move |cx, cancellation, _params| {
+            let inbound = inbound.clone();
+            Box::pin(async move {
+                let caller = inbound?;
+                let roots = caller
+                    .forward(cx, &cancellation, caller.ctx.list_roots())
+                    .await?;
+                Ok(ListRootsResult::new(
+                    roots
+                        .into_iter()
+                        .map(|root| match root.name {
+                            Some(name) => fastmcp_protocol::Root::with_name(root.uri, name),
+                            None => fastmcp_protocol::Root::new(root.uri),
+                        })
+                        .collect(),
+                ))
+            })
+        })
+    }
+}
+
 /// Configurable handlers for reverse requests received from a live MCP server.
 #[derive(Clone, Default)]
 pub struct ReverseRequestHandlers {
-    sampling_create_message: Option<SamplingRequestHandler>,
-    roots_list: Option<RootsRequestHandler>,
+    sampling_create_message: Option<LegacyCallback<SamplingRequestHandler>>,
+    roots_list: Option<LegacyCallback<RootsRequestHandler>>,
     modern_sampling_create_message: Option<ModernSamplingRequestHandler>,
     modern_sampling_token_limits: Option<(u32, u64)>,
     modern_roots_list: Option<ModernRootsRequestHandler>,
@@ -460,6 +571,87 @@ impl ReverseRequestHandlers {
         }
     }
 
+    /// Installs proxy forwarding for the advertised legacy capabilities.
+    /// Clones used by a connection and its reader share one binding.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_legacy_proxy(capabilities: &ClientCapabilities) -> Self {
+        let mut handlers = Self::new();
+        if capabilities.sampling.is_some() || capabilities.roots.is_some() {
+            let slot = InboundLegacySlot::default();
+            if capabilities.sampling.is_some() {
+                handlers.sampling_create_message = Some(LegacyCallback::Forward(Arc::clone(&slot)));
+            }
+            if capabilities.roots.is_some() {
+                handlers.roots_list = Some(LegacyCallback::Forward(slot));
+            }
+        }
+        handlers
+    }
+
+    fn inbound_slot(&self) -> Option<&InboundLegacySlot> {
+        match (&self.sampling_create_message, &self.roots_list) {
+            (Some(LegacyCallback::Forward(slot)), _) | (_, Some(LegacyCallback::Forward(slot))) => {
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    // A builder can be cloned or reused. Each new child gets a fresh slot,
+    // while application-provided callbacks retain their original identity.
+    fn for_stdio_connection(&self) -> Self {
+        let mut handlers = self.clone();
+        if self.inbound_slot().is_some() {
+            let slot = InboundLegacySlot::default();
+            if let Some(LegacyCallback::Forward(owner)) = &mut handlers.sampling_create_message {
+                *owner = Arc::clone(&slot);
+            }
+            if let Some(LegacyCallback::Forward(owner)) = &mut handlers.roots_list {
+                *owner = slot;
+            }
+        }
+        handlers
+    }
+
+    /// Reserves this connection for a caller when reverse forwarding is enabled.
+    #[doc(hidden)]
+    pub fn bind_inbound_legacy_reverse(&self, ctx: &McpContext) -> McpResult<()> {
+        let Some(slot) = self.inbound_slot() else {
+            return Ok(());
+        };
+        ctx.ensure_capability_live()?;
+        let mut owner = slot
+            .lock()
+            .map_err(|_| McpError::internal_error("Legacy reverse binding lock poisoned"))?;
+        if owner.is_some() {
+            return Err(McpError::invalid_request(
+                "Legacy reverse forwarding is busy. Use a separate connection for concurrent calls",
+            ));
+        }
+        *owner = Some(Arc::new(InboundLegacyCall {
+            ctx: ctx.clone(),
+            retired: McpRequestCancellation::new(),
+        }));
+        Ok(())
+    }
+
+    /// Retires outstanding reverse callbacks without cancelling the caller's context.
+    #[doc(hidden)]
+    pub fn unbind_inbound_legacy_reverse(&self) -> McpResult<()> {
+        let Some(slot) = self.inbound_slot() else {
+            return Ok(());
+        };
+        let owner = slot
+            .lock()
+            .map_err(|_| McpError::internal_error("Legacy reverse binding lock poisoned"))?
+            .take();
+        if let Some(owner) = owner {
+            owner.retired.cancel();
+        }
+        Ok(())
+    }
+
     /// Configures handling for `sampling/createMessage`.
     #[must_use]
     pub fn with_sampling_create_message<F>(mut self, handler: F) -> Self
@@ -473,7 +665,7 @@ impl ReverseRequestHandlers {
             + Sync
             + 'static,
     {
-        self.sampling_create_message = Some(Arc::new(handler));
+        self.sampling_create_message = Some(LegacyCallback::Direct(Arc::new(handler)));
         self
     }
 
@@ -490,7 +682,7 @@ impl ReverseRequestHandlers {
             + Sync
             + 'static,
     {
-        self.roots_list = Some(Arc::new(handler));
+        self.roots_list = Some(LegacyCallback::Direct(Arc::new(handler)));
         self
     }
 
@@ -4592,7 +4784,7 @@ fn live_server_request_dispatch(
         "sampling/createMessage" => match handlers.sampling_create_message.as_ref() {
             Some(handler) => match decode_reverse_request_params(request) {
                 Ok(params) => callbacks
-                    .dispatch(id.clone(), params, Arc::clone(handler))
+                    .dispatch(id.clone(), params, handler.for_dispatch())
                     .map_or_else(
                         |error| {
                             LiveServerRequestDispatch::Immediate(reverse_request_response::<
@@ -4619,7 +4811,7 @@ fn live_server_request_dispatch(
         "roots/list" => match handlers.roots_list.as_ref() {
             Some(handler) => match decode_reverse_request_params(request) {
                 Ok(params) => callbacks
-                    .dispatch(id.clone(), params, Arc::clone(handler))
+                    .dispatch(id.clone(), params, handler.for_dispatch())
                     .map_or_else(
                         |error| {
                             LiveServerRequestDispatch::Immediate(reverse_request_response::<
@@ -14312,7 +14504,7 @@ where
                             Ok(params) => match self.reverse_callback_pool.dispatch(
                                 id.clone(),
                                 params,
-                                Arc::clone(handler),
+                                handler.for_dispatch(),
                             ) {
                                 Ok(()) => LiveServerRequestDispatch::CallbackAdmitted,
                                 Err(error)
@@ -14347,7 +14539,7 @@ where
                             Ok(params) => match self.reverse_callback_pool.dispatch(
                                 id.clone(),
                                 params,
-                                Arc::clone(handler),
+                                handler.for_dispatch(),
                             ) {
                                 Ok(()) => LiveServerRequestDispatch::CallbackAdmitted,
                                 Err(error)
@@ -22716,10 +22908,6 @@ pub struct Client {
     last_final_cache_page: Option<FinalCachePageState>,
     /// Application handlers for server-initiated requests on this connection.
     reverse_request_handlers: ReverseRequestHandlers,
-    /// Inbound request context for as_proxy reverse `sampling/createMessage`
-    /// / `roots/list` forwarding. The builder installs handlers that close
-    /// over this same slot before initialize.
-    inbound_legacy_reverse: Arc<Mutex<Option<McpContext>>>,
     /// Fixed, owned callback workers for exact-2024 reverse requests.
     reverse_callback_pool: ReverseCallbackPool,
     /// Idle/absolute policy for ordinary stdio responses.
@@ -23228,7 +23416,6 @@ impl Client {
             initialization_error: None,
             pending_initialization: None,
             final_log_level: None,
-            inbound_legacy_reverse: Arc::new(Mutex::new(None)),
         };
 
         // Perform initialization handshake
@@ -23431,7 +23618,6 @@ impl Client {
             initialization_error: None,
             pending_initialization: None,
             final_log_level: None,
-            inbound_legacy_reverse: Arc::new(Mutex::new(None)),
         };
         client.install_multiplexed_stdio_executor();
         client
@@ -23507,7 +23693,6 @@ impl Client {
             initialization_error: None,
             pending_initialization: None,
             final_log_level: None,
-            inbound_legacy_reverse: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -24483,32 +24668,14 @@ impl Client {
         self.reverse_request_handlers = handlers;
     }
 
-    /// Attaches the builder-owned inbound reverse slot so as_proxy can bind
-    /// the current request context into the pre-initialize handlers.
-    pub(crate) fn attach_inbound_legacy_reverse_slot(
-        &mut self,
-        slot: Arc<Mutex<Option<McpContext>>>,
-    ) {
-        self.inbound_legacy_reverse = slot;
-    }
-
     /// Binds the inbound request context for reverse sampling/roots forward.
     pub fn bind_inbound_legacy_reverse(&mut self, ctx: &McpContext) -> McpResult<()> {
-        *self
-            .inbound_legacy_reverse
-            .lock()
-            .map_err(|_| McpError::internal_error("Stdio inbound reverse lock poisoned"))? =
-            Some(ctx.clone());
-        Ok(())
+        self.reverse_request_handlers.bind_inbound_legacy_reverse(ctx)
     }
 
     /// Clears the inbound reverse-forwarding context after one request.
     pub fn unbind_inbound_legacy_reverse(&mut self) -> McpResult<()> {
-        *self
-            .inbound_legacy_reverse
-            .lock()
-            .map_err(|_| McpError::internal_error("Stdio inbound reverse lock poisoned"))? = None;
-        Ok(())
+        self.reverse_request_handlers.unbind_inbound_legacy_reverse()
     }
 
     fn server_request_response(&mut self, request: &JsonRpcRequest) -> Option<JsonRpcMessage> {

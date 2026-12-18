@@ -32,21 +32,19 @@ use std::future::Future;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 #[cfg(feature = "websocket-experimental")]
 use asupersync::io::{AsyncRead, AsyncWrite};
-use fastmcp_core::{McpContext, McpError, McpResult};
+use fastmcp_core::{McpError, McpResult};
 use fastmcp_protocol::extensions::{
     ClientExtensionDiscovery, ExtensionDescriptorRegistry, ExtensionSettingsCompatibilityResolver,
     McpAppsClientSettings,
 };
 use fastmcp_protocol::protocol_policy::ProtocolPolicy;
-use fastmcp_protocol::{
-    ClientCapabilities, ClientInfo, CreateMessageResult, ListRootsResult, Root, RootsCapability,
-};
+use fastmcp_protocol::{ClientCapabilities, ClientInfo, RootsCapability};
 use fastmcp_transport::StdioTransport;
 #[cfg(feature = "websocket-experimental")]
 use fastmcp_transport::websocket::AsyncWsClientTransport;
@@ -208,8 +206,6 @@ pub struct ClientBuilder {
     capabilities: ClientCapabilities,
     /// Exact-2024 server-to-client callbacks installed before initialization.
     reverse_request_handlers: ReverseRequestHandlers,
-    /// Shared inbound request slot for as_proxy reverse sampling/roots.
-    inbound_legacy_reverse: Arc<Mutex<Option<McpContext>>>,
     /// Optional official MCP Apps client settings for final discovery.
     mcp_apps_settings: Option<McpAppsClientSettings>,
     /// Frozen generic final extension descriptors, local settings, and resolver.
@@ -301,7 +297,6 @@ impl ClientBuilder {
             inherit_env: true,
             capabilities: ClientCapabilities::default(),
             reverse_request_handlers: ReverseRequestHandlers::new(),
-            inbound_legacy_reverse: Arc::new(Mutex::new(None)),
             mcp_apps_settings: None,
             client_extension_runtime: None,
             http_bearer_credential: None,
@@ -550,78 +545,16 @@ impl ClientBuilder {
     /// inbound request context bound by as_proxy.
     ///
     /// Handlers are installed before initialize so advertised capabilities
-    /// match the callable surface. `ProxyClient` binds the inbound ctx for
-    /// the duration of each forwarded tools/call.
+    /// match the callable surface. Each stdio connection gets a separate
+    /// binding. Only one forwarded call can own that binding at a time.
     #[must_use]
     pub fn forward_inbound_legacy_reverse(mut self) -> Self {
-        let inbound = Arc::clone(&self.inbound_legacy_reverse);
         self.capabilities.sampling = Some(fastmcp_protocol::SamplingCapability::default());
         self.capabilities.roots = Some(RootsCapability {
             list_changed: false,
         });
-        self.reverse_request_handlers = ReverseRequestHandlers::new()
-            .with_sampling_create_message({
-                let inbound = Arc::clone(&inbound);
-                move |_cx, _cancel, params| {
-                    let inbound = Arc::clone(&inbound);
-                    Box::pin(async move {
-                        let inbound = inbound
-                            .lock()
-                            .map_err(|_| {
-                                McpError::internal_error("Stdio inbound reverse lock poisoned")
-                            })?
-                            .clone()
-                            .ok_or_else(|| {
-                                McpError::invalid_request(
-                                    "Stdio proxy legacy sampling callback is unavailable",
-                                )
-                            })?;
-                        if !inbound.can_sample() {
-                            return Err(McpError::invalid_request(
-                                "Sampling not available: client does not support sampling capability",
-                            ));
-                        }
-                        let response = inbound.sample_with_request(params.try_into()?).await?;
-                        let stop_reason = response.stop_reason.as_wire_value().map(str::to_owned);
-                        Ok(CreateMessageResult {
-                            role: response.role.into(),
-                            content: response.content.into(),
-                            model: response.model,
-                            stop_reason,
-                            meta: None,
-                        })
-                    })
-                }
-            })
-            .with_roots_list({
-                let inbound = Arc::clone(&inbound);
-                move |_cx, _cancel, _params| {
-                    let inbound = Arc::clone(&inbound);
-                    Box::pin(async move {
-                        let inbound = inbound
-                            .lock()
-                            .map_err(|_| {
-                                McpError::internal_error("Stdio inbound reverse lock poisoned")
-                            })?
-                            .clone()
-                            .ok_or_else(|| {
-                                McpError::invalid_request(
-                                    "Stdio proxy legacy roots callback is unavailable",
-                                )
-                            })?;
-                        let roots = inbound.list_roots().await?;
-                        Ok(ListRootsResult::new(
-                            roots
-                                .into_iter()
-                                .map(|root| match root.name {
-                                    Some(name) => Root::with_name(root.uri, name),
-                                    None => Root::new(root.uri),
-                                })
-                                .collect(),
-                        ))
-                    })
-                }
-            });
+        self.reverse_request_handlers =
+            ReverseRequestHandlers::for_legacy_proxy(&self.capabilities);
         self
     }
 
@@ -1986,9 +1919,8 @@ impl ClientBuilder {
             timeout_policy,
         );
         client.install_reverse_request_handlers_before_initialization(
-            self.reverse_request_handlers.clone(),
+            self.reverse_request_handlers.for_stdio_connection(),
         );
-        client.attach_inbound_legacy_reverse_slot(Arc::clone(&self.inbound_legacy_reverse));
         client
     }
 
@@ -2084,8 +2016,114 @@ impl Default for ClientBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fastmcp_core::{McpErrorCode, SamplingRequest, SamplingRequestMessage, block_on};
+    use fastmcp_core::{
+        McpContext, McpErrorCode, SamplingRequest, SamplingRequestMessage, block_on,
+    };
     use fastmcp_protocol::CreateMessageParams;
+    use std::sync::Mutex;
+
+    #[test]
+    fn inbound_legacy_reverse_captures_owner_at_dispatch() {
+        use fastmcp_core::{ClientRoot, RootsProvider};
+        use fastmcp_protocol::ListRootsParams;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Roots {
+            calls: AtomicUsize,
+            park: AtomicBool,
+            uri: &'static str,
+        }
+
+        impl RootsProvider for Roots {
+            fn list_roots(
+                &self,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = McpResult<Vec<ClientRoot>>> + Send + '_>,
+            > {
+                Box::pin(async {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    if self.park.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(vec![ClientRoot::new(self.uri)])
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let cx = Cx::for_testing();
+        let handlers = ClientBuilder::new()
+            .forward_inbound_legacy_reverse()
+            .reverse_request_handlers
+            .for_stdio_connection();
+        let handler = handlers.roots_list.as_ref().unwrap();
+        let before_bind = handler.for_dispatch();
+        let caller = |uri| {
+            let roots = Arc::new(Roots {
+                calls: AtomicUsize::new(0),
+                park: AtomicBool::new(false),
+                uri,
+            });
+            let ctx = McpContext::new(cx.clone(), 7).with_roots_provider(roots.clone());
+            (ctx, roots)
+        };
+        let (a, a_roots) = caller("file:///one");
+        let (b, b_roots) = caller("file:///two");
+        let invoke = |callback: &crate::RootsRequestHandler| {
+            callback(
+                &cx,
+                crate::ReverseRequestCancellation::new(),
+                ListRootsParams::default(),
+            )
+        };
+        handlers.bind_inbound_legacy_reverse(&a).unwrap();
+        assert_eq!(
+            block_on(invoke(&before_bind)).unwrap_err().code,
+            McpErrorCode::InvalidRequest
+        );
+        let queued = handler.for_dispatch();
+        let active = handler.for_dispatch();
+        assert_eq!(block_on(invoke(&active)).unwrap().roots[0].uri, a_roots.uri);
+        let wake_count = Arc::new(WakeCount::default());
+        let waker = Waker::from(wake_count.clone());
+        let mut task = Context::from_waker(&waker);
+        let mut waiting = invoke(&active);
+        a_roots.park.store(true, Ordering::SeqCst);
+        assert!(waiting.as_mut().poll(&mut task).is_pending());
+        a_roots.park.store(false, Ordering::SeqCst);
+        handlers.unbind_inbound_legacy_reverse().unwrap();
+        assert!(wake_count.0.load(Ordering::SeqCst) > 0);
+        handlers.bind_inbound_legacy_reverse(&b).unwrap();
+        let Poll::Ready(Err(error)) = waiting.as_mut().poll(&mut task) else {
+            panic!("retiring the binding must interrupt a pending roots callback");
+        };
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert_eq!(
+            block_on(invoke(&queued)).unwrap_err().code,
+            McpErrorCode::RequestCancelled
+        );
+        assert_eq!(a_roots.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(b_roots.calls.load(Ordering::SeqCst), 0);
+        let current = handler.for_dispatch();
+        let cancelled = crate::ReverseRequestCancellation::new();
+        cancelled.cancel();
+        let error = block_on(current(&cx, cancelled, ListRootsParams::default())).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert_eq!(b_roots.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(block_on(invoke(&current)).unwrap().roots[0].uri, b_roots.uri);
+        assert_eq!(b_roots.calls.load(Ordering::SeqCst), 1);
+        handlers.unbind_inbound_legacy_reverse().unwrap();
+        a.ensure_capability_live().unwrap();
+        b.ensure_capability_live().unwrap();
+    }
 
     #[test]
     fn inbound_legacy_stdio_sampling_preserves_options_and_stop_reason() {
@@ -2145,13 +2183,14 @@ mod tests {
                     });
                     let builder = ClientBuilder::new().forward_inbound_legacy_reverse();
                     let cx = Cx::for_testing();
-                    *builder.inbound_legacy_reverse.lock().unwrap() =
-                        Some(McpContext::new(cx.clone(), 1).with_sampling(sampler));
-                    let callback = builder
-                        .reverse_request_handlers
+                    let handlers = builder.reverse_request_handlers.for_stdio_connection();
+                    let caller = McpContext::new(cx.clone(), 1).with_sampling(sampler);
+                    handlers.bind_inbound_legacy_reverse(&caller).unwrap();
+                    let handler = handlers
                         .sampling_create_message
                         .as_ref()
                         .expect("forwarding installs the actual sampling callback");
+                    let callback = handler.for_dispatch();
 
                     let metadata = serde_json::json!({
                         "provider": {"nested": [null, true, "kept"]},
@@ -2245,8 +2284,11 @@ mod tests {
                         }
                     }
 
-                    *builder.inbound_legacy_reverse.lock().unwrap() =
-                        Some(McpContext::new(cx.clone(), 1));
+                    handlers.unbind_inbound_legacy_reverse().unwrap();
+                    handlers
+                        .bind_inbound_legacy_reverse(&McpContext::new(cx.clone(), 1))
+                        .unwrap();
+                    let callback = handler.for_dispatch();
                     let error = block_on(callback(
                         &cx,
                         crate::ReverseRequestCancellation::new(),
@@ -2312,13 +2354,14 @@ mod tests {
                     });
                     let builder = ClientBuilder::new().forward_inbound_legacy_reverse();
                     let cx = Cx::for_testing();
-                    *builder.inbound_legacy_reverse.lock().unwrap() =
-                        Some(McpContext::new(cx.clone(), 1).with_sampling(sampler));
-                    let callback = builder
-                        .reverse_request_handlers
+                    let handlers = builder.reverse_request_handlers.for_stdio_connection();
+                    let caller = McpContext::new(cx.clone(), 1).with_sampling(sampler);
+                    handlers.bind_inbound_legacy_reverse(&caller).unwrap();
+                    let handler = handlers
                         .sampling_create_message
                         .as_ref()
                         .expect("forwarding installs the actual sampling callback");
+                    let callback = handler.for_dispatch();
                     let params = CreateMessageParams::new(
                         vec![
                             SamplingMessage::user("describe"),
@@ -2379,8 +2422,11 @@ mod tests {
                         assert_eq!(recorded[0].max_tokens, 16);
                     }
 
-                    *builder.inbound_legacy_reverse.lock().unwrap() =
-                        Some(McpContext::new(cx.clone(), 1));
+                    handlers.unbind_inbound_legacy_reverse().unwrap();
+                    handlers
+                        .bind_inbound_legacy_reverse(&McpContext::new(cx.clone(), 1))
+                        .unwrap();
+                    let callback = handler.for_dispatch();
                     let error = block_on(callback(
                         &cx,
                         crate::ReverseRequestCancellation::new(),

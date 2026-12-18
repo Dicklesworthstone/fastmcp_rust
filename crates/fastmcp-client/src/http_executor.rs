@@ -8982,6 +8982,7 @@ async fn legacy_http_server_request_response(
             let Some(handler) = handlers.sampling_create_message.as_ref() else {
                 return crate::method_not_found_response(request);
             };
+            let handler = handler.for_dispatch();
             // This loop already runs on the caller's runtime; awaiting the
             // handler avoids a nested `block_on` (bd-84om4).
             let result = match crate::decode_reverse_request_params(request) {
@@ -9002,6 +9003,7 @@ async fn legacy_http_server_request_response(
             let Some(handler) = handlers.roots_list.as_ref() else {
                 return crate::method_not_found_response(request);
             };
+            let handler = handler.for_dispatch();
             let result = match crate::decode_reverse_request_params(request) {
                 Ok(params) => {
                     crate::invoke_reverse_request_handler_async(
@@ -13010,7 +13012,7 @@ fn legacy_sse_reverse_request_dispatch(
                         cx,
                         request_id.clone(),
                         params,
-                        Arc::clone(handler),
+                        handler.for_dispatch(),
                         outbound,
                         persistent_state,
                     ),
@@ -13036,7 +13038,7 @@ fn legacy_sse_reverse_request_dispatch(
                         cx,
                         request_id.clone(),
                         params,
-                        Arc::clone(handler),
+                        handler.for_dispatch(),
                         outbound,
                         persistent_state,
                     ),

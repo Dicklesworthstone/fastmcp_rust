@@ -61,11 +61,12 @@ use fastmcp_client::sse::SseLimits;
 use fastmcp_client::{
     Client, ClientBuilder, ClientHttpConnection, ClientHttpConnectionError, ClientProtocolPlan,
     CompletionParams, CompletionReference, ModernHttpSubscriptionListenEvent,
-    ModernHttpSubscriptionListener, StdioFinalMrtrExecution, StdioSubscriptionEvent,
+    ModernHttpSubscriptionListener, ReverseRequestHandlers, StdioFinalMrtrExecution,
+    StdioSubscriptionEvent,
 };
 #[cfg(feature = "legacy-2024-11-05")]
 use fastmcp_client::{
-    ClientHttpResponse, LegacyHttpRequest, ReverseRequestHandlers,
+    ClientHttpResponse, LegacyHttpRequest,
     http_executor::{LegacyHttpReservedRequest, LegacySsePersistentReceiver},
 };
 #[cfg(feature = "tasks")]
@@ -111,9 +112,7 @@ use fastmcp_protocol::{
     set_task_subscription_ids, task_subscription_ids,
 };
 #[cfg(feature = "legacy-2024-11-05")]
-use fastmcp_protocol::{
-    CreateMessageResult, InitializeParams, InitializeResult, ListRootsResult, Root,
-};
+use fastmcp_protocol::{InitializeParams, InitializeResult};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -2662,14 +2661,12 @@ fn forward_stdio_final_progress(
 }
 
 struct ProxyHttpInboundReverseGuard {
-    slot: Arc<Mutex<Option<McpContext>>>,
+    handlers: ReverseRequestHandlers,
 }
 
 impl Drop for ProxyHttpInboundReverseGuard {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = None;
-        }
+        let _ = self.handlers.unbind_inbound_legacy_reverse();
     }
 }
 
@@ -9048,7 +9045,7 @@ pub struct ProxyHttpClient {
     legacy_server_capabilities: Option<fastmcp_protocol::ServerCapabilities>,
     instructions: Option<String>,
     implementation: Option<Implementation>,
-    inbound_legacy_reverse: Arc<Mutex<Option<McpContext>>>,
+    inbound_legacy_reverse: ReverseRequestHandlers,
     live_catalog_listener: Option<ModernHttpSubscriptionListener>,
     catalog_listener_opening: bool,
     #[cfg(feature = "tasks")]
@@ -9139,6 +9136,12 @@ impl ProxyHttpClient {
             }
             ProtocolEra::Legacy2024 => (None, None),
         };
+        let inbound_legacy_reverse = match connection.selected_protocol_era() {
+            ProtocolEra::Legacy2024 => {
+                ReverseRequestHandlers::for_legacy_proxy(&client_capabilities)
+            }
+            ProtocolEra::Modern2026 => ReverseRequestHandlers::new(),
+        };
         Self {
             binding,
             connection,
@@ -9153,7 +9156,7 @@ impl ProxyHttpClient {
             legacy_server_capabilities: None,
             instructions,
             implementation,
-            inbound_legacy_reverse: Arc::new(Mutex::new(None)),
+            inbound_legacy_reverse,
             live_catalog_listener: None,
             catalog_listener_opening: false,
             #[cfg(feature = "tasks")]
@@ -9557,71 +9560,8 @@ impl ProxyHttpClient {
             ));
         }
 
-        let mut handlers = ReverseRequestHandlers::new();
-        if self.client_capabilities.sampling.is_some() {
-            let inbound = Arc::clone(&self.inbound_legacy_reverse);
-            handlers = handlers.with_sampling_create_message(move |_cx, _cancellation, params| {
-                let inbound = Arc::clone(&inbound);
-                Box::pin(async move {
-                    let inbound = inbound
-                        .lock()
-                        .map_err(|_| {
-                            McpError::internal_error("Proxy inbound reverse lock poisoned")
-                        })?
-                        .clone()
-                        .ok_or_else(|| {
-                            McpError::invalid_request(
-                                "Proxy HTTP legacy sampling callback is unavailable",
-                            )
-                        })?;
-                    if !inbound.can_sample() {
-                        return Err(McpError::invalid_request(
-                            "Sampling not available: client does not support sampling capability",
-                        ));
-                    }
-                    let response = inbound.sample_with_request(params.try_into()?).await?;
-                    let stop_reason = response.stop_reason.as_wire_value().map(str::to_owned);
-                    Ok(CreateMessageResult {
-                        role: response.role.into(),
-                        content: response.content.into(),
-                        model: response.model,
-                        stop_reason,
-                        meta: None,
-                    })
-                })
-            });
-        }
-        if self.client_capabilities.roots.is_some() {
-            let inbound = Arc::clone(&self.inbound_legacy_reverse);
-            handlers = handlers.with_roots_list(move |_cx, _cancellation, _params| {
-                let inbound = Arc::clone(&inbound);
-                Box::pin(async move {
-                    let inbound = inbound
-                        .lock()
-                        .map_err(|_| {
-                            McpError::internal_error("Proxy inbound reverse lock poisoned")
-                        })?
-                        .clone()
-                        .ok_or_else(|| {
-                            McpError::invalid_request(
-                                "Proxy HTTP legacy roots callback is unavailable",
-                            )
-                        })?;
-                    let roots = inbound.list_roots().await?;
-                    Ok(ListRootsResult::new(
-                        roots
-                            .into_iter()
-                            .map(|root| match root.name {
-                                Some(name) => Root::with_name(root.uri, name),
-                                None => Root::new(root.uri),
-                            })
-                            .collect(),
-                    ))
-                })
-            });
-        }
         self.connection
-            .set_legacy_reverse_request_handlers(handlers)
+            .set_legacy_reverse_request_handlers(self.inbound_legacy_reverse.clone())
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
@@ -9705,7 +9645,7 @@ impl ProxyHttpClient {
             self.bind_inbound_legacy_reverse(ctx)?;
         }
         let _inbound_reverse = ctx.map(|_| ProxyHttpInboundReverseGuard {
-            slot: Arc::clone(&self.inbound_legacy_reverse),
+            handlers: self.inbound_legacy_reverse.clone(),
         });
         if self.binding.era() == ProtocolEra::Legacy2024 {
             self.ensure_legacy_initialized()?;
@@ -9902,20 +9842,11 @@ impl ProxyBackend for ProxyHttpClient {
     }
 
     fn bind_inbound_legacy_reverse(&mut self, ctx: &McpContext) -> McpResult<()> {
-        *self
-            .inbound_legacy_reverse
-            .lock()
-            .map_err(|_| McpError::internal_error("Proxy inbound reverse lock poisoned"))? =
-            Some(ctx.clone());
-        Ok(())
+        self.inbound_legacy_reverse.bind_inbound_legacy_reverse(ctx)
     }
 
     fn unbind_inbound_legacy_reverse(&mut self) -> McpResult<()> {
-        *self
-            .inbound_legacy_reverse
-            .lock()
-            .map_err(|_| McpError::internal_error("Proxy inbound reverse lock poisoned"))? = None;
-        Ok(())
+        self.inbound_legacy_reverse.unbind_inbound_legacy_reverse()
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
@@ -14361,8 +14292,8 @@ impl ProxyClient {
     ) -> McpResult<CoreResult> {
         ctx.checkpoint()?;
         self.authorize_route(ctx)?;
-        self.forward_inbound_log_level(ctx)?;
         let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
+        self.forward_inbound_log_level(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         if let Some(request) = self.start_legacy_completion_with_context(ctx, params.clone())? {
             let result = self.await_legacy_request_with_context(
@@ -14435,9 +14366,9 @@ impl ProxyClient {
         }
         #[cfg(feature = "legacy-2024-11-05")]
         {
+            let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
             self.start_legacy_receive_pump(ctx)?;
             self.forward_inbound_log_level_async(ctx).await?;
-            let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
             if let Some(result) = self
                 .request_legacy_yielding_with_context(
                     ctx,
@@ -14679,8 +14610,8 @@ impl ProxyClient {
     ) -> McpResult<CoreResult> {
         ctx.checkpoint()?;
         self.authorize_route(ctx)?;
-        self.forward_inbound_log_level(ctx)?;
         let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
+        self.forward_inbound_log_level(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         let parameters = serde_json::json!({"name": name, "arguments": arguments.clone()});
         #[cfg(feature = "legacy-2024-11-05")]
@@ -14743,13 +14674,13 @@ impl ProxyClient {
             self.relay_resource_updated_notifications(ctx)?;
             return Ok(result);
         }
+        let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         self.start_legacy_receive_pump(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         self.forward_inbound_log_level_async(ctx).await?;
         #[cfg(not(feature = "legacy-2024-11-05"))]
         self.forward_inbound_log_level(ctx)?;
-        let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         let parameters = serde_json::json!({"name": name, "arguments": arguments.clone()});
         #[cfg(feature = "legacy-2024-11-05")]
@@ -15458,8 +15389,8 @@ impl ProxyClient {
     pub fn read_resource_typed(&self, ctx: &McpContext, uri: &str) -> McpResult<CoreResult> {
         ctx.checkpoint()?;
         self.authorize_route(ctx)?;
-        self.forward_inbound_log_level(ctx)?;
         let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
+        self.forward_inbound_log_level(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         if let Some(request) = self.start_legacy_request_with_context(
             ctx,
@@ -15521,13 +15452,13 @@ impl ProxyClient {
             self.relay_resource_updated_notifications(ctx)?;
             return Ok(result);
         }
+        let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         self.start_legacy_receive_pump(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         self.forward_inbound_log_level_async(ctx).await?;
         #[cfg(not(feature = "legacy-2024-11-05"))]
         self.forward_inbound_log_level(ctx)?;
-        let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         if let Some(result) = self
             .request_legacy_yielding_with_context(
@@ -15553,8 +15484,8 @@ impl ProxyClient {
     ) -> McpResult<CoreResult> {
         ctx.checkpoint()?;
         self.authorize_route(ctx)?;
-        self.forward_inbound_log_level(ctx)?;
         let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
+        self.forward_inbound_log_level(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         if let Some(request) = self.start_legacy_request_with_context(
             ctx,
@@ -15618,13 +15549,13 @@ impl ProxyClient {
             self.relay_resource_updated_notifications(ctx)?;
             return Ok(result);
         }
+        let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         self.start_legacy_receive_pump(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         self.forward_inbound_log_level_async(ctx).await?;
         #[cfg(not(feature = "legacy-2024-11-05"))]
         self.forward_inbound_log_level(ctx)?;
-        let _inbound_reverse = self.inbound_legacy_reverse_guard(ctx)?;
         #[cfg(feature = "legacy-2024-11-05")]
         if let Some(result) = self
             .request_legacy_yielding_with_context(
@@ -37280,30 +37211,241 @@ expect_request notifications/initialized '' absent
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
-    fn legacy_http_silent_request_probe(modes: &[LegacyHttpWait]) {
-        fn accept(listener: &TcpListener, deadline: std::time::Instant) -> TcpStream {
-            loop {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(5)))
-                            .unwrap();
-                        stream
-                            .set_write_timeout(Some(Duration::from_secs(5)))
-                            .unwrap();
-                        return stream;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "legacy proxy peer is bounded"
-                        );
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(error) => panic!("legacy proxy accept failed: {error}"),
+    fn accept_legacy_peer(listener: &TcpListener, deadline: Instant) -> TcpStream {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    return stream;
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "legacy proxy peer is bounded");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("legacy proxy accept failed: {error}"),
             }
         }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    async fn legacy_reverse_binding_round(
+        cx: &Cx,
+        route: &ProxyClient,
+        independent: Option<&ProxyClient>,
+        release: Option<std::sync::mpsc::SyncSender<()>>,
+    ) {
+        use fastmcp_core::{ClientRoot, RootsProvider};
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Roots(&'static str, AtomicUsize);
+
+        impl RootsProvider for Roots {
+            fn list_roots(
+                &self,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = fastmcp_core::McpResult<Vec<ClientRoot>>> + Send + '_>,
+            > {
+                Box::pin(async {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![ClientRoot::new(self.0)])
+                })
+            }
+        }
+
+        fn check_reply(result: CoreResult, id: u64, expected: &str) {
+            let body: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
+            let meta = &body["_meta"];
+            assert_eq!(meta["request"]["method"], "tools/call");
+            assert_eq!(meta["request"]["id"], id);
+            assert_eq!(meta["reply"]["id"], id + 70);
+            assert_eq!(meta["reply"]["result"]["roots"][0]["uri"], expected);
+        }
+
+        // Different downstream owners can legitimately use the same ID.
+        let first_roots = Arc::new(Roots("file:///first", AtomicUsize::new(0)));
+        let other_roots = Arc::new(Roots("file:///other", AtomicUsize::new(0)));
+        let first = McpContext::new(cx.clone(), 17)
+            .with_auth(binding_owner(1))
+            .with_roots_provider(first_roots.clone());
+        let other = McpContext::new(cx.clone(), 17)
+            .with_auth(binding_owner(2))
+            .with_roots_provider(other_roots.clone());
+        let mut pending = std::pin::pin!(invoke_owned_async_method(route, &first, "tools/call"));
+        std::future::poll_fn(|task| {
+            assert!(pending.as_mut().poll(task).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        // Neither logging/setLevel nor a second call may reach this peer.
+        let contender = other
+            .clone()
+            .with_min_log_level(Some(fastmcp_core::McpLogLevel::Info));
+        let error = invoke_owned_async_method(route, &contender, "tools/call")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert!(error.message.contains("reverse forwarding is busy"));
+        assert_eq!(other_roots.1.load(Ordering::SeqCst), 0);
+        if let Some(sibling) = independent {
+            let result = invoke_owned_async_method(sibling, &other, "tools/call")
+                .await
+                .unwrap();
+            check_reply(result, 2, other_roots.0);
+        }
+        if let Some(release) = release {
+            release.send(()).unwrap();
+        }
+        check_reply(pending.await.unwrap(), 2, first_roots.0);
+        let retry = invoke_owned_async_method(route, &other, "tools/call")
+            .await
+            .unwrap();
+        check_reply(retry, 3, other_roots.0);
+        assert_eq!(first_roots.1.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            other_roots.1.load(Ordering::SeqCst),
+            1 + usize::from(independent.is_some())
+        );
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn proxy_legacy_http_reverse_binding_is_request_local() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let sse_target = format!("http://{address}/legacy-sse");
+        let message_target = format!("http://{address}/legacy-message");
+        let advertised = message_target.clone();
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let (done, finish) = std::sync::mpsc::sync_channel(1);
+        let peer = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut sse = accept_legacy_peer(&listener, deadline);
+            let _ = read_http_request(&mut sse);
+            write!(sse,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            ).unwrap();
+            let opening = format!("event: endpoint\ndata: {advertised}\n\n");
+            write_chunked_sse_event(&mut sse, opening.as_bytes());
+            sse.flush().unwrap();
+            let receive = || {
+                let mut post = accept_legacy_peer(&listener, deadline);
+                let request: serde_json::Value =
+                    serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
+                write_http_response(&mut post, 202, "application/json", b"");
+                request
+            };
+            let mut send = |frame| {
+                let event = format!("event: message\ndata: {frame}\n\n");
+                write_chunked_sse_event(&mut sse, event.as_bytes());
+                sse.flush().unwrap();
+            };
+            let init = receive();
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["id"], 1);
+            assert!(init["params"]["capabilities"]["roots"].is_object());
+            send(serde_json::json!({"jsonrpc":"2.0", "id":1, "result":{
+                "protocolVersion":"2024-11-05", "capabilities":{"tools":{}},
+                "serverInfo":{"name":"roots-peer", "version":"1"}
+            }}));
+            assert_eq!(receive()["method"], "notifications/initialized");
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            for id in [2, 3] {
+                let request = receive();
+                assert_eq!(request["method"], "tools/call");
+                assert_eq!(request["id"], id);
+                send(serde_json::json!({
+                    "jsonrpc":"2.0", "id":id + 70, "method":"roots/list", "params":{}
+                }));
+                let reply = receive();
+                assert_eq!(reply["id"], id + 70);
+                send(serde_json::json!({"jsonrpc":"2.0", "id":id, "result":{
+                    "content":[], "_meta":{"request":request, "reply":reply}
+                }}));
+            }
+            finish.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let cx = caller_runtime_cx();
+        let route = ProxyClient::from_backend(legacy_http_proxy_client_on(
+            cx.clone(),
+            &sse_target,
+            &message_target,
+            ClientCapabilities {
+                roots: Some(fastmcp_protocol::RootsCapability::default()),
+                ..Default::default()
+            },
+        ));
+        poll_on_cx(
+            &cx,
+            asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(5),
+                legacy_reverse_binding_round(&cx, &route, None, Some(release)),
+            ),
+        )
+        .expect("the active owner and retry finish within the peer bound");
+        done.send(()).unwrap();
+        peer.join().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn proxy_legacy_stdio_reverse_binding_is_connection_local() {
+        use fastmcp_client::ClientBuilder;
+
+        let initialize = legacy_initialize_response_line();
+        let script = format!(
+            r#"
+IFS= read -r init || exit 90
+printf '%s\n' '{initialize}'
+IFS= read -r lifecycle || exit 91
+for id in 2 3; do
+    IFS= read -r call || exit 92
+    printf '{{"jsonrpc":"2.0","id":%s,"method":"roots/list","params":{{}}}}\n' "$((id + 70))"
+    IFS= read -r reply || exit 93
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[],"_meta":{{"request":%s,"reply":%s}}}}}}\n' "$id" "$call" "$reply"
+done
+IFS= read -r end
+"#
+        );
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::default());
+        let builder = ClientBuilder::new()
+            .auto_initialize(true)
+            .protocol_plan(ClientProtocolPlan::stdio(ProtocolPolicy::LegacyOnly))
+            .request_timeout_policy(scripted_peer_timeout_policy())
+            .forward_inbound_legacy_reverse();
+        let connect = |builder: ClientBuilder| {
+            let client = runtime
+                .block_on(builder.connect_stdio_with_cx(&cx, "sh", &["-c", &script]))
+                .unwrap();
+            ProxyClient::from_client(client).unwrap()
+        };
+        let route = connect(builder.clone());
+        let independent = connect(builder);
+        runtime
+            .block_on(asupersync::time::timeout(
+                cx.now(),
+                Duration::from_secs(5),
+                legacy_reverse_binding_round(&cx, &route, Some(&independent), None),
+            ))
+            .expect("both connections and the retry complete");
+        drop((route, independent));
+        assert!(runtime.shutdown_timeout(Duration::from_secs(2)));
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    fn legacy_http_silent_request_probe(modes: &[LegacyHttpWait]) {
         // The raw Cx and request cancellation remain live in every arm.
         for &mode in modes {
             let live = matches!(
@@ -37325,7 +37467,7 @@ expect_request notifications/initialized '' absent
             let (release, wait_release) = std::sync::mpsc::sync_channel(1);
             let server = thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                let mut sse = accept(&listener, deadline);
+                let mut sse = accept_legacy_peer(&listener, deadline);
                 let _ = read_http_request(&mut sse);
                 write!(sse,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
@@ -37335,7 +37477,7 @@ expect_request notifications/initialized '' absent
                 write_chunked_sse_event(&mut sse, initialize.as_bytes());
                 sse.flush().unwrap();
                 for method in ["initialize", "notifications/initialized", "tools/call"] {
-                    let mut post = accept(&listener, deadline);
+                    let mut post = accept_legacy_peer(&listener, deadline);
                     let request: serde_json::Value =
                         serde_json::from_slice(&read_http_request(&mut post).body).unwrap();
                     assert_eq!(request["method"], method);
@@ -37357,7 +37499,7 @@ expect_request notifications/initialized '' absent
                 write_chunked_sse_event(&mut sse,
                     b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[]}}\n\n");
                 sse.flush().unwrap();
-                let mut sibling = accept(&listener, deadline);
+                let mut sibling = accept_legacy_peer(&listener, deadline);
                 let request: serde_json::Value =
                     serde_json::from_slice(&read_http_request(&mut sibling).body).unwrap();
                 assert_eq!(request["method"], "tools/call");
@@ -40602,7 +40744,9 @@ printf '%s\n' '{discovery}'
                     41,
                 )
                 .unwrap();
-            let ctx = McpContext::new(Cx::for_testing(), 3).with_auth(binding_owner(1));
+            let ctx = McpContext::new(Cx::for_testing(), 3)
+                .with_auth(binding_owner(1))
+                .with_min_log_level(Some(fastmcp_core::McpLogLevel::Info));
             let result = route.call_tool_typed(&ctx, "state", serde_json::json!({}));
             if revoke {
                 assert_eq!(result.unwrap_err().code, McpErrorCode::ResourceForbidden);
@@ -40610,6 +40754,7 @@ printf '%s\n' '{discovery}'
                 assert_eq!(result.unwrap().method(), "tools/call");
             }
             let state = state.lock().unwrap();
+            assert_eq!(state.log_levels.len(), usize::from(!revoke));
             assert_eq!(state.tool_calls, usize::from(!revoke));
             assert_eq!(state.reverse_releases, 1);
         }

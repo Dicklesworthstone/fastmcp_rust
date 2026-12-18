@@ -3673,6 +3673,14 @@ downstream sampling handler. Image data and MIME types retain their original
 strings. Responses preserve their declared user/assistant role and stop reason,
 including an omitted `stopReason` or a provider-defined value.
 
+An exact-2024 `sampling/createMessage` or `roots/list` request carries no
+parent call ID. A stdio or HTTP proxy connection forwarding these callbacks
+therefore accepts one forwarded tool, resource, prompt or completion call
+at a time. An overlapping call returns `InvalidRequest` before changing
+the upstream log level or sending the call. Retry after the active call
+finishes, or open a separate connection for each concurrent caller.
+Connections without reverse forwarding can still multiplex calls.
+
 ```rust
 use fastmcp_rust::{
     SamplingIncludeContext, SamplingModelHint, SamplingModelPreferences,
