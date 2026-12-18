@@ -11,8 +11,8 @@ use super::{
     McpRequestCancellation, McpResult, Mutex, ProtocolEra, ProxyAsyncRequest,
     ProxyNativeCatalogCleanup, ProxyWebSocketClient, SubscriptionFilter, WebSocketClient,
     WebSocketCoreRequest, WebSocketSubscriptionTurn, await_native_admission, drive_native_listener,
-    drive_native_request, next_subscription_turn, relay_upstream_log_message,
-    websocket_requires_async,
+    drive_native_request, next_subscription_turn, relay_native_notification,
+    relay_upstream_log_message, websocket_requires_async,
 };
 use crate::proxy::{
     ProxyFinalTaskListener, ProxyFinalTaskListenerEvent, ProxyFinalTaskOperation,
@@ -117,7 +117,11 @@ where
             let _ = client.take_final_server_notifications();
             let _ = client.take_final_progress_notifications();
             let cancellation = McpRequestCancellation::new();
-            let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
+            let mut forward_log = |message| {
+                relay_native_notification(ctx, &cancellation, &backend.stop, || {
+                    relay_upstream_log_message(ctx, &message);
+                });
+            };
             let outcome = drive_native_request(ctx, &cancellation, &backend.stop, async {
                 match operation {
                     ProxyFinalTaskOperation::Get { task_id } => client

@@ -32,10 +32,11 @@ use fastmcp_protocol::{
 
 use super::{
     ProgressCallback, ProxyAsyncRequest, ProxyBackend, ProxyCatalogListener,
-    ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup, ProxyPollTimer,
-    await_proxy_request_or_cancellation, catalog_capability, discovery_supports_final_capability,
-    discovery_supports_final_completion, inbound_client_capabilities,
-    inbound_identity_implementation, inbound_logging_level, relay_upstream_log_message,
+    ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup, await_native_admission,
+    catalog_capability, discovery_supports_final_capability, discovery_supports_final_completion,
+    drive_native_request, drive_native_request_with_priority, inbound_client_capabilities,
+    inbound_identity_implementation, inbound_logging_level, relay_native_notification,
+    relay_upstream_log_message,
 };
 use crate::handler::BoxFuture;
 
@@ -266,15 +267,12 @@ where
     ) -> McpResult<OwnedMutexGuard<WebSocketClient<IO>>> {
         Box::pin(async move {
             self.ensure_open()?;
-            let client = await_native_admission(ctx, &self.stop, async {
+            await_native_admission(ctx, &self.stop, async {
                 OwnedMutexGuard::lock(Arc::clone(&self.client), ctx.cx())
                     .await
                     .map_err(websocket_lock_error)
             })
-            .await?;
-            self.ensure_open()?;
-            ctx.ensure_capability_live()?;
-            Ok(client)
+            .await
         })
         .await
     }
@@ -614,7 +612,11 @@ where
             let _ = client.take_final_progress_notifications();
             self.backend.retain_legacy_resource_updates(&mut client)?;
             let cancellation = McpRequestCancellation::new();
-            let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
+            let mut forward_log = |message| {
+                relay_native_notification(ctx, &cancellation, &self.backend.stop, || {
+                    relay_upstream_log_message(ctx, &message);
+                });
+            };
             let legacy = self.backend.peer.era() == ProtocolEra::Legacy2024;
             if legacy
                 && matches!(&self.backend.peer, WebSocketPeer::Legacy { capabilities }
@@ -646,13 +648,15 @@ where
             }
             let mut progress_error = None;
             let mut forward_progress = |progress| {
-                if legacy {
-                    if progress_error.is_none() {
-                        progress_error = forward_legacy_progress(ctx, progress).err();
+                relay_native_notification(ctx, &cancellation, &self.backend.stop, || {
+                    if legacy {
+                        if progress_error.is_none() {
+                            progress_error = forward_legacy_progress(ctx, progress).err();
+                        }
+                    } else {
+                        on_progress(progress);
                     }
-                } else {
-                    on_progress(progress);
-                }
+                });
             };
             let outcome = drive_native_request_with_priority(
                 ctx,
@@ -1075,52 +1079,6 @@ fn websocket_lock_error(error: LockError) -> McpError {
     }
 }
 
-/// Only mutex acquisition and native guarded listen sends may be dropped at
-/// this boundary. An interrupted send records writer uncertainty before the
-/// guard releases custody; close then retires that writer without flushing it.
-async fn await_native_admission<T>(
-    ctx: &McpContext,
-    connection_stop: &McpRequestCancellation,
-    operation: impl Future<Output = McpResult<T>>,
-) -> McpResult<T> {
-    await_proxy_request_or_cancellation(ctx, async {
-        let mut operation = std::pin::pin!(operation);
-        let mut stopped = std::pin::pin!(connection_stop.cancelled());
-        std::future::poll_fn(|task_cx| {
-            if stopped.as_mut().poll(task_cx).is_ready() {
-                return Poll::Ready(Err(McpError::request_cancelled()));
-            }
-            let result = operation.as_mut().poll(task_cx);
-            if matches!(&result, Poll::Ready(Ok(_))) && connection_stop.is_cancel_requested() {
-                return Poll::Ready(Err(McpError::request_cancelled()));
-            }
-            result
-        })
-        .await
-    })
-    .await
-}
-
-/// Converts request-local deadlines into native cancellation without revoking
-/// the future that owns cleanup. The private wire token deliberately does not
-/// change the context's cause: a deadline must remain a deadline downstream.
-async fn drive_native_request<T>(
-    ctx: &McpContext,
-    wire_cancellation: &McpRequestCancellation,
-    connection_stop: &McpRequestCancellation,
-    operation: impl Future<Output = McpResult<T>>,
-) -> McpResult<T> {
-    drive_native_request_with_priority(
-        ctx,
-        wire_cancellation,
-        connection_stop,
-        operation,
-        |_| false,
-        None,
-    )
-    .await
-}
-
 /// Observes a detached listener owner without replacing the opening request's
 /// cancellation domain, which remains part of its managed context authority.
 async fn drive_native_listener<T>(
@@ -1139,96 +1097,6 @@ async fn drive_native_listener<T>(
         keep_selected_terminal,
         Some(listener_cancellation),
     )
-    .await
-}
-
-async fn drive_native_request_with_priority<T>(
-    ctx: &McpContext,
-    wire_cancellation: &McpRequestCancellation,
-    connection_stop: &McpRequestCancellation,
-    operation: impl Future<Output = McpResult<T>>,
-    keep_committed_result: impl Fn(&McpResult<T>) -> bool,
-    additional_cancellation: Option<&McpRequestCancellation>,
-) -> McpResult<T> {
-    let mut operation = std::pin::pin!(operation);
-    let request_cancellation = ctx.request_cancellation();
-    let mut cancelled = std::pin::pin!(request_cancellation.cancelled());
-    let mut stopped = std::pin::pin!(connection_stop.cancelled());
-    let mut additional_cancelled =
-        additional_cancellation.map(|signal| Box::pin(signal.cancelled()));
-    let mut timer = ProxyPollTimer::new(ctx.cx());
-    let mut cancellation_error = None;
-    std::future::poll_fn(|task_cx| {
-        if cancellation_error.is_none()
-            && (ctx.ensure_live().is_err()
-                || cancelled.as_mut().poll(task_cx).is_ready()
-                || stopped.as_mut().poll(task_cx).is_ready()
-                || additional_cancelled
-                    .as_mut()
-                    .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready()))
-        {
-            cancellation_error = Some(McpError::request_cancelled());
-            wire_cancellation.cancel();
-        }
-
-        if let Poll::Ready(result) = operation.as_mut().poll(task_cx) {
-            // A committed Task must reach the route registry even when its
-            // creation response races downstream cancellation. Otherwise the
-            // gateway would lose authority to clean up live upstream work.
-            if keep_committed_result(&result) {
-                return Poll::Ready(result);
-            }
-            if cancellation_error.is_none()
-                && (ctx.ensure_live().is_err()
-                    || cancelled.as_mut().poll(task_cx).is_ready()
-                    || stopped.as_mut().poll(task_cx).is_ready()
-                    || additional_cancelled
-                        .as_mut()
-                        .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready()))
-            {
-                cancellation_error = Some(McpError::request_cancelled());
-            }
-            return Poll::Ready(match (result, cancellation_error.take()) {
-                // Native cleanup can report a failed cancellation write or
-                // terminal transport retirement. That is the actionable
-                // failure and must survive the original cancellation cause.
-                (Err(error), _) if error.code != McpErrorCode::RequestCancelled => Err(error),
-                (_, Some(error)) => Err(error),
-                (result, None) => result,
-            });
-        }
-
-        if cancellation_error.is_some() {
-            // Native cleanup has its own bounded caller-runtime timer. It
-            // retains exclusive transport ownership until it returns.
-            return Poll::Pending;
-        }
-        if ctx.ensure_live().is_err()
-            || cancelled.as_mut().poll(task_cx).is_ready()
-            || stopped.as_mut().poll(task_cx).is_ready()
-            || additional_cancelled
-                .as_mut()
-                .is_some_and(|signal| signal.as_mut().poll(task_cx).is_ready())
-        {
-            cancellation_error = Some(McpError::request_cancelled());
-            wire_cancellation.cancel();
-            task_cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        match timer.poll(ctx.cx(), Some(ctx), task_cx) {
-            Poll::Ready(Ok(())) => {
-                timer.restart(ctx.cx());
-                task_cx.waker().wake_by_ref();
-            }
-            Poll::Ready(Err(error)) => {
-                cancellation_error = Some(error);
-                wire_cancellation.cancel();
-                task_cx.waker().wake_by_ref();
-            }
-            Poll::Pending => {}
-        }
-        Poll::Pending
-    })
     .await
 }
 

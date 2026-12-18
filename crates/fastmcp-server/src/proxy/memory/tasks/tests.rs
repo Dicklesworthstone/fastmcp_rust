@@ -178,16 +178,18 @@ fn relay(proxy: &ProxyClient) -> Arc<ProxyFinalTaskRelay> {
     relay
 }
 
-fn context(cx: &Cx, owner: &str) -> McpContext {
+fn downstream(cx: &Cx) -> McpContext {
     McpContext::with_state(cx.clone(), 1, SessionState::new())
-        .with_auth(AuthContext::with_subject(owner))
         .with_client_implementation(ClientImplementationInfo::new("downstream-caller", "2"))
         .with_client_capabilities(ClientCapabilityInfo::new().with_tasks().with_roots(false))
 }
 
-fn notifying_context(cx: &Cx, notifications: &Arc<Notifications>) -> McpContext {
-    context(cx, "owner")
-        .with_final_request_surface(true)
+fn context(cx: &Cx, owner: &str) -> McpContext {
+    downstream(cx).with_auth(AuthContext::with_subject(owner))
+}
+
+fn with_notifications(ctx: McpContext, notifications: &Arc<Notifications>) -> McpContext {
+    ctx.with_final_request_surface(true)
         .with_min_log_level(Some(fastmcp_core::McpLogLevel::Info))
         .with_log_sender(notifications.clone())
         .with_progress_reporter(fastmcp_core::ProgressReporter::with_marker(
@@ -290,7 +292,7 @@ fn native_memory_tasks_gateway_lifecycle_preserves_owner_and_exact_completed_res
         let (proxy, backend) = retained_proxy(client);
         let relay = relay(&proxy);
         let notifications = Arc::new(Notifications::default());
-        let ctx = notifying_context(&cx, &notifications);
+        let ctx = with_notifications(context(&cx, "owner"), &notifications);
         let timestamp = timestamp();
         let input = task(&timestamp, "input_required");
         wire(&cx,&mut peer,r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"gateway-progress","progress":1.20e+4}}"#).await;
@@ -992,7 +994,7 @@ fn native_async_stdio_log_error_preserves_only_an_elected_task_receipt() {
             let relay = relay(&proxy);
             let handler = handler(&proxy, &relay);
             let notifications = Arc::new(Notifications::default());
-            let ctx = notifying_context(&cx, &notifications);
+            let ctx = with_notifications(context(&cx, "owner"), &notifications);
             if last_method == Some("tasks/get") {
                 let (handle, _registration) = create_handle(&handler, &relay, &ctx).await;
                 assert_ne!(handle.as_str(), "upstream-only");
@@ -1034,6 +1036,65 @@ fn native_async_stdio_log_error_preserves_only_an_elected_task_receipt() {
 }
 
 #[test]
+fn native_async_stdio_revoked_callback_only_preserves_committed_task_receipts() {
+    run(|cx| async move {
+        let timestamp = timestamp();
+        let log = json!({"jsonrpc":"2.0","method":"notifications/message",
+            "params":{"level":"info","data":"start"}});
+        let progress = json!({"jsonrpc":"2.0","method":"notifications/progress",
+            "params":{"progressToken":"gateway-progress","progress":1}});
+        for hold_call_flush in [false, true] {
+            for read in [false, true] {
+                let output = Arc::new(StdMutex::new(NativeOutput {
+                    hold_call_flush,
+                    ..NativeOutput::default()
+                }));
+                let reply = if read {
+                    task_response(2, "complete", &task(&timestamp, "completed"))
+                } else {
+                    task_response(2, "task", &task(&timestamp, "working"))
+                };
+                let batch = format!("{log}\n{progress}\n{reply}");
+                let next = task_response(3, "complete", &task(&timestamp, "completed"));
+                let client = native_task_client(&cx, &output, [batch, next], None).await;
+                let (proxy, backend) = retained_proxy(client);
+                let retired = McpRequestCancellation::new();
+                let notifications = Arc::new(Notifications {
+                    stop_on_log: Some(retired.clone()),
+                    ..Notifications::default()
+                });
+                let owner = AuthContext::with_subject("owner")
+                    .with_verification_cancellation(retired.clone());
+                let ctx = with_notifications(downstream(&cx).with_auth(owner), &notifications);
+                let id = FinalTaskId::parse("upstream-only").unwrap();
+                if read {
+                    let error = proxy.get_final_task(&ctx, id).await.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+                } else {
+                    let result = proxy.call_tool_final_outcome(&ctx, "work", json!({})).await;
+                    if hold_call_flush {
+                        assert!(matches!(
+                            result.unwrap(),
+                            FinalToolCallOutcome::Task(created) if created.task.base().task_id == id
+                        ));
+                    } else {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::ResourceForbidden);
+                    }
+                }
+                assert!(retired.is_cancel_requested());
+                assert!(ctx.ensure_live().is_ok());
+                assert_eq!(*notifications.logs.lock().unwrap(), ["start"]);
+                assert!(notifications.progress.lock().unwrap().is_empty());
+                let cancel = (!hold_call_flush).then_some("notifications/cancelled");
+                let method = if read { "tasks/get" } else { "tools/call" };
+                assert_native_request(&output, method, cancel);
+                backend.close(&cx).await.unwrap();
+            }
+        }
+    });
+}
+
+#[test]
 fn native_async_stdio_callback_stop_precedes_unread_task_receipts() {
     run(|cx| async move {
         let timestamp = timestamp();
@@ -1061,7 +1122,7 @@ fn native_async_stdio_callback_stop_precedes_unread_task_receipts() {
                     stop_on_progress: (!on_log).then(|| stop.clone()),
                     ..Notifications::default()
                 });
-                let ctx = notifying_context(&cx, &notifications)
+                let ctx = with_notifications(context(&cx, "owner"), &notifications)
                     .with_request_cancellation(caller.clone());
                 let result = proxy.call_tool_final_outcome(&ctx, "work", json!({})).await;
                 assert!(stop.is_cancel_requested());
@@ -1172,7 +1233,7 @@ fn native_async_stdio_task_read_stops_with_its_log_callback() {
                     stop_on_log: stop.then(|| backend.stop.clone()),
                     ..Notifications::default()
                 });
-                let ctx = notifying_context(&cx, &notifications);
+                let ctx = with_notifications(context(&cx, "owner"), &notifications);
                 let id = FinalTaskId::parse("upstream-only").unwrap();
                 let result = proxy.get_final_task(&ctx, id.clone()).await;
                 assert!(ctx.ensure_live().is_ok());

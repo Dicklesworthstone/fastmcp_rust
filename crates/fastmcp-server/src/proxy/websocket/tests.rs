@@ -562,6 +562,117 @@ fn websocket_proxy_queued_listener_waits_for_partial_cancellation_cleanup_and_pr
 }
 
 #[test]
+fn websocket_proxy_revoked_waiters_and_active_calls_preserve_the_connection() {
+    run(|cx| async move {
+        let (backend, mut peer) = close_fixture(&cx, Arc::new(ControlGate::default())).await;
+        let proxy = ProxyClient::from_backend(backend.clone());
+        let retirement = McpRequestCancellation::new();
+        let caller = fastmcp_core::AuthContext::with_subject("owner")
+            .with_verification_cancellation(retirement.clone());
+        let ctx = McpContext::new(cx.clone(), 106).with_auth(caller);
+        let mut active = Box::pin(proxy.call_tool_typed_async(&ctx, "active", json!({})));
+        pending(active.as_mut()).await;
+        receive_request(&cx, &mut peer, "tools/call", Some(2)).await;
+        let mut queued = Box::pin(proxy.call_tool_typed_async(&ctx, "queued", json!({})));
+        pending(queued.as_mut()).await;
+        assert!(retirement.cancel());
+        // Nobody polls the active call yet. The waiter must leave the queue
+        // without acquiring the connection or allocating a request ID.
+        assert_eq!(
+            queued.await.unwrap_err().code,
+            McpErrorCode::ResourceForbidden
+        );
+        assert_eq!(
+            active.await.unwrap_err().code,
+            McpErrorCode::ResourceForbidden
+        );
+        assert!(ctx.ensure_live().is_ok());
+        assert!(!backend.stop.is_cancel_requested());
+        let control = receive_request(&cx, &mut peer, "notifications/cancelled", None).await;
+        assert_eq!(control.params.unwrap()["requestId"], 2);
+
+        let live = McpContext::new(cx.clone(), 107);
+        let mut next = Box::pin(proxy.call_tool_typed_async(&live, "live", json!({})));
+        pending(next.as_mut()).await;
+        let request = receive_request(&cx, &mut peer, "tools/call", Some(3)).await;
+        assert_eq!(request.params.unwrap()["name"], "live");
+        peer.send(
+            &cx,
+            &JsonRpcMessage::Response(JsonRpcResponse::success(
+                RequestId::Number(3),
+                json!({"resultType":"complete","content":[]}),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.await.unwrap().method(), "tools/call");
+        backend.close(&cx).await.unwrap();
+        assert!(peer.recv(&cx).await.is_err());
+    });
+}
+
+#[test]
+fn websocket_proxy_listener_rechecks_authority_on_resume() {
+    run(|cx| async move {
+        for revoke_during_write in [false, true] {
+            let gate = Arc::new(ControlGate::default());
+            let (backend, mut peer) = close_fixture(&cx, gate.clone()).await;
+            let proxy = ProxyClient::from_backend(backend.clone());
+            let retirement = McpRequestCancellation::new();
+            let caller = fastmcp_core::AuthContext::with_subject("owner")
+                .with_verification_cancellation(retirement.clone());
+            let ctx = McpContext::new(cx.clone(), 108).with_auth(caller);
+            let filter = SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..SubscriptionFilter::default()
+            };
+            gate.armed.store(true, Ordering::Release);
+            let mut opening = Box::pin(proxy.open_catalog_listener_async(&ctx, filter.clone()));
+            std::future::poll_fn(|task_cx| {
+                assert!(opening.as_mut().poll(task_cx).is_pending());
+                if gate.parked.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(gate.accepted.load(Ordering::Acquire), 1);
+            if revoke_during_write {
+                assert!(retirement.cancel());
+            }
+            gate.release();
+            if revoke_during_write {
+                let error = opening.await.err().expect("revoked partial write");
+                assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+                // The uncertain frame cannot be completed even by close.
+                let closed = backend.close(&cx).await;
+                assert_eq!(
+                    closed.map_err(|error| error.code),
+                    backend.close(&cx).await.map_err(|error| error.code)
+                );
+            } else {
+                let mut listener = opening.await.unwrap();
+                let listen = receive_request(&cx, &mut peer, "subscriptions/listen", Some(2)).await;
+                assert_eq!(listen.params.unwrap()["notifications"], json!(filter));
+                let token = McpRequestCancellation::new();
+                let mut event = Box::pin(listener.next_async(&cx, &token));
+                pending(event.as_mut()).await;
+                assert!(retirement.cancel());
+                assert_eq!(event.await.unwrap_err().code, McpErrorCode::ResourceForbidden);
+                assert!(!token.is_cancel_requested());
+                let control =
+                    receive_request(&cx, &mut peer, "notifications/cancelled", None).await;
+                assert_eq!(control.params.unwrap()["requestId"], 2);
+                backend.close(&cx).await.unwrap();
+            }
+            assert!(ctx.ensure_live().is_ok());
+            assert!(peer.recv(&cx).await.is_err());
+        }
+    });
+}
+
+#[test]
 fn websocket_proxy_close_retires_silent_core_and_queued_work_without_stopping_other_connections() {
     run(|cx| async move {
         let (mut backend, mut peer) = close_fixture(&cx, Arc::new(ControlGate::default())).await;
@@ -845,7 +956,8 @@ fn websocket_proxy_stop_preserves_only_a_committed_task_creation_receipt() {
         }
     }
     run(|cx| async move {
-        for task_receipt in [false, true] {
+        let cases = [(false, false), (true, false), (false, true), (true, true)];
+        for (task_receipt, revoke) in cases {
             let (io, peer_io) = VirtualTcpStream::pair(
                 "127.0.0.1:45121".parse().unwrap(),
                 "127.0.0.1:45122".parse().unwrap(),
@@ -873,7 +985,9 @@ fn websocket_proxy_stop_preserves_only_a_committed_task_creation_receipt() {
             .await
             .unwrap();
             let mut backend = ProxyWebSocketClient::new(native).unwrap();
-            *stop.lock().unwrap() = Some(backend.stop.clone());
+            let retirement = McpRequestCancellation::new();
+            let signal = if revoke { &retirement } else { &backend.stop };
+            *stop.lock().unwrap() = Some(signal.clone());
             let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let result = if task_receipt {
                 json!({"resultType":"task", "taskId":"committed", "status":"working",
@@ -891,7 +1005,12 @@ fn websocket_proxy_stop_preserves_only_a_committed_task_creation_receipt() {
                 .prepare_native_websocket_tasks_core_request()
                 .unwrap()
                 .unwrap();
-            let ctx = McpContext::new(cx.clone(), 105);
+            let mut ctx = McpContext::new(cx.clone(), 105);
+            if revoke {
+                let owner = fastmcp_core::AuthContext::with_subject("owner")
+                    .with_verification_cancellation(retirement.clone());
+                ctx = ctx.with_auth(owner);
+            }
             let request = CoreRequest::decode(
                 ProtocolEra::Modern2026,
                 "tools/call",
@@ -912,12 +1031,19 @@ fn websocket_proxy_stop_preserves_only_a_committed_task_creation_receipt() {
                         fastmcp_protocol::FinalCoreResult::ToolsCallTask { .. }
                     ))
                 ));
+            } else if revoke {
+                assert_eq!(result.unwrap_err().code, McpErrorCode::ResourceForbidden);
             } else {
                 assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
             }
-            assert!(backend.stop.is_cancel_requested());
+            assert_eq!(retirement.is_cancel_requested(), revoke);
+            assert_eq!(backend.stop.is_cancel_requested(), !revoke);
             assert!(ctx.ensure_live().is_ok());
-            assert!(backend.prepare_native_websocket_request().is_err());
+            if revoke {
+                assert!(backend.prepare_native_websocket_request().unwrap().is_some());
+            } else {
+                assert!(backend.prepare_native_websocket_request().is_err());
+            }
             backend.close(&cx).await.unwrap();
             receive_request(&cx, &mut peer, "server/discover", Some(1)).await;
             receive_request(&cx, &mut peer, "tools/call", Some(2)).await;

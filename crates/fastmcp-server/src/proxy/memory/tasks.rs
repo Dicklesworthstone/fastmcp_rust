@@ -6,9 +6,9 @@ use fastmcp_protocol::{FinalCoreResult, SubscriptionFilter};
 use super::{
     Arc, BoxFuture, CoreRequest, CoreResult, Cx, FinalProgressNotificationParams, FinalRequestMeta,
     McpContext, McpError, McpRequestCancellation, McpResult, MemoryClient, MemoryCoreRequest,
-    MemoryTurn, Mutex, ProtocolEra, ProxyAsyncRequest, ProxyMemoryClient, drive_native_request,
-    drive_native_request_with_priority, memory_requires_async, next_native_subscription_event,
-    relay_upstream_log_message,
+    MemoryTurn, Mutex, ProtocolEra, ProxyAsyncRequest, ProxyMemoryClient, check_active_request,
+    drive_native_request, drive_native_request_with_priority, memory_requires_async,
+    next_native_subscription_event, relay_native_notification, relay_upstream_log_message,
 };
 use crate::proxy::{
     ProxyFinalTaskListener, ProxyFinalTaskListenerEvent, ProxyFinalTaskOperation,
@@ -103,11 +103,9 @@ impl PreparedProxyMemoryTaskRequest {
             let _ = turn.client.take_server_notifications();
             let cancellation = McpRequestCancellation::new();
             let mut forward_log = |message| {
-                backend.propagate_stop(ctx, &cancellation);
-                if !cancellation.is_cancel_requested() {
+                relay_native_notification(ctx, &cancellation, &backend.stop, || {
                     relay_upstream_log_message(ctx, &message);
-                    backend.propagate_stop(ctx, &cancellation);
-                }
+                });
             };
             let outcome = Box::pin(drive_native_request(
                 ctx,
@@ -158,7 +156,9 @@ impl PreparedProxyMemoryTaskRequest {
             ))
             .await;
             let _ = turn.client.take_server_notifications();
-            turn.finish(outcome).await
+            let result = turn.finish(outcome).await?;
+            check_active_request(ctx, &backend.stop)?;
+            Ok(result)
         })
         .await
     }
