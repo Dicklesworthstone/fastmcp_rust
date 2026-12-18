@@ -18,6 +18,9 @@ struct Wire {
     output: Vec<u8>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
+    expire_on_read: Option<Cx>,
+    expire_on_write_failure: Option<Cx>,
+    next_read_failure: Option<io::ErrorKind>,
     cancel_on_idle_read: Option<McpRequestCancellation>,
     reply_on_delimiter: Option<String>,
     write_budget: Option<usize>,
@@ -91,22 +94,29 @@ impl AsyncRead for Reader {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let mut wire = self.0.0.lock().unwrap();
-        if wire.read_interruptions > 0 {
+        let result = if let Some(failure) = wire.next_read_failure.take() {
+            Err(failure.into())
+        } else if wire.read_interruptions > 0 {
             wire.read_interruptions -= 1;
-            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
-        }
-        if wire.input.is_empty() {
+            Err(io::ErrorKind::Interrupted.into())
+        } else if wire.input.is_empty() {
             wire.read_waker = Some(task.waker().clone());
             if let Some(cancellation) = wire.cancel_on_idle_read.take() {
                 drop(wire);
                 cancellation.cancel();
             }
             return Poll::Pending;
+        } else {
+            let count = buffer.remaining().min(wire.input.len());
+            let bytes: Vec<_> = wire.input.drain(..count).collect();
+            buffer.put_slice(&bytes);
+            Ok(())
+        };
+        if let Some(caller) = wire.expire_on_read.take() {
+            drop(wire);
+            caller.cancel_with(asupersync::CancelKind::Deadline, None);
         }
-        let count = buffer.remaining().min(wire.input.len());
-        let bytes: Vec<_> = wire.input.drain(..count).collect();
-        buffer.put_slice(&bytes);
-        Poll::Ready(Ok(()))
+        Poll::Ready(result)
     }
 }
 
@@ -128,6 +138,10 @@ impl AsyncWrite for Writer {
             return Poll::Pending;
         }
         if let Some(failure) = wire.next_write_failure.take() {
+            if let Some(caller) = wire.expire_on_write_failure.take() {
+                drop(wire);
+                caller.cancel_with(asupersync::CancelKind::Timeout, None);
+            }
             return Poll::Ready(failure);
         }
         let count = wire
@@ -904,6 +918,229 @@ fn async_stdio_client_replacing_a_waiter_cannot_renew_the_read_retry_limit() {
                     .unwrap()
                     .is_none()
             );
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_reader_expiry_preserves_sibling_frame_and_real_io_timeout_is_terminal() {
+    run(|cx| async move {
+        for failure in [
+            None,
+            Some(io::ErrorKind::Interrupted),
+            Some(io::ErrorKind::TimedOut),
+        ] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut selected = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let waiter = timerless_caller();
+            let reply = format!("{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}}\n", tools());
+            let (prefix, suffix) = reply.split_at(17);
+            peer.input(prefix);
+            {
+                let mut wire = peer.0.lock().unwrap();
+                wire.expire_on_read = Some(waiter.clone());
+                wire.next_read_failure = failure;
+            }
+            let error = client
+                .next_event(&waiter, &live, &mut selected)
+                .await
+                .unwrap_err();
+            assert!(waiter.is_cancel_requested());
+            let timed_out = failure == Some(io::ErrorKind::TimedOut);
+            assert_eq!(client.is_closed(), timed_out);
+            peer.assert_handles_dropped(timed_out);
+            let remaining = if failure.is_some() { prefix } else { "" };
+            {
+                let wire = peer.0.lock().unwrap();
+                assert!(wire.input.iter().copied().eq(remaining.bytes()));
+            }
+            if timed_out {
+                // A simultaneous caller stop cannot mask an adapter failure.
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                let lost = client
+                    .next_event(&cx, &live, &mut sibling)
+                    .await
+                    .unwrap_err();
+                assert_eq!(lost.code, error.code);
+                assert_eq!(lost.message, error.message);
+                assert_eq!(peer.messages().len(), 3);
+            } else {
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                // A stop reported for the expired caller cannot spend a
+                // live sibling's budget for retrying an interrupted read.
+                peer.0.lock().unwrap().read_interruptions = 64;
+                peer.input(suffix);
+                assert!(matches!(
+                    final_result(&cx, &mut client, &mut sibling).await,
+                    CoreResult::Final(FinalCoreResult::ToolsList { .. })
+                ));
+                assert!(matches!(
+                    peer.messages().as_slice(),
+                    [_, _, _, JsonRpcMessage::Request(cancel)]
+                        if cancel.method == "notifications/cancelled"
+                            && cancel.params.as_ref().unwrap()["requestId"] == 2
+                ));
+            }
+            for owner in [&mut selected, &mut sibling] {
+                let next = client.next_event(&cx, &live, owner).await.unwrap();
+                assert!(next.is_none());
+            }
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_timerless_pending_poll_honors_same_turn_cancellation() {
+    run(|cx| async move {
+        for cancel in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut owner = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let observer = McpRequestCancellation::new();
+            if cancel {
+                peer.0.lock().unwrap().cancel_on_idle_read = Some(observer.clone());
+            }
+            let error = client
+                .next_event(&timerless_caller(), &observer, &mut owner)
+                .await
+                .unwrap_err();
+            assert_eq!(observer.is_cancel_requested(), cancel);
+            if cancel {
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                client.flush_deferred_controls(&cx).await.unwrap();
+                assert!(matches!(
+                    peer.messages().as_slice(),
+                    [_, _, JsonRpcMessage::Request(sent)]
+                        if sent.method == "notifications/cancelled"
+                            && sent.params.as_ref().unwrap()["requestId"] == 2
+                ));
+            } else {
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains("timer driver"));
+                peer.result(2, tools());
+                final_result(&cx, &mut client, &mut owner).await;
+                assert_eq!(peer.messages().len(), 2);
+            }
+            assert!(!client.is_closed());
+            peer.assert_handles_dropped(false);
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_writer_expiry_respects_publication_boundary() {
+    run(|cx| async move {
+        for partial in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let waiter = timerless_caller();
+            let before = peer.0.lock().unwrap().output.clone();
+            let mut sending =
+                Box::pin(client.execute_core(&waiter, &live, "tools/list", serde_json::json!({})));
+            if partial {
+                peer.0.lock().unwrap().next_write_limit = Some(7);
+                assert!(poll_once(sending.as_mut()).await.is_pending());
+            }
+            {
+                let mut wire = peer.0.lock().unwrap();
+                wire.expire_on_write_failure = Some(waiter.clone());
+                wire.next_write_failure = Some(Err(io::ErrorKind::Interrupted.into()));
+            }
+            assert_eq!(
+                sending.await.unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            assert!(waiter.is_cancel_requested());
+            assert_eq!(client.is_closed(), partial);
+            peer.assert_handles_dropped(partial);
+            if partial {
+                let written = peer.0.lock().unwrap().output.clone();
+                assert!(written.starts_with(&before));
+                assert_eq!(written.len(), before.len() + 7);
+                let lost = client
+                    .next_event(&cx, &live, &mut sibling)
+                    .await
+                    .unwrap_err();
+                assert_eq!(lost.code, McpErrorCode::InternalError);
+                assert!(client.list_tools(&cx, &live, None).await.is_err());
+                assert_eq!(peer.0.lock().unwrap().output, written);
+            } else {
+                assert_eq!(peer.0.lock().unwrap().output, before);
+                assert!(!client.executor.has_external_controls(&cx).unwrap());
+                peer.result(2, tools());
+                final_result(&cx, &mut client, &mut sibling).await;
+                peer.result(3, tools());
+                client.list_tools(&cx, &live, None).await.unwrap();
+                assert!(matches!(
+                    peer.messages().as_slice(),
+                    [_, _, JsonRpcMessage::Request(retry)]
+                        if retry.id == Some(RequestId::Number(3)) && retry.method == "tools/list"
+                ));
+            }
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_unsent_control_expiry_resumes_under_live_driver() {
+    run(|cx| async move {
+        for failure in [io::ErrorKind::Interrupted, io::ErrorKind::TimedOut] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut owner = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            client.cancel(&cx, &mut owner).unwrap();
+            let waiter = timerless_caller();
+            let before = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.expire_on_write_failure = Some(waiter.clone());
+                wire.next_write_failure = Some(Err(failure.into()));
+                wire.output.clone()
+            };
+            // A new publication drives the control before taking an ID.
+            let error = client
+                .execute_core(&waiter, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert!(waiter.is_cancel_requested());
+            assert_eq!(peer.0.lock().unwrap().output, before);
+            assert_eq!(client.next_id, 3);
+            if failure == io::ErrorKind::TimedOut {
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert!(client.is_closed());
+                peer.assert_handles_dropped(true);
+            } else {
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert!(client.executor.has_external_controls(&cx).unwrap());
+                peer.result(3, tools());
+                client.list_tools(&cx, &live, None).await.unwrap();
+                assert!(matches!(
+                    peer.messages().as_slice(),
+                    [_, _, JsonRpcMessage::Request(cancel), JsonRpcMessage::Request(next)]
+                        if cancel.method == "notifications/cancelled"
+                            && cancel.params.as_ref().unwrap()["requestId"] == 2
+                            && next.id == Some(RequestId::Number(3))
+                ));
+                assert!(!client.executor.has_external_controls(&cx).unwrap());
+                peer.assert_handles_dropped(false);
+            }
         }
     });
 }

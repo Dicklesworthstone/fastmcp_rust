@@ -2448,6 +2448,12 @@ async fn wait_turn<F: Future>(
             || Cx::current().is_some_and(|ambient| !ambient.capabilities().time)
         {
             if !yielded {
+                // An adapter can stop the waiter during its poll. No timer
+                // is needed to observe a cancellation already in hand.
+                checkpoint(cx, cancellation)?;
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Poll::Ready(Err(McpError::request_cancelled()));
+                }
                 return Poll::Ready(Err(McpError::invalid_params(
                     "Pending memory client execution requires caller time capability and \
                      timer driver",

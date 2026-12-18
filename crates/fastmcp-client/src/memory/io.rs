@@ -196,6 +196,16 @@ where
     )
 }
 
+// Only the driving caller's stdio checkpoint produces Timeout here. An
+// adapter's TimedOut remains Io and the write guard still fences a partial
+// frame. Treat expiry inside a poll just like expiry at the waiter's entry.
+fn native_waiter_error(error: TransportError) -> TransportError {
+    match error {
+        TransportError::Timeout => TransportError::Cancelled,
+        other => other,
+    }
+}
+
 impl ClientReceiver {
     pub(super) fn has_buffered_stdio_frame(&self) -> bool {
         matches!(self, Self::Stdio(reader, _) if reader.can_recv_without_io())
@@ -219,9 +229,10 @@ impl ClientReceiver {
     ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
         let frame = match self {
             Self::Memory(receiver) => receiver.recv_with_source_async(cx).await,
-            Self::Stdio(receiver, state) => {
-                receiver.recv_with_source_driven(cx, &state.codec_yields).await
-            }
+            Self::Stdio(receiver, state) => receiver
+                .recv_with_source_driven(cx, &state.codec_yields)
+                .await
+                .map_err(native_waiter_error),
             Self::Closed => Err(TransportError::Closed),
         }?;
         Ok((frame, Instant::now()))
@@ -484,7 +495,9 @@ impl ClientSender {
                         )
                         .await?
                         {
-                            return result.map_err(transport_error_to_mcp);
+                            return result
+                                .map_err(native_waiter_error)
+                                .map_err(transport_error_to_mcp);
                         }
                     }
                 }
@@ -729,7 +742,9 @@ impl ClientSender {
                     Some(WriteTurn::Control) => break Ok(false),
                     Some(WriteTurn::Sent(Ok(()))) => break Ok(true),
                     Some(WriteTurn::Refused(error)) => break Err(error),
-                    Some(WriteTurn::Sent(Err(error))) => break Err(transport_error_to_mcp(error)),
+                    Some(WriteTurn::Sent(Err(error))) => {
+                        break Err(transport_error_to_mcp(native_waiter_error(error)));
+                    }
                     Some(WriteTurn::Received(Ok(frame))) => {
                         admit_frame(executor, subscriptions, cx, frame)?;
                         // Service a reverse reply before another ready frame
