@@ -20,6 +20,7 @@ use asupersync::Cx;
 use asupersync::sync::{LockError, Mutex, OwnedMutexGuard};
 use fastmcp_client::{
     MemoryClient, MemoryRequestEvent, MemorySubscriptionEvent, MemorySubscriptionExecution,
+    SubscriptionTimeoutPolicy,
 };
 use fastmcp_core::{McpContext, McpError, McpErrorCode, McpRequestCancellation, McpResult};
 use fastmcp_protocol::common_types::Implementation;
@@ -178,6 +179,56 @@ impl ProxyMemoryClient {
         .await
     }
 
+    async fn open_subscription(
+        &self,
+        ctx: &McpContext,
+        notifications: fastmcp_protocol::SubscriptionFilter,
+        mut metadata: FinalRequestMeta,
+    ) -> McpResult<MemorySubscriptionExecution> {
+        // Neither progress nor request logs belong to a subscription.
+        metadata.additional_metadata.remove("progressToken");
+        metadata
+            .additional_metadata
+            .remove(FINAL_LOG_LEVEL_META_KEY);
+        let client = self.lock_open_client(ctx).await?;
+        ctx.ensure_capability_live()?;
+        let mut turn = MemoryTurn {
+            client,
+            cx: ctx.cx().clone(),
+            retired: false,
+        };
+        let cancellation = McpRequestCancellation::new();
+        let opening = Box::pin(drive_native_request(
+            ctx,
+            &cancellation,
+            &self.stop,
+            turn.client.subscribe_with_metadata(
+                ctx.cx(),
+                &cancellation,
+                notifications,
+                SubscriptionTimeoutPolicy::default(),
+                metadata,
+            ),
+        ))
+        .await;
+        let execution = match opening {
+            Ok(execution) => execution,
+            Err(error) => return turn.finish(Err(error)).await,
+        };
+        // Once the first byte is written, a retiring sibling cannot insert
+        // its control into this line. Finish it before handing back custody,
+        // even if nobody ever polls the newly opened listener.
+        turn.client.flush_deferred_controls(ctx.cx()).await?;
+        // Cleanup itself can suspend. A late stop must also retire the new
+        // execution, without cancelling unrelated owners on this connection.
+        if let Err(error) = ctx.ensure_capability_live().and_then(|()| self.ensure_open()) {
+            drop(execution);
+            return turn.finish(Err(error)).await;
+        }
+        turn.retired = true;
+        Ok(execution)
+    }
+
     fn request_metadata(&self, ctx: &McpContext) -> McpResult<FinalRequestMeta> {
         self.ensure_open()?;
         let mut capabilities =
@@ -233,8 +284,22 @@ struct MemoryTurn {
 }
 
 impl MemoryTurn {
-    fn mark_retired(&mut self, retired: bool) {
-        self.retired = retired;
+    // The execution has dropped and elected its cancellation before cleanup.
+    // Keep custody through the write. Preserve the original failure unless
+    // generic cancellation would hide a more specific cleanup failure.
+    async fn finish<T>(mut self, result: McpResult<T>) -> McpResult<T> {
+        let cleanup = self.client.flush_deferred_controls(&self.cx).await;
+        self.retired = cleanup.is_ok();
+        match (result, cleanup) {
+            (Err(error), Err(cleanup))
+                if error.code == McpErrorCode::RequestCancelled
+                    && cleanup.code != McpErrorCode::RequestCancelled =>
+            {
+                Err(cleanup)
+            }
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+            (Ok(result), Ok(())) => Ok(result),
+        }
     }
 }
 
@@ -466,21 +531,7 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
                 turn.retired = turn.client.flush_deferred_controls(ctx.cx()).await.is_ok();
                 return result;
             }
-            // The execution has dropped before cleanup, so its cancellation is
-            // already elected. A stopped caller's Cx is never replaced or widened.
-            let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;
-            turn.retired = cleanup.is_ok();
-            match (result, cleanup) {
-                (Err(error), Err(cleanup))
-                    if error.code == McpErrorCode::RequestCancelled
-                        && cleanup.code != McpErrorCode::RequestCancelled =>
-                {
-                    Err(cleanup)
-                }
-                (Err(error), _) => Err(error),
-                (Ok(_), Err(error)) => Err(error),
-                (Ok(result), Ok(())) => Ok(result),
-            }
+            turn.finish(result).await
         })
     }
 }
@@ -2361,6 +2412,29 @@ mod tests {
         output: Vec<u8>,
         input: std::collections::VecDeque<u8>,
         reader: Option<std::task::Waker>,
+        lines_written: usize,
+        pause_flush: Option<usize>,
+        flush_waiter: Option<std::task::Waker>,
+        fail_flush: Option<usize>,
+    }
+
+    fn resume_flush(peer: &StdMutex<PeerBytes>, next_pause: Option<usize>) {
+        let mut state = peer.lock().unwrap();
+        assert_eq!(state.pause_flush, Some(state.lines_written));
+        state.pause_flush = next_pause;
+        let waker = state.flush_waiter.take().expect("flush must be parked");
+        drop(state);
+        waker.wake();
+    }
+
+    impl PeerBytes {
+        fn requests(&self) -> Vec<JsonRpcRequest> {
+            std::str::from_utf8(&self.output)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
     }
 
     struct BytesReader(Arc<StdMutex<PeerBytes>>);
@@ -2397,10 +2471,11 @@ mod tests {
             let mut peer = writer.peer.lock().unwrap();
             peer.output.extend_from_slice(bytes);
             for &byte in bytes {
-                if byte == b'\n'
-                    && let Some(batch) = writer.batches.next()
-                {
-                    peer.input.extend(batch.into_bytes());
+                if byte == b'\n' {
+                    peer.lines_written += 1;
+                    if let Some(batch) = writer.batches.next() {
+                        peer.input.extend(batch.into_bytes());
+                    }
                 }
             }
             let reader = peer.reader.take();
@@ -2410,7 +2485,15 @@ mod tests {
             }
             Poll::Ready(Ok(bytes.len()))
         }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let mut peer = self.peer.lock().unwrap();
+            if peer.pause_flush == Some(peer.lines_written) {
+                peer.flush_waiter = Some(task.waker().clone());
+                return Poll::Pending;
+            }
+            if peer.fail_flush == Some(peer.lines_written) {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
             Poll::Ready(Ok(()))
         }
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -2467,11 +2550,7 @@ mod tests {
             let encoded = result.encode().unwrap();
             assert!(encoded.contains("native"));
             assert!(!encoded.contains("stale"));
-            let source = String::from_utf8(peer.lock().unwrap().output.clone()).unwrap();
-            let messages: Vec<JsonRpcRequest> = source
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let messages = peer.lock().unwrap().requests();
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[0].method, "server/discover");
             assert_eq!(messages[1].method, "tools/call");
@@ -2560,6 +2639,191 @@ mod tests {
         });
     }
 
+    async fn parked_listener_peer(
+        cx: &Cx,
+        peer: &Arc<StdMutex<PeerBytes>>,
+    ) -> (
+        ProxyMemoryClient,
+        ProxyClient,
+        Box<dyn crate::proxy::ProxyCatalogListener>,
+    ) {
+        let capabilities = json!({"tools":{},"resources":{}});
+        let builder = MemoryClient::builder(info());
+        #[cfg(feature = "tasks")]
+        let (builder, capabilities) = {
+            let mut capabilities = capabilities;
+            capabilities["extensions"] = json!({(fastmcp_protocol::TASKS_EXTENSION):{}});
+            (builder.with_tasks(), capabilities)
+        };
+        let batches = [
+            response(1, discovery(capabilities)),
+            catalog_acknowledgement(2),
+        ]
+        .map(|frame| format!("{}\n", serde_json::to_string(&frame).unwrap()));
+        let client = builder
+            .connect_stdio_io(
+                cx,
+                BytesReader(Arc::clone(peer)),
+                BytesWriter {
+                    peer: Arc::clone(peer),
+                    batches: batches.into_iter(),
+                },
+            )
+            .await
+            .unwrap();
+        let backend = ProxyMemoryClient::new(client).unwrap();
+        let proxy = ProxyClient::from_backend(backend.clone());
+        let ctx = McpContext::new(cx.clone(), 93);
+        let mut first = proxy
+            .open_catalog_listener_async(&ctx, catalog_filter())
+            .await
+            .unwrap();
+        assert!(matches!(
+            first.next_async(cx, &McpRequestCancellation::new()).await,
+            Ok(ProxyCatalogListenerEvent::Acknowledged(accepted)) if accepted == catalog_filter()
+        ));
+        peer.lock().unwrap().pause_flush = Some(3);
+        (backend, proxy, first)
+    }
+
+    fn assert_listener_wire(peer: &StdMutex<PeerBytes>, cancelled: &[i64]) {
+        let frames = peer.lock().unwrap().requests();
+        assert_eq!(frames.len(), 3 + cancelled.len());
+        assert_eq!(frames[0].method, "server/discover");
+        for (frame, id) in frames[1..3].iter().zip([2, 3]) {
+            assert_eq!(frame.method, "subscriptions/listen");
+            assert_eq!(frame.id, Some(RequestId::Number(id)));
+        }
+        for (frame, &id) in frames[3..].iter().zip(cancelled) {
+            assert_eq!(frame.method, "notifications/cancelled");
+            assert_eq!(frame.id, None);
+            assert_eq!(frame.params.as_ref().unwrap()["requestId"], id);
+        }
+    }
+
+    #[test]
+    fn native_stdio_catalog_open_finishes_retired_sibling_before_return() {
+        run(|cx| async move {
+            for retire in [false, true] {
+                let peer = Arc::new(StdMutex::new(PeerBytes::default()));
+                let (backend, proxy, mut first) = parked_listener_peer(&cx, &peer).await;
+                let ctx = McpContext::new(cx.clone(), 94);
+                let mut opening =
+                    Box::pin(proxy.open_catalog_listener_async(&ctx, catalog_filter()));
+                pending(opening.as_mut()).await;
+                assert!(backend.client.try_lock_owned().is_err());
+                if retire {
+                    finish_proxy_catalog_listener(first.as_mut()).await;
+                }
+                assert_listener_wire(&peer, &[]);
+                resume_flush(&peer, None);
+                let mut second = opening.await.unwrap();
+                // Inspect the peer before any other client turn can help.
+                assert_listener_wire(&peer, if retire { &[2] } else { &[] });
+                finish_proxy_catalog_listener(second.as_mut()).await;
+                finish_proxy_catalog_listener(first.as_mut()).await;
+                assert_listener_wire(&peer, if retire { &[2, 3] } else { &[3, 2] });
+                assert!(!backend.client.try_lock_owned().unwrap().is_closed());
+                backend.close(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn native_stdio_catalog_open_rechecks_cancellation_during_sibling_cleanup() {
+        run(|cx| async move {
+            // Lines four and five cancel the retired sibling and opener.
+            let cases = [
+                (false, None),
+                (true, None),
+                (false, Some(4)),
+                (false, Some(5)),
+                (true, Some(5)),
+            ];
+            for (revoke, fail_at) in cases {
+                let peer = Arc::new(StdMutex::new(PeerBytes::default()));
+                let (backend, proxy, mut first) = parked_listener_peer(&cx, &peer).await;
+                let retirement = McpRequestCancellation::new();
+                let caller = fastmcp_core::AuthContext::with_subject("caller")
+                    .with_verification_cancellation(retirement.clone());
+                let ctx = McpContext::new(cx.clone(), 95).with_auth(caller);
+                let mut opening =
+                    Box::pin(proxy.open_catalog_listener_async(&ctx, catalog_filter()));
+                pending(opening.as_mut()).await;
+                finish_proxy_catalog_listener(first.as_mut()).await;
+                resume_flush(&peer, Some(4));
+                pending(opening.as_mut()).await;
+                assert!(backend.client.try_lock_owned().is_err());
+                assert_listener_wire(&peer, &[2]);
+                if revoke {
+                    assert!(retirement.cancel());
+                } else {
+                    assert!(ctx.request_cancellation().cancel());
+                }
+                peer.lock().unwrap().fail_flush = fail_at;
+                resume_flush(&peer, None);
+                let error = opening.await.err().expect("stopped opening cannot succeed");
+                if revoke {
+                    assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+                    assert!(!ctx.request_cancellation().is_cancel_requested());
+                } else if fail_at.is_some() {
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                } else {
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                }
+                assert_listener_wire(&peer, if fail_at == Some(4) { &[2] } else { &[2, 3] });
+                let closed = backend.client.try_lock_owned().unwrap().is_closed();
+                assert_eq!(closed, fail_at.is_some());
+                if !closed {
+                    let live = McpContext::new(cx.clone(), 97);
+                    let mut next = proxy
+                        .open_catalog_listener_async(&live, catalog_filter())
+                        .await
+                        .unwrap();
+                    let frames = peer.lock().unwrap().requests();
+                    assert_eq!(frames.len(), 6);
+                    assert_eq!(frames[5].method, "subscriptions/listen");
+                    assert_eq!(frames[5].id, Some(RequestId::Number(4)));
+                    finish_proxy_catalog_listener(next.as_mut()).await;
+                }
+                backend.close(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn native_stdio_tasks_open_finishes_retired_catalog_before_return() {
+        run(|cx| async move {
+            let peer = Arc::new(StdMutex::new(PeerBytes::default()));
+            let (backend, proxy, mut first) = parked_listener_peer(&cx, &peer).await;
+            let mut filter = SubscriptionFilter::default();
+            fastmcp_protocol::set_task_subscription_ids(
+                &mut filter,
+                vec![fastmcp_protocol::FinalTaskId::parse("upstream-only").unwrap()],
+            )
+            .unwrap();
+            let ctx = McpContext::new(cx.clone(), 96);
+            let mut opening = Box::pin(proxy.open_final_task_listener_async(&ctx, filter.clone()));
+            pending(opening.as_mut()).await;
+            finish_proxy_catalog_listener(first.as_mut()).await;
+            assert_listener_wire(&peer, &[]);
+            resume_flush(&peer, None);
+            let mut listener = opening.await.unwrap();
+            assert_listener_wire(&peer, &[2]);
+            let frames = peer.lock().unwrap().requests();
+            let params = frames[2].params.as_ref().unwrap();
+            assert_eq!(params["notifications"], json!(filter));
+            assert_eq!(
+                params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"],
+                json!({(fastmcp_protocol::TASKS_EXTENSION):{}})
+            );
+            crate::proxy::finish_proxy_task_listener(listener.as_mut()).await;
+            assert_listener_wire(&peer, &[2, 3]);
+            backend.close(&cx).await.unwrap();
+        });
+    }
+
     #[test]
     fn native_stdio_catalog_listener_relays_and_flushes_cancellation() {
         run(|cx| async move {
@@ -2607,11 +2871,7 @@ mod tests {
                 ProxyCatalogListenerEvent::Notification(ServerNotification::ResourceUpdated(_))
             ));
             finish_proxy_catalog_listener(listener.as_mut()).await;
-            let source = String::from_utf8(peer.lock().unwrap().output.clone()).unwrap();
-            let messages: Vec<JsonRpcRequest> = source
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let messages = peer.lock().unwrap().requests();
             assert_eq!(messages.len(), 3);
             assert_eq!(messages[0].method, "server/discover");
             assert_eq!(messages[1].method, "subscriptions/listen");

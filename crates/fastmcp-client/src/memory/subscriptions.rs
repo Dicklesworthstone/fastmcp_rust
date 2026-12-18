@@ -1017,16 +1017,22 @@ impl MemoryClient {
         self.ensure_subscription_owner(execution)?;
         let mut drove_once = false;
         loop {
+            // Reconcile the original owner before a stopped waiter can elect
+            // generic cancellation, just as try_next_event does.
+            let maintenance = self.poll_timeouts(cx);
             // A sibling can retire during receive. Settle its control before
             // dequeue, with no listener lock held across the await. Cleanup
             // can itself admit frames, so recheck the waiter afterwards.
             let cleanup = if drive == SubscriptionDrive::Proxy {
                 lock(&execution.state).check_waiter(&self.executor, cx, cancellation)?;
-                self.flush_deferred_controls(cx).await
+                let cleanup = self.flush_deferred_controls(cx).await;
+                // The flush polls deadlines through its final control check.
+                // Release any reservations that expired while it was parked.
+                self.subscriptions.discard_failed_events();
+                cleanup
             } else {
                 Ok(())
             };
-            let maintenance = self.poll_timeouts(cx);
             let event = {
                 let io = self.io_turn(cx);
                 let mut state = lock(&execution.state);
@@ -2306,6 +2312,48 @@ mod tests {
                 Some(MemorySubscriptionEvent::Notification(_))
             ));
             assert_eq!(client.executor.pending_records()[0].idle_deadline, expected);
+        });
+    }
+
+    #[test]
+    fn memory_subscription_proxy_waiter_preserves_expired_owner_timeout() {
+        run(|cx| async move {
+            let short = Duration::from_millis(1);
+            let long = Duration::from_secs(60);
+            for (idle, absolute, source) in [(short, long, "idle"), (long, short, "absolute")] {
+                for stop_waiter in [false, true] {
+                    let (mut client, mut peer) = connected(&cx).await;
+                    let origin = McpRequestCancellation::new();
+                    let waiter = McpRequestCancellation::new();
+                    let policy = SubscriptionTimeoutPolicy::new(idle, absolute).unwrap();
+                    let mut owner = client
+                        .subscribe_with_timeout_policy(&cx, &origin, tools_filter(), policy)
+                        .await
+                        .unwrap();
+                    let request = receive(&cx, &mut peer, "subscriptions/listen").await;
+                    assert_eq!(request.id.as_ref(), Some(owner.request_id()));
+                    // Cross the actual committed deadline without running a
+                    // driver turn that would preselect the timeout for us.
+                    let deadline = client.executor.next_pending_deadline().unwrap();
+                    while let Some(delay) = deadline.checked_duration_since(Instant::now()) {
+                        asupersync::time::sleep(cx.now(), delay).await;
+                    }
+                    if stop_waiter {
+                        waiter.cancel();
+                    }
+                    let error = client
+                        .poll_subscription_event_for_proxy(&cx, &waiter, &mut owner)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    assert_eq!(error.data.unwrap()["timeoutSource"], source);
+                    assert!(!origin.is_cancel_requested());
+                    let control = receive(&cx, &mut peer, "notifications/cancelled").await;
+                    assert_eq!(control.params.unwrap()["requestId"], 2);
+                    assert!(owner.try_next_event(&cx, &origin).unwrap().is_none());
+                    ordinary_survives(&cx, &mut client, &mut peer).await;
+                }
+            }
         });
     }
 

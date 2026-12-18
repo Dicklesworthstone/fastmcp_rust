@@ -1,14 +1,12 @@
 //! Request-owned core subscriptions on the proxy's native receive driver.
 
-use fastmcp_client::{
-    MemorySubscriptionEvent, MemorySubscriptionExecution, SubscriptionTimeoutPolicy,
-};
+use fastmcp_client::{MemorySubscriptionEvent, MemorySubscriptionExecution};
 use fastmcp_protocol::SubscriptionFilter;
 
 use super::{
-    Arc, BoxFuture, Cx, FINAL_LOG_LEVEL_META_KEY, McpContext, McpError, McpErrorCode,
-    McpRequestCancellation, McpResult, MemoryClient, MemoryTurn, Mutex, ProxyMemoryClient,
-    drive_native_request, drive_native_request_with_priority, next_native_subscription_event,
+    Arc, BoxFuture, Cx, McpContext, McpError, McpRequestCancellation, McpResult, MemoryClient,
+    MemoryTurn, Mutex, ProxyMemoryClient, drive_native_request_with_priority,
+    next_native_subscription_event,
 };
 use crate::proxy::{ProxyCatalogListener, ProxyCatalogListenerEvent, ProxyNativeCatalogCleanup};
 
@@ -45,66 +43,14 @@ impl PreparedProxyMemoryCatalogListener {
         ctx: &McpContext,
     ) -> McpResult<Box<dyn ProxyCatalogListener>> {
         ctx.ensure_live()?;
-        let mut metadata = self.backend.request_metadata(ctx)?;
-        // Progress and request logs are not generic subscription events. Their
-        // absence also prevents listener activity from refreshing a different
-        // request's progress deadline or inheriting its logging preference.
-        metadata.additional_metadata.remove("progressToken");
-        metadata
-            .additional_metadata
-            .remove(FINAL_LOG_LEVEL_META_KEY);
-        let connection = Arc::clone(&self.backend.client);
-        let client = self.backend.lock_open_client(ctx).await?;
-        ctx.ensure_live()?;
-        let mut turn = MemoryTurn {
-            client,
-            cx: ctx.cx().clone(),
-            retired: false,
-        };
-        let cancellation = McpRequestCancellation::new();
-        let opening = Box::pin(drive_native_request(
-            ctx,
-            &cancellation,
-            &self.backend.stop,
-            turn.client.subscribe_with_metadata(
-                ctx.cx(),
-                &cancellation,
-                self.notifications,
-                SubscriptionTimeoutPolicy::default(),
-                metadata,
-            ),
-        ))
-        .await;
-        let execution = match opening {
-            Ok(execution) => execution,
-            Err(error) => {
-                let cleanup = turn.client.flush_deferred_controls(ctx.cx()).await;
-                turn.retired = cleanup.is_ok();
-                return Err(match cleanup {
-                    Err(cleanup)
-                        if error.code == McpErrorCode::RequestCancelled
-                            && cleanup.code != McpErrorCode::RequestCancelled =>
-                    {
-                        cleanup
-                    }
-                    _ => error,
-                });
-            }
-        };
-        if let Err(error) = ctx
-            .ensure_live()
-            .map_err(McpError::from)
-            .and_then(|()| self.backend.ensure_open())
-        {
-            drop(execution);
-            turn.retired = turn.client.flush_deferred_controls(ctx.cx()).await.is_ok();
-            return Err(error);
-        }
-        turn.retired = true;
-        drop(turn);
+        let metadata = self.backend.request_metadata(ctx)?;
+        let execution = self
+            .backend
+            .open_subscription(ctx, self.notifications, metadata)
+            .await?;
         Ok(Box::new(MemoryCatalogListener {
-            client: connection,
-            stop: self.backend.stop.clone(),
+            client: self.backend.client,
+            stop: self.backend.stop,
             execution: Some(execution),
             context: ctx.clone(),
             finished: false,
@@ -134,15 +80,13 @@ impl MemoryCatalogListener {
         let Ok(client) = self.client.try_lock_owned() else {
             return;
         };
-        let mut turn = MemoryTurn {
+        let turn = MemoryTurn {
             client,
             cx: self.context.cx().clone(),
             retired: false,
         };
         self.cleanup = Some(Box::pin(async move {
-            let cx = turn.cx.clone();
-            let retired = turn.client.flush_deferred_controls(&cx).await.is_ok();
-            turn.mark_retired(retired);
+            let _ = turn.finish(Ok(())).await;
         }));
     }
 

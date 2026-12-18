@@ -10,11 +10,13 @@ use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::sync::OwnedMutexGuard;
 use fastmcp_core::{
-    AuthContext, ClientCapabilityInfo, ClientImplementationInfo, Outcome, SessionState,
+    AuthContext, ClientCapabilityInfo, ClientImplementationInfo, McpErrorCode, Outcome,
+    SessionState,
 };
 use fastmcp_protocol::{
-    ClientCapabilities, ClientInfo, FinalTaskId, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
-    RequestId, Task, set_task_subscription_ids, task_subscription_ids,
+    ClientCapabilities, ClientInfo, FINAL_LOG_LEVEL_META_KEY, FinalTaskId, JsonRpcMessage,
+    JsonRpcRequest, JsonRpcResponse, RequestId, Task, set_task_subscription_ids,
+    task_subscription_ids,
 };
 use fastmcp_transport::memory::{MemoryTransport, create_memory_transport_pair_with_capacity};
 use serde_json::{Value, json};
