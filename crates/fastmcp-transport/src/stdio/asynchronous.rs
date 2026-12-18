@@ -2370,7 +2370,10 @@ mod tests {
                         FeedReader(Arc::clone(&feed)),
                         Vec::<u8>::new(),
                     );
-                    let result = scoped(&caller, mask, || ready(transport.recv_async(&caller)));
+                    let result = scoped(&caller, mask, || {
+                        let mut read = pin!(transport.recv_async(&caller));
+                        poll(read.as_mut(), Waker::noop())
+                    });
                     assert_eq!(feed.polls.load(Ordering::SeqCst), 2);
                     if !expire {
                         let expected = if mask == no_time() {
@@ -2380,16 +2383,17 @@ mod tests {
                         };
                         assert!(matches!(
                             result,
-                            Err(TransportError::Io(error)) if error.kind() == expected
+                            Poll::Ready(Err(TransportError::Io(error))) if error.kind() == expected
                         ));
                         assert!(transport.is_closed());
                         continue;
                     }
-                    assert!(matches!(result, Err(TransportError::Timeout)));
+                    assert!(matches!(result, Poll::Ready(Err(TransportError::Timeout))));
                     assert!(!transport.is_closed());
                     feed.push(&source[17..]);
                     feed.push(b"\n");
-                    let frame = ready(transport.recv_with_source_async(&Cx::for_testing())).unwrap();
+                    let live = Cx::for_testing();
+                    let frame = ready(transport.recv_with_source_async(&live)).unwrap();
                     assert_eq!(frame.source(), source);
                 }
             }
@@ -2415,21 +2419,28 @@ mod tests {
                         TestWriter(Arc::clone(&output)),
                     );
                     let result = scoped(&caller, mask, || {
-                        ready(perform(&mut transport, &caller, stage, &message))
+                        let mut operation = pin!(perform(&mut transport, &caller, stage, &message));
+                        if matches!(stage, Stage::Write) && accepted != 0 {
+                            // A short write yields once before trying the suffix.
+                            assert!(poll(operation.as_mut(), Waker::noop()).is_pending());
+                        }
+                        poll(operation.as_mut(), Waker::noop())
                     });
-                    assert!(matches!(result, Err(TransportError::Cancelled)));
-                    assert_eq!(output.bytes.lock().unwrap().as_slice(), &wire[..accepted]);
+                    assert!(matches!(result, Poll::Ready(Err(TransportError::Cancelled))));
+                    let before = output.bytes.lock().unwrap().clone();
+                    assert_eq!(before, &wire[..accepted]);
                     let reusable = matches!(stage, Stage::Write) && accepted == 0;
                     assert_eq!(transport.is_closed(), !reusable);
                     assert_eq!(output.dropped.load(Ordering::SeqCst), !reusable);
                     output.allowance.store(usize::MAX, Ordering::SeqCst);
                     let retry = ready(transport.send_async(&Cx::for_testing(), &message));
+                    let after = output.bytes.lock().unwrap().clone();
                     if reusable {
                         retry.unwrap();
-                        assert_eq!(*output.bytes.lock().unwrap(), wire);
+                        assert_eq!(after, wire);
                     } else {
                         assert!(matches!(retry, Err(TransportError::Closed)));
-                        assert_eq!(output.bytes.lock().unwrap().as_slice(), &wire[..accepted]);
+                        assert_eq!(after, before);
                     }
                 }
             }

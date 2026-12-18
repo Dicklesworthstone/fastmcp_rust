@@ -530,6 +530,11 @@ impl ClientSender {
                 if let Poll::Ready(result) = sent {
                     return Poll::Ready(ControlTurn::Sent(result));
                 }
+                // The byte adapter can stop this driver without stopping
+                // its Cx. Leave both the retained write and ingress in place.
+                if cancellation.is_cancel_requested() {
+                    return Poll::Ready(ControlTurn::Stopped);
+                }
                 receiving.as_mut().poll(task).map(ControlTurn::Received)
             }));
             wait_turn(
@@ -586,7 +591,7 @@ impl ClientSender {
             Some(ControlTurn::Received(Ok(frame))) => {
                 admit_frame(executor, subscriptions, cx, frame).map(|()| false)
             }
-            Some(ControlTurn::Received(Err(TransportError::Cancelled))) => {
+            Some(ControlTurn::Stopped | ControlTurn::Received(Err(TransportError::Cancelled))) => {
                 Err(McpError::request_cancelled())
             }
             Some(ControlTurn::Received(Err(error))) => {
@@ -726,6 +731,9 @@ impl ClientSender {
                     if let Poll::Ready(result) = sending.as_mut().poll(task) {
                         return Poll::Ready(WriteTurn::Sent(result));
                     }
+                    if cancellation.is_cancel_requested() {
+                        return Poll::Ready(WriteTurn::Refused(McpError::request_cancelled()));
+                    }
                     // The write itself can synchronously release a reply.
                     // When only flush is pending, route it on this same turn.
                     if probe && !line_written.load(Ordering::Relaxed) {
@@ -780,6 +788,7 @@ enum WriteTurn {
 }
 
 enum ControlTurn {
+    Stopped,
     Sent((NativeWriter, McpResult<()>)),
     Received(Result<(ReceivedTransportFrame, Instant), TransportError>),
 }

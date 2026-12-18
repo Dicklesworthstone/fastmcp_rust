@@ -22,6 +22,7 @@ struct Wire {
     expire_on_write_failure: Option<Cx>,
     next_read_failure: Option<io::ErrorKind>,
     cancel_on_idle_read: Option<McpRequestCancellation>,
+    cancel_on_blocked_write: Option<McpRequestCancellation>,
     reply_on_delimiter: Option<String>,
     write_budget: Option<usize>,
     // Accept only a prefix on one poll, then immediately allow the rest.
@@ -135,6 +136,10 @@ impl AsyncWrite for Writer {
         let mut wire = self.0.0.lock().unwrap();
         if wire.write_budget == Some(0) {
             wire.write_waker = Some(task.waker().clone());
+            if let Some(cancellation) = wire.cancel_on_blocked_write.take() {
+                drop(wire);
+                cancellation.cancel();
+            }
             return Poll::Pending;
         }
         if let Some(failure) = wire.next_write_failure.take() {
@@ -1308,26 +1313,28 @@ fn async_stdio_client_yields_during_ready_input_while_writes_are_blocked() {
     });
 }
 
-fn queue_control_backlog(cx: &Cx, client: &AsyncStdioClient) {
+fn queue_control_backlog(
+    cx: &Cx,
+    client: &AsyncStdioClient,
+) -> Result<(), Box<dyn std::error::Error>> {
     for id in 100..180_i64 {
         let source = serde_json::to_vec(&JsonRpcRequest::new(
             "roots/list",
             Some(serde_json::json!({})),
             id,
-        ))
-        .unwrap();
+        ))?;
         client
             .executor
-            .drive_frame(cx, ReceivedTransportFrame::admit(source).unwrap())
-            .unwrap();
+            .drive_frame(cx, ReceivedTransportFrame::admit(source)?)?;
     }
+    Ok(())
 }
 
 #[test]
 fn async_stdio_client_yields_while_flushing_a_ready_control_backlog() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;
-        queue_control_backlog(&cx, &client);
+        queue_control_backlog(&cx, &client).unwrap();
         let mut flushing = Box::pin(client.flush_deferred_controls(&cx));
         assert!(poll_once(flushing.as_mut()).await.is_pending());
         assert!((2..=65).contains(&peer.messages().len()));
@@ -1356,14 +1363,10 @@ fn async_stdio_client_cancel_at_batch_yield_leaves_next_control_unselected() {
                 .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
                 .await
                 .unwrap();
-            queue_control_backlog(&cx, &client);
+            queue_control_backlog(&cx, &client).unwrap();
             let stopped = McpRequestCancellation::new();
-            let mut sending = Box::pin(client.execute_core(
-                &cx,
-                &stopped,
-                "tools/list",
-                serde_json::json!({}),
-            ));
+            let mut sending =
+                Box::pin(client.execute_core(&cx, &stopped, "tools/list", serde_json::json!({})));
             assert!(poll_once(sending.as_mut()).await.is_pending());
             let sent = peer.messages().len();
             assert!((3..=66).contains(&sent));
@@ -1393,7 +1396,8 @@ fn async_stdio_client_cancel_at_batch_yield_leaves_next_control_unselected() {
                     if cancel.method == "notifications/cancelled"
                         && cancel.params.as_ref().unwrap()["requestId"] == 2
             ));
-            let replies = messages[2..sent].iter().chain(&messages[sent + 1..83]);
+            let remaining = &messages[sent + 1..messages.len() - 1];
+            let replies = messages[2..sent].iter().chain(remaining);
             for (id, message) in (100..180).zip(replies) {
                 assert!(matches!(
                     message,
@@ -1402,9 +1406,28 @@ fn async_stdio_client_cancel_at_batch_yield_leaves_next_control_unselected() {
                             && reply.error.as_ref().unwrap().code.as_i32() == Some(-32601)
                 ));
             }
+            assert!(matches!(
+                messages.last(),
+                Some(JsonRpcMessage::Request(request))
+                    if request.method == "tools/list"
+                        && request.id.as_ref() == Some(next.request_id())
+            ));
             assert_eq!(next.request_id(), &RequestId::Number(3));
             peer.result(3, tools());
             final_result(&cx, &mut client, &mut next).await;
+            let cancelled = client
+                .next_event(&cx, &live, &mut sibling)
+                .await
+                .unwrap_err();
+            assert_eq!(cancelled.code, McpErrorCode::RequestCancelled);
+            assert!(
+                client
+                    .next_event(&cx, &live, &mut sibling)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(peer.messages().len(), messages.len());
             assert!(!client.is_closed());
         }
     });
@@ -1728,6 +1751,72 @@ fn async_stdio_client_multiplexes_exact_results_progress_and_subscriptions() {
 }
 
 #[test]
+fn async_stdio_client_stopped_blocked_writer_leaves_sibling_input_unread() {
+    run(|cx| async move {
+        for (control, stop) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            if control {
+                peer.input(
+                    "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"roots/list\",\"params\":{}}\n",
+                );
+                client.drive_once(&cx, &live).await.unwrap();
+            }
+            let token = McpRequestCancellation::new();
+            peer.result(2, tools());
+            let (input, output) = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.write_budget = Some(0);
+                wire.cancel_on_blocked_write = stop.then(|| token.clone());
+                (wire.input.clone(), wire.output.clone())
+            };
+            let mut sending =
+                Box::pin(client.execute_core(&cx, &token, "tools/list", serde_json::json!({})));
+            if !stop {
+                // A live blocked writer still drives sibling ingress.
+                assert!(poll_once(sending.as_mut()).await.is_pending());
+                assert!(peer.0.lock().unwrap().input.is_empty());
+                token.cancel();
+            }
+            assert_eq!(
+                sending.await.unwrap_err().code,
+                McpErrorCode::RequestCancelled
+            );
+            {
+                let wire = peer.0.lock().unwrap();
+                if stop {
+                    assert_eq!(wire.input, input);
+                }
+                assert_eq!(wire.output, output);
+            }
+            peer.resume();
+            final_result(&cx, &mut client, &mut sibling).await;
+            let mut next = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            assert_eq!(next.request_id(), &RequestId::Number(3));
+            let messages = peer.messages();
+            assert_eq!(messages.len(), 3 + usize::from(control));
+            if control {
+                assert!(matches!(
+                    &messages[2],
+                    JsonRpcMessage::Response(reply)
+                        if reply.id == Some(RequestId::Number(99)) && reply.error.is_some()
+                ));
+            }
+            peer.result(3, tools());
+            final_result(&cx, &mut client, &mut next).await;
+            assert!(client.take_uncorrelated_responses().is_empty());
+        }
+    });
+}
+
+#[test]
 fn async_stdio_client_unsent_cancel_and_drop_preserve_sibling_and_next_request() {
     run(|cx| async move {
         for cancel in [false, true] {
@@ -1896,6 +1985,33 @@ fn async_stdio_client_dropped_write_releases_only_failed_listener_queues() {
             assert_eq!(client.subscriptions.queued_event_bytes(), 0);
             assert_eq!(peer.0.lock().unwrap().output, stopped);
         }
+    });
+}
+
+#[test]
+fn async_stdio_client_cancelled_idle_probe_skips_cache_accounting() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut page = tools();
+        page["ttlMs"] = serde_json::json!(60_000);
+        peer.result(2, page);
+        client.list_tools(&cx, &live, None).await.unwrap();
+        let before = client.final_result_cache_stats();
+        assert_eq!(before.fills, 1);
+        let stopped = McpRequestCancellation::new();
+        peer.0.lock().unwrap().cancel_on_idle_read = Some(stopped.clone());
+        let error = client.list_tools(&cx, &stopped, None).await.unwrap_err();
+        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+        assert!(stopped.is_cancel_requested());
+        assert_eq!(client.final_result_cache_stats(), before);
+        assert!(matches!(
+            client.list_tools(&cx, &live, None).await.unwrap(),
+            CoreResult::Final(FinalCoreResult::ToolsList { .. })
+        ));
+        assert_eq!(client.final_result_cache_stats().hits, before.hits + 1);
+        assert_eq!(peer.messages().len(), 2);
+        assert!(!client.is_closed());
     });
 }
 

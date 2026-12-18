@@ -1929,6 +1929,9 @@ impl MemoryClient {
                 .final_result_cache
                 .has_fresh_entry_at(&key, Instant::now());
             if !candidate || self.drain_ready_cache_frames(cx, cancellation).await? {
+                // The idle probe can stop its caller. Avoid cloning a page
+                // and charging a hit for a lookup already cancelled.
+                checkpoint(cx, cancellation)?;
                 match self
                     .subscriptions
                     .final_result_cache
