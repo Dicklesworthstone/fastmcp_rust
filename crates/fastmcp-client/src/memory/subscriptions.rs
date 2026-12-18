@@ -149,7 +149,7 @@ impl MemorySubscriptionExecution {
         let event = {
             let mut state = lock(&self.state);
             state.check_waiter(&self.executor, cx, cancellation)?;
-            state.take_event(&self.executor)?
+            state.take_event(&self.executor, Ok(()))?
         };
         match event {
             SubscriptionPoll::Event(event) => Ok(Some(event)),
@@ -208,6 +208,13 @@ enum SubscriptionPoll {
     Pending,
     Event(MemorySubscriptionEvent),
     Finished,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubscriptionDrive {
+    UntilEvent,
+    SingleTurn,
+    Proxy,
 }
 
 impl SubscriptionState {
@@ -271,9 +278,13 @@ impl SubscriptionState {
         Ok(())
     }
 
-    fn take_event(&mut self, executor: &MemoryExecutor) -> McpResult<SubscriptionPoll> {
+    fn take_event(
+        &mut self,
+        executor: &MemoryExecutor,
+        cleanup: McpResult<()>,
+    ) -> McpResult<SubscriptionPoll> {
         if self.finished {
-            return Ok(SubscriptionPoll::Finished);
+            return cleanup.map(|()| SubscriptionPoll::Finished);
         }
         let peer_cancelled =
             self.inner.terminal_reason() == Some(ExecutionTerminalReason::PeerSubscriptionTeardown);
@@ -295,6 +306,9 @@ impl SubscriptionState {
             let _ = executor.try_take_response(&mut self.inner);
             return Err(error);
         }
+        // A listener failure wins over a sibling's cleanup failure. Otherwise
+        // report failed cleanup without spending any elected event or receipt.
+        cleanup?;
         if let Some((event, reservation)) = self.events.pop_front() {
             self.event_bytes -= reservation.bytes;
             drop(reservation);
@@ -942,8 +956,13 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         execution: &mut MemorySubscriptionExecution,
     ) -> McpResult<Option<MemorySubscriptionEvent>> {
-        self.next_subscription_event_inner(cx, cancellation, execution, false)
-            .await
+        self.next_subscription_event_inner(
+            cx,
+            cancellation,
+            execution,
+            SubscriptionDrive::UntilEvent,
+        )
+        .await
     }
 
     /// Performs at most one bounded receive turn for this listener.
@@ -964,7 +983,27 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
         execution: &mut MemorySubscriptionExecution,
     ) -> McpResult<Option<MemorySubscriptionEvent>> {
-        self.next_subscription_event_inner(cx, cancellation, execution, true)
+        self.next_subscription_event_inner(
+            cx,
+            cancellation,
+            execution,
+            SubscriptionDrive::SingleTurn,
+        )
+        .await
+    }
+
+    /// Performs one receive turn for a proxy that owns the shared driver.
+    ///
+    /// Unlike a direct poll, this settles deferred controls even for buffered
+    /// events. Dropping the wait during cleanup leaves the event or terminal
+    /// receipt with the listener for the next wait.
+    pub async fn poll_subscription_event_for_proxy(
+        &mut self,
+        cx: &Cx,
+        cancellation: &McpRequestCancellation,
+        execution: &mut MemorySubscriptionExecution,
+    ) -> McpResult<Option<MemorySubscriptionEvent>> {
+        self.next_subscription_event_inner(cx, cancellation, execution, SubscriptionDrive::Proxy)
             .await
     }
 
@@ -973,22 +1012,31 @@ impl MemoryClient {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         execution: &mut MemorySubscriptionExecution,
-        single_turn: bool,
+        drive: SubscriptionDrive,
     ) -> McpResult<Option<MemorySubscriptionEvent>> {
         self.ensure_subscription_owner(execution)?;
         let mut drove_once = false;
         loop {
+            // A sibling can retire during receive. Settle its control before
+            // dequeue, with no listener lock held across the await. Cleanup
+            // can itself admit frames, so recheck the waiter afterwards.
+            let cleanup = if drive == SubscriptionDrive::Proxy {
+                lock(&execution.state).check_waiter(&self.executor, cx, cancellation)?;
+                self.flush_deferred_controls(cx).await
+            } else {
+                Ok(())
+            };
             let maintenance = self.poll_timeouts(cx);
             let event = {
                 let io = self.io_turn(cx);
                 let mut state = lock(&execution.state);
                 state.check_waiter(io.executor, cx, cancellation)?;
                 let queued = !state.events.is_empty();
-                if queued && io.drive_batch.is_full() {
+                if queued && io.drive_batch.is_full() && cleanup.is_ok() {
                     None
                 } else {
                     io.drive_batch.turns += usize::from(queued);
-                    Some(state.take_event(io.executor)?)
+                    Some(state.take_event(io.executor, cleanup)?)
                 }
             };
             let Some(event) = event else {
@@ -1004,7 +1052,7 @@ impl MemoryClient {
             }
             maintenance?;
             self.ensure_open()?;
-            if single_turn && drove_once {
+            if drive != SubscriptionDrive::UntilEvent && drove_once {
                 return Ok(None);
             }
             drove_once = true;
@@ -1924,9 +1972,123 @@ mod tests {
     }
 
     #[test]
+    fn memory_subscription_proxy_cleanup_keeps_buffered_event_charged() {
+        run(|cx| async move {
+            for cancel_waiter in [false, true] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let live = McpRequestCancellation::new();
+                let mut owner = open(&cx, &mut client, &mut peer, &live).await;
+                let ack = acknowledgement(2, json!({"toolsListChanged":true}));
+                peer.send_async(&cx, &ack).await.unwrap();
+                client.drive_once(&cx, &live).await.unwrap();
+                let charged = client.subscriptions.queued_event_bytes();
+                assert!(charged > 0);
+
+                // Leave the sibling's request in the only outbound slot.
+                let sibling = client.subscribe(&cx, &live, tools_filter()).await.unwrap();
+                drop(sibling);
+                let waiter = McpRequestCancellation::new();
+                let first = client.poll_subscription_event_for_proxy(&cx, &waiter, &mut owner);
+                poll_pending(first).await;
+                assert_eq!(client.subscriptions.queued_event_bytes(), charged);
+                assert_eq!(lock(&owner.state).events.len(), 1);
+
+                let retry = client.poll_subscription_event_for_proxy(&cx, &waiter, &mut owner);
+                let mut retry = Box::pin(retry);
+                poll_pending(retry.as_mut()).await;
+                if cancel_waiter {
+                    waiter.cancel();
+                }
+                let request = receive(&cx, &mut peer, "subscriptions/listen").await;
+                assert_eq!(request.id, Some(RequestId::Number(3)));
+                let event = retry.await;
+                let control = receive(&cx, &mut peer, "notifications/cancelled").await;
+                assert_eq!(control.params.unwrap()["requestId"], 3);
+                if cancel_waiter {
+                    assert_eq!(event.unwrap_err().code, McpErrorCode::RequestCancelled);
+                } else {
+                    assert!(matches!(
+                        event.unwrap(),
+                        Some(MemorySubscriptionEvent::Acknowledged { accepted, .. })
+                            if accepted == tools_filter()
+                    ));
+                }
+                assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+                assert!(owner.try_next_event(&cx, &live).unwrap().is_none());
+                drop(owner);
+                client.flush_deferred_controls(&cx).await.unwrap();
+                let control = receive(&cx, &mut peer, "notifications/cancelled").await;
+                assert_eq!(control.params.unwrap()["requestId"], 2);
+                ordinary_survives(&cx, &mut client, &mut peer).await;
+                client.close(&cx).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn memory_subscription_failed_proxy_cleanup_keeps_elected_history() {
+        run(|cx| async move {
+            for queued in [false, true] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let live = McpRequestCancellation::new();
+                let mut owner = open(&cx, &mut client, &mut peer, &live).await;
+                let ack = acknowledgement(2, json!({"toolsListChanged":true}));
+                peer.send_async(&cx, &ack).await.unwrap();
+                let event = client.next_subscription_event(&cx, &live, &mut owner).await;
+                assert!(matches!(
+                    event.unwrap(),
+                    Some(MemorySubscriptionEvent::Acknowledged { .. })
+                ));
+                let sibling = open(&cx, &mut client, &mut peer, &live).await;
+                if queued {
+                    let notice = notification("notifications/tools/list_changed", 2, json!({}));
+                    peer.send_async(&cx, &notice).await.unwrap();
+                    client.drive_once(&cx, &live).await.unwrap();
+                }
+                let end = response(
+                    2,
+                    json!({"resultType":"complete","_meta":{(SUBSCRIPTION_ID):2}}),
+                );
+                peer.send_async(&cx, &end).await.unwrap();
+                client.drive_once(&cx, &live).await.unwrap();
+                let charged = client.subscriptions.queued_event_bytes();
+                assert_eq!(charged > 0, queued);
+                drop(sibling);
+                drop(peer);
+                assert!(
+                    client
+                        .poll_subscription_event_for_proxy(&cx, &live, &mut owner)
+                        .await
+                        .is_err()
+                );
+                assert!(client.is_closed());
+                assert_eq!(client.subscriptions.queued_event_bytes(), charged);
+                assert!(owner.terminal_result().is_none());
+                if queued {
+                    assert!(matches!(
+                        owner.try_next_event(&cx, &live).unwrap(),
+                        Some(MemorySubscriptionEvent::Notification(_))
+                    ));
+                }
+                assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+                assert!(matches!(
+                    owner.try_next_event(&cx, &live).unwrap(),
+                    Some(MemorySubscriptionEvent::Terminal)
+                ));
+                assert!(owner.terminal_result().is_some());
+                assert!(owner.try_next_event(&cx, &live).unwrap().is_none());
+            }
+        });
+    }
+
+    #[test]
     fn memory_subscription_buffered_delivery_yields_without_releasing_the_next_event() {
         run(|cx| async move {
-            for single_turn in [false, true] {
+            for drive in [
+                SubscriptionDrive::UntilEvent,
+                SubscriptionDrive::SingleTurn,
+                SubscriptionDrive::Proxy,
+            ] {
                 for cancel in [false, true] {
                     let (mut client, mut peer) = connected(&cx).await;
                     let live = McpRequestCancellation::new();
@@ -1949,14 +2111,22 @@ mod tests {
                     let mut delivered = 0;
                     poll_pending(async {
                         while delivered < 80 {
-                            let event = if single_turn {
-                                client
-                                    .poll_subscription_event(&cx, &waiter, &mut owner)
-                                    .await
-                            } else {
-                                client
-                                    .next_subscription_event(&cx, &waiter, &mut owner)
-                                    .await
+                            let event = match drive {
+                                SubscriptionDrive::UntilEvent => {
+                                    client
+                                        .next_subscription_event(&cx, &waiter, &mut owner)
+                                        .await
+                                }
+                                SubscriptionDrive::SingleTurn => {
+                                    client
+                                        .poll_subscription_event(&cx, &waiter, &mut owner)
+                                        .await
+                                }
+                                SubscriptionDrive::Proxy => {
+                                    client
+                                        .poll_subscription_event_for_proxy(&cx, &waiter, &mut owner)
+                                        .await
+                                }
                             };
                             assert!(matches!(
                                 event.unwrap(),
