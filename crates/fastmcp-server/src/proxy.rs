@@ -567,7 +567,10 @@ impl ProxyFinalTaskListenerRequest {
             }),
         )
         .await?;
-        Ok(Box::new(ProxyHttpFinalTaskListener { listener }))
+        Ok(Box::new(ProxyHttpFinalTaskListener {
+            listener,
+            context: Some(ctx.clone()),
+        }))
     }
 }
 
@@ -600,13 +603,45 @@ impl ProxyCatalogListenerRequest {
             }),
         )
         .await?;
-        Ok(Box::new(ProxyHttpCatalogListener { listener }))
+        Ok(Box::new(ProxyHttpCatalogListener {
+            listener,
+            context: ctx.clone(),
+        }))
     }
+}
+
+// The body outlives the opening future. Keep the opening authority and
+// deadline even when a different caller Cx drives the next event.
+async fn next_http_subscription_event(
+    cx: &Cx,
+    cancellation: &McpRequestCancellation,
+    opening: Option<&McpContext>,
+    listener: &mut ModernHttpSubscriptionListener,
+) -> McpResult<Option<ModernHttpSubscriptionListenEvent>> {
+    let context = opening.map(|ctx| ctx.clone().with_request_cx(cx.clone()));
+    await_proxy_operation_with_cancellation_priority(
+        cx,
+        cancellation,
+        async {
+            listener.next_event(cx).await.map_err(|error| match error {
+                ModernHttpSubscriptionListenError::CallerCancelled { .. } => {
+                    McpError::request_cancelled()
+                }
+                other => McpError::invalid_request(format!(
+                    "Proxy HTTP subscription listener rejected an upstream frame: {other:?}"
+                )),
+            })
+        },
+        context.as_ref(),
+        None,
+    )
+    .await
 }
 
 /// One live HTTP catalog listener detached from the proxy route mutex.
 struct ProxyHttpCatalogListener {
     listener: ModernHttpSubscriptionListener,
+    context: McpContext,
 }
 
 impl ProxyHttpCatalogListener {
@@ -632,17 +667,6 @@ impl ProxyHttpCatalogListener {
             | None => Ok(ProxyCatalogListenerEvent::Terminal),
         }
     }
-
-    fn map_listen_error(error: ModernHttpSubscriptionListenError) -> McpError {
-        match error {
-            ModernHttpSubscriptionListenError::CallerCancelled { .. } => {
-                McpError::request_cancelled()
-            }
-            other => McpError::invalid_request(format!(
-                "Proxy HTTP catalog listener rejected an upstream frame: {other:?}"
-            )),
-        }
-    }
 }
 
 impl ProxyCatalogListener for ProxyHttpCatalogListener {
@@ -652,19 +676,13 @@ impl ProxyCatalogListener for ProxyHttpCatalogListener {
         request_cancellation: &'a fastmcp_core::McpRequestCancellation,
     ) -> Pin<Box<dyn Future<Output = McpResult<ProxyCatalogListenerEvent>> + Send + 'a>> {
         Box::pin(async move {
-            let listen = self.listener.next_event(cx);
-            let listen = async move { listen.await.map_err(Self::map_listen_error) };
-            let event =
-                await_proxy_operation_or_cancellation(cx, request_cancellation, Box::pin(listen))
-                    .await
-                    .map_err(|error| {
-                        if error.code == fastmcp_core::McpErrorCode::RequestCancelled {
-                            return error;
-                        }
-                        McpError::invalid_request(format!(
-                            "Proxy HTTP catalog listener rejected an upstream frame: {error}"
-                        ))
-                    })?;
+            let event = next_http_subscription_event(
+                cx,
+                request_cancellation,
+                Some(&self.context),
+                &mut self.listener,
+            )
+            .await?;
             Self::map_listen_event(event)
         })
     }
@@ -901,7 +919,7 @@ impl ProxyLegacyHttpRequest {
                 let Some(progress) = progress_from_legacy_notification(&notification) else {
                     return;
                 };
-                if route.authorize_route(ctx).is_err() {
+                if ctx.ensure_capability_live().is_err() || route.authorize_route(ctx).is_err() {
                     return;
                 }
                 if let Some(total) = progress.total {
@@ -10824,7 +10842,10 @@ impl ProxyBackend for ProxyHttpClient {
                 "Proxy HTTP final subscriptions/listen failed: {error}"
             ))
         })?;
-        Ok(Box::new(ProxyHttpFinalTaskListener { listener }))
+        Ok(Box::new(ProxyHttpFinalTaskListener {
+            listener,
+            context: None,
+        }))
     }
 
     fn start_incremental_catalog_listener(
@@ -11160,9 +11181,10 @@ impl ProxyBackend for ProxyHttpClient {
 #[cfg(feature = "tasks")]
 struct ProxyHttpFinalTaskListener {
     listener: ModernHttpSubscriptionListener,
+    // The synchronous backend API has only a connection Cx.
+    context: Option<McpContext>,
 }
 
-#[cfg(feature = "tasks")]
 #[cfg(feature = "tasks")]
 impl ProxyHttpFinalTaskListener {
     fn map_listen_event(
@@ -11185,17 +11207,6 @@ impl ProxyHttpFinalTaskListener {
             ),
         }
     }
-
-    fn map_listen_error(error: ModernHttpSubscriptionListenError) -> McpError {
-        match error {
-            ModernHttpSubscriptionListenError::CallerCancelled { .. } => {
-                McpError::request_cancelled()
-            }
-            other => McpError::invalid_request(format!(
-                "Proxy HTTP final Tasks listener rejected an upstream frame: {other:?}"
-            )),
-        }
-    }
 }
 
 #[cfg(feature = "tasks")]
@@ -11205,21 +11216,7 @@ impl ProxyFinalTaskListener for ProxyHttpFinalTaskListener {
         cx: &Cx,
         request_cancellation: &fastmcp_core::McpRequestCancellation,
     ) -> McpResult<ProxyFinalTaskListenerEvent> {
-        let listen = self.listener.next_event(cx);
-        let listen = async move { listen.await.map_err(Self::map_listen_error) };
-        let event = poll_on_cx(
-            cx,
-            await_proxy_operation_or_cancellation(cx, request_cancellation, Box::pin(listen)),
-        )
-        .map_err(|error| {
-            if error.code == fastmcp_core::McpErrorCode::RequestCancelled {
-                return error;
-            }
-            McpError::invalid_request(format!(
-                "Proxy HTTP final Tasks listener rejected an upstream frame: {error}"
-            ))
-        })?;
-        Self::map_listen_event(event)
+        poll_on_cx(cx, self.next_async(cx, request_cancellation))
     }
 
     fn next_async<'a>(
@@ -11228,19 +11225,13 @@ impl ProxyFinalTaskListener for ProxyHttpFinalTaskListener {
         request_cancellation: &'a fastmcp_core::McpRequestCancellation,
     ) -> Pin<Box<dyn Future<Output = McpResult<ProxyFinalTaskListenerEvent>> + Send + 'a>> {
         Box::pin(async move {
-            let listen = self.listener.next_event(cx);
-            let listen = async move { listen.await.map_err(Self::map_listen_error) };
-            let event =
-                await_proxy_operation_or_cancellation(cx, request_cancellation, Box::pin(listen))
-                    .await
-                    .map_err(|error| {
-                        if error.code == fastmcp_core::McpErrorCode::RequestCancelled {
-                            return error;
-                        }
-                        McpError::invalid_request(format!(
-                            "Proxy HTTP final Tasks listener rejected an upstream frame: {error}"
-                        ))
-                    })?;
+            let event = next_http_subscription_event(
+                cx,
+                request_cancellation,
+                self.context.as_ref(),
+                &mut self.listener,
+            )
+            .await?;
             Self::map_listen_event(event)
         })
     }
@@ -11780,13 +11771,12 @@ async fn await_native_admission<T>(
         let mut operation = std::pin::pin!(operation);
         let mut stopped = std::pin::pin!(connection_stop.cancelled());
         std::future::poll_fn(|task_cx| {
-            ctx.ensure_capability_live()?;
             if stopped.as_mut().poll(task_cx).is_ready() {
                 return Poll::Ready(Err(McpError::request_cancelled()));
             }
             let result = operation.as_mut().poll(task_cx);
-            if matches!(&result, Poll::Ready(Ok(_))) {
-                check_active_request(ctx, connection_stop)?;
+            if matches!(&result, Poll::Ready(Ok(_))) && connection_stop.is_cancel_requested() {
+                return Poll::Ready(Err(McpError::request_cancelled()));
             }
             result
         })
@@ -11926,35 +11916,54 @@ async fn await_proxy_operation_with_cancellation_priority<T>(
     if let Some(ctx) = context {
         ctx.checkpoint()?;
     }
-    let cancelled = || {
+    let check = || {
         // Wakeups observe liveness without spending another poll unit. In
         // particular, exact quota depletion must not revoke admitted work.
-        context.map_or_else(
-            || cx.checkpoint().is_err(),
-            |ctx| ctx.ensure_live().is_err(),
-        ) || request_cancellation.is_cancel_requested()
+        if let Some(ctx) = context {
+            ctx.ensure_capability_live()?;
+        } else if cx.checkpoint().is_err() {
+            return Err(McpError::request_cancelled());
+        }
+        if request_cancellation.is_cancel_requested() {
+            return Err(McpError::request_cancelled());
+        }
+        Ok(())
     };
-    if cancelled() {
-        return Err(McpError::request_cancelled());
-    }
+    check()?;
     let mut operation = Box::pin(operation);
     let cancellation = request_cancellation.clone();
     let mut cancellation_wait = Box::pin(async move {
         cancellation.cancelled().await;
     });
     let mut cancel_poll = ProxyPollTimer::new(cx);
-    std::future::poll_fn(move |task_cx| {
-        let cancellation_ready = cancelled() || cancellation_wait.as_mut().poll(task_cx).is_ready();
-        if cancellation_ready && retain_ready.is_none() {
-            return Poll::Ready(Err(McpError::request_cancelled()));
+    let mut poll_stop = |task_cx: &mut std::task::Context<'_>| {
+        check()?;
+        if cancellation_wait.as_mut().poll(task_cx).is_ready() {
+            return Err(McpError::request_cancelled());
         }
-        let Poll::Ready(result) = operation.as_mut().poll(task_cx) else {
-            if cancellation_ready
-                || cancelled()
-                || cancellation_wait.as_mut().poll(task_cx).is_ready()
-            {
-                return Poll::Ready(Err(McpError::request_cancelled()));
+        Ok(())
+    };
+    std::future::poll_fn(|task_cx| {
+        // A committed Task can win a cancellation race. Revoked authority
+        // never permits an additional poll to look for a terminal.
+        let before = poll_stop(task_cx);
+        if let Err(error) = &before {
+            if retain_ready.is_none() || error.code != McpErrorCode::RequestCancelled {
+                return Poll::Ready(Err(error.clone()));
             }
+            if let Some(ctx) = context {
+                ctx.ensure_terminal_authority()?;
+            }
+        }
+        let result = operation.as_mut().poll(task_cx);
+        if let Poll::Ready(value) = &result
+            && retain_ready.is_some_and(|retain| retain(value))
+        {
+            return result;
+        }
+        before?;
+        poll_stop(task_cx)?;
+        if result.is_pending() {
             let timer_ready = match cancel_poll.poll(cx, context, task_cx) {
                 Poll::Ready(Ok(())) => true,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -11962,25 +11971,13 @@ async fn await_proxy_operation_with_cancellation_priority<T>(
             };
             if timer_ready {
                 cancel_poll.restart(cx);
-                // Poll the replacement on the next turn. It may already be
-                // ready; discarding that result would leave a completed Sleep
-                // to be polled again. The wake prevents parking before the new
-                // timer has registered its waker.
+                // Register the replacement on the next turn. Polling a
+                // completed Sleep twice would be invalid.
                 task_cx.waker().wake_by_ref();
-                if cancelled() {
-                    return Poll::Ready(Err(McpError::request_cancelled()));
-                }
+                check()?;
             }
-            return Poll::Pending;
-        };
-        if retain_ready.is_some_and(|retain| retain(&result)) {
-            return Poll::Ready(result);
         }
-        if cancellation_ready || cancellation_wait.as_mut().poll(task_cx).is_ready() || cancelled()
-        {
-            return Poll::Ready(Err(McpError::request_cancelled()));
-        }
-        Poll::Ready(result)
+        result
     })
     .await
 }
@@ -12039,6 +12036,7 @@ async fn receive_modern_response_body(
                 })?;
             loop {
                 ctx.checkpoint()?;
+                ctx.ensure_capability_live()?;
                 let event = stream.next_event(ctx.cx()).await.map_err(|error| {
                     McpError::internal_error(format!(
                         "Proxy HTTP modern SSE response could not be read: {error}"
@@ -12113,7 +12111,7 @@ fn forward_modern_progress_notification(
     ctx: Option<&McpContext>,
 ) -> McpResult<()> {
     if let Some(ctx) = ctx {
-        ctx.ensure_live()?;
+        ctx.ensure_capability_live()?;
         if ctx.request_cancellation().is_cancel_requested() {
             return Err(McpError::request_cancelled());
         }
@@ -13841,6 +13839,7 @@ impl ProxyClient {
         .await;
         match response {
             Ok(response) => {
+                ctx.ensure_terminal_authority()?;
                 self.authorize_route(ctx)?;
                 request.decode_response(response, method)
             }
@@ -15885,7 +15884,7 @@ impl ProxyClient {
             let mut failure = progress_error
                 .lock()
                 .expect("request-local progress lock is not poisoned");
-            if failure.is_some() || ctx.ensure_live().is_err() {
+            if failure.is_some() || ctx.ensure_capability_live().is_err() {
                 return;
             }
             if era != ProtocolEra::Modern2026
@@ -15913,6 +15912,12 @@ impl ProxyClient {
             // those callbacks and immediately before constructing its future.
             ctx.ensure_capability_live()?;
             let mut operation = execution.execute(ctx, request, &mut forward_progress);
+            // A custom constructor runs synchronously and may retire either
+            // verdict before returning a future.
+            ctx.ensure_capability_live()?;
+            if !native_cancellation && ctx.request_cancellation().is_cancel_requested() {
+                return Err(McpError::request_cancelled());
+            }
             std::future::poll_fn(|task_cx| {
                 let result = operation.as_mut().poll(task_cx);
                 if let Some(error) = progress_error
@@ -15935,7 +15940,7 @@ impl ProxyClient {
         } else {
             await_proxy_request_or_cancellation(ctx, operation).await
         }?;
-        ctx.ensure_live()?;
+        ctx.ensure_capability_live()?;
         self.authorize_route(ctx)?;
         if result.era() != era {
             return Err(McpError::invalid_request(
@@ -15980,7 +15985,7 @@ impl ProxyClient {
         if let Some(error) = progress_error {
             return Err(error);
         }
-        ctx.ensure_live()?;
+        ctx.ensure_capability_live()?;
         self.authorize_route(ctx)?;
         self.admit_upstream_result(method, result).map(Some)
     }
@@ -18683,9 +18688,12 @@ IFS= read -r end
         }
     }
 
-    fn proxy_public_typed_http_caller_runtime_probe(cancel: bool) {
+    fn proxy_public_typed_http_caller_runtime_probe(interruption: Option<McpErrorCode>) {
+        use std::io::ErrorKind;
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        let cancel = interruption.is_some();
+        let revoke = interruption == Some(McpErrorCode::ResourceForbidden);
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
             .build()
@@ -18736,6 +18744,9 @@ IFS= read -r end
                     let peer_complete = complete.clone();
                     let peer_subject = subject.clone();
                     let peer_target = target.clone();
+                    // For revocation cover both a silent header wait and a
+                    // response body parked after one delivered SSE frame.
+                    let wait_for_progress = revoke && sse;
                     let received = Arc::new(AtomicBool::new(false));
                     let peer_received = Arc::clone(&received);
                     let (release, replies) = std::sync::mpsc::sync_channel::<()>(1);
@@ -18814,12 +18825,6 @@ IFS= read -r end
                                     .get("io.modelcontextprotocol/tasks")
                                     .is_none()
                             );
-                            if round == 0 {
-                                peer_received.store(true, Ordering::Release);
-                                replies
-                                    .recv_timeout(Duration::from_secs(10))
-                                    .expect("caller sibling releases the withheld response");
-                            }
                             let response = serde_json::json!({
                                 "jsonrpc": "2.0", "id": request["id"],
                                 "result": if round == 0 { &peer_initial } else { &peer_complete },
@@ -18842,6 +18847,28 @@ IFS= read -r end
                                 "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
+                            if round == 0 {
+                                if wait_for_progress {
+                                    let end = body.windows(2).position(|w| w == b"\n\n").unwrap();
+                                    stream.write_all(head.as_bytes()).unwrap();
+                                    stream.write_all(&body[..end + 2]).unwrap();
+                                    stream.flush().unwrap();
+                                }
+                                peer_received.store(true, Ordering::Release);
+                                replies
+                                    .recv_timeout(Duration::from_secs(10))
+                                    .expect("caller sibling releases the withheld response");
+                                if revoke {
+                                    match stream.read(&mut [0]) {
+                                        Ok(n) => assert_eq!(n, 0),
+                                        Err(error) => {
+                                            assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+                                        }
+                                    }
+                                    requests.push(request);
+                                    continue;
+                                }
+                            }
                             let written = stream
                                 .write_all(head.as_bytes())
                                 .and_then(|()| stream.write_all(&body))
@@ -18896,15 +18923,25 @@ IFS= read -r end
                                 fastmcp_core::ClientCapabilityInfo::new().with_roots(false),
                             )
                         };
-                        let ctx = context(1201).with_request_cancellation(cancellation.clone());
+                        let ctx = if revoke {
+                            let owner = binding_owner(1)
+                                .with_verification_cancellation(cancellation.clone());
+                            context(1201).with_auth(owner)
+                        } else {
+                            context(1201).with_request_cancellation(cancellation.clone())
+                        };
                         let sibling_received = Arc::clone(&received);
+                        let sibling_progress = Arc::clone(&capture);
                         let sibling_cancel = cancellation.clone();
                         let sibling_release = release.clone();
                         let sibling_proxy = proxy.clone();
                         let mut sibling = cx
                             .spawn(move |sibling_cx| async move {
                                 let deadline = sibling_cx.now().saturating_add_nanos(8_000_000_000);
-                                while !sibling_received.load(Ordering::Acquire) {
+                                while !sibling_received.load(Ordering::Acquire)
+                                    || (wait_for_progress
+                                        && sibling_progress.values.lock().unwrap().is_empty())
+                                {
                                     assert!(
                                         sibling_cx.now() < deadline,
                                         "public request reaches peer"
@@ -18936,8 +18973,13 @@ IFS= read -r end
                         .expect("public typed request has a finite caller-owned wait");
                         sibling.join(&cx).await.expect("caller sibling completes");
                         assert!(received.load(Ordering::Acquire));
-                        if cancel {
-                            assert_eq!(result.unwrap_err().code, McpErrorCode::RequestCancelled);
+                        if let Some(code) = interruption {
+                            assert_eq!(result.unwrap_err().code, code);
+                            if revoke {
+                                ctx.ensure_live().unwrap();
+                                let observed = capture.values.lock().unwrap().len();
+                                assert_eq!(observed, usize::from(wait_for_progress));
+                            }
                             release.send(()).unwrap();
                         } else {
                             let result = result.unwrap();
@@ -18972,10 +19014,8 @@ IFS= read -r end
                     assert_eq!(requests.len(), 2);
                     assert_ne!(requests[0]["id"], requests[1]["id"]);
                     let progress = capture.values.lock().unwrap();
-                    assert_eq!(
-                        progress.len(),
-                        if sse { 2 - usize::from(cancel) } else { 0 }
-                    );
+                    let first = sse && (!cancel || wait_for_progress);
+                    assert_eq!(progress.len(), usize::from(first) + usize::from(sse));
                     for update in progress.iter() {
                         assert_eq!(
                             update,
@@ -18994,12 +19034,17 @@ IFS= read -r end
 
     #[test]
     fn proxy_public_typed_http_caller_runtime_positive() {
-        proxy_public_typed_http_caller_runtime_probe(false);
+        proxy_public_typed_http_caller_runtime_probe(None);
     }
 
     #[test]
     fn proxy_public_typed_http_caller_runtime_planted_negative() {
-        proxy_public_typed_http_caller_runtime_probe(true);
+        proxy_public_typed_http_caller_runtime_probe(Some(McpErrorCode::RequestCancelled));
+    }
+
+    #[test]
+    fn proxy_public_typed_http_revocation_releases_silent_request() {
+        proxy_public_typed_http_caller_runtime_probe(Some(McpErrorCode::ResourceForbidden));
     }
 
     #[derive(Default)]
@@ -19008,8 +19053,11 @@ IFS= read -r end
         metadata_reads: usize,
         implementation_reads: usize,
         revoke_during_metadata: Option<McpRequestCancellation>,
+        revoke_on_construction: Option<McpRequestCancellation>,
+        revoke_on_ready: Option<McpRequestCancellation>,
         constructed: usize,
         executed: usize,
+        polls: usize,
         dropped: usize,
         synchronous_calls: usize,
         hold: bool,
@@ -19102,7 +19150,14 @@ IFS= read -r end
         ) -> crate::handler::BoxFuture<'a, fastmcp_core::McpResult<CoreResult>> {
             // Even future construction is outside the route lock. The
             // actual operation below has no detached tasks or private runtime.
-            self.state.lock().unwrap().constructed += 1;
+            let revoke = {
+                let mut state = self.state.lock().unwrap();
+                state.constructed += 1;
+                state.revoke_on_construction.take()
+            };
+            if let Some(revoke) = revoke {
+                assert!(revoke.cancel());
+            }
             Box::pin(async move {
                 let method = request.method();
                 let params = request.encode_params().unwrap().unwrap();
@@ -19134,6 +19189,7 @@ IFS= read -r end
                 }
                 std::future::poll_fn(|task_cx| {
                     let mut state = self.state.lock().unwrap();
+                    state.polls += 1;
                     if state.hold {
                         state.waker = Some(task_cx.waker().clone());
                         std::task::Poll::Pending
@@ -19142,6 +19198,10 @@ IFS= read -r end
                     }
                 })
                 .await;
+                let revoke = self.state.lock().unwrap().revoke_on_ready.take();
+                if let Some(revoke) = revoke {
+                    assert!(revoke.cancel());
+                }
                 ctx.ensure_live()?;
                 if matches!(self.fault, OwnedAsyncFault::WrongEra) {
                     return Ok(CoreResult::Legacy(LegacyCoreResult::ToolsCall(
@@ -19738,6 +19798,104 @@ IFS= read -r end
                     assert_eq!(state.observed.len(), usize::from(authorized));
                     assert_eq!(state.synchronous_calls, 0);
                 }
+            }
+        }
+        assert!(runtime.shutdown_timeout(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn proxy_custom_async_request_rechecks_authority_during_execution() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Retire {
+            Never,
+            Construction,
+            Suspended,
+            Ready,
+        }
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for (private, registration) in [(false, false), (true, false), (true, true)] {
+            for retire in [
+                Retire::Never,
+                Retire::Construction,
+                Retire::Suspended,
+                Retire::Ready,
+            ] {
+                let cx = runtime.request_cx_with_budget(asupersync::Budget::default());
+                let caller = McpRequestCancellation::new();
+                let owner = McpRequestCancellation::new();
+                let revoke = if registration { &owner } else { &caller };
+                let state = Arc::new(Mutex::new(OwnedAsyncState {
+                    hold: retire != Retire::Construction,
+                    revoke_on_construction: (retire == Retire::Construction)
+                        .then(|| revoke.clone()),
+                    revoke_on_ready: (retire == Retire::Ready).then(|| revoke.clone()),
+                    ..OwnedAsyncState::default()
+                }));
+                let route = if private {
+                    ProxyClient::from_backend_with_upstream_binding(
+                        OwnedAsyncBackend {
+                            state: Arc::clone(&state),
+                            cancel_preparation: None,
+                            disabled: false,
+                            input_required: false,
+                            fault: OwnedAsyncFault::None,
+                        },
+                        proxy_binding(ProtocolEra::Modern2026),
+                        "2026-07-28",
+                    )
+                    .unwrap()
+                    .bind_private_owner(
+                        binding_owner(1).with_verification_cancellation(owner.clone()),
+                        41,
+                    )
+                    .unwrap()
+                } else {
+                    owned_async_proxy(&state, false, OwnedAsyncFault::None)
+                };
+                let before = route.observed_protocol_era().unwrap();
+                let ctx = McpContext::new(cx, 4405)
+                    .with_auth(binding_owner(1).with_verification_cancellation(caller.clone()));
+                let result = runtime.block_on(async {
+                    let mut request =
+                        Box::pin(invoke_owned_async_method(&route, &ctx, "tools/call"));
+                    if retire != Retire::Construction {
+                        std::future::poll_fn(|task_cx| {
+                            assert!(request.as_mut().poll(task_cx).is_pending());
+                            std::task::Poll::Ready(())
+                        })
+                        .await;
+                        if retire == Retire::Suspended {
+                            assert!(revoke.cancel());
+                        }
+                        let waker = {
+                            let mut state = state.lock().unwrap();
+                            state.hold = false;
+                            state.waker.take().unwrap()
+                        };
+                        waker.wake();
+                    }
+                    request.await
+                });
+                if retire == Retire::Never {
+                    assert_eq!(result.unwrap().method(), "tools/call");
+                } else {
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::ResourceForbidden);
+                    assert_eq!(route.observed_protocol_era().unwrap(), before);
+                }
+                ctx.ensure_live().unwrap();
+                let state = state.lock().unwrap();
+                assert_eq!((state.prepared, state.constructed, state.dropped), (1, 1, 1));
+                assert_eq!(state.executed, usize::from(retire != Retire::Construction));
+                assert_eq!(state.synchronous_calls, 0);
+                let expected_polls = match retire {
+                    Retire::Construction => 0,
+                    Retire::Suspended => 1,
+                    Retire::Ready | Retire::Never => 2,
+                };
+                assert_eq!(state.polls, expected_polls);
             }
         }
         assert!(runtime.shutdown_timeout(Duration::from_secs(2)));
@@ -22873,15 +23031,47 @@ IFS= read -r end
     }
 
     #[cfg(unix)]
-    fn proxy_incremental_listener_caller_runtime_probe(
-        tasks: bool,
-        interrupt: Option<bool>,
-        wait_failure: Option<bool>,
+    #[derive(Clone, Copy)]
+    enum HttpListenerProbe {
+        Complete,
+        InterruptOpening(bool),
+        InterruptRead(bool),
+        #[cfg(feature = "tasks")]
+        RevokeOpeningAuthority,
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    async fn revoke_parked_http_read<T: std::fmt::Debug>(
+        cx: &Cx,
+        revoke: &McpRequestCancellation,
+        read: impl Future<Output = fastmcp_core::McpResult<T>>,
     ) {
+        let mut read = std::pin::pin!(read);
+        std::future::poll_fn(|task_cx| {
+            assert!(read.as_mut().poll(task_cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(revoke.cancel());
+        let deadline = cx.now().saturating_add_nanos(2_000_000_000);
+        let error = asupersync::time::timeout_at(deadline, read)
+            .await
+            .expect("the peer is still withholding the next event")
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::ResourceForbidden);
+    }
+
+    #[cfg(unix)]
+    fn proxy_http_listener_caller_runtime_probe(tasks: bool, scenario: HttpListenerProbe) {
         use std::future::Future;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Poll;
 
+        let (interrupt, wait_failure) = match scenario {
+            HttpListenerProbe::InterruptOpening(cancel) => (Some(cancel), None),
+            HttpListenerProbe::InterruptRead(cancel) => (None, Some(cancel)),
+            _ => (None, None),
+        };
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
             .blocking_threads(0, 0)
@@ -23044,6 +23234,43 @@ IFS= read -r end
         )
         .unwrap();
         runtime.block_on(async {
+            #[cfg(feature = "tasks")]
+            if matches!(scenario, HttpListenerProbe::RevokeOpeningAuthority) {
+                let revoke = McpRequestCancellation::new();
+                let ctx = McpContext::new(cx.clone(), 882)
+                    .with_auth(binding_owner(1).with_verification_cancellation(revoke.clone()));
+                let cancellation = McpRequestCancellation::new();
+                release.send(false).unwrap();
+                if tasks {
+                    let mut listener = proxy
+                        .open_final_task_listener_async(&ctx, filter.clone())
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        listener.next_async(&cx, &cancellation).await.unwrap(),
+                        ProxyFinalTaskListenerEvent::Acknowledged(accepted) if accepted == filter
+                    ));
+                    revoke_parked_http_read(&cx, &revoke, listener.next_async(&cx, &cancellation))
+                        .await;
+                } else {
+                    let mut listener = proxy
+                        .open_catalog_listener_async(&ctx, filter.clone())
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        listener.next_async(&cx, &cancellation).await.unwrap(),
+                        super::ProxyCatalogListenerEvent::Acknowledged(accepted)
+                            if accepted == filter
+                    ));
+                    revoke_parked_http_read(&cx, &revoke, listener.next_async(&cx, &cancellation))
+                        .await;
+                }
+                ctx.ensure_live().unwrap();
+                assert!(!cancellation.is_cancel_requested());
+                assert!(proxy.inner.try_lock().is_ok());
+                release.send(true).unwrap();
+                return;
+            }
             let root = Cx::current().unwrap();
             let sibling_root = root.clone();
             let proxy = proxy.clone();
@@ -23231,18 +23458,28 @@ IFS= read -r end
     #[cfg(unix)]
     #[test]
     fn proxy_incremental_listener_caller_runtime_positive() {
-        proxy_incremental_listener_caller_runtime_probe(false, None, None);
+        proxy_http_listener_caller_runtime_probe(false, HttpListenerProbe::Complete);
         #[cfg(feature = "tasks")]
-        proxy_incremental_listener_caller_runtime_probe(true, None, None);
+        proxy_http_listener_caller_runtime_probe(true, HttpListenerProbe::Complete);
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn proxy_http_listeners_recheck_opening_authority() {
+        let scenario = HttpListenerProbe::RevokeOpeningAuthority;
+        for tasks in [false, true] {
+            proxy_http_listener_caller_runtime_probe(tasks, scenario);
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn proxy_incremental_http_listener_wait_failure_closes_stream() {
         for cancel in [false, true] {
-            proxy_incremental_listener_caller_runtime_probe(false, None, Some(cancel));
+            let scenario = HttpListenerProbe::InterruptRead(cancel);
+            proxy_http_listener_caller_runtime_probe(false, scenario);
             #[cfg(feature = "tasks")]
-            proxy_incremental_listener_caller_runtime_probe(true, None, Some(cancel));
+            proxy_http_listener_caller_runtime_probe(true, scenario);
         }
     }
 
@@ -24861,9 +25098,10 @@ IFS= read -r end
     #[test]
     fn proxy_incremental_listener_caller_runtime_planted_negative() {
         for cancel in [false, true] {
-            proxy_incremental_listener_caller_runtime_probe(false, Some(cancel), None);
+            let scenario = HttpListenerProbe::InterruptOpening(cancel);
+            proxy_http_listener_caller_runtime_probe(false, scenario);
             #[cfg(feature = "tasks")]
-            proxy_incremental_listener_caller_runtime_probe(true, Some(cancel), None);
+            proxy_http_listener_caller_runtime_probe(true, scenario);
         }
     }
 
@@ -25469,10 +25707,18 @@ IFS= read -r end
     }
 
     #[cfg(feature = "tasks")]
-    fn proxy_final_tool_body_task_cancellation_probe(task_terminal: bool) {
+    fn proxy_final_tool_body_task_cancellation_probe(task_terminal: bool, revoke: bool) {
         let cancellation = McpRequestCancellation::new();
-        let context =
-            McpContext::new(Cx::for_testing(), 496).with_request_cancellation(cancellation.clone());
+        let context = McpContext::new(Cx::for_testing(), 496);
+        let (context, expected_error) = if revoke {
+            let owner = binding_owner(1).with_verification_cancellation(cancellation.clone());
+            (context.with_auth(owner), McpErrorCode::ResourceForbidden)
+        } else {
+            (
+                context.with_request_cancellation(cancellation.clone()),
+                McpErrorCode::RequestCancelled,
+            )
+        };
         let terminal = if task_terminal {
             CoreResult::Final(FinalCoreResult::ToolsCallTask {
                 result: final_task_relay_result(),
@@ -25491,6 +25737,15 @@ IFS= read -r end
             true,
         ));
         assert!(cancellation.is_cancel_requested());
+        if revoke {
+            context.ensure_live().unwrap();
+            let refused = block_on(super::await_proxy_final_tool_body_or_cancellation(
+                &context,
+                async { panic!("revoked authority cannot start another tool body") },
+                true,
+            ));
+            assert_eq!(refused.unwrap_err().code, McpErrorCode::ResourceForbidden);
+        }
         if task_terminal {
             assert_eq!(
                 result.unwrap().encode().unwrap(),
@@ -25500,8 +25755,8 @@ IFS= read -r end
         } else {
             assert_eq!(
                 result.unwrap_err().code,
-                McpErrorCode::RequestCancelled,
-                "changing only the terminal kind to complete preserves cancellation priority"
+                expected_error,
+                "only a committed Task may survive the interruption"
             );
         }
     }
@@ -25509,13 +25764,64 @@ IFS= read -r end
     #[cfg(feature = "tasks")]
     #[test]
     fn proxy_final_tool_body_task_cancellation_positive() {
-        proxy_final_tool_body_task_cancellation_probe(true);
+        proxy_final_tool_body_task_cancellation_probe(true, false);
     }
 
     #[cfg(feature = "tasks")]
     #[test]
     fn proxy_final_tool_body_task_cancellation_planted_negative() {
-        proxy_final_tool_body_task_cancellation_probe(false);
+        proxy_final_tool_body_task_cancellation_probe(false, false);
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn proxy_final_tool_body_revocation_preserves_only_committed_tasks() {
+        for task_terminal in [false, true] {
+            proxy_final_tool_body_task_cancellation_probe(task_terminal, true);
+        }
+
+        // If the previous poll was pending, only a still-authorized caller
+        // gets the final poll to collect a concurrently committed Task.
+        for revoke in [false, true] {
+            let verification = McpRequestCancellation::new();
+            let ctx = McpContext::new(Cx::for_testing(), 497)
+                .with_auth(binding_owner(1).with_verification_cancellation(verification.clone()));
+            let mut polls = 0;
+            let result = block_on(async {
+                let body = std::future::poll_fn(|_| {
+                    polls += 1;
+                    if polls == 1 {
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok(CoreResult::Final(FinalCoreResult::ToolsCallTask {
+                        result: final_task_relay_result(),
+                    })))
+                });
+                let mut wait = Box::pin(super::await_proxy_final_tool_body_or_cancellation(
+                    &ctx, body, true,
+                ));
+                std::future::poll_fn(|task_cx| {
+                    assert!(wait.as_mut().poll(task_cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(ctx.request_cancellation().cancel());
+                if revoke {
+                    assert!(verification.cancel());
+                }
+                wait.await
+            });
+            if revoke {
+                assert_eq!(result.unwrap_err().code, McpErrorCode::ResourceForbidden);
+                assert_eq!(polls, 1);
+            } else {
+                assert!(matches!(
+                    result.unwrap(),
+                    CoreResult::Final(FinalCoreResult::ToolsCallTask { .. })
+                ));
+                assert_eq!(polls, 2);
+            }
+        }
     }
 
     fn proxy_modern_http_server_cancellation_probe(server_cancel: bool) {
@@ -25598,6 +25904,48 @@ IFS= read -r end
     #[test]
     fn proxy_modern_http_cancelled_progress_planted_negative() {
         proxy_modern_http_cancelled_progress_probe(true);
+    }
+
+    #[test]
+    fn proxy_modern_http_progress_rechecks_authority_between_events() {
+        for retire in [false, true] {
+            let revoke = McpRequestCancellation::new();
+            let context = McpContext::new(Cx::for_testing(), 499)
+                .with_auth(binding_owner(1).with_verification_cancellation(revoke.clone()));
+            let mut observed = Vec::new();
+            for progress in ["1.20e+4", "12001.0"] {
+                let wire = format!(
+                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":2,"progress":{progress}}}}}"#
+                );
+                let JsonRpcMessage::Request(request) =
+                    decode_strict_jsonrpc_message(wire.as_bytes(), 4096).unwrap()
+                else {
+                    panic!("fixture must be a notification");
+                };
+                let result = forward_modern_progress_notification(
+                    wire.as_bytes(),
+                    &request,
+                    &mut |params| {
+                        observed.push(params.progress.as_str().to_owned());
+                        if retire && observed.len() == 1 {
+                            assert!(revoke.cancel());
+                        }
+                    },
+                    Some(&context),
+                );
+                if retire && progress == "12001.0" {
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::ResourceForbidden);
+                } else {
+                    result.unwrap();
+                }
+            }
+            context.ensure_live().unwrap();
+            if retire {
+                assert_eq!(observed, ["1.20e+4"]);
+            } else {
+                assert_eq!(observed, ["1.20e+4", "12001.0"]);
+            }
+        }
     }
 
     fn proxy_wait_final_poll_quota_probe(allowed: bool) {
@@ -36633,12 +36981,12 @@ expect_request notifications/initialized '' absent
     }
 
     #[cfg(feature = "legacy-2024-11-05")]
-    #[test]
-    fn proxy_legacy_http_terminal_survives_cancellation_from_retained_progress() {
+    fn legacy_http_retained_progress_probe(revoke: bool) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CancelFromProgress {
             cancellation: fastmcp_core::McpRequestCancellation,
+            revoke: Option<McpRequestCancellation>,
             seen: AtomicUsize,
         }
         impl NotificationSender for CancelFromProgress {
@@ -36646,6 +36994,9 @@ expect_request notifications/initialized '' absent
                 assert_eq!(value, 1.0);
                 self.seen.fetch_add(1, Ordering::SeqCst);
                 assert!(self.cancellation.cancel());
+                if let Some(revoke) = &self.revoke {
+                    assert!(revoke.cancel());
+                }
             }
         }
         fn accept(listener: &TcpListener, deadline: std::time::Instant) -> TcpStream {
@@ -36729,8 +37080,10 @@ expect_request notifications/initialized '' absent
                 ClientCapabilities::default(),
             ));
             let cancellation = fastmcp_core::McpRequestCancellation::new();
+            let verification = McpRequestCancellation::new();
             let capture = Arc::new(CancelFromProgress {
                 cancellation: cancellation.clone(),
+                revoke: revoke.then(|| verification.clone()),
                 seen: AtomicUsize::new(0),
             });
             let ctx = McpContext::with_progress(
@@ -36741,7 +37094,8 @@ expect_request notifications/initialized '' absent
                     Arc::clone(&capture) as Arc<dyn NotificationSender>,
                 ),
             )
-            .with_request_cancellation(cancellation.clone());
+            .with_request_cancellation(cancellation.clone())
+            .with_auth(binding_owner(1).with_verification_cancellation(verification));
             let result = if asynchronous {
                 poll_on_cx(
                     &cx,
@@ -36749,15 +37103,32 @@ expect_request notifications/initialized '' absent
                 )
             } else {
                 proxy.call_tool_typed(&ctx, "terminal", serde_json::json!({}))
+            };
+            if revoke {
+                assert_eq!(result.unwrap_err().code, McpErrorCode::ResourceForbidden);
+            } else {
+                let terminal = result.expect("an owned HTTP terminal wins cancellation");
+                let body: serde_json::Value =
+                    serde_json::from_str(&terminal.encode().unwrap()).unwrap();
+                assert_eq!(body["content"][0]["text"], "owned terminal");
             }
-            .expect("an owned HTTP terminal wins cancellation from retained progress");
-            let body: serde_json::Value = serde_json::from_str(&result.encode().unwrap()).unwrap();
-            assert_eq!(body["content"][0]["text"], "owned terminal");
             assert!(cancellation.is_cancel_requested());
             assert_eq!(capture.seen.load(Ordering::SeqCst), 1);
             done.send(()).unwrap();
             server.join().unwrap();
         }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn proxy_legacy_http_terminal_survives_cancellation_from_retained_progress() {
+        legacy_http_retained_progress_probe(false);
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn proxy_legacy_http_retained_terminal_requires_current_authority() {
+        legacy_http_retained_progress_probe(true);
     }
 
     #[cfg(feature = "legacy-2024-11-05")]

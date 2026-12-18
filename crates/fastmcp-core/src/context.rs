@@ -3212,6 +3212,17 @@ impl McpContext {
     pub fn ensure_capability_live(&self) -> crate::McpResult<()> {
         self.ensure_live()
             .map_err(|_| crate::McpError::request_cancelled())?;
+        self.ensure_terminal_authority()
+    }
+
+    /// Check the lease and both authentication verdicts for a terminal
+    /// already elected to survive request cancellation. This cannot admit
+    /// new work. Use [`Self::ensure_capability_live`] for ordinary operations.
+    #[doc(hidden)]
+    pub fn ensure_terminal_authority(&self) -> crate::McpResult<()> {
+        if !self.request_scope_is_active() {
+            return Err(crate::McpError::request_cancelled());
+        }
         if !self
             .auth
             .lock()
@@ -8318,6 +8329,43 @@ mod tests {
                 assert!(context.ensure_live().is_ok());
                 assert!(!context.cx().is_cancel_requested());
             }
+        }
+    }
+
+    #[test]
+    fn terminal_authority_requires_an_active_lease_and_current_verdicts() {
+        let identity = crate::Sha256Digest::from_bytes([31; 32]);
+        for retire_caller in [false, true] {
+            let caller = McpRequestCancellation::new();
+            let registration = McpRequestCancellation::new();
+            let owner = |signal: &McpRequestCancellation| {
+                AuthContext::with_subject("caller")
+                    .with_session_owner(identity)
+                    .with_verification_cancellation(signal.clone())
+            };
+            let (context, lease) = McpContext::new(Cx::for_testing(), 1)
+                .with_auth(owner(&caller))
+                .begin_request_scope()
+                .unwrap();
+            let retained = context.clone();
+            assert!(context.bind_route_owner(&Arc::new(owner(&registration))));
+            assert!(context.request_cancellation().cancel());
+            assert_eq!(
+                retained.ensure_capability_live().unwrap_err().code,
+                crate::McpErrorCode::RequestCancelled
+            );
+            retained.ensure_terminal_authority().unwrap();
+            let retire = if retire_caller { caller } else { registration };
+            assert!(retire.cancel());
+            assert_eq!(
+                retained.ensure_terminal_authority().unwrap_err().code,
+                crate::McpErrorCode::ResourceForbidden
+            );
+            drop(lease);
+            assert_eq!(
+                retained.ensure_terminal_authority().unwrap_err().code,
+                crate::McpErrorCode::RequestCancelled
+            );
         }
     }
 
