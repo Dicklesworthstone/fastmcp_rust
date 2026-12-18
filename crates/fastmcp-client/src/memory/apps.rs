@@ -992,6 +992,107 @@ mod tests {
     }
 
     #[test]
+    fn memory_apps_deadline_without_timer_preserves_yield_and_view_cancellation() {
+        enum Outcome {
+            Complete,
+            CancelRequest,
+            StopCaller,
+        }
+        run(|cx| async move {
+            let deadline = Cx::for_testing().now().saturating_add_nanos(60_000_000_000);
+            let budget = asupersync::Budget::new().with_deadline(deadline);
+            let cleanup = Cx::for_testing_with_budget(budget);
+            for outcome in [Outcome::Complete, Outcome::CancelRequest, Outcome::StopCaller] {
+                let caller = Cx::for_testing_with_budget(budget);
+                assert!(caller.timer_driver().is_none());
+                assert_eq!(caller.budget().deadline, Some(deadline));
+                let (mut client, mut peer, _) =
+                    connect(&cx, builder(), json!({(APPS): {}}), 81).await;
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+                let mut host = client
+                    .mcp_apps_wire_host(&cleanup, transport, configuration())
+                    .unwrap();
+                host.bind_server_catalogs(catalog_binding(), true).unwrap();
+                activate(&mut host, &mut view, &cx).await;
+                assert!(matches!(
+                    host.process_next(&caller).await,
+                    Err(McpAppsHostError::TimerUnavailable)
+                ));
+
+                queue_ready_burst(&mut peer, &cx).await;
+                let payload = json!({"resources": [], "ttlMs": 0, "cacheScope": "private"});
+                let mut page = payload.clone();
+                page["resultType"] = json!("complete");
+                respond(&mut peer, &cx, 2, page).await;
+                enqueue(&mut view, &cx, "page", "resources/list", json!({})).await;
+                let mut drive = Box::pin(host.process_next(&caller));
+                poll_pending(&mut drive).await;
+                match outcome {
+                    Outcome::Complete => {}
+                    Outcome::CancelRequest => cancel_view(&mut view, &cx, "page").await,
+                    Outcome::StopCaller => caller.set_cancel_requested(true),
+                }
+                let result = drive.await;
+                if matches!(outcome, Outcome::StopCaller) {
+                    assert!(matches!(
+                        result,
+                        Err(McpAppsHostError::Core(error))
+                            if error.code == fastmcp_core::McpErrorCode::RequestCancelled
+                    ));
+                    assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Closed);
+                } else {
+                    result.unwrap();
+                    assert_eq!(host.lifecycle(), McpAppsBridgeLifecycle::Active);
+                }
+                let sent = next_request(&mut peer, &cx).await;
+                assert_eq!(sent.id, Some(RequestId::Number(2)));
+                assert_eq!(sent.method, "resources/list");
+                if matches!(outcome, Outcome::Complete) {
+                    let response = view_response(&mut view, &cx).await;
+                    assert_eq!(response["id"], "page");
+                    assert_eq!(response["result"], payload);
+                } else {
+                    let stop = next_request(&mut peer, &cx).await;
+                    assert_eq!(stop.method, "notifications/cancelled");
+                    assert!(stop.id.is_none());
+                    assert_eq!(stop.params.unwrap(), json!({"requestId": 2}));
+                }
+
+                // Reuse the ID on a live View, or the shared client alone
+                // after disconnect. The abandoned page cannot claim either.
+                let prompts = json!({"prompts": [], "ttlMs": 0, "cacheScope": "private"});
+                let mut fresh = prompts.clone();
+                fresh["resultType"] = json!("complete");
+                respond(&mut peer, &cx, 3, fresh).await;
+                if matches!(outcome, Outcome::StopCaller) {
+                    drop(host);
+                    let token = McpRequestCancellation::new();
+                    let result = client
+                        .request_core(&cx, &token, "prompts/list", json!({}))
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        result,
+                        CoreResult::Final(FinalCoreResult::PromptsList { .. })
+                    ));
+                } else {
+                    let response =
+                        request(&mut host, &mut view, &caller, "page", "prompts/list", json!({}))
+                            .await;
+                    assert_eq!(response["result"], prompts);
+                    drop(host);
+                }
+                let sent = next_request(&mut peer, &cx).await;
+                assert_eq!(sent.id, Some(RequestId::Number(3)));
+                assert_eq!(sent.method, "prompts/list");
+                assert_drained_burst(&mut client);
+                client.close(&cx).unwrap();
+                assert!(peer.recv_async(&cx).await.is_err());
+            }
+        });
+    }
+
+    #[test]
     fn memory_apps_public_host_yields_only_for_its_own_ready_driver() {
         run(|cx| async move {
             let caller = Cx::for_testing();

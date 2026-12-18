@@ -12,7 +12,7 @@ use super::{
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -39,13 +39,16 @@ type NativeWriter = AsyncStdioSendHalf<Box<dyn AsyncWrite + Unpin + Send>>;
 // Both halves are polled serially by the same connection driver.
 struct NativeInput<R> {
     reader: R,
-    state: Arc<NativeInputState>,
+    state: Arc<NativeState>,
 }
 
 #[derive(Default)]
-struct NativeInputState {
+pub(super) struct NativeState {
     partial_document: AtomicBool,
     read_pending: AtomicBool,
+    // A codec yield can race a ready frame on the other half. Only the
+    // driver that actually suspends may propagate it to an enclosing wait.
+    codec_yields: AtomicU64,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for NativeInput<R> {
@@ -95,13 +98,13 @@ impl PublicationObservation {
 
 pub(super) enum ClientReceiver {
     Memory(MemoryRecvHalf),
-    Stdio(NativeReader),
+    Stdio(NativeReader, Arc<NativeState>),
     Closed,
 }
 
 pub(super) struct StdioClientSender {
     writer: Option<NativeWriter>,
-    input: Arc<NativeInputState>,
+    input: Arc<NativeState>,
     staged: Option<JsonRpcMessage>,
     control: Option<PendingControlWrite>,
 }
@@ -175,7 +178,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let input = Arc::new(NativeInputState::default());
+    let input = Arc::new(NativeState::default());
     let reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(NativeInput {
         reader,
         state: Arc::clone(&input),
@@ -183,7 +186,7 @@ where
     let writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(writer);
     let (receiver, sender) = AsyncStdioTransport::from_io(reader, writer).into_split();
     (
-        ClientReceiver::Stdio(receiver),
+        ClientReceiver::Stdio(receiver, Arc::clone(&input)),
         ClientSender::Stdio(Box::new(StdioClientSender {
             writer: Some(sender),
             input,
@@ -195,7 +198,7 @@ where
 
 impl ClientReceiver {
     pub(super) fn has_buffered_stdio_frame(&self) -> bool {
-        matches!(self, Self::Stdio(reader) if reader.can_recv_without_io())
+        matches!(self, Self::Stdio(reader, _) if reader.can_recv_without_io())
     }
 
     // Memory delivers whole frames. Native stdio can suspend mid-frame or
@@ -203,7 +206,7 @@ impl ClientReceiver {
     pub(super) fn idle_after_pending(&self) -> bool {
         match self {
             Self::Memory(receiver) => !receiver.is_closed(),
-            Self::Stdio(receiver) => receiver.last_read_was_idle(),
+            Self::Stdio(receiver, _) => receiver.last_read_was_idle(),
             Self::Closed => false,
         }
     }
@@ -216,7 +219,9 @@ impl ClientReceiver {
     ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
         let frame = match self {
             Self::Memory(receiver) => receiver.recv_with_source_async(cx).await,
-            Self::Stdio(receiver) => receiver.recv_with_source_async(cx).await,
+            Self::Stdio(receiver, state) => {
+                receiver.recv_with_source_driven(cx, &state.codec_yields).await
+            }
             Self::Closed => Err(TransportError::Closed),
         }?;
         Ok((frame, Instant::now()))
@@ -233,6 +238,19 @@ impl ClientReceiver {
 }
 
 impl ClientSender {
+    pub(super) fn receive_source<'a>(
+        &'a self,
+        executor: &'a MemoryExecutor,
+        batch: &'a DriveBatch,
+    ) -> TurnSource<'a> {
+        match self {
+            Self::Memory(_) => TurnSource::Transport(executor),
+            Self::Stdio(stdio) => {
+                TurnSource::Stdio(executor, &stdio.input.codec_yields, Some(batch))
+            }
+        }
+    }
+
     /// Application requests and automatic replies share the same document
     /// ceiling for the lifetime of this sender.
     pub(super) fn outbound_codec(&self) -> Codec {
@@ -379,6 +397,7 @@ impl ClientSender {
                     cx,
                     cancellation,
                     deadline,
+                    batch,
                 )
                 .await?
             {
@@ -398,6 +417,7 @@ impl ClientSender {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         deadline: Instant,
+        batch: &DriveBatch,
     ) -> McpResult<bool> {
         let Self::Stdio(stdio) = self else {
             return Err(McpError::internal_error(
@@ -405,7 +425,10 @@ impl ClientSender {
             ));
         };
         let StdioClientSender {
-            writer, control, ..
+            writer,
+            control,
+            input,
+            ..
         } = &mut **stdio;
         let pending = if let Some(pending) = control {
             pending
@@ -434,6 +457,7 @@ impl ClientSender {
             let origin = cx.clone();
             let original_cancellation = cancellation.clone();
             let retained_executor = executor.clone();
+            let state = Arc::clone(input);
             // Each attempt retains its caller until it returns the writer.
             // The original control deadline also survives a zero-byte retry.
             let writing = CallerContextFuture::new(cx, async move {
@@ -443,12 +467,18 @@ impl ClientSender {
                     complete: false,
                 };
                 let result = async {
-                    let mut sending = pin!(guard.writer.send_async(&origin, &message));
+                    let mut sending = pin!(guard.writer.send_driven(
+                        &origin,
+                        &message,
+                        &state.codec_yields,
+                        || {},
+                        || {},
+                    ));
                     loop {
                         if let Some(result) = wait_turn(
                             &origin,
                             &original_cancellation,
-                            TurnSource::Transport(&guard.executor),
+                            TurnSource::Stdio(&guard.executor, &state.codec_yields, None),
                             Some(control_deadline),
                             sending.as_mut(),
                         )
@@ -488,7 +518,7 @@ impl ClientSender {
             wait_turn(
                 cx,
                 cancellation,
-                TurnSource::Transport(executor),
+                TurnSource::Stdio(executor, &input.codec_yields, Some(batch)),
                 driver_deadline,
                 progress.as_mut(),
             )
@@ -607,9 +637,10 @@ impl ClientSender {
             // it would abandon a partially written line and poison framing.
             let started = AtomicBool::new(false);
             let line_written = AtomicBool::new(false);
-            let mut sending = pin!(guard.writer.send_async_with_write_observers(
+            let mut sending = pin!(guard.writer.send_driven(
                 cx,
                 message,
+                &input.codec_yields,
                 || {
                     started.store(true, Ordering::Relaxed);
                     if let Submission::Tracked(observation) = publication {
@@ -689,7 +720,7 @@ impl ClientSender {
                 match wait_turn(
                     cx,
                     cancellation,
-                    TurnSource::Transport(executor),
+                    TurnSource::Stdio(executor, &input.codec_yields, Some(batch)),
                     Some(deadline),
                     progress.as_mut(),
                 )

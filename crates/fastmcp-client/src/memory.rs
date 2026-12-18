@@ -70,6 +70,8 @@ pub use subscriptions::{MemorySubscriptionEvent, MemorySubscriptionExecution};
 /// futures. Dropping a send before its first accepted byte preserves siblings;
 /// abandoning a partial frame closes the connection and releases all owners.
 /// Response clocks start only after the complete outgoing frame is flushed.
+/// Ready reads and short writes can span several executor turns without a
+/// timer. Waiting on a stalled peer requires the caller's timer driver.
 pub type AsyncStdioClient = MemoryClient;
 /// Configuration shared by native stdio and bounded memory clients.
 pub type AsyncStdioClientBuilder = MemoryClientBuilder;
@@ -2189,6 +2191,7 @@ impl MemoryClient {
                         cx,
                         cancellation,
                         Instant::now() + SEND_ADMISSION_TIMEOUT,
+                        io.drive_batch,
                     )
                     .await
                     .map(|_| ());
@@ -2229,6 +2232,7 @@ impl MemoryClient {
                 None => {}
             }
         } else {
+            let source = io.sender.receive_source(executor, io.drive_batch);
             let mut receiving = pin!(io.receiver.recv_with_source_async(cx));
             let mut progress = pin!(poll_fn(|task| {
                 if let Poll::Ready(frame) = receiving.as_mut().poll(task) {
@@ -2240,15 +2244,7 @@ impl MemoryClient {
                     Err(error) => Poll::Ready(Err(error)),
                 }
             }));
-            match wait_turn(
-                cx,
-                cancellation,
-                TurnSource::Transport(executor),
-                None,
-                progress.as_mut(),
-            )
-            .await?
-            {
+            match wait_turn(cx, cancellation, source, None, progress.as_mut()).await? {
                 Some(Ok(Some(Ok(frame)))) => {
                     admit_frame(executor, io.subscriptions, cx, frame)?;
                 }
@@ -2394,6 +2390,9 @@ async fn reserve_capacity<'a>(
 
 enum TurnSource<'a> {
     Transport(&'a MemoryExecutor),
+    // A retained control has its own inner deadline. Only the outer turn
+    // knows whether both halves suspended and can credit the driver batch.
+    Stdio(&'a MemoryExecutor, &'a AtomicU64, Option<&'a DriveBatch>),
     Catalog(&'a crate::OperationWait),
 }
 
@@ -2408,12 +2407,13 @@ async fn wait_turn<F: Future>(
     deadline: Option<Instant>,
     mut operation: Pin<&mut F>,
 ) -> McpResult<Option<F::Output>> {
-    let (transport, wait) = match source {
-        TurnSource::Transport(executor) => (Some(executor), &crate::OperationWait::External),
-        TurnSource::Catalog(wait) => (None, wait),
+    let transport = match source {
+        TurnSource::Transport(executor) | TurnSource::Stdio(executor, ..) => Some(executor),
+        TurnSource::Catalog(_) => None,
     };
     let mut cancelled = pin!(cancellation.cancelled());
     let mut timer = None;
+    let mut yielded_since = None;
     poll_fn(|task| {
         if let Err(error) = checkpoint(cx, cancellation) {
             return Poll::Ready(Err(error));
@@ -2431,7 +2431,15 @@ async fn wait_turn<F: Future>(
         }
         // Ready is an atomic channel commitment. Never turn it into a local
         // cancellation after publication or after consuming an ingress frame.
-        let (result, yielded) = wait.poll(operation.as_mut(), task);
+        let (result, yielded) = match source {
+            TurnSource::Transport(_) => (operation.as_mut().poll(task), false),
+            TurnSource::Catalog(wait) => wait.poll(operation.as_mut(), task),
+            TurnSource::Stdio(_, yields, _) => {
+                let before = yields.load(Ordering::Relaxed);
+                let result = operation.as_mut().poll(task);
+                (result, before != yields.load(Ordering::Relaxed))
+            }
+        };
         if let Poll::Ready(result) = result {
             return Poll::Ready(Ok(Some(result)));
         }
@@ -2439,23 +2447,32 @@ async fn wait_turn<F: Future>(
             || !cx.capabilities().time
             || Cx::current().is_some_and(|ambient| !ambient.capabilities().time)
         {
-            if yielded {
-                return Poll::Pending;
+            if !yielded {
+                return Poll::Ready(Err(McpError::invalid_params(
+                    "Pending memory client execution requires caller time capability and \
+                     timer driver",
+                )));
             }
-            return Poll::Ready(Err(McpError::invalid_params(
-                "Pending memory client execution requires caller time capability and timer driver",
-            )));
+            // A stream of blank lines can yield forever without completing a
+            // frame. Give the owner its normal maintenance turn even here.
+            if yielded_since.get_or_insert_with(Instant::now).elapsed() >= CHECKPOINT_INTERVAL {
+                return Poll::Ready(Ok(None));
+            }
+        } else {
+            let delay = deadline.map_or(CHECKPOINT_INTERVAL, |deadline| {
+                CHECKPOINT_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
+            });
+            let delay = cx.budget().deadline.map_or(delay, |deadline| {
+                delay.min(Duration::from_nanos(deadline.duration_since(cx.now())))
+            });
+            let _current = Cx::set_current(Some(cx.clone()));
+            let timer = timer.get_or_insert_with(|| asupersync::time::sleep(cx.now(), delay));
+            if Pin::new(timer).poll(task).is_ready() {
+                return Poll::Ready(Ok(None));
+            }
         }
-        let delay = deadline.map_or(CHECKPOINT_INTERVAL, |deadline| {
-            CHECKPOINT_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
-        });
-        let delay = cx.budget().deadline.map_or(delay, |deadline| {
-            delay.min(Duration::from_nanos(deadline.duration_since(cx.now())))
-        });
-        let _current = Cx::set_current(Some(cx.clone()));
-        let timer = timer.get_or_insert_with(|| asupersync::time::sleep(cx.now(), delay));
-        if Pin::new(timer).poll(task).is_ready() {
-            return Poll::Ready(Ok(None));
+        if yielded && let TurnSource::Stdio(_, _, Some(batch)) = source {
+            batch.yields.fetch_add(1, Ordering::Relaxed);
         }
         Poll::Pending
     })

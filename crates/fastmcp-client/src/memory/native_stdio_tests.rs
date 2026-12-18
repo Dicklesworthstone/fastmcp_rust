@@ -707,6 +707,185 @@ fn async_stdio_catalog_yields_without_time_authority_only_for_ready_input() {
 }
 
 #[test]
+fn async_stdio_timerless_short_write_distinguishes_a_ready_remainder_from_a_stall() {
+    run(|cx| async move {
+        let caller = timerless_caller();
+        assert!(caller.timer_driver().is_none());
+        for stalled in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let token = McpRequestCancellation::new();
+            let before = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.next_write_limit = Some(7);
+                wire.write_budget = stalled.then_some(7);
+                wire.reply_on_delimiter = Some(format!(
+                    "{}\n",
+                    serde_json::json!({"jsonrpc":"2.0","id":2,"result":tools()}),
+                ));
+                wire.output.len()
+            };
+            let params = fastmcp_protocol::ListToolsParams::default();
+            let mut waiting = Box::pin(client.list_all_tools(&caller, &token, params));
+            assert!(poll_once(waiting.as_mut()).await.is_pending());
+            assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
+            peer.assert_handles_dropped(false);
+            let result = waiting.await;
+            if stalled {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains("timer driver"));
+                peer.assert_handles_dropped(true);
+                assert!(client.is_closed());
+                peer.resume();
+                assert!(client.list_tools(&cx, &token, None).await.is_err());
+                assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
+            } else {
+                assert_eq!(result.unwrap().pages().len(), 1);
+                assert!(matches!(
+                    peer.messages().as_slice(),
+                    [_, JsonRpcMessage::Request(sent)]
+                        if sent.method == "tools/list" && sent.id == Some(RequestId::Number(2))
+                ));
+                assert_eq!(peer.0.lock().unwrap().completed_flushes, 2);
+                assert!(!client.is_closed());
+            }
+        }
+    });
+}
+
+fn timerless_caller() -> Cx {
+    let deadline = Cx::for_testing().now().saturating_add_nanos(60_000_000_000);
+    Cx::for_testing_with_budget(asupersync::Budget::new().with_deadline(deadline))
+}
+
+#[test]
+fn async_stdio_timerless_catalog_requires_time_only_after_ready_chunks() {
+    run(|cx| async move {
+        let caller = timerless_caller();
+        for missing in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut reply = " ".repeat(80 * 1024);
+            reply.push('\n');
+            if !missing {
+                let result = serde_json::json!({"jsonrpc":"2.0","id":2,"result":tools()});
+                reply.push_str(&result.to_string());
+                reply.push('\n');
+            }
+            peer.0.lock().unwrap().reply_on_delimiter = Some(reply);
+            let params = fastmcp_protocol::ListToolsParams::default();
+            let mut waiting = Box::pin(client.list_all_tools(&caller, &token, params));
+            assert!(poll_once(waiting.as_mut()).await.is_pending());
+            assert!(!peer.0.lock().unwrap().input.is_empty());
+            let result = waiting.await;
+            assert!(peer.0.lock().unwrap().input.is_empty());
+            if missing {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains("timer driver"));
+                client.flush_deferred_controls(&caller).await.unwrap();
+                assert!(matches!(
+                    peer.messages().as_slice(),
+                    [_, _, JsonRpcMessage::Request(sent)]
+                        if sent.method == "notifications/cancelled"
+                            && sent.params.as_ref().unwrap()["requestId"] == 2
+                ));
+            } else {
+                let catalog = result.unwrap();
+                assert_eq!(catalog.pages().len(), 1);
+                assert_eq!(catalog.item_count(), 0);
+                assert_eq!(peer.messages().len(), 2);
+            }
+            assert!(!client.is_closed());
+            assert_eq!(client.next_id, 3);
+        }
+    });
+}
+
+#[test]
+fn async_stdio_timerless_control_keeps_its_yield_across_a_transient_interruption() {
+    run(|cx| async move {
+        let caller = timerless_caller();
+        for failure in [io::ErrorKind::Interrupted, io::ErrorKind::BrokenPipe] {
+            let (mut client, peer) = connect(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut owner = client
+                .execute_core(&caller, &token, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            client.cancel(&caller, &mut owner).unwrap();
+            let before = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.next_write_failure = Some(Err(failure.into()));
+                wire.next_write_limit = Some(7);
+                wire.output.len()
+            };
+            let mut flushing = Box::pin(client.flush_deferred_controls(&caller));
+            if failure == io::ErrorKind::BrokenPipe {
+                assert_eq!(flushing.await.unwrap_err().code, McpErrorCode::InternalError);
+                assert!(client.is_closed());
+                peer.assert_handles_dropped(true);
+                assert_eq!(peer.0.lock().unwrap().output.len(), before);
+                continue;
+            }
+            assert!(poll_once(flushing.as_mut()).await.is_pending());
+            assert_eq!(peer.0.lock().unwrap().output.len(), before);
+            assert!(poll_once(flushing.as_mut()).await.is_pending());
+            assert_eq!(peer.0.lock().unwrap().output.len(), before + 7);
+            flushing.await.unwrap();
+            assert!(matches!(
+                peer.messages().as_slice(),
+                [_, _, JsonRpcMessage::Request(sent)]
+                    if sent.method == "notifications/cancelled"
+                        && sent.params.as_ref().unwrap()["requestId"] == 2
+            ));
+            assert!(!client.executor.has_external_controls(&caller).unwrap());
+            assert!(!client.is_closed());
+        }
+    });
+}
+
+#[test]
+fn async_stdio_timerless_proxy_finishes_an_ingress_probe_before_writing() {
+    run(|cx| async move {
+        let caller = timerless_caller();
+        for cancel in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let token = McpRequestCancellation::new();
+            peer.input(&" ".repeat(80 * 1024));
+            peer.input("\n");
+            peer.input(&log_frame("queued"));
+            let mut sending = Box::pin(proxy_list(&caller, &mut client, &token));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            assert_eq!(peer.messages().len(), 1);
+            if cancel {
+                token.cancel();
+                assert_eq!(
+                    sending.await.unwrap_err().code,
+                    McpErrorCode::RequestCancelled
+                );
+                assert_eq!(peer.messages().len(), 1);
+                assert_eq!(client.next_id, 2);
+                assert!(client.executor.pending_records().is_empty());
+            } else {
+                let mut owner = sending.await.unwrap();
+                assert_eq!(owner.request_id(), &RequestId::Number(2));
+                assert_eq!(peer.messages().len(), 2);
+                let retained = client.take_server_notifications();
+                assert_eq!(retained.len(), 1);
+                assert_eq!(retained[0].params.as_ref().unwrap()["data"], "queued");
+                peer.result(2, tools());
+                assert!(matches!(
+                    final_result(&caller, &mut client, &mut owner).await,
+                    CoreResult::Final(FinalCoreResult::ToolsList { .. })
+                ));
+            }
+            peer.assert_handles_dropped(false);
+        }
+    });
+}
+
+#[test]
 fn async_stdio_client_yields_to_cancellation_before_a_busy_peer_finishes() {
     run(|cx| async move {
         for cancel in [false, true] {

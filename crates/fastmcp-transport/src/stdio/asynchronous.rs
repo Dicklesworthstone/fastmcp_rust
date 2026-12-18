@@ -9,7 +9,7 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use asupersync::Cx;
@@ -175,17 +175,37 @@ fn ambient_capability_ceiling() -> CapMask {
     ceiling
 }
 
-/// Poll under the exact caller context, including its cancellation registration
-/// and timer driver. A silent peer does not need to generate an I/O wakeup for
-/// cancellation, a deadline, or the opposite half's terminal state to win.
+#[derive(Clone, Copy)]
+enum IoWait<'a> {
+    Standalone,
+    Shutdown,
+    // The enclosing driver checks the caller deadline and arms one timer
+    // across both directions. Report only wakes scheduled by this codec.
+    Driven(&'a AtomicU64),
+}
+
+impl IoWait<'_> {
+    fn record_yield(self) {
+        if let Self::Driven(yields) = self {
+            yields.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Poll under the exact caller context. Even a driven operation retains
+/// its own checkpoints, cancellation registration and sibling-close wake.
 async fn await_io<T>(
     cx: &Cx,
     terminal: &Terminal,
-    closing: bool,
+    wait: IoWait<'_>,
     mut operation: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Result<T, TransportError> {
     stdio_checkpoint(cx)?;
-    let deadline = cx.budget().deadline;
+    let closing = matches!(wait, IoWait::Shutdown);
+    let deadline = match wait {
+        IoWait::Standalone | IoWait::Shutdown => cx.budget().deadline,
+        IoWait::Driven(_) => None,
+    };
     let mut timeout = deadline.map(|deadline| Box::pin(Sleep::new(deadline)));
     // Keep the sender alive: this channel observes only the receiver's public
     // Cx cancellation registration and never carries an application value.
@@ -242,6 +262,7 @@ async fn await_io<T>(
                 // A transient OS interruption consumes no bytes. Retry in a
                 // later turn, with another checkpoint, instead of losing a
                 // retained prefix or spinning inside this executor poll.
+                wait.record_yield();
                 task.waker().wake_by_ref();
             }
             Poll::Ready(result) => {
@@ -298,6 +319,7 @@ async fn receive<R: AsyncRead + Unpin>(
     codec: &Codec,
     terminal: &Terminal,
     server_ingress: bool,
+    wait: IoWait<'_>,
 ) -> Result<ReceivedTransportFrame, TransportError> {
     state.idle_read = false;
     let mut chunks = 0;
@@ -370,7 +392,7 @@ async fn receive<R: AsyncRead + Unpin>(
             let remaining = wire_limit.saturating_sub(state.buffer.len());
             let mut bytes = [0_u8; READ_CHUNK_SIZE];
             let limit = remaining.min(bytes.len());
-            let result = await_io(cx, terminal, false, |task| {
+            let result = await_io(cx, terminal, wait, |task| {
                 let Some(reader) = reader.as_mut() else {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::NotConnected,
@@ -417,6 +439,7 @@ async fn receive<R: AsyncRead + Unpin>(
         // the last bounded read. In that case the loop must return before
         // the next read, so check the suffix just once at the turn boundary.
         if chunks == READ_TURN_CHUNKS && !state.can_recv_without_io(codec.max_message_size()) {
+            wait.record_yield();
             asupersync::runtime::yield_now().await;
             chunks = 0;
         }
@@ -451,6 +474,7 @@ async fn send<W: AsyncWrite + Unpin>(
     codec: &Codec,
     terminal: &Terminal,
     message: &JsonRpcMessage,
+    wait: IoWait<'_>,
     on_possible_write: impl FnOnce(),
     on_frame_written: impl FnOnce(),
 ) -> Result<(), TransportError> {
@@ -472,7 +496,7 @@ async fn send<W: AsyncWrite + Unpin>(
     let mut on_possible_write = Some(on_possible_write);
     let mut offset = 0;
     while offset < bytes.len() {
-        let result = await_io(cx, terminal, false, |task| {
+        let result = await_io(cx, terminal, wait, |task| {
             let Some(writer) = commit.writer.as_mut() else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -523,13 +547,14 @@ async fn send<W: AsyncWrite + Unpin>(
         }
         // Bound continuously-ready short writes per executor turn as well.
         if offset < bytes.len() {
+            wait.record_yield();
             asupersync::runtime::yield_now().await;
         }
     }
     // The peer can now see a whole line even if the flush below suspends.
     // Keep the partial-write guard armed until that flush succeeds.
     on_frame_written();
-    let result = await_io(cx, terminal, false, |task| {
+    let result = await_io(cx, terminal, wait, |task| {
         let Some(writer) = commit.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -564,7 +589,7 @@ async fn close_writer<W: AsyncWrite + Unpin>(
         started: true,
         complete: false,
     };
-    let result = await_io(cx, terminal, true, |task| {
+    let result = await_io(cx, terminal, IoWait::Shutdown, |task| {
         let Some(writer) = commit.writer.as_mut() else {
             return Poll::Ready(Ok(()));
         };
@@ -633,6 +658,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncStdioTransport<R, W> {
             &self.codec,
             &self.terminal,
             false,
+            IoWait::Standalone,
         )
         .await
     }
@@ -655,6 +681,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncStdioTransport<R, W> {
             &self.codec,
             &self.terminal,
             message,
+            IoWait::Standalone,
             || {},
             || {},
         )
@@ -745,6 +772,28 @@ impl<R: AsyncRead + Unpin> AsyncStdioRecvHalf<R> {
             &self.codec,
             &self.terminal,
             false,
+            IoWait::Standalone,
+        )
+        .await
+    }
+
+    /// Receives on a multiplexed client whose driver owns the caller timer.
+    /// The driver must check the deadline on every poll and arm its own wake
+    /// before waiting for I/O. A change in `yields` across one pending poll
+    /// indicates a codec-scheduled wake. Use a separate counter per connection.
+    pub async fn recv_with_source_driven(
+        &mut self,
+        cx: &Cx,
+        yields: &AtomicU64,
+    ) -> Result<ReceivedTransportFrame, TransportError> {
+        receive(
+            cx,
+            &mut self.reader,
+            &mut self.state,
+            &self.codec,
+            &self.terminal,
+            false,
+            IoWait::Driven(yields),
         )
         .await
     }
@@ -767,6 +816,7 @@ impl<R: AsyncRead + Unpin> AsyncStdioRecvHalf<R> {
             &self.codec,
             &self.terminal,
             true,
+            IoWait::Standalone,
         )
         .await
     }
@@ -876,6 +926,33 @@ impl<W: AsyncWrite + Unpin> AsyncStdioSendHalf<W> {
             &self.codec,
             &self.terminal,
             message,
+            IoWait::Standalone,
+            on_possible_write,
+            on_frame_written,
+        )
+        .await
+    }
+
+    /// Sends with the same observations as [`Self::send_async_with_write_observers`]
+    /// under the driver-owned deadline contract of
+    /// [`AsyncStdioRecvHalf::recv_with_source_driven`]. Short writes and
+    /// bounded interruption retries schedule their own wake and advance
+    /// `yields`. The driver must provide the timer for an actual I/O wait.
+    pub async fn send_driven(
+        &mut self,
+        cx: &Cx,
+        message: &JsonRpcMessage,
+        yields: &AtomicU64,
+        on_possible_write: impl FnOnce(),
+        on_frame_written: impl FnOnce(),
+    ) -> Result<(), TransportError> {
+        send(
+            cx,
+            &mut self.writer,
+            &self.codec,
+            &self.terminal,
+            message,
+            IoWait::Driven(yields),
             on_possible_write,
             on_frame_written,
         )
@@ -1238,6 +1315,36 @@ mod tests {
             assert_eq!(feed.polls.load(Ordering::SeqCst), expected_reads);
             assert!(!reader.can_recv_without_io());
         }
+    }
+
+    #[test]
+    fn async_stdio_driven_receive_reports_only_codec_yields() {
+        let cx = Cx::for_testing();
+        let feed = Arc::new(Feed::default());
+        let (mut reader, _writer) =
+            AsyncStdioTransport::from_io(FeedReader(Arc::clone(&feed)), Vec::<u8>::new())
+                .into_split();
+        let wakes = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let yields = AtomicU64::new(0);
+        let mut receiving = pin!(reader.recv_with_source_driven(&cx, &yields));
+        feed.push(&[b'\n'; READ_TURN_CHUNKS]);
+        assert!(poll(receiving.as_mut(), &waker).is_pending());
+        assert_eq!(yields.load(Ordering::Relaxed), 1);
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+
+        // Same future, this time parked on an empty reader. Neither an
+        // earlier yield nor the incoming data wake can count as another.
+        assert!(poll(receiving.as_mut(), &waker).is_pending());
+        assert_eq!(yields.load(Ordering::Relaxed), 1);
+        let frame = br#"{"jsonrpc":"2.0","id":2,"result":true}"#;
+        feed.push(frame);
+        feed.push(b"\n");
+        assert!(matches!(
+            poll(receiving.as_mut(), &waker),
+            Poll::Ready(Ok(received)) if received.source() == frame
+        ));
+        assert_eq!(yields.load(Ordering::Relaxed), 1);
     }
 
     #[test]

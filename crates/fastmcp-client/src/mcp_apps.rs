@@ -2528,6 +2528,7 @@ fn expire_wire_host_requests(
 /// extend an already-issued request. No thread or private runtime is created.
 async fn receive_wire_host_frame<T: McpAppsWireBridgeTransport>(
     cx: &Cx,
+    wait_deadline: Option<Time>,
     transport: &mut T,
     requests: &BTreeMap<McpAppsJsonRpcRequestId, WireHostRequest>,
     staged: &Option<StagedViewTools>,
@@ -2558,10 +2559,7 @@ async fn receive_wire_host_frame<T: McpAppsWireBridgeTransport>(
     }
     let (_sender, mut receiver) = asupersync::channel::oneshot::channel::<()>();
     let mut cancelled = pin!(receiver.recv(cx));
-    let mut caller_timer = cx
-        .budget()
-        .deadline
-        .map(|deadline| Box::pin(Sleep::new(deadline)));
+    let mut caller_timer = wait_deadline.map(|deadline| Box::pin(Sleep::new(deadline)));
     // An async trait may use a synchronous future factory. Defer that factory
     // too, so construction cannot precede the caller's authority boundary.
     let mut incoming = pin!(CallerContextFuture::new(&owner, async {
@@ -3027,6 +3025,8 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
     /// and before another frame is admitted. Dropping this drive preserves
     /// native cleanup for the next drive; it does not itself commit a View
     /// cancellation or release an outstanding View correlation.
+    /// A receive failure that abandons an already admitted request closes
+    /// the View because its terminal response can no longer be delivered.
     pub async fn process_next(&mut self, cx: &Cx) -> Result<(), McpAppsHostError> {
         CallerContextFuture::new(cx, async {
             let cleanup = self.policy.transport_cleanup().settle().await;
@@ -3090,6 +3090,7 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
             Some(frame) => frame,
             None => match receive_wire_host_frame(
                 cx,
+                cx.budget().deadline,
                 &mut self.transport,
                 &self.host_requests,
                 &self.staged_view_tools,
@@ -3501,8 +3502,12 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
                 &mut self.staged_view_tools,
                 &mut self.teardown_request,
             )?;
+            // The selected execution already guards the caller deadline. A
+            // second timer here would reject its self-waking driver yield
+            // whenever the View has no cancellation waiting.
             let mut incoming = Box::pin(receive_wire_host_frame(
                 cx,
+                None,
                 &mut self.transport,
                 &self.host_requests,
                 &self.staged_view_tools,
@@ -3531,9 +3536,10 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
                         Ok(None) => continue,
                         Err(error) => {
                             drop(execution);
-                            if matches!(error, McpAppsHostError::Transport(_)) {
-                                self.disconnect_view();
-                            }
+                            // The request was admitted and has no terminal
+                            // response or matching View cancellation. Never
+                            // leave its correlation on a reusable bridge.
+                            self.disconnect_view();
                             return Err(error);
                         }
                     };
