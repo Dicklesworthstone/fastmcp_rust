@@ -1596,6 +1596,13 @@ struct ConnectionNotification {
     observed_during: Option<u64>,
 }
 
+impl ConnectionNotification {
+    fn matches(&self, generation: u64, method: Option<&str>) -> bool {
+        self.observed_during == Some(generation)
+            && method.is_none_or(|method| self.request.method == method)
+    }
+}
+
 /// Progress and extension events share the same owner and removal paths.
 /// Keep the aggregate charge here so every retirement releases it exactly once.
 #[derive(Debug, Default)]
@@ -5973,25 +5980,32 @@ impl<T> RequestExecution<T> {
             .take(&(self.request_id.clone(), self.generation)))
     }
 
-    /// Keep earlier, later and ambiguous traffic available to the connection.
-    /// Move each retained event at most once and release only the selected
-    /// charges. The caller invokes its observer after this lock is released.
-    pub(super) fn take_observed_notifications(&mut self) -> Vec<JsonRpcRequest> {
+    /// Check for work before yielding without taking ownership of an event.
+    pub(super) fn has_observed_notification(&self, method: Option<&str>) -> bool {
+        self.state
+            .borrow()
+            .notifications
+            .messages
+            .iter()
+            .any(|(event, _)| event.matches(self.generation, method))
+    }
+
+    /// Release only the charge for the event about to reach the observer.
+    /// An error or cancellation in that callback leaves the rest in FIFO
+    /// order, including earlier, later and ambiguous connection traffic.
+    pub(super) fn pop_observed_notification(
+        &mut self,
+        method: Option<&str>,
+    ) -> Option<JsonRpcRequest> {
         let mut state = self.state.borrow_mut();
         let queue = &mut state.notifications;
-        let mut selected = Vec::new();
-        for _ in 0..queue.messages.len() {
-            let Some((event, bytes)) = queue.messages.pop_front() else {
-                break;
-            };
-            if event.observed_during == Some(self.generation) {
-                queue.bytes -= bytes;
-                selected.push(event.request);
-            } else {
-                queue.messages.push_back((event, bytes));
-            }
-        }
-        selected
+        let index = queue
+            .messages
+            .iter()
+            .position(|(event, _)| event.matches(self.generation, method))?;
+        let (event, bytes) = queue.messages.remove(index)?;
+        queue.bytes -= bytes;
+        Some(event.request)
     }
 
     /// Single-event readers must leave unread siblings charged to the executor.
@@ -9443,11 +9457,18 @@ mod tests {
         assert_eq!(executor.pending_records(), pending);
         let mut second = publish(43);
         log(203);
-        assert!(second.take_observed_notifications().is_empty());
+        assert!(second.pop_observed_notification(None).is_none());
         assert_eq!(executor.state.borrow().notifications.bytes, 806);
-        assert_eq!(sizes(first.take_observed_notifications()), [201, 202]);
+        assert!(first.has_observed_notification(None));
+        assert!(first.pop_observed_notification(Some("other")).is_none());
+        assert_eq!(executor.state.borrow().notifications.bytes, 806);
+        let one = first.pop_observed_notification(None).unwrap();
+        assert_eq!(executor.state.borrow().notifications.bytes, 605);
+        let two = first.pop_observed_notification(None).unwrap();
+        assert_eq!(sizes(vec![one, two]), [201, 202]);
         assert_eq!(executor.state.borrow().notifications.bytes, 403);
-        assert!(first.take_observed_notifications().is_empty());
+        assert!(!first.has_observed_notification(None));
+        assert!(first.pop_observed_notification(None).is_none());
         assert_eq!(sizes(executor.take_notifications()), [200, 203]);
         assert_eq!(executor.state.borrow().notifications.bytes, 0);
         assert_eq!(executor.pending_records().len(), 2);

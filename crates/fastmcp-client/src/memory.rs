@@ -113,19 +113,49 @@ struct DriveBatch {
 }
 
 impl DriveBatch {
+    const LIMIT: usize = 64;
+
     fn wait(&self) -> crate::OperationWait {
         crate::OperationWait::MemoryDriver(Arc::clone(&self.yields))
     }
 
+    async fn yield_now(&mut self) {
+        self.turns = 0;
+        // The counter is observed only around synchronous polls. It
+        // carries no data between threads and never controls admission.
+        self.yields.fetch_add(1, Ordering::Relaxed);
+        asupersync::runtime::yield_now().await;
+    }
+
     async fn before_turn(&mut self) {
-        if self.turns == 64 {
-            self.turns = 0;
-            // The counter is observed only around synchronous polls. It
-            // carries no data between threads and never controls admission.
-            self.yields.fetch_add(1, Ordering::Relaxed);
-            asupersync::runtime::yield_now().await;
+        if self.turns == Self::LIMIT {
+            self.yield_now().await;
         }
         self.turns += 1;
+    }
+
+    /// A blocked flush can accumulate many notifications before the first
+    /// wait. After either a yield or a callback, restart the owner checks.
+    /// Never hold a queue lock across user code or dequeue before a yield.
+    async fn observe_one(
+        &mut self,
+        execution: &mut RequestExecution<ExternalMemoryTransport>,
+        method: Option<&str>,
+        observer: impl FnOnce(JsonRpcRequest) -> McpResult<()>,
+    ) -> McpResult<bool> {
+        if self.turns == Self::LIMIT {
+            if !execution.has_observed_notification(method) {
+                return Ok(false);
+            }
+            self.yield_now().await;
+        } else {
+            let Some(notification) = execution.pop_observed_notification(method) else {
+                return Ok(false);
+            };
+            self.turns += 1;
+            observer(notification)?;
+        }
+        Ok(true)
     }
 }
 
@@ -1401,7 +1431,8 @@ impl MemoryClient {
     /// subscriptions can remain open. Earlier, later and ambiguous notifications
     /// stay in [`Self::take_server_notifications`]. This includes frames queued
     /// at the pre-send Memory snapshot and native lines whose prefix was read
-    /// before publication. This window cannot prove the origin of a log or
+    /// before publication. Stopping a wait leaves undelivered notifications
+    /// queued. This window cannot prove the origin of a log or
     /// extend a deadline. Hosts must hold exclusive connection custody before
     /// associating logs with a request. Concurrent executions should use
     /// [`Self::next_event`] instead.
@@ -1461,7 +1492,8 @@ impl MemoryClient {
             let maintenance = self.poll_timeouts(cx);
             // Reconcile this waiter's lifetime before yielding buffered events.
             // Cancellation cannot replace an already elected terminal outcome.
-            if checkpoint(cx, cancellation).is_err() {
+            let stopped = checkpoint(cx, cancellation).is_err();
+            if stopped {
                 let cancelled = self.io_turn(cx).executor.cancel(cx, &mut execution.inner);
                 if execution.inner.terminal_error().is_none() {
                     cancelled?;
@@ -1473,10 +1505,17 @@ impl MemoryClient {
                 let _ = self.executor.try_take_response(&mut execution.inner);
                 return Err(error);
             }
-            if let Some(observer) = on_notification.as_mut() {
-                for notification in execution.inner.take_observed_notifications() {
-                    observer(notification);
-                }
+            if !stopped
+                && let Some(observer) = on_notification.as_mut()
+                && self
+                    .drive_batch
+                    .observe_one(&mut execution.inner, None, |notification| {
+                        observer(notification);
+                        Ok(())
+                    })
+                    .await?
+            {
+                continue;
             }
             if let Some(notification) = execution.inner.pop_stream_notification() {
                 return Ok(Some(MemoryRequestEvent::Notification(notification)));
@@ -1531,7 +1570,7 @@ impl MemoryClient {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         execution: &mut MemoryExtensionExecution,
-        mut on_notification: Option<&mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send)>,
+        mut on_log: Option<&mut (dyn FnMut(JsonRpcRequest) -> McpResult<()> + Send)>,
     ) -> McpResult<Option<MemoryExtensionEvent>> {
         self.ensure_extension_owner(execution)?;
         if execution.finished {
@@ -1541,7 +1580,8 @@ impl MemoryClient {
             let maintenance = self.poll_timeouts(cx);
             // Reconcile this waiter's lifetime before yielding buffered events.
             // Cancellation cannot replace an already elected terminal outcome.
-            if checkpoint(cx, cancellation).is_err() {
+            let stopped = checkpoint(cx, cancellation).is_err();
+            if stopped {
                 let cancelled = self.io_turn(cx).executor.cancel(cx, &mut execution.inner);
                 if execution.inner.terminal_error().is_none() {
                     cancelled?;
@@ -1552,10 +1592,14 @@ impl MemoryClient {
                 let _ = self.executor.try_take_response(&mut execution.inner);
                 return Err(error);
             }
-            if let Some(observer) = on_notification.as_mut() {
-                for notification in execution.inner.take_observed_notifications() {
-                    observer(notification)?;
-                }
+            if !stopped
+                && let Some(observer) = on_log.as_mut()
+                && self
+                    .drive_batch
+                    .observe_one(&mut execution.inner, Some("notifications/message"), observer)
+                    .await?
+            {
+                continue;
             }
             if let Some(notification) = execution.inner.pop_stream_notification() {
                 return Ok(Some(MemoryExtensionEvent::Notification(notification)));
@@ -3137,6 +3181,71 @@ mod tests {
             assert_eq!(retained.len(), 1);
             assert_eq!(retained[0].params.as_ref().unwrap()["data"], "earlier");
             assert!(client.take_server_notifications().is_empty());
+        });
+    }
+
+    #[test]
+    fn memory_observer_cancellation_precedes_buffered_progress() {
+        run(|cx| async move {
+            for stop in [false, true] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let live = McpRequestCancellation::new();
+                let mut owner = client
+                    .execute_core(
+                        &cx,
+                        &live,
+                        "tools/call",
+                        json!({"name":"work","arguments":{},"_meta":{"progressToken":"owned"}}),
+                    )
+                    .await
+                    .unwrap();
+                receive(&cx, &mut peer, "tools/call", Some(2)).await;
+                for (method, params) in [
+                    ("notifications/message", json!({"level":"info","data":"log"})),
+                    (
+                        "notifications/progress",
+                        json!({"progressToken":"owned","progress":1}),
+                    ),
+                ] {
+                    let notice = JsonRpcRequest::notification(method, Some(params));
+                    peer.send_async(&cx, &JsonRpcMessage::Request(notice))
+                        .await
+                        .unwrap();
+                    client.drive_once(&cx, &live).await.unwrap();
+                }
+                let waiter = McpRequestCancellation::new();
+                let mut logs = Vec::new();
+                let event = client
+                    .next_event_with_server_notifications(&cx, &waiter, &mut owner, &mut |notice| {
+                        logs.push(notice.params.unwrap()["data"].clone());
+                        if stop {
+                            waiter.cancel();
+                        }
+                    })
+                    .await;
+                assert_eq!(logs, [json!("log")]);
+                if stop {
+                    assert_eq!(event.unwrap_err().code, McpErrorCode::RequestCancelled);
+                    client.flush_deferred_controls(&cx).await.unwrap();
+                    let cancel = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+                    assert_eq!(cancel.params.unwrap()["requestId"], 2);
+                } else {
+                    assert!(matches!(
+                        event.unwrap(),
+                        Some(MemoryRequestEvent::Notification(notice))
+                            if notice.params.as_ref().unwrap()["progress"] == 1
+                    ));
+                    peer.send_async(&cx, &response(2, complete())).await.unwrap();
+                    assert!(matches!(
+                        client.next_event(&cx, &live, &mut owner).await.unwrap(),
+                        Some(MemoryRequestEvent::Result(_))
+                    ));
+                }
+                let again = client.next_event(&cx, &live, &mut owner).await.unwrap();
+                assert!(again.is_none());
+                assert!(client.take_server_notifications().is_empty());
+                assert!(!client.is_closed());
+            }
         });
     }
 

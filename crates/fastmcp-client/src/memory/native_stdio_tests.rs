@@ -2513,6 +2513,112 @@ fn async_stdio_observer_excludes_early_and_late_logs_during_flush() {
 }
 
 #[test]
+fn async_stdio_observer_stop_preserves_undelivered_logs_and_elected_results() {
+    run(|cx| async move {
+        // A pending call still watches its original owner. Once the result
+        // wins, only the current waiter can stop delivery of the queued logs.
+        for (elected, cancel_origin) in [(false, false), (false, true), (true, false)] {
+            let (mut client, peer) = connect(&cx).await;
+            let origin = McpRequestCancellation::new();
+            peer.0.lock().unwrap().hold_flush = true;
+            let mut sending =
+                Box::pin(client.execute_core(&cx, &origin, "tools/list", serde_json::json!({})));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            peer.input(&log_frame("first"));
+            peer.input(&log_frame("second"));
+            if elected {
+                peer.result(2, tools());
+            }
+            peer.input(&log_frame("third"));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            assert!(peer.0.lock().unwrap().input.is_empty());
+            peer.resume();
+            let mut owner = sending.await.unwrap();
+            let waiter = McpRequestCancellation::new();
+            let stop = if cancel_origin { &origin } else { &waiter };
+            let mut observed = Vec::new();
+            let event = client
+                .next_event_with_server_notifications(&cx, &waiter, &mut owner, &mut |notice| {
+                    observed.push(notice.params.unwrap()["data"].clone());
+                    stop.cancel();
+                })
+                .await;
+            assert_eq!(observed, ["first"]);
+            let retained: Vec<_> = client
+                .take_server_notifications()
+                .into_iter()
+                .map(|notice| notice.params.unwrap()["data"].clone())
+                .collect();
+            assert_eq!(retained, ["second", "third"]);
+            if elected {
+                assert!(matches!(
+                    event.unwrap(),
+                    Some(AsyncStdioRequestEvent::Result(_))
+                ));
+                assert_eq!(peer.messages().len(), 2);
+            } else {
+                assert_eq!(event.unwrap_err().code, McpErrorCode::RequestCancelled);
+                client.flush_deferred_controls(&cx).await.unwrap();
+                assert!(matches!(
+                    peer.messages().as_slice(),
+                    [_, _, JsonRpcMessage::Request(cancel)]
+                        if cancel.method == "notifications/cancelled"
+                            && cancel.params.as_ref().unwrap()["requestId"] == 2
+                ));
+            }
+            let live = McpRequestCancellation::new();
+            let again = client.next_event(&cx, &live, &mut owner).await.unwrap();
+            assert!(again.is_none());
+            assert!(!client.is_closed());
+        }
+    });
+}
+
+#[test]
+fn async_stdio_observer_backlog_yields_without_dequeuing_the_next_log() {
+    run(|cx| async move {
+        let (mut client, peer) = connect(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut owner = client
+            .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap();
+        let mut expected = Vec::new();
+        for id in 0..80 {
+            let data = id.to_string();
+            peer.input(&log_frame(&data));
+            expected.push(Value::String(data));
+            client.drive_once(&cx, &live).await.unwrap();
+        }
+        peer.result(2, tools());
+        client.drive_once(&cx, &live).await.unwrap();
+        let caller = timerless_caller();
+        let mut observed = Vec::new();
+        {
+            let mut log = |notice: JsonRpcRequest| {
+                observed.push(notice.params.unwrap()["data"].clone());
+            };
+            let waiting =
+                client.next_event_with_server_notifications(&caller, &live, &mut owner, &mut log);
+            let mut waiting = Box::pin(assert_send(waiting));
+            assert!(poll_once(waiting.as_mut()).await.is_pending());
+        }
+        assert!((1..=64).contains(&observed.len()));
+        assert_eq!(observed, &expected[..observed.len()]);
+        let event = client
+            .next_event_with_server_notifications(&caller, &live, &mut owner, &mut |notice| {
+                observed.push(notice.params.unwrap()["data"].clone());
+            })
+            .await
+            .unwrap();
+        assert!(matches!(event, Some(AsyncStdioRequestEvent::Result(_))));
+        assert_eq!(observed, expected);
+        assert!(client.take_server_notifications().is_empty());
+        assert_eq!(peer.messages().len(), 2);
+    });
+}
+
+#[test]
 fn async_stdio_client_prefix_during_write_cannot_claim_progress() {
     const PREFIX: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","#;
     const SUFFIX: &str = "\"params\":{\"progressToken\":\"work\",\"progress\":1}}\n";
@@ -3466,6 +3572,94 @@ fn async_stdio_proxy_task_creation_and_get_exclude_unread_logs() {
             .map(|notice| notice.params.unwrap()["data"].clone())
             .collect();
         assert_eq!(retained, ["before creation", "before get"]);
+    });
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn async_stdio_task_log_observer_preserves_unrelated_and_undelivered_notifications() {
+    run(|cx| async move {
+        for invalid in [false, true] {
+            let (mut client, peer) = connect_with(
+                &cx,
+                builder().with_tasks(),
+                serde_json::json!({"extensions":{"io.modelcontextprotocol/tasks":{}}}),
+            )
+            .await;
+            let live = McpRequestCancellation::new();
+            let capabilities = ClientCapabilities {
+                extensions: Some(BTreeMap::from([(
+                    TASKS_EXTENSION_NAME.to_owned(),
+                    serde_json::json!({}),
+                )])),
+                ..ClientCapabilities::default()
+            };
+            let id = crate::FinalTaskId::parse("native-task").unwrap();
+            let mut observed = Vec::new();
+            let mut on_log = |message: fastmcp_protocol::FinalLogMessageParams| {
+                observed.push(message.data);
+            };
+            peer.0.lock().unwrap().hold_flush = true;
+            let mut read = Box::pin(assert_send(client.get_task_final_with_metadata(
+                &cx,
+                &live,
+                id.clone(),
+                FinalRequestMeta::new(capabilities),
+                &mut on_log,
+            )));
+            assert!(poll_once(read.as_mut()).await.is_pending());
+            assert_eq!(peer.messages().len(), 2);
+            peer.input(&log_frame("first"));
+            peer.input(concat!(
+                r#"{"jsonrpc":"2.0","method":"notifications/progress","#,
+                r#""params":{"progressToken":"foreign","progress":1}}"#,
+                "\n",
+            ));
+            if invalid {
+                peer.input(concat!(
+                    r#"{"jsonrpc":"2.0","method":"notifications/message","#,
+                    r#""params":{"level":false,"data":"middle"}}"#,
+                    "\n",
+                ));
+            } else {
+                peer.input(&log_frame("middle"));
+            }
+            peer.input(&log_frame("last"));
+            peer.result(
+                2,
+                serde_json::json!({
+                    "resultType":"complete","taskId":"native-task","status":"working",
+                    "createdAt":"2026-07-28T12:00:00Z","lastUpdatedAt":"2026-07-28T12:00:00Z",
+                    "ttlMs":60_000,
+                }),
+            );
+            assert!(poll_once(read.as_mut()).await.is_pending());
+            assert!(peer.0.lock().unwrap().input.is_empty());
+            peer.resume();
+            let result = read.await;
+            let retained = client.take_server_notifications();
+            assert_eq!(retained.len(), 1 + usize::from(invalid));
+            assert_eq!(retained[0].method, "notifications/progress");
+            assert_eq!(
+                retained[0].params.as_ref().unwrap()["progressToken"],
+                "foreign"
+            );
+            if invalid {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert_eq!(
+                    error.message,
+                    "Memory Tasks received an invalid log notification"
+                );
+                assert_eq!(observed, ["first"]);
+                assert_eq!(retained[1].params.as_ref().unwrap()["data"], "last");
+            } else {
+                assert_eq!(result.unwrap().task.base().task_id, id);
+                assert_eq!(observed, ["first", "middle", "last"]);
+            }
+            assert!(client.take_server_notifications().is_empty());
+            assert!(!client.is_closed());
+        }
     });
 }
 

@@ -481,7 +481,8 @@ impl MemoryClient {
     /// settings. Identity and reverse capabilities are not retained in the
     /// connection. The host must hold exclusive custody before associating
     /// identifier-free logs with this request. Only logs admitted while this
-    /// is the sole published, pending request reach the callback. Other logs
+    /// is the sole published, pending request reach the callback. Other
+    /// notifications, including logs not yet delivered when the wait stops,
     /// remain available through [`Self::take_server_notifications`].
     pub async fn get_task_final_with_metadata(
         &mut self,
@@ -645,19 +646,14 @@ impl MemoryClient {
             .await?;
         let observe_logs = on_log.is_some();
         let mut observe = |notification: JsonRpcRequest| -> McpResult<()> {
-            if notification.method == "notifications/message" {
-                match ServerNotification::decode(&notification) {
-                    Ok(ServerNotification::Message(message)) => {
-                        if let Some(on_log) = on_log.as_mut() {
-                            on_log(message);
-                        }
-                    }
-                    _ => {
-                        return Err(McpError::invalid_request(
-                            "Memory Tasks received an invalid log notification",
-                        ));
-                    }
-                }
+            let Ok(ServerNotification::Message(message)) = ServerNotification::decode(&notification)
+            else {
+                return Err(McpError::invalid_request(
+                    "Memory Tasks received an invalid log notification",
+                ));
+            };
+            if let Some(on_log) = on_log.as_mut() {
+                on_log(message);
             }
             Ok(())
         };
