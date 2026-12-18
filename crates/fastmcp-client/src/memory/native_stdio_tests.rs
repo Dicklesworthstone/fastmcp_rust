@@ -14,6 +14,7 @@ mod task_submission;
 #[derive(Default)]
 struct Wire {
     input: VecDeque<u8>,
+    read_interruptions: usize,
     output: Vec<u8>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
@@ -90,6 +91,10 @@ impl AsyncRead for Reader {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let mut wire = self.0.0.lock().unwrap();
+        if wire.read_interruptions > 0 {
+            wire.read_interruptions -= 1;
+            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
         if wire.input.is_empty() {
             wire.read_waker = Some(task.waker().clone());
             if let Some(cancellation) = wire.cancel_on_idle_read.take() {
@@ -841,6 +846,64 @@ fn async_stdio_timerless_control_keeps_its_yield_across_a_transient_interruption
             ));
             assert!(!client.executor.has_external_controls(&caller).unwrap());
             assert!(!client.is_closed());
+        }
+    });
+}
+
+#[test]
+fn async_stdio_client_replacing_a_waiter_cannot_renew_the_read_retry_limit() {
+    run(|cx| async move {
+        let caller = timerless_caller();
+        for interruptions in [64, 65] {
+            let (mut client, peer) = connect(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut owner = client
+                .execute_core(&caller, &token, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            assert_eq!(owner.request_id(), &RequestId::Number(2));
+            peer.result(2, tools());
+            let queued = {
+                let mut wire = peer.0.lock().unwrap();
+                wire.read_interruptions = interruptions;
+                wire.input.clone()
+            };
+            // Keep the execution but drop its waiter on every suspension,
+            // including any client batch yield before the next physical read.
+            let mut settled = None;
+            for _ in 0..128 {
+                let mut waiting = Box::pin(client.next_event(&caller, &token, &mut owner));
+                if let Poll::Ready(result) = poll_once(waiting.as_mut()).await {
+                    settled = Some(result);
+                    break;
+                }
+            }
+            let result = settled.expect("a finite retry bound must settle the waiter");
+            assert_eq!(peer.0.lock().unwrap().read_interruptions, 0);
+            assert_eq!(peer.messages().len(), 2);
+            if interruptions == 64 {
+                assert!(matches!(
+                    result.unwrap(),
+                    Some(AsyncStdioRequestEvent::Result(page))
+                        if matches!(*page, CoreResult::Final(FinalCoreResult::ToolsList { .. }))
+                ));
+                assert!(peer.0.lock().unwrap().input.is_empty());
+                assert!(!client.is_closed());
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert!(error.message.contains("cooperative-stop retries"));
+                assert_eq!(peer.0.lock().unwrap().input, queued);
+                assert!(client.is_closed());
+                peer.assert_handles_dropped(true);
+            }
+            assert!(
+                client
+                    .next_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
     });
 }

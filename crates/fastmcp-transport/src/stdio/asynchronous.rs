@@ -29,10 +29,9 @@ use crate::{
 const READ_CHUNK_SIZE: usize = 4096;
 const READ_TURN_CHUNKS: usize = 16;
 
-/// `Interrupted` results that one `await_io` retries before the operation
-/// completes. `Pending` does not transfer bytes or complete a flush/shutdown,
-/// so it cannot reset this budget. Each new completed-operation boundary
-/// starts a fresh wait with a fresh retry budget.
+/// Consecutive `Interrupted` results retried in one direction. A driver may
+/// replace a pending future to service a sibling or run maintenance. Keep
+/// the count with its endpoint until the underlying I/O makes progress.
 ///
 /// `Interrupted` is this layer's single representation for *every* cooperative
 /// stop (see `async_io::io_checkpoint`), so it conflates two conditions that
@@ -60,6 +59,7 @@ pub(super) struct ReadState {
     scanned: usize,
     eof: bool,
     idle_read: bool,
+    interruptions: u32,
 }
 
 impl ReadState {
@@ -128,15 +128,6 @@ impl Terminal {
     }
 }
 
-fn native_io_error(cx: &Cx, error: io::Error) -> TransportError {
-    if error.kind() == io::ErrorKind::Interrupted {
-        if let Err(cancelled) = stdio_checkpoint(cx) {
-            return cancelled;
-        }
-    }
-    TransportError::Io(error)
-}
-
 // Selecting the caller's drivers must not widen the host's effect authority.
 // Capture this before set_current replaces the active context. Only effects
 // intersect: cancellation, deadlines and driver identity remain caller-owned.
@@ -198,6 +189,7 @@ async fn await_io<T>(
     cx: &Cx,
     terminal: &Terminal,
     wait: IoWait<'_>,
+    interruptions: &mut u32,
     mut operation: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> Result<T, TransportError> {
     stdio_checkpoint(cx)?;
@@ -212,7 +204,6 @@ async fn await_io<T>(
     let (_sender, mut receiver) = oneshot::channel::<()>();
     let mut cancelled = pin!(receiver.recv(cx));
     let mut stopped = pin!(terminal.changed.notified());
-    let mut interrupted = 0_u32;
     poll_fn(|task| {
         if !closing && terminal.is_closed() {
             return Poll::Ready(Err(TransportError::Closed));
@@ -245,8 +236,7 @@ async fn await_io<T>(
                 if let Err(error) = stdio_checkpoint(cx) {
                     return Poll::Ready(Err(error));
                 }
-                interrupted += 1;
-                if interrupted > INTERRUPTED_RETRY_LIMIT {
+                if *interruptions == INTERRUPTED_RETRY_LIMIT {
                     // The serving caller is still live, but this source has
                     // exceeded the bounded retry policy without completing I/O.
                     return Poll::Ready(Err(TransportError::Io(io::Error::new(
@@ -262,14 +252,18 @@ async fn await_io<T>(
                 // A transient OS interruption consumes no bytes. Retry in a
                 // later turn, with another checkpoint, instead of losing a
                 // retained prefix or spinning inside this executor poll.
+                // This wake is unconditional, so it needs no timer driver.
+                *interruptions += 1;
                 wait.record_yield();
                 task.waker().wake_by_ref();
+                return Poll::Pending;
             }
-            Poll::Ready(result) => {
-                return Poll::Ready(result.map_err(|error| native_io_error(cx, error)));
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(TransportError::Io(error))),
+            Poll::Ready(Ok(value)) => {
+                *interruptions = 0;
+                return Poll::Ready(Ok(value));
             }
-            // Pending is not progress, even if the source self-woke. Only
-            // completing this wait starts a fresh budget for the next I/O.
+            // Pending keeps the same budget, even if the source self-woke.
             Poll::Pending => {}
         }
         if let Some(timer) = timeout.as_mut() {
@@ -392,7 +386,7 @@ async fn receive<R: AsyncRead + Unpin>(
             let remaining = wire_limit.saturating_sub(state.buffer.len());
             let mut bytes = [0_u8; READ_CHUNK_SIZE];
             let limit = remaining.min(bytes.len());
-            let result = await_io(cx, terminal, wait, |task| {
+            let result = await_io(cx, terminal, wait, &mut state.interruptions, |task| {
                 let Some(reader) = reader.as_mut() else {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::NotConnected,
@@ -471,6 +465,7 @@ impl<W> Drop for WriteCommit<'_, W> {
 async fn send<W: AsyncWrite + Unpin>(
     cx: &Cx,
     writer: &mut Option<W>,
+    interruptions: &mut u32,
     codec: &Codec,
     terminal: &Terminal,
     message: &JsonRpcMessage,
@@ -496,7 +491,7 @@ async fn send<W: AsyncWrite + Unpin>(
     let mut on_possible_write = Some(on_possible_write);
     let mut offset = 0;
     while offset < bytes.len() {
-        let result = await_io(cx, terminal, wait, |task| {
+        let result = await_io(cx, terminal, wait, interruptions, |task| {
             let Some(writer) = commit.writer.as_mut() else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -554,7 +549,7 @@ async fn send<W: AsyncWrite + Unpin>(
     // The peer can now see a whole line even if the flush below suspends.
     // Keep the partial-write guard armed until that flush succeeds.
     on_frame_written();
-    let result = await_io(cx, terminal, wait, |task| {
+    let result = await_io(cx, terminal, wait, interruptions, |task| {
         let Some(writer) = commit.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -589,7 +584,9 @@ async fn close_writer<W: AsyncWrite + Unpin>(
         started: true,
         complete: false,
     };
-    let result = await_io(cx, terminal, IoWait::Shutdown, |task| {
+    // Shutdown cannot be resumed after drop and owns its own retry bound.
+    let mut interruptions = 0;
+    let result = await_io(cx, terminal, IoWait::Shutdown, &mut interruptions, |task| {
         let Some(writer) = commit.writer.as_mut() else {
             return Poll::Ready(Ok(()));
         };
@@ -616,6 +613,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncStdioTransport<R, W> {
             codec: Codec::new(),
             closed: false,
             asynchronous: ReadState::default(),
+            write_interruptions: 0,
             terminal: Arc::new(Terminal::default()),
         }
     }
@@ -678,6 +676,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncStdioTransport<R, W> {
         send(
             cx,
             &mut self.writer,
+            &mut self.write_interruptions,
             &self.codec,
             &self.terminal,
             message,
@@ -716,6 +715,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncStdioTransport<R, W> {
             },
             AsyncStdioSendHalf {
                 writer: self.writer,
+                interruptions: self.write_interruptions,
                 codec: send_codec,
                 terminal: self.terminal,
             },
@@ -866,6 +866,7 @@ impl<R: AsyncRead + Unpin> AsyncStdioRecvHalf<R> {
 /// even when no send or asynchronous close operation is in progress.
 pub struct AsyncStdioSendHalf<W> {
     writer: Option<W>,
+    interruptions: u32,
     codec: Codec,
     terminal: Arc<Terminal>,
 }
@@ -923,6 +924,7 @@ impl<W: AsyncWrite + Unpin> AsyncStdioSendHalf<W> {
         send(
             cx,
             &mut self.writer,
+            &mut self.interruptions,
             &self.codec,
             &self.terminal,
             message,
@@ -949,6 +951,7 @@ impl<W: AsyncWrite + Unpin> AsyncStdioSendHalf<W> {
         send(
             cx,
             &mut self.writer,
+            &mut self.interruptions,
             &self.codec,
             &self.terminal,
             message,
@@ -1083,6 +1086,7 @@ mod tests {
     struct Output {
         bytes: Mutex<Vec<u8>>,
         allowance: AtomicUsize,
+        interrupt_write: AtomicBool,
         flush_ready: AtomicBool,
         dropped: AtomicBool,
         cancel_on_flush: Option<Cx>,
@@ -1093,6 +1097,7 @@ mod tests {
             Arc::new(Self {
                 bytes: Mutex::new(Vec::new()),
                 allowance: AtomicUsize::new(allowance),
+                interrupt_write: AtomicBool::new(false),
                 flush_ready: AtomicBool::new(true),
                 dropped: AtomicBool::new(false),
                 cancel_on_flush: None,
@@ -1114,6 +1119,9 @@ mod tests {
             _task: &mut Context<'_>,
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
+            if self.0.interrupt_write.swap(false, Ordering::SeqCst) {
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
             let mut committed = self.0.bytes.lock().unwrap();
             let count = self
                 .0
@@ -2584,6 +2592,120 @@ mod tests {
     }
 
     #[test]
+    fn async_stdio_read_retry_limit_survives_dropped_receives_and_split() {
+        let cx = Cx::for_testing();
+        let source = br#"{"jsonrpc":"2.0","method":"test/retry","id":5}"#;
+        let wire = [source.as_slice(), b"\n"].concat();
+        for excess in [false, true] {
+            let count = INTERRUPTED_RETRY_LIMIT + u32::from(excess);
+            let (inner, mut transport) = interrupting(Some(count), &wire);
+            let half = INTERRUPTED_RETRY_LIMIT / 2;
+            for _ in 0..half {
+                let mut read = pin!(transport.recv_async(&cx));
+                assert!(poll(read.as_mut(), Waker::noop()).is_pending());
+            }
+            let (mut reader, mut writer) = transport.into_split();
+            // Successful egress must not refresh the silent reader's budget.
+            ready(writer.send_async(&cx, &request(4))).unwrap();
+            let yields = AtomicU64::new(0);
+            for _ in half..INTERRUPTED_RETRY_LIMIT {
+                let mut read = pin!(reader.recv_with_source_driven(&cx, &yields));
+                assert!(poll(read.as_mut(), Waker::noop()).is_pending());
+            }
+            let result = ready(reader.recv_with_source_driven(&cx, &yields));
+            assert_eq!(
+                yields.load(Ordering::Relaxed),
+                u64::from(INTERRUPTED_RETRY_LIMIT - half)
+            );
+            if excess {
+                assert!(matches!(
+                    result,
+                    Err(TransportError::Io(error))
+                        if error.kind() == io::ErrorKind::ConnectionAborted
+                ));
+                assert!(reader.is_closed() && writer.is_closed());
+                assert!(inner.rest.lock().unwrap().iter().eq(&wire));
+            } else {
+                assert_eq!(result.unwrap().source(), source);
+                *inner.remaining.lock().unwrap() = Some(INTERRUPTED_RETRY_LIMIT);
+                inner.rest.lock().unwrap().extend(&wire);
+                let next = ready(reader.recv_with_source_async(&cx)).unwrap();
+                assert_eq!(next.source(), source);
+                assert!(!reader.is_closed());
+            }
+        }
+    }
+
+    #[test]
+    fn async_stdio_write_retry_limit_survives_unwritten_drop_and_split() {
+        let cx = Cx::for_testing();
+        let message = request(8);
+        let wire = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":true}\n";
+        for excess in [false, true] {
+            let output = Output::new(usize::MAX);
+            let mut transport =
+                AsyncStdioTransport::from_io(wire.as_slice(), TestWriter(Arc::clone(&output)));
+            let half = INTERRUPTED_RETRY_LIMIT / 2;
+            for _ in 0..half {
+                output.interrupt_write.store(true, Ordering::SeqCst);
+                let mut write = pin!(transport.send_async(&cx, &message));
+                assert!(poll(write.as_mut(), Waker::noop()).is_pending());
+            }
+            let (mut reader, mut writer) = transport.into_split();
+            ready(reader.recv_async(&cx)).unwrap();
+            let yields = AtomicU64::new(0);
+            let mut published = false;
+            let mut complete = false;
+            for _ in half..INTERRUPTED_RETRY_LIMIT {
+                output.interrupt_write.store(true, Ordering::SeqCst);
+                let mut write = pin!(writer.send_driven(
+                    &cx,
+                    &message,
+                    &yields,
+                    || published = true,
+                    || complete = true,
+                ));
+                assert!(poll(write.as_mut(), Waker::noop()).is_pending());
+            }
+            assert_eq!(
+                yields.load(Ordering::Relaxed),
+                u64::from(INTERRUPTED_RETRY_LIMIT - half)
+            );
+            assert!(!published && !complete);
+            assert!(output.bytes.lock().unwrap().is_empty());
+            output.interrupt_write.store(excess, Ordering::SeqCst);
+            let result = ready(writer.send_async_with_write_observers(
+                &cx,
+                &message,
+                || published = true,
+                || complete = true,
+            ));
+            assert_eq!((published, complete), (!excess, !excess));
+            if excess {
+                assert!(matches!(
+                    result,
+                    Err(TransportError::Io(error))
+                        if error.kind() == io::ErrorKind::ConnectionAborted
+                ));
+                assert!(reader.is_closed() && writer.is_closed());
+                assert!(output.dropped.load(Ordering::SeqCst));
+                assert!(output.bytes.lock().unwrap().is_empty());
+            } else {
+                result.unwrap();
+                output.interrupt_write.store(true, Ordering::SeqCst);
+                let next = request(9);
+                ready(writer.send_async(&cx, &next)).unwrap();
+                let mut expected = serde_json::to_vec(&message).unwrap();
+                expected.push(b'\n');
+                serde_json::to_writer(&mut expected, &next).unwrap();
+                expected.push(b'\n');
+                assert_eq!(*output.bytes.lock().unwrap(), expected);
+                assert!(!writer.is_closed());
+            }
+        }
+    }
+
+    #[test]
     fn async_stdio_stops_an_endless_cooperative_stop_instead_of_spinning() {
         // Differs from the positive case in exactly one dimension: the source
         // never stops reporting its cooperative stop.
@@ -2884,6 +3006,56 @@ mod tests {
             }
             this.pending = true;
             Pin::new(&mut this.inner).poll_read(task, output)
+        }
+    }
+
+    #[test]
+    fn async_stdio_interrupted_retry_without_timer_still_rejects_an_idle_reader() {
+        let deadline = Cx::for_testing().now().saturating_add_nanos(60_000_000_000);
+        let cx = Cx::for_testing_with_budget(asupersync::Budget::new().with_deadline(deadline));
+        assert!(cx.timer_driver().is_none());
+        let source = br#"{"jsonrpc":"2.0","method":"test/retry","id":6}"#;
+        let wire = [source.as_slice(), b"\n"].concat();
+        for stall in [false, true] {
+            let inner = Arc::new(Interrupting {
+                remaining: Mutex::new(Some(1)),
+                polls: AtomicUsize::new(0),
+                rest: Mutex::new(wire.iter().copied().collect()),
+            });
+            let input = InterruptingReader(Arc::clone(&inner));
+            // In the refusal case the second poll comes from an adapter
+            // which self-wakes but explicitly reports Pending.
+            let reader: Box<dyn AsyncRead + Unpin> = if stall {
+                Box::new(YieldBetweenReads {
+                    inner: input,
+                    pending: false,
+                    turns: Arc::new(AtomicUsize::new(0)),
+                })
+            } else {
+                Box::new(input)
+            };
+            let mut transport = AsyncStdioTransport::from_io(reader, Vec::<u8>::new());
+            let wakes = Arc::new(WakeCount::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let result = {
+                let mut read = pin!(transport.recv_with_source_async(&cx));
+                assert!(poll(read.as_mut(), &waker).is_pending());
+                assert!(wakes.0.load(Ordering::SeqCst) > 0);
+                poll(read.as_mut(), &waker)
+            };
+            if stall {
+                assert!(matches!(
+                    result,
+                    Poll::Ready(Err(TransportError::Io(error)))
+                        if error.kind() == io::ErrorKind::Unsupported
+                ));
+                assert!(transport.is_closed());
+                assert!(inner.rest.lock().unwrap().iter().eq(&wire));
+            } else {
+                assert!(matches!(result, Poll::Ready(Ok(frame)) if frame.source() == source));
+                assert!(!transport.is_closed());
+                assert!(inner.rest.lock().unwrap().is_empty());
+            }
         }
     }
 

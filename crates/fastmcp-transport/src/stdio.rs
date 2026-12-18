@@ -1567,6 +1567,7 @@ pub struct AsyncStdioTransport<R = AsyncLineReader, W = AsyncStdout> {
     codec: Codec,
     closed: bool,
     asynchronous: asynchronous::ReadState,
+    write_interruptions: u32,
     terminal: Arc<asynchronous::Terminal>,
 }
 
@@ -1583,6 +1584,7 @@ impl AsyncStdioTransport {
             codec: Codec::new(),
             closed: false,
             asynchronous: asynchronous::ReadState::default(),
+            write_interruptions: 0,
             terminal: Arc::new(asynchronous::Terminal::default()),
         }
     }
