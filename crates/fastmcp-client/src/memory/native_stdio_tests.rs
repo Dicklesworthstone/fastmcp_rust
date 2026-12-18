@@ -2574,6 +2574,108 @@ fn async_stdio_observer_stop_preserves_undelivered_logs_and_elected_results() {
     });
 }
 
+// Drive another public request to completion so all progress is queued
+// before the selected owner gets a turn. No further peer input is needed.
+async fn buffer_progress(
+    cx: &Cx,
+    client: &mut AsyncStdioClient,
+    peer: &Peer,
+    before_sibling_result: impl FnOnce(),
+) {
+    use std::fmt::Write as _;
+
+    let live = McpRequestCancellation::new();
+    let mut sibling = client
+        .execute_core(cx, &live, "tools/list", serde_json::json!({}))
+        .await
+        .unwrap();
+    let mut frames = String::new();
+    for progress in 1..=80 {
+        let notice = serde_json::json!({
+            "jsonrpc":"2.0", "method":"notifications/progress",
+            "params":{"progressToken":"buffered","progress":progress},
+        });
+        writeln!(frames, "{notice}").unwrap();
+    }
+    peer.input(&frames);
+    before_sibling_result();
+    peer.result(3, tools());
+    assert!(matches!(
+        final_result(cx, client, &mut sibling).await,
+        CoreResult::Final(FinalCoreResult::ToolsList { .. })
+    ));
+    assert!(client.take_server_notifications().is_empty());
+}
+
+async fn read_buffered_progress(
+    cx: &Cx,
+    client: &mut AsyncStdioClient,
+    waiter: &McpRequestCancellation,
+    owner: &mut AsyncStdioRequestExecution,
+) -> McpResult<()> {
+    for expected in 1..=80 {
+        let event = client.next_event(cx, waiter, owner).await?;
+        assert!(matches!(
+            event,
+            Some(AsyncStdioRequestEvent::Notification(notice))
+                if notice.params.as_ref().unwrap()["progress"] == expected
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn async_stdio_buffered_progress_yields_before_waiter_cancellation() {
+    run(|cx| async move {
+        for cancel in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut owner = client
+                .execute_core(
+                    &cx,
+                    &live,
+                    "tools/list",
+                    serde_json::json!({"_meta":{"progressToken":"buffered"}}),
+                )
+                .await
+                .unwrap();
+            buffer_progress(&cx, &mut client, &peer, || {}).await;
+            let waiter = McpRequestCancellation::new();
+            let caller = timerless_caller();
+            let mut drain = Box::pin(read_buffered_progress(
+                &caller,
+                &mut client,
+                &waiter,
+                &mut owner,
+            ));
+            assert!(poll_once(drain.as_mut()).await.is_pending());
+            if cancel {
+                waiter.cancel();
+                let error = drain.await.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                client.flush_deferred_controls(&cx).await.unwrap();
+                assert!(matches!(
+                    peer.messages().as_slice(),
+                    [_, _, _, JsonRpcMessage::Request(control)]
+                        if control.method == "notifications/cancelled"
+                            && control.params.as_ref().unwrap()["requestId"] == 2
+                ));
+            } else {
+                drain.await.unwrap();
+                peer.result(2, tools());
+                assert!(matches!(
+                    final_result(&cx, &mut client, &mut owner).await,
+                    CoreResult::Final(FinalCoreResult::ToolsList { .. })
+                ));
+                assert_eq!(peer.messages().len(), 3);
+            }
+            let again = client.next_event(&cx, &live, &mut owner).await.unwrap();
+            assert!(again.is_none());
+            assert!(!client.is_closed());
+        }
+    });
+}
+
 #[test]
 fn async_stdio_observer_backlog_yields_without_dequeuing_the_next_log() {
     run(|cx| async move {

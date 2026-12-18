@@ -6008,6 +6008,16 @@ impl<T> RequestExecution<T> {
         Some(event.request)
     }
 
+    /// Empty queues are removed on the last pop. A full driver can check for
+    /// buffered work without moving an event or delaying a bare terminal.
+    pub(super) fn has_stream_notification(&self) -> bool {
+        self.state
+            .borrow()
+            .stream_notifications
+            .queues
+            .contains_key(&(self.request_id.clone(), self.generation))
+    }
+
     /// Single-event readers must leave unread siblings charged to the executor.
     pub(super) fn pop_stream_notification(&mut self) -> Option<JsonRpcRequest> {
         self.state

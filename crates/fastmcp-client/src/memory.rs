@@ -119,6 +119,10 @@ impl DriveBatch {
         crate::OperationWait::MemoryDriver(Arc::clone(&self.yields))
     }
 
+    fn is_full(&self) -> bool {
+        self.turns >= Self::LIMIT
+    }
+
     async fn yield_now(&mut self) {
         self.turns = 0;
         // The counter is observed only around synchronous polls. It
@@ -128,7 +132,7 @@ impl DriveBatch {
     }
 
     async fn before_turn(&mut self) {
-        if self.turns == Self::LIMIT {
+        if self.is_full() {
             self.yield_now().await;
         }
         self.turns += 1;
@@ -143,7 +147,7 @@ impl DriveBatch {
         method: Option<&str>,
         observer: impl FnOnce(JsonRpcRequest) -> McpResult<()>,
     ) -> McpResult<bool> {
-        if self.turns == Self::LIMIT {
+        if self.is_full() {
             if !execution.has_observed_notification(method) {
                 return Ok(false);
             }
@@ -454,7 +458,7 @@ impl MemoryClientBuilder {
 /// A caller timer driver is required when an operation must wait: response
 /// deadlines and the 30-second send-admission bound remain observable even if
 /// the peer is silent. There is no blocking-pool or reactor requirement.
-/// During bursts of ready frames, the driver yields between batches so
+/// The driver yields between batches of ready frames and buffered events so
 /// sibling tasks on the caller's runtime can run and request cancellation.
 ///
 /// A terminal connection failure releases both endpoints by the end of the
@@ -1517,7 +1521,14 @@ impl MemoryClient {
             {
                 continue;
             }
+            // A sibling may already have driven the entire stream. Yield
+            // before taking the next item, then check both lifetimes again.
+            if self.drive_batch.is_full() && execution.inner.has_stream_notification() {
+                self.drive_batch.yield_now().await;
+                continue;
+            }
             if let Some(notification) = execution.inner.pop_stream_notification() {
+                self.drive_batch.turns += 1;
                 return Ok(Some(MemoryRequestEvent::Notification(notification)));
             }
             if let Some(result) = self.try_take_core_result(execution)? {
@@ -1601,7 +1612,12 @@ impl MemoryClient {
             {
                 continue;
             }
+            if self.drive_batch.is_full() && execution.inner.has_stream_notification() {
+                self.drive_batch.yield_now().await;
+                continue;
+            }
             if let Some(notification) = execution.inner.pop_stream_notification() {
+                self.drive_batch.turns += 1;
                 return Ok(Some(MemoryExtensionEvent::Notification(notification)));
             }
             if let Some((response, source)) = self
@@ -3386,18 +3402,19 @@ mod tests {
         });
     }
 
+    /// Poll once, require a suspension and drop the wait in that state.
+    pub(super) async fn poll_pending(work: impl Future) {
+        let mut work = pin!(work);
+        poll_fn(|task| {
+            assert!(work.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
     #[test]
     fn memory_client_yields_between_ready_frames_during_capacity_and_result_waits() {
         use fastmcp_transport::memory::channel;
-
-        async fn poll_pending(work: impl Future) {
-            let mut work = pin!(work);
-            poll_fn(|task| {
-                assert!(work.as_mut().poll(task).is_pending());
-                Poll::Ready(())
-            })
-            .await;
-        }
 
         run(|cx| async move {
             for wait_for_capacity in [false, true] {

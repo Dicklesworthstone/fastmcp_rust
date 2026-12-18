@@ -1,4 +1,4 @@
-use super::tests::{receive, response, run, tools};
+use super::tests::{poll_pending, receive, response, run, tools};
 use super::*;
 use fastmcp_protocol::extensions::{
     ExtensionDescriptor, ExtensionDirection, ExtensionFallbackPolicy, ExtensionHttpEraDisposition,
@@ -144,6 +144,74 @@ async fn extension_result(
             return Ok(value);
         }
     }
+}
+
+#[test]
+fn memory_extension_buffered_progress_yields_without_losing_exact_result() {
+    run(|cx| async move {
+        let (mut client, mut peer, _) = connected(&cx).await;
+        let live = McpRequestCancellation::new();
+        let mut owner = client
+            .execute_final_extension(
+                &cx,
+                &live,
+                &id(),
+                METHOD,
+                json!({"_meta":{"progressToken":"buffered"}}),
+            )
+            .await
+            .unwrap();
+        receive(&cx, &mut peer, METHOD, Some(2)).await;
+        for progress in 1..=80 {
+            let notice = JsonRpcRequest::notification(
+                "notifications/progress",
+                Some(json!({"progressToken":"buffered","progress":progress})),
+            );
+            peer.send_async(&cx, &JsonRpcMessage::Request(notice))
+                .await
+                .unwrap();
+            client.drive_once(&cx, &live).await.unwrap();
+        }
+        let mut result = json!({"resultType":RESULT});
+        result["exact"] = Value::Number("7.30e-2".parse().unwrap());
+        peer.send_async(&cx, &response(2, result.clone()))
+            .await
+            .unwrap();
+        client.drive_once(&cx, &live).await.unwrap();
+
+        let mut delivered = 0;
+        poll_pending(async {
+            while delivered < 80 {
+                let event = client.next_extension_event(&cx, &live, &mut owner).await;
+                delivered += 1;
+                assert!(matches!(
+                    event.unwrap(),
+                    Some(MemoryExtensionEvent::Notification(notice))
+                        if notice.params.as_ref().unwrap()["progress"] == delivered
+                ));
+            }
+        })
+        .await;
+        assert!((1..=64).contains(&delivered));
+        assert!(owner.raw_result_source().is_none());
+        for expected in delivered + 1..=80 {
+            let event = client.next_extension_event(&cx, &live, &mut owner).await;
+            assert!(matches!(
+                event.unwrap(),
+                Some(MemoryExtensionEvent::Notification(notice))
+                    if notice.params.as_ref().unwrap()["progress"] == expected
+            ));
+        }
+        let event = client.next_extension_event(&cx, &live, &mut owner).await;
+        assert!(matches!(
+            event.unwrap(),
+            Some(MemoryExtensionEvent::Result(value)) if value == result
+        ));
+        assert!(owner.raw_result_source().unwrap().contains("7.30e-2"));
+        let again = client.next_extension_event(&cx, &live, &mut owner).await;
+        assert!(again.unwrap().is_none());
+        assert!(client.take_server_notifications().is_empty());
+    });
 }
 
 #[test]

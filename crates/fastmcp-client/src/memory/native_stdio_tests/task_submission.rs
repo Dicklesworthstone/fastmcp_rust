@@ -263,6 +263,47 @@ fn assert_early_task(outcome: FinalToolCallOutcome) {
 }
 
 #[test]
+fn async_stdio_task_receipt_survives_yield_while_draining_buffered_progress() {
+    run(|cx| async move {
+        let (mut client, peer) = tasks_client(&cx).await;
+        let origin = McpRequestCancellation::new();
+        let implementation = client.session.modern_client_implementation();
+        let capabilities = client.session.client_capabilities().clone();
+        let mut owner = client
+            .execute_task_core_for_proxy(
+                &cx,
+                &origin,
+                serde_json::json!({
+                    "name":"work","arguments":{},"_meta":{"progressToken":"buffered"}
+                }),
+                &implementation,
+                &capabilities,
+            )
+            .await
+            .unwrap();
+        buffer_progress(&cx, &mut client, &peer, || early_task_reply(&peer, "2")).await;
+        let waiter = McpRequestCancellation::new();
+        let mut drain = Box::pin(read_buffered_progress(&cx, &mut client, &waiter, &mut owner));
+        assert!(poll_once(drain.as_mut()).await.is_pending());
+        waiter.cancel();
+        drain.await.unwrap();
+        let result = client.next_event(&cx, &waiter, &mut owner).await.unwrap();
+        let Some(AsyncStdioRequestEvent::Result(result)) = result else {
+            panic!("missing buffered task receipt");
+        };
+        let CoreResult::Final(FinalCoreResult::ToolsCallTask { result }) = *result else {
+            panic!("expected the admitted task result");
+        };
+        assert_early_task(FinalToolCallOutcome::Task(result));
+        let again = client.next_event(&cx, &origin, &mut owner).await.unwrap();
+        assert!(again.is_none());
+        client.flush_deferred_controls(&cx).await.unwrap();
+        assert_eq!(peer.messages().len(), 3);
+        assert!(!client.is_closed());
+    });
+}
+
+#[test]
 fn async_stdio_tasks_mrtr_cancellation_only_recovers_a_matched_task() {
     run(|cx| async move {
         for reply in [
