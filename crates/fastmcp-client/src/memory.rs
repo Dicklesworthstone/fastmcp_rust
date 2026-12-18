@@ -2084,7 +2084,8 @@ impl MemoryClient {
                 return Err(fail_connection(executor, io.subscriptions, error));
             }
         }
-        Ok(())
+        // A failed connection also empties the queues, without delivery.
+        executor.terminal_error().map_or(Ok(()), Err)
     }
 
     async fn flush_staged(
@@ -2159,7 +2160,7 @@ impl MemoryClient {
                 }
                 receiving.as_mut().poll(task).map(Err)
             }));
-            match wait_turn(cx, cancellation, None, progress.as_mut()).await? {
+            match wait_turn(cx, cancellation, Some(executor), None, progress.as_mut()).await? {
                 Some(Ok(Ok(permit))) => {
                     if let Err(error) =
                         executor.commit_external_control(|message| permit.send(message))
@@ -2190,7 +2191,7 @@ impl MemoryClient {
                     Err(error) => Poll::Ready(Err(error)),
                 }
             }));
-            match wait_turn(cx, cancellation, None, progress.as_mut()).await? {
+            match wait_turn(cx, cancellation, Some(executor), None, progress.as_mut()).await? {
                 Some(Ok(Some(Ok(frame)))) => {
                     admit_frame(executor, io.subscriptions, cx, frame)?;
                 }
@@ -2310,7 +2311,14 @@ async fn reserve_capacity<'a>(
                 }
                 receiving.as_mut().poll(task).map(Err)
             }));
-            wait_turn(cx, cancellation, Some(deadline), progress.as_mut()).await?
+            wait_turn(
+                cx,
+                cancellation,
+                Some(executor),
+                Some(deadline),
+                progress.as_mut(),
+            )
+            .await?
         };
         match turn {
             Some(Ok(Ok(permit))) => return Ok((permit, receiver)),
@@ -2328,9 +2336,12 @@ async fn reserve_capacity<'a>(
 
 /// Returns after one operation or a bounded maintenance tick. The operation
 /// remains pinned by its caller across ticks, preserving channel waiter order.
+/// Pass the executor for physical I/O. Higher-level waits must still poll
+/// their request owner to collect an outcome elected before a later failure.
 async fn wait_turn<F: Future>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
+    transport: Option<&MemoryExecutor>,
     deadline: Option<Instant>,
     mut operation: Pin<&mut F>,
 ) -> McpResult<Option<F::Output>> {
@@ -2342,6 +2353,11 @@ async fn wait_turn<F: Future>(
         }
         if cancelled.as_mut().poll(task).is_ready() {
             return Poll::Ready(Err(McpError::request_cancelled()));
+        }
+        // A detached owner can exhaust the control queue while this very
+        // future is pending. A wake must not resume a retired reader or writer.
+        if let Some(error) = transport.and_then(MemoryExecutor::terminal_error) {
+            return Poll::Ready(Err(error));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Poll::Ready(Err(McpError::request_cancelled()));
@@ -4034,6 +4050,77 @@ mod tests {
                         client.close(&cx).unwrap();
                     }
                 }
+            }
+        });
+    }
+
+    pub(super) fn queue_rejections(cx: &Cx, client: &MemoryClient, count: usize) {
+        let source = br#"{"jsonrpc":"2.0","id":99,"method":"roots/list","params":{}}"#;
+        for _ in 0..count {
+            client
+                .executor
+                .drive_frame(cx, ReceivedTransportFrame::admit(source.to_vec()).unwrap())
+                .unwrap();
+        }
+        assert!(client.executor.terminal_error().is_none());
+        assert!(client.executor.has_external_controls(cx).unwrap());
+    }
+
+    #[test]
+    fn memory_client_rechecks_a_blocked_control_flush_on_detached_overflow() {
+        run(|cx| async move {
+            for queued in [1, crate::execution::DEFAULT_MAX_IN_FLIGHT_EXECUTIONS] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let live = McpRequestCancellation::new();
+                let request = client
+                    .execute_core(&cx, &live, "tools/list", json!({}))
+                    .await
+                    .unwrap();
+                queue_rejections(&cx, &client, queued);
+                // Request 2 occupies the only slot. Keep the same flush alive
+                // while dropping its sibling and then granting capacity.
+                let mut flushing = Box::pin(client.flush_deferred_controls(&cx));
+                poll_fn(|task| {
+                    assert!(flushing.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                drop(request);
+                receive(&cx, &mut peer, "tools/list", Some(2)).await;
+                if queued == 1 {
+                    // Memory selects the highest priority control at commit.
+                    poll_fn(|task| {
+                        assert!(flushing.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    let notice = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+                    assert_eq!(notice.params.unwrap()["requestId"], 2);
+                    flushing.await.unwrap();
+                    assert!(matches!(
+                        peer.recv_async(&cx).await.unwrap(),
+                        JsonRpcMessage::Response(reply)
+                            if reply.id == Some(RequestId::Number(99))
+                                && reply.error.as_ref().unwrap().code.as_i32() == Some(-32601)
+                    ));
+                    assert!(!client.is_closed());
+                } else {
+                    let error = flushing.await.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert_eq!(error.message, "Client cancellation control queue is full");
+                    assert!(client.is_closed());
+                    let (mut requests, mut replies) = peer.into_split();
+                    assert!(matches!(
+                        requests.recv_async(&cx).await,
+                        Err(TransportError::Closed)
+                    ));
+                    assert!(matches!(
+                        replies.send_async(&cx, &response(2, tools())).await,
+                        Err(TransportError::Closed)
+                    ));
+                }
+                assert!(!live.is_cancel_requested());
+                assert!(!client.has_pending_protocol_work());
             }
         });
     }

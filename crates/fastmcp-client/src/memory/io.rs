@@ -442,6 +442,7 @@ impl ClientSender {
                         if let Some(result) = wait_turn(
                             &origin,
                             &original_cancellation,
+                            Some(&guard.executor),
                             Some(control_deadline),
                             sending.as_mut(),
                         )
@@ -478,7 +479,14 @@ impl ClientSender {
                 }
                 receiving.as_mut().poll(task).map(ControlTurn::Received)
             }));
-            wait_turn(cx, cancellation, driver_deadline, progress.as_mut()).await?
+            wait_turn(
+                cx,
+                cancellation,
+                Some(executor),
+                driver_deadline,
+                progress.as_mut(),
+            )
+            .await?
         };
         let result = match turn {
             Some(ControlTurn::Sent((returned_writer, result))) => {
@@ -619,10 +627,6 @@ impl ClientSender {
                     && receiver.has_buffered_stdio_frame();
                 let mut receiving = pin!(receiver.recv_with_source_async(cx));
                 let mut progress = pin!(poll_fn(|task| {
-                    if let Some(error) = executor.terminal_error() {
-                        subscriptions.discard_failed_events();
-                        return Poll::Ready(WriteTurn::Refused(error));
-                    }
                     if buffered {
                         return receiving.as_mut().poll(task).map(WriteTurn::Received);
                     }
@@ -637,6 +641,9 @@ impl ClientSender {
                     // inside the reader's poll. Reconcile it on this wake.
                     let controls = executor.has_external_controls(cx);
                     subscriptions.discard_failed_events();
+                    if let Some(error) = executor.terminal_error() {
+                        return Poll::Ready(WriteTurn::Refused(error));
+                    }
                     match controls {
                         Err(error) => return Poll::Ready(WriteTurn::Refused(error)),
                         Ok(true) if !started.load(Ordering::Relaxed) => {
@@ -673,7 +680,15 @@ impl ClientSender {
                         receiving.as_mut().poll(task).map(WriteTurn::Received)
                     }
                 }));
-                match wait_turn(cx, cancellation, Some(deadline), progress.as_mut()).await? {
+                match wait_turn(
+                    cx,
+                    cancellation,
+                    Some(executor),
+                    Some(deadline),
+                    progress.as_mut(),
+                )
+                .await?
+                {
                     Some(WriteTurn::Control) => break Ok(false),
                     Some(WriteTurn::Sent(Ok(()))) => break Ok(true),
                     Some(WriteTurn::Refused(error)) => break Err(error),

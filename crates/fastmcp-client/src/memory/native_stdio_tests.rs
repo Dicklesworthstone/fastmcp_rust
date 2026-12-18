@@ -25,6 +25,7 @@ struct Wire {
     // Inject one writer failure without copying bytes into the captured output.
     next_write_failure: Option<io::Result<usize>>,
     hold_flush: bool,
+    completed_flushes: usize,
     read_dropped: bool,
     write_dropped: bool,
 }
@@ -147,6 +148,7 @@ impl AsyncWrite for Writer {
             wire.write_waker = Some(task.waker().clone());
             Poll::Pending
         } else {
+            wire.completed_flushes += 1;
             Poll::Ready(Ok(()))
         }
     }
@@ -2245,6 +2247,84 @@ fn async_stdio_client_short_driver_can_leave_a_live_control_pending() {
 }
 
 #[test]
+fn async_stdio_client_stops_a_live_control_flush_on_detached_overflow() {
+    run(|cx| async move {
+        for queued in [1, crate::execution::DEFAULT_MAX_IN_FLIGHT_EXECUTIONS] {
+            for budget in [Some(0), Some(7), None] {
+                let (mut client, peer) = connect(&cx).await;
+                let live = McpRequestCancellation::new();
+                let request = client
+                    .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                    .await
+                    .unwrap();
+                super::tests::queue_rejections(&cx, &client, queued);
+                let (before, flushes) = {
+                    let mut wire = peer.0.lock().unwrap();
+                    wire.write_budget = budget;
+                    wire.hold_flush = budget.is_none();
+                    (wire.output.len(), wire.completed_flushes)
+                };
+                let mut flushing = Box::pin(client.flush_deferred_controls(&cx));
+                // A short write yields once before it actually blocks.
+                let prefix = poll_fn(|task| {
+                    assert!(flushing.as_mut().poll(task).is_pending());
+                    let wire = peer.0.lock().unwrap();
+                    if wire.write_waker.is_some() {
+                        Poll::Ready(wire.output.clone())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                if let Some(bytes) = budget {
+                    assert_eq!(prefix.len(), before + bytes);
+                } else {
+                    assert!(prefix.len() > before && prefix.ends_with(b"\n"));
+                }
+
+                // Wake the same driver after retiring the detached owner.
+                // There is no new client admission to catch the failure.
+                drop(request);
+                peer.resume();
+                let result = flushing.await;
+                assert!(!live.is_cancel_requested());
+                assert!(!client.has_pending_protocol_work());
+                if queued == 1 {
+                    result.unwrap();
+                    assert!(!client.is_closed());
+                    peer.assert_handles_dropped(false);
+                    assert_eq!(peer.0.lock().unwrap().completed_flushes, flushes + 2);
+                    let messages = peer.messages();
+                    assert_eq!(messages.len(), 4);
+                    assert!(matches!(
+                        &messages[2],
+                        JsonRpcMessage::Response(reply)
+                            if reply.id == Some(RequestId::Number(99))
+                                && reply.error.as_ref().unwrap().code.as_i32() == Some(-32601)
+                    ));
+                    assert!(matches!(
+                        &messages[3],
+                        JsonRpcMessage::Request(notice)
+                            if notice.method == "notifications/cancelled"
+                                && notice.id.is_none()
+                                && notice.params.as_ref().unwrap()["requestId"] == 2
+                    ));
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert_eq!(error.message, "Client cancellation control queue is full");
+                    assert!(client.is_closed());
+                    peer.assert_handles_dropped(true);
+                    let wire = peer.0.lock().unwrap();
+                    assert_eq!(wire.completed_flushes, flushes);
+                    assert_eq!(wire.output, prefix);
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn async_stdio_client_control_overflow_releases_suspended_writer() {
     run(|cx| async move {
         for mode in ["explicit", "token", "drop"] {
@@ -2255,13 +2335,11 @@ fn async_stdio_client_control_overflow_releases_suspended_writer() {
                 .execute_core(&cx, &original, "tools/list", serde_json::json!({}))
                 .await
                 .unwrap();
-            let source = br#"{"jsonrpc":"2.0","id":99,"method":"roots/list","params":{}}"#;
-            for _ in 0..crate::execution::DEFAULT_MAX_IN_FLIGHT_EXECUTIONS {
-                client
-                    .executor
-                    .drive_frame(&cx, ReceivedTransportFrame::admit(source.to_vec()).unwrap())
-                    .unwrap();
-            }
+            super::tests::queue_rejections(
+                &cx,
+                &client,
+                crate::execution::DEFAULT_MAX_IN_FLIGHT_EXECUTIONS,
+            );
             let before = peer.0.lock().unwrap().output.len();
             peer.0.lock().unwrap().write_budget = Some(7);
             let mut waiting = Box::pin(client.next_event(&cx, &live, &mut request));

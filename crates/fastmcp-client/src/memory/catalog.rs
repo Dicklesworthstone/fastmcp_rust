@@ -342,7 +342,15 @@ impl MemoryClient {
         loop {
             checkpoint(cx, cancellation)?;
             budget.check_deadline()?;
-            match wait_turn(cx, cancellation, Some(budget.deadline), request.as_mut()).await {
+            match wait_turn(
+                cx,
+                cancellation,
+                None,
+                Some(budget.deadline),
+                request.as_mut(),
+            )
+            .await
+            {
                 Ok(Some(result)) => {
                     // Preserve an already elected peer/transport failure. A
                     // successful late result cannot escape the outer budget.
