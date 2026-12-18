@@ -2065,7 +2065,7 @@ mod tests {
             .reverse_request_handlers
             .for_stdio_connection();
         let handler = handlers.roots_list.as_ref().unwrap();
-        let before_bind = handler.for_dispatch();
+        let before_bind = handler.for_dispatch().handler;
         let caller = |uri| {
             let roots = Arc::new(Roots {
                 calls: AtomicUsize::new(0),
@@ -2089,8 +2089,8 @@ mod tests {
             block_on(invoke(&before_bind)).unwrap_err().code,
             McpErrorCode::InvalidRequest
         );
-        let queued = handler.for_dispatch();
-        let active = handler.for_dispatch();
+        let queued = handler.for_dispatch().handler;
+        let active = handler.for_dispatch().handler;
         assert_eq!(block_on(invoke(&active)).unwrap().roots[0].uri, a_roots.uri);
         let wake_count = Arc::new(WakeCount::default());
         let waker = Waker::from(wake_count.clone());
@@ -2112,7 +2112,7 @@ mod tests {
         );
         assert_eq!(a_roots.calls.load(Ordering::SeqCst), 2);
         assert_eq!(b_roots.calls.load(Ordering::SeqCst), 0);
-        let current = handler.for_dispatch();
+        let current = handler.for_dispatch().handler;
         let cancelled = crate::ReverseRequestCancellation::new();
         cancelled.cancel();
         let error = block_on(current(&cx, cancelled, ListRootsParams::default())).unwrap_err();
@@ -2123,6 +2123,89 @@ mod tests {
         handlers.unbind_inbound_legacy_reverse().unwrap();
         a.ensure_capability_live().unwrap();
         b.ensure_capability_live().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_reply_rechecks_the_original_owner_before_write() {
+        use fastmcp_core::{AuthContext, ClientRoot, McpRequestCancellation, RootsProvider};
+        use fastmcp_protocol::{ListRootsParams, RequestId};
+
+        struct Roots;
+        impl RootsProvider for Roots {
+            fn list_roots(
+                &self,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = McpResult<Vec<ClientRoot>>> + Send + '_>,
+            > {
+                Box::pin(async { Ok(vec![ClientRoot::new("file:///private-result")]) })
+            }
+        }
+
+        for refusal in [
+            None,
+            Some(McpErrorCode::ResourceForbidden),
+            Some(McpErrorCode::RequestCancelled),
+        ] {
+            let cx = Cx::for_testing();
+            let verification = McpRequestCancellation::new();
+            let owner = AuthContext::with_subject("reader")
+                .with_verification_cancellation(verification.clone());
+            let ctx = McpContext::new(cx.clone(), 7)
+                .with_auth(owner)
+                .with_roots_provider(Arc::new(Roots));
+            let handlers = ClientBuilder::new()
+                .forward_inbound_legacy_reverse()
+                .reverse_request_handlers
+                .for_stdio_connection();
+            handlers.bind_inbound_legacy_reverse(&ctx).unwrap();
+            let id = RequestId::Number(41);
+            let state = crate::ReverseCallbackState::default();
+            let token = state.admit(&id).unwrap();
+            let dispatch = handlers.roots_list.as_ref().unwrap().for_dispatch();
+            let roots =
+                block_on((dispatch.handler)(&cx, token.clone(), ListRootsParams {})).unwrap();
+            assert_eq!(roots.roots[0].uri, "file:///private-result");
+            let reply = dispatch.prepare_reply(&id, Ok(roots));
+
+            // All three handlers succeeded. Change only authority while the
+            // serialized result waits for the connection writer.
+            match refusal {
+                None => {}
+                Some(McpErrorCode::ResourceForbidden) => assert!(verification.cancel()),
+                Some(McpErrorCode::RequestCancelled) => {
+                    handlers.unbind_inbound_legacy_reverse().unwrap();
+                    let replacement = McpContext::new(cx.clone(), 7);
+                    handlers.bind_inbound_legacy_reverse(&replacement).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let mut peer = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (_, sender) =
+                StdioTransport::new(std::io::empty(), peer.stdin.take().unwrap()).into_split();
+            let sender = Arc::new(Mutex::new(sender));
+            let committed =
+                crate::commit_reverse_callback_response(&state, &id, &sender, &cx, &token, reply);
+            drop(sender);
+            let output = peer.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert!(committed.unwrap());
+            let wire: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(wire["id"], 41);
+            if let Some(code) = refusal {
+                assert_eq!(wire["error"]["code"], i32::from(code));
+                assert!(wire.get("result").is_none());
+                assert!(!wire.to_string().contains("private-result"));
+            } else {
+                assert_eq!(wire["result"]["roots"][0]["uri"], "file:///private-result");
+                assert!(wire.get("error").is_none());
+            }
+            handlers.unbind_inbound_legacy_reverse().unwrap();
+        }
     }
 
     #[test]
@@ -2190,7 +2273,7 @@ mod tests {
                         .sampling_create_message
                         .as_ref()
                         .expect("forwarding installs the actual sampling callback");
-                    let callback = handler.for_dispatch();
+                    let callback = handler.for_dispatch().handler;
 
                     let metadata = serde_json::json!({
                         "provider": {"nested": [null, true, "kept"]},
@@ -2288,7 +2371,7 @@ mod tests {
                     handlers
                         .bind_inbound_legacy_reverse(&McpContext::new(cx.clone(), 1))
                         .unwrap();
-                    let callback = handler.for_dispatch();
+                    let callback = handler.for_dispatch().handler;
                     let error = block_on(callback(
                         &cx,
                         crate::ReverseRequestCancellation::new(),
@@ -2361,7 +2444,7 @@ mod tests {
                         .sampling_create_message
                         .as_ref()
                         .expect("forwarding installs the actual sampling callback");
-                    let callback = handler.for_dispatch();
+                    let callback = handler.for_dispatch().handler;
                     let params = CreateMessageParams::new(
                         vec![
                             SamplingMessage::user("describe"),
@@ -2426,7 +2509,7 @@ mod tests {
                     handlers
                         .bind_inbound_legacy_reverse(&McpContext::new(cx.clone(), 1))
                         .unwrap();
-                    let callback = handler.for_dispatch();
+                    let callback = handler.for_dispatch().handler;
                     let error = block_on(callback(
                         &cx,
                         crate::ReverseRequestCancellation::new(),

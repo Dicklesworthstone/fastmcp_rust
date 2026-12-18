@@ -8982,14 +8982,14 @@ async fn legacy_http_server_request_response(
             let Some(handler) = handlers.sampling_create_message.as_ref() else {
                 return crate::method_not_found_response(request);
             };
-            let handler = handler.for_dispatch();
+            let dispatch = handler.for_dispatch();
             // This loop already runs on the caller's runtime; awaiting the
             // handler avoids a nested `block_on` (bd-84om4).
             let result = match crate::decode_reverse_request_params(request) {
                 Ok(params) => {
                     crate::invoke_reverse_request_handler_async(
                         cx,
-                        handler.as_ref(),
+                        dispatch.handler.as_ref(),
                         ReverseRequestCancellation::new(),
                         params,
                     )
@@ -8997,18 +8997,19 @@ async fn legacy_http_server_request_response(
                 }
                 Err(error) => Err(error),
             };
-            Some(crate::reverse_request_response(request_id, result))
+            let reply = dispatch.prepare_reply(&request_id, result);
+            Some(reply.into_message(&request_id))
         }
         "roots/list" if client_capabilities.roots.is_some() => {
             let Some(handler) = handlers.roots_list.as_ref() else {
                 return crate::method_not_found_response(request);
             };
-            let handler = handler.for_dispatch();
+            let dispatch = handler.for_dispatch();
             let result = match crate::decode_reverse_request_params(request) {
                 Ok(params) => {
                     crate::invoke_reverse_request_handler_async(
                         cx,
-                        handler.as_ref(),
+                        dispatch.handler.as_ref(),
                         ReverseRequestCancellation::new(),
                         params,
                     )
@@ -9016,7 +9017,8 @@ async fn legacy_http_server_request_response(
                 }
                 Err(error) => Err(error),
             };
-            Some(crate::reverse_request_response(request_id, result))
+            let reply = dispatch.prepare_reply(&request_id, result);
+            Some(reply.into_message(&request_id))
         }
         // Exact 2024-11-05 never admitted elicitation. In particular, do not
         // infer it from a newer capability accidentally supplied to this raw
@@ -12801,15 +12803,7 @@ impl LegacySseReverseCallbackDispatcher {
         cx: &Cx,
         request_id: RequestId,
         params: P,
-        handler: Arc<
-            dyn for<'callback> Fn(
-                    &'callback Cx,
-                    ReverseRequestCancellation,
-                    P,
-                ) -> crate::ReverseRequestFuture<'callback, R>
-                + Send
-                + Sync,
-        >,
+        dispatch: crate::LegacyDispatch<P, R>,
         outbound: LegacySseHttpOutbound,
         persistent_state: Arc<std::sync::Mutex<LegacySsePersistentState>>,
     ) -> McpResult<()>
@@ -12817,7 +12811,7 @@ impl LegacySseReverseCallbackDispatcher {
         P: Send + 'static,
         R: serde::Serialize + Send + 'static,
     {
-        self.reap_finished_tasks()?;
+        self.reap_for_dispatch()?;
         let mut tasks = self.tasks.lock().map_err(|_| {
             McpError::internal_error("Legacy reverse callback task registry failed")
         })?;
@@ -12829,7 +12823,6 @@ impl LegacySseReverseCallbackDispatcher {
 
         let cancellation = self.state.admit(&request_id)?;
         let callback_state = Arc::clone(&self.state);
-        let response_id = request_id.clone();
         let callback_id = request_id.clone();
         let invoke_cancellation = cancellation.clone();
         let task_cancellation = cancellation.clone();
@@ -12838,11 +12831,12 @@ impl LegacySseReverseCallbackDispatcher {
             // thread handoff: the callback receives the task Cx and can await
             // only cancel-aware operations supplied by that owner.
             let result = match invoke_cancellation.checkpoint() {
-                Ok(()) => handler(&callback_cx, invoke_cancellation, params).await,
+                Ok(()) => (dispatch.handler)(&callback_cx, invoke_cancellation, params).await,
                 Err(error) => Err(error),
             };
-            let response = crate::reverse_request_response(response_id, result);
+            let reply = dispatch.prepare_reply(&callback_id, result);
             if callback_state.claim_response_if_open(&callback_id, &cancellation) {
+                let response = reply.into_message(&callback_id);
                 if let Err(error) = outbound.send(&callback_cx, &response).await {
                     callback_state.cancel_all();
                     stop_legacy_persistent_state(&persistent_state, Some(error.error));
@@ -12872,7 +12866,7 @@ impl LegacySseReverseCallbackDispatcher {
         persistent_state: Arc<std::sync::Mutex<LegacySsePersistentState>>,
         response: JsonRpcMessage,
     ) -> McpResult<()> {
-        self.reap_finished_tasks()?;
+        self.reap_for_dispatch()?;
         let mut tasks = self.tasks.lock().map_err(|_| {
             McpError::internal_error("Legacy reverse callback task registry failed")
         })?;
@@ -12895,23 +12889,31 @@ impl LegacySseReverseCallbackDispatcher {
     }
 
     fn cancel(&self, request_id: &RequestId) -> bool {
-        let cancelled = self.state.cancel(request_id);
-        if cancelled {
-            let tasks = self
-                .tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (task_id, _, task) in tasks.iter() {
-                if task_id
-                    .as_ref()
-                    .is_some_and(|task_id| task_id.correlates_with(request_id))
-                {
-                    task.abort();
-                }
+        let Some(cancelled) = self.state.cancel(request_id) else {
+            return false;
+        };
+        let tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, owner, task) in tasks.iter() {
+            if owner
+                .as_ref()
+                .is_some_and(|owner| owner.belongs_to_same_request(&cancelled))
+            {
+                task.abort();
             }
         }
-        let _ = self.reap_finished_tasks();
-        cancelled
+        // The reader reaps at the next turn and must observe any join failure.
+        true
+    }
+
+    // A dispatch can observe a failed worker before the reader does. Keep
+    // the failure visible to the reader and all subsequent admissions, but
+    // allow reconnect cleanup to drain the stopped generation separately.
+    fn reap_for_dispatch(&self) -> McpResult<usize> {
+        let active = self.reap_finished_tasks()?;
+        self.state.terminal_error().map_or(Ok(active), Err)
     }
 
     /// Nonblockingly joins every finished callback before its handle can be
@@ -13307,7 +13309,7 @@ impl LegacySsePersistentReceiver {
                     );
                     break;
                 }
-                if let Err(error) = task_reverse_callbacks.reap_finished_tasks() {
+                if let Err(error) = task_reverse_callbacks.reap_for_dispatch() {
                     stop_legacy_persistent_state(
                         &task_state,
                         Some(LegacySseHttpClientError::ReverseCallbackFailed(error)),
@@ -17666,6 +17668,165 @@ mod tests {
 
     #[cfg(feature = "legacy-2024-11-05")]
     #[test]
+    fn legacy_sse_reused_id_preserves_elected_post() {
+        use fastmcp_protocol::{ListRootsResult, Root, RootsCapability};
+
+        // Hold the first POST after receiving its body. The reader is free
+        // to admit a second callback with that ID before the POST settles.
+        for status in [202, 503] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let target = format!("http://{}/legacy-message", listener.local_addr().unwrap());
+            let (done, stopped) = mpsc::sync_channel(1);
+            let (posted, received) = mpsc::sync_channel(1);
+            let (release, wait) = mpsc::sync_channel(1);
+            let peer = thread::spawn(move || {
+                let deadline = Instant::now() + LEGACY_TEST_PEER_BOUND;
+                let mut post = accept_legacy_test_peer(&listener, &stopped, deadline)
+                    .unwrap()
+                    .expect("first reply reaches the peer");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&read_request(&mut post).body).unwrap();
+                assert_eq!(body["id"], 41);
+                assert_eq!(body["result"]["roots"][0]["uri"], "file:///first");
+                posted.send(()).unwrap();
+                wait.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                write_response(&mut post, status, "application/json", b"");
+            });
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            let (state, _) = persistent_state_with_waiter(RequestId::Number(43), VecDeque::new());
+            let gate = Arc::clone(&state.post_gate);
+            let state = Arc::new(std::sync::Mutex::new(state));
+            let dispatcher = super::LegacySseReverseCallbackDispatcher::new();
+            let outbound = super::LegacySseHttpOutbound {
+                advertised_message_post_target: target,
+                post_client: super::native_http_client(),
+                generation: Some(Arc::clone(&gate)),
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let handlers = ReverseRequestHandlers::new().with_roots_list({
+                let calls = Arc::clone(&calls);
+                move |worker, _, _| {
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if index == 1 {
+                            let (_hold, mut wait) = oneshot::channel::<()>();
+                            assert!(wait.recv(worker).await.is_err());
+                        }
+                        Ok(ListRootsResult::new(vec![Root::new("file:///first")]))
+                    })
+                }
+            });
+            let capabilities = ClientCapabilities {
+                roots: Some(RootsCapability::default()),
+                ..Default::default()
+            };
+            let dispatch = || {
+                assert!(matches!(
+                    super::legacy_sse_reverse_request_dispatch(
+                        &cx,
+                        &capabilities,
+                        &handlers,
+                        &dispatcher,
+                        outbound.clone(),
+                        Arc::clone(&state),
+                        &JsonRpcRequest::new("roots/list", None, 41_i64),
+                    ),
+                    Some(super::LegacySseReverseRequestDispatch::CallbackAdmitted)
+                ));
+            };
+            runtime.block_on(async {
+                let tick = || asupersync::time::sleep(cx.now(), LEGACY_TEST_PEER_POLL_INTERVAL);
+                let exchange = async {
+                    dispatch();
+                    loop {
+                        match received.try_recv() {
+                            Ok(()) => break,
+                            Err(mpsc::TryRecvError::Empty) => tick().await,
+                            Err(error) => panic!("first POST was not received: {error}"),
+                        }
+                    }
+                    assert_eq!(gate.state.lock().unwrap().active, 1);
+                    dispatch();
+                    while calls.load(Ordering::SeqCst) < 2 {
+                        tick().await;
+                    }
+                    assert!(!dispatcher.cancel(&RequestId::Number(42)));
+                    assert!(dispatcher.cancel(&RequestId::Number(41)));
+                    while dispatcher.reap_finished_tasks().unwrap() > 1 {
+                        tick().await;
+                    }
+                    assert_eq!(gate.state.lock().unwrap().active, 1);
+                    release.send(()).unwrap();
+                    while dispatcher.reap_finished_tasks().unwrap() != 0 {
+                        tick().await;
+                    }
+                };
+                asupersync::time::timeout(cx.now(), LEGACY_TEST_PEER_BOUND, exchange)
+                    .await
+                    .expect("only the elected POST may survive the cancellation");
+            });
+            drop(done);
+            peer.join().unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(gate.state.lock().unwrap().active, 0);
+            let state = state.lock().unwrap();
+            assert_eq!(state.stopped, status == 503);
+            if status == 503 {
+                let ClientHttpConnectionError::LegacyPersistentReceiverFailed(source) =
+                    state.stopped_error()
+                else {
+                    panic!("the receiver lost the elected POST failure");
+                };
+                assert!(matches!(
+                    source.as_ref(),
+                    LegacySseHttpClientError::MessagePostRejected { status: 503 }
+                ));
+            } else {
+                assert!(state.failure.is_none());
+                assert_eq!(state.pending.len(), 1);
+            }
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn legacy_sse_callback_join_failure_reaches_reader() {
+        for panic in [false, true] {
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            let dispatcher = super::LegacySseReverseCallbackDispatcher::new();
+            let worker = cx
+                .spawn(move |_| async move {
+                    assert!(!panic, "planted reverse callback failure");
+                })
+                .unwrap();
+            runtime.block_on(async {
+                let deadline = Instant::now() + LEGACY_TEST_PEER_BOUND;
+                while !worker.is_finished() {
+                    assert!(Instant::now() < deadline);
+                    asupersync::time::sleep(cx.now(), LEGACY_TEST_PEER_POLL_INTERVAL).await;
+                }
+            });
+            dispatcher.tasks.lock().unwrap().push((None, None, worker));
+            assert!(!dispatcher.cancel(&RequestId::Number(41)));
+            for _ in 0..2 {
+                let result = dispatcher.reap_for_dispatch();
+                if panic {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, fastmcp_core::McpErrorCode::InternalError);
+                    assert_eq!(error.message, "Legacy reverse callback task panicked");
+                } else {
+                    assert_eq!(result.unwrap(), 0);
+                }
+            }
+            assert_eq!(dispatcher.reap_finished_tasks().unwrap(), 0);
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
     fn persistent_receiver_callback_post_failure_retains_http_status() {
         for immediate in [false, true] {
             for status in [202, 503] {
@@ -17718,10 +17879,13 @@ mod tests {
                             &cx,
                             RequestId::Number(7),
                             (),
-                            Arc::new(move |_, _, ()| {
-                                calls.fetch_add(1, Ordering::SeqCst);
-                                Box::pin(async { Ok(serde_json::json!({"ack":true})) })
-                            }),
+                            crate::LegacyDispatch {
+                                handler: Arc::new(move |_, _, ()| {
+                                    calls.fetch_add(1, Ordering::SeqCst);
+                                    Box::pin(async { Ok(serde_json::json!({"ack":true})) })
+                                }),
+                                caller: None,
+                            },
                             outbound,
                             Arc::clone(&state),
                         )

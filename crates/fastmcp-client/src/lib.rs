@@ -489,13 +489,62 @@ enum LegacyCallback<H> {
     Forward(InboundLegacySlot),
 }
 
+// Keep the original caller through serialization and writer contention. A
+// successful handler result alone does not authorize its eventual delivery.
+struct LegacyDispatch<P, R> {
+    handler: Arc<
+        dyn for<'cx> Fn(&'cx Cx, ReverseRequestCancellation, P) -> ReverseRequestFuture<'cx, R>
+            + Send
+            + Sync,
+    >,
+    caller: Option<Arc<InboundLegacyCall>>,
+}
+
+struct LegacyReply {
+    message: JsonRpcMessage,
+    caller: Option<Arc<InboundLegacyCall>>,
+}
+
+impl<P, R: serde::Serialize> LegacyDispatch<P, R> {
+    fn prepare_reply(self, id: &RequestId, result: McpResult<R>) -> LegacyReply {
+        LegacyReply {
+            message: reverse_request_response(id.clone(), result),
+            caller: self.caller,
+        }
+    }
+}
+
+impl LegacyReply {
+    // Run only after acquiring the writer and winning the response election.
+    // Never consult the connection slot: it may already hold a new owner.
+    fn into_message(self, id: &RequestId) -> JsonRpcMessage {
+        if let Some(caller) = self.caller {
+            let authority = if caller.retired.is_cancel_requested() {
+                Err(McpError::request_cancelled())
+            } else {
+                caller.ctx.ensure_capability_live()
+            };
+            if let Err(error) = authority {
+                return reverse_request_response::<()>(id.clone(), Err(error));
+            }
+        }
+        self.message
+    }
+}
+
 impl LegacyCallback<SamplingRequestHandler> {
-    fn for_dispatch(&self) -> SamplingRequestHandler {
+    fn for_dispatch(&self) -> LegacyDispatch<CreateMessageParams, CreateMessageResult> {
         let inbound = match self {
-            Self::Direct(handler) => return Arc::clone(handler),
+            Self::Direct(handler) => {
+                return LegacyDispatch {
+                    handler: Arc::clone(handler),
+                    caller: None,
+                };
+            }
             Self::Forward(slot) => InboundLegacyCall::capture(slot),
         };
-        Arc::new(move |cx, cancellation, params| {
+        let caller = inbound.as_ref().ok().cloned();
+        let handler: SamplingRequestHandler = Arc::new(move |cx, cancellation, params| {
             let inbound = inbound.clone();
             Box::pin(async move {
                 let caller = inbound?;
@@ -515,17 +564,24 @@ impl LegacyCallback<SamplingRequestHandler> {
                     meta: None,
                 })
             })
-        })
+        });
+        LegacyDispatch { handler, caller }
     }
 }
 
 impl LegacyCallback<RootsRequestHandler> {
-    fn for_dispatch(&self) -> RootsRequestHandler {
+    fn for_dispatch(&self) -> LegacyDispatch<ListRootsParams, ListRootsResult> {
         let inbound = match self {
-            Self::Direct(handler) => return Arc::clone(handler),
+            Self::Direct(handler) => {
+                return LegacyDispatch {
+                    handler: Arc::clone(handler),
+                    caller: None,
+                };
+            }
             Self::Forward(slot) => InboundLegacyCall::capture(slot),
         };
-        Arc::new(move |cx, cancellation, _params| {
+        let caller = inbound.as_ref().ok().cloned();
+        let handler: RootsRequestHandler = Arc::new(move |cx, cancellation, _params| {
             let inbound = inbound.clone();
             Box::pin(async move {
                 let caller = inbound?;
@@ -542,7 +598,8 @@ impl LegacyCallback<RootsRequestHandler> {
                         .collect(),
                 ))
             })
-        })
+        });
+        LegacyDispatch { handler, caller }
     }
 }
 
@@ -4355,6 +4412,12 @@ struct ActiveReverseCallback {
     cancellation: ReverseRequestCancellation,
 }
 
+type ReverseCallbackTask = (
+    RequestId,
+    ReverseRequestCancellation,
+    asupersync::runtime::TaskHandle<()>,
+);
+
 /// Transport-neutral ownership and cancellation registry for exact-2024
 /// server-to-client callbacks.
 ///
@@ -4402,22 +4465,41 @@ impl ReverseCallbackState {
         Ok(cancellation)
     }
 
-    pub(crate) fn cancel(&self, request_id: &RequestId) -> bool {
+    fn cancel(&self, request_id: &RequestId) -> Option<ReverseRequestCancellation> {
         let mut active = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(index) = active
+        let index = active
             .iter()
-            .position(|callback| callback.request_id.correlates_with(request_id))
-        else {
-            return false;
-        };
+            .position(|callback| callback.request_id.correlates_with(request_id))?;
         // Removing the entry and recording cancellation happen under the
         // same election lock. A callback that has not claimed its response
         // now fails the claim; one that already claimed it was removed before
         // this cancellation can observe it, preserving the original winner.
-        active.remove(index).cancellation.cancel();
+        let cancellation = active.remove(index).cancellation;
+        cancellation.cancel();
+        Some(cancellation)
+    }
+
+    // A previous response can still be writing after it released this ID.
+    // Only the worker whose token lost the election may be interrupted.
+    fn cancel_worker(
+        &self,
+        request_id: &RequestId,
+        tasks: &Mutex<Vec<ReverseCallbackTask>>,
+    ) -> bool {
+        let Some(cancelled) = self.cancel(request_id) else {
+            return false;
+        };
+        let tasks = tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, owner, task) in tasks.iter() {
+            if owner.belongs_to_same_request(&cancelled) {
+                task.abort();
+            }
+        }
         true
     }
 
@@ -4503,13 +4585,7 @@ struct ReverseCallbackPool {
     state: Arc<ReverseCallbackState>,
     response_sender: Arc<Mutex<StdioSendHalf<ChildStdin>>>,
     cx: Cx,
-    tasks: Mutex<
-        Vec<(
-            RequestId,
-            ReverseRequestCancellation,
-            asupersync::runtime::TaskHandle<()>,
-        )>,
-    >,
+    tasks: Mutex<Vec<ReverseCallbackTask>>,
 }
 
 /// Performs the elected reverse response write.
@@ -4525,13 +4601,14 @@ fn commit_reverse_callback_response(
     response_sender: &Arc<Mutex<StdioSendHalf<ChildStdin>>>,
     cx: &Cx,
     cancellation: &ReverseRequestCancellation,
-    response: &JsonRpcMessage,
+    reply: LegacyReply,
 ) -> Result<bool, TransportError> {
     let (mut sender, deadline) = lock_child_sender(response_sender)?;
     if !state.claim_response_if_open(request_id, cancellation) {
         return Ok(false);
     }
-    send_child_frame(&mut sender, cx, response, deadline)?;
+    let response = reply.into_message(request_id);
+    send_child_frame(&mut sender, cx, &response, deadline)?;
     Ok(true)
 }
 
@@ -4549,15 +4626,7 @@ impl ReverseCallbackPool {
         &self,
         request_id: RequestId,
         params: P,
-        handler: Arc<
-            dyn for<'callback> Fn(
-                    &'callback Cx,
-                    ReverseRequestCancellation,
-                    P,
-                ) -> ReverseRequestFuture<'callback, R>
-                + Send
-                + Sync,
-        >,
+        dispatch: LegacyDispatch<P, R>,
     ) -> McpResult<()>
     where
         P: Send + 'static,
@@ -4575,7 +4644,6 @@ impl ReverseCallbackPool {
         }
         let cancellation = self.state.admit(&request_id)?;
         let invoke_cancellation = cancellation.clone();
-        let response_id = request_id.clone();
         let callback_id = request_id.clone();
         let state = Arc::clone(&self.state);
         let response_sender = Arc::clone(&self.response_sender);
@@ -4587,15 +4655,15 @@ impl ReverseCallbackPool {
             // the supplied token remains an observable input; response
             // election below still prevents a cancelled callback from
             // committing a late frame.
-            let result = handler(&callback_cx, invoke_cancellation, params).await;
-            let response = reverse_request_response(response_id, result);
+            let result = (dispatch.handler)(&callback_cx, invoke_cancellation, params).await;
+            let reply = dispatch.prepare_reply(&callback_id, result);
             match commit_reverse_callback_response(
                 &state,
                 &callback_id,
                 &response_sender,
                 &callback_cx,
                 &cancellation,
-                &response,
+                reply,
             ) {
                 Ok(_) => state.complete(&callback_id, &cancellation),
                 Err(error) => {
@@ -4617,22 +4685,7 @@ impl ReverseCallbackPool {
     }
 
     fn cancel(&self, request_id: &RequestId) -> bool {
-        let cancelled = self.state.cancel(request_id);
-        if cancelled {
-            let tasks = self
-                .tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (task_id, _, task) in tasks.iter() {
-                if task_id.correlates_with(request_id) {
-                    // The token closes the protocol response election; the
-                    // task abort also cancels and wakes the callback's Cx so
-                    // a handler parked in a cancel-aware await can settle.
-                    task.abort();
-                }
-            }
-        }
-        cancelled
+        self.state.cancel_worker(request_id, &self.tasks)
     }
 
     fn cancel_all(&self) {
@@ -6419,13 +6472,7 @@ where
     response_sender: Arc<AsyncMutex<Option<AsyncWsClientSendHalf<IO>>>>,
     uncertain_writer: Arc<AtomicBool>,
     cx: Cx,
-    tasks: Mutex<
-        Vec<(
-            RequestId,
-            ReverseRequestCancellation,
-            asupersync::runtime::TaskHandle<()>,
-        )>,
-    >,
+    tasks: Mutex<Vec<ReverseCallbackTask>>,
 }
 
 /// Connection-terminal state published by retained WebSocket callbacks.
@@ -6532,15 +6579,7 @@ where
         &self,
         request_id: RequestId,
         params: P,
-        handler: Arc<
-            dyn for<'callback> Fn(
-                    &'callback Cx,
-                    ReverseRequestCancellation,
-                    P,
-                ) -> ReverseRequestFuture<'callback, R>
-                + Send
-                + Sync,
-        >,
+        dispatch: LegacyDispatch<P, R>,
     ) -> McpResult<()>
     where
         IO: Send + 'static,
@@ -6563,7 +6602,6 @@ where
         let response_sender = Arc::clone(&self.response_sender);
         let uncertain_writer = Arc::clone(&self.uncertain_writer);
         let callback_id = request_id.clone();
-        let response_id = request_id.clone();
         let invoke_cancellation = cancellation.clone();
         let task_cancellation = cancellation.clone();
         let task_cx = Cx::current().unwrap_or_else(|| self.cx.clone());
@@ -6576,7 +6614,7 @@ where
                 terminal_cx.clone(),
             );
             let result = match catch_client_callback_unwind_async(
-                handler(&callback_cx, invoke_cancellation, params),
+                (dispatch.handler)(&callback_cx, invoke_cancellation, params),
                 ClientCallbackPanicRedaction::Unredacted,
             )
             .await
@@ -6590,7 +6628,7 @@ where
                     return;
                 }
             };
-            let response = reverse_request_response(response_id, result);
+            let reply = dispatch.prepare_reply(&callback_id, result);
             match commit_websocket_reverse_callback_response(
                 &callback_state,
                 &callback_id,
@@ -6598,7 +6636,7 @@ where
                 &uncertain_writer,
                 &callback_cx,
                 &cancellation,
-                &response,
+                reply,
             )
             .await
             {
@@ -6636,19 +6674,7 @@ where
     }
 
     fn cancel(&self, request_id: &RequestId) -> bool {
-        let cancelled = self.state.cancel(request_id);
-        if cancelled {
-            let tasks = self
-                .tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (task_id, _, task) in tasks.iter() {
-                if task_id.correlates_with(request_id) {
-                    task.abort();
-                }
-            }
-        }
-        cancelled
+        self.state.cancel_worker(request_id, &self.tasks)
     }
 
     fn cancel_all(&self) {
@@ -6747,7 +6773,7 @@ async fn commit_websocket_reverse_callback_response<IO>(
     uncertain_writer: &Arc<AtomicBool>,
     cx: &Cx,
     cancellation: &ReverseRequestCancellation,
-    response: &JsonRpcMessage,
+    reply: LegacyReply,
 ) -> Result<bool, TransportError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
@@ -6764,13 +6790,14 @@ where
     if !state.claim_response_if_open(request_id, cancellation) {
         return Ok(false);
     }
+    let response = reply.into_message(request_id);
     let commitment = Arc::new(WebSocketTransientRequestState {
         phase: AtomicU8::new(WebSocketTransientRequestState::SENDING),
         callbacks: Arc::clone(state),
         uncertain_writer: Arc::clone(uncertain_writer),
         send_failure_message: "WebSocket reverse callback response did not commit",
     });
-    let result = WebSocketOwnedSend::new(sender.send(cx, response), Arc::clone(&commitment)).await;
+    let result = WebSocketOwnedSend::new(sender.send(cx, &response), Arc::clone(&commitment)).await;
     if result.is_err() {
         // A response election closes the callback token before the send. That
         // token phase cannot turn an interrupted write into benign suppression.
@@ -55917,7 +55944,8 @@ exec sleep 2
         waiting_receiver
             .recv()
             .expect("reader processes the queued cancellation before writer ownership releases");
-        assert!(state.cancel(&request_id));
+        let cancelled = state.cancel(&request_id).expect("callback is active");
+        assert!(cancelled.belongs_to_same_request(&cancellation));
         drop(writer_hold);
 
         assert!(
@@ -55977,12 +56005,74 @@ exec sleep 2
             "the response that reaches the actual write first owns the terminal outcome"
         );
         assert!(
-            !cancellation_attempt
+            cancellation_attempt
                 .join()
-                .expect("cancellation observer does not panic"),
+                .expect("cancellation observer does not panic")
+                .is_none(),
             "a later cancellation finds no live callback after the write"
         );
         assert!(!cancellation.is_cancel_requested());
+    }
+
+    #[test]
+    fn reverse_callback_reuse_cancels_only_current_worker() {
+        use asupersync::channel::oneshot;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let state = ReverseCallbackState::default();
+            let id = RequestId::Number(41);
+            let first = state.admit(&id).unwrap();
+            assert!(state.claim_response_if_open(&id, &first));
+            let second = state.admit(&id).unwrap();
+            let (release, mut writer) = oneshot::channel::<()>();
+            let (_hold, mut callback) = oneshot::channel::<()>();
+            let (written, mut observed) = oneshot::channel::<()>();
+            let sending = cx
+                .spawn(move |worker| async move {
+                    if writer.recv(&worker).await.is_ok() {
+                        written.send(&worker, ()).unwrap();
+                    }
+                })
+                .unwrap();
+            let waiting = cx
+                .spawn(move |worker| async move {
+                    assert!(callback.recv(&worker).await.is_err());
+                })
+                .unwrap();
+            let tasks = Mutex::new(vec![
+                (id.clone(), first.clone(), sending),
+                (id.clone(), second.clone(), waiting),
+            ]);
+            assert!(!state.cancel_worker(&RequestId::Number(42), &tasks));
+            assert!(!second.is_cancel_requested());
+            assert!(state.cancel_worker(&id, &tasks));
+            assert!(second.is_cancel_requested());
+            assert!(!first.is_cancel_requested());
+            assert!(!state.claim_response_if_open(&id, &second));
+            let mut tasks = tasks.into_inner().unwrap();
+            let (_, _, mut waiting) = tasks.pop().unwrap();
+            let (_, _, mut sending) = tasks.pop().unwrap();
+            asupersync::time::timeout(cx.now(), Duration::from_secs(2), async {
+                assert!(matches!(
+                    waiting.join(&cx).await,
+                    Ok(()) | Err(asupersync::runtime::JoinError::Cancelled(_))
+                ));
+                release.send(&cx, ()).unwrap();
+                observed.recv(&cx).await.unwrap();
+                sending.join(&cx).await.unwrap();
+            })
+            .await
+            .expect("the cancelled worker settles and the elected writer completes");
+            let next = state.admit(&id).unwrap();
+            state.complete(&id, &first);
+            state.complete(&id, &second);
+            assert!(state.claim_response_if_open(&id, &next));
+        });
+        assert!(runtime.shutdown_timeout(Duration::from_secs(2)));
     }
 
     #[test]
@@ -56109,7 +56199,8 @@ exec sleep 2
                     Box::pin(async { Ok(CreateMessageResult::text("ok", "reuse-test")) })
                 },
             );
-            pool.dispatch(request_id.clone(), params, Arc::clone(&handler))
+            let handler = LegacyCallback::Direct(handler);
+            pool.dispatch(request_id.clone(), params, handler.for_dispatch())
                 .expect("normal callback is admitted");
             let first_cancellation = pool
                 .state
@@ -56139,7 +56230,7 @@ exec sleep 2
                     .expect("completed callback worker remains reapable"),
                 0
             );
-            pool.dispatch(request_id.clone(), second_params, handler)
+            pool.dispatch(request_id.clone(), second_params, handler.for_dispatch())
                 .expect("the completed callback ID is reusable on the same connection");
             // Model the old worker's late completion after the ID has been
             // reused. Its exact cancellation token must not retire the new
@@ -56316,14 +56407,14 @@ exec sleep 2
                 "reaping the target worker must not cancel its sibling"
             );
             assert!(
-                !pool.state.cancel(&target_id),
+                pool.state.cancel(&target_id).is_none(),
                 "the cancelled target must already be retired from the registry"
             );
             pool.state
                 .admit(&target_id)
                 .expect("the cancelled target ID is reusable after worker retirement");
             assert!(
-                pool.state.cancel(&sibling_id),
+                pool.state.cancel(&sibling_id).is_some(),
                 "sibling cancellation remains independently selectable"
             );
             {
