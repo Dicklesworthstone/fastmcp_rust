@@ -4703,35 +4703,27 @@ impl ReverseCallbackPool {
             .tasks
             .lock()
             .map_err(|_| McpError::internal_error("Client reverse callback registry failed"))?;
-        let mut active = Vec::with_capacity(tasks.len());
         let mut panicked = false;
-        for (request_id, cancellation, mut task) in std::mem::take(&mut *tasks) {
+        tasks.retain_mut(|(request_id, cancellation, task)| {
             match task.try_join() {
-                Ok(None) => active.push((request_id, cancellation, task)),
-                Ok(Some(())) | Err(asupersync::runtime::JoinError::Cancelled(_)) => {
-                    // A task can be cancelled by its owning Cx before the
-                    // callback body reaches its normal completion path. Retire
-                    // the registry owner here as well, or the request ID
-                    // remains permanently occupied after its worker is gone.
-                    self.state.complete(&request_id, &cancellation);
-                }
+                Ok(None) => return true,
+                Ok(Some(())) | Err(asupersync::runtime::JoinError::Cancelled(_)) => {}
                 Err(
                     asupersync::runtime::JoinError::Panicked(_)
                     | asupersync::runtime::JoinError::PolledAfterCompletion,
-                ) => {
-                    self.state.complete(&request_id, &cancellation);
-                    panicked = true;
-                }
+                ) => panicked = true,
             }
-        }
-        let active_count = active.len();
-        *tasks = active;
+            // Cancellation can precede the callback body's first poll.
+            // Retire only this worker, even when its ID has since been reused.
+            self.state.complete(request_id, cancellation);
+            false
+        });
         if panicked {
             return Err(McpError::internal_error(
                 "Client reverse callback task panicked",
             ));
         }
-        Ok(active_count)
+        Ok(tasks.len())
     }
 
     /// Cancels every retained callback, then observes each task's terminal
@@ -15703,18 +15695,6 @@ impl TransportSendHalf for SharedStdioSend {
 }
 
 impl NegotiatedClientIo<SharedStdioRecv, SharedStdioSend> {
-    #[cfg(unix)]
-    fn recv_slice_with_source(
-        &mut self,
-        cx: &Cx,
-        slice_deadline: Instant,
-        frame_deadline: Option<Instant>,
-    ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
-        self.receiver
-            .recv_slice_with_source(cx, slice_deadline, frame_deadline)?
-            .ok_or(TransportError::ReceiveDeadlineExceeded)
-    }
-
     fn recv_until_with_source(
         &mut self,
         cx: &Cx,
@@ -24743,20 +24723,20 @@ impl Client {
         self.reverse_callback_pool.cancel(&params.request_id)
     }
 
-    fn drain_completed_reverse_callbacks(&mut self) -> McpResult<()> {
+    fn drain_completed_reverse_callbacks(&mut self) -> McpResult<usize> {
         if let Some(error) = self.reverse_callback_pool.state.terminal_error() {
             return Err(error);
         }
-        if let Err(error) = self.reverse_callback_pool.reap_finished_tasks() {
+        let active = self.reverse_callback_pool.reap_finished_tasks();
+        if let Err(error) = &active {
             self.reverse_callback_pool
                 .state
                 .fail_connection(error.clone());
-            return Err(error);
         }
         self.reverse_callback_pool
             .state
             .terminal_error()
-            .map_or(Ok(()), Err)
+            .map_or(active, Err)
     }
 
     /// Wake periodically to service callbacks without expiring a partial
@@ -25797,9 +25777,9 @@ impl Client {
         cx: &Cx,
         receive_deadline: Option<Instant>,
     ) -> McpResult<bool> {
-        if let Err(error) = self.drain_completed_reverse_callbacks() {
-            return Err(self.terminate_connection(error));
-        }
+        let callbacks = self
+            .drain_completed_reverse_callbacks()
+            .map_err(|error| self.terminate_connection(error))?;
         let executor = self.multiplexed_stdio_executor()?;
         // Keep an expiring request's read boundary even when service retires
         // its handle before this turn reads the remaining frame prefix.
@@ -25818,18 +25798,41 @@ impl Client {
         // only when the slice is strictly earlier than every request deadline;
         // ties and actual request expiry keep the strict terminal read path.
         #[cfg(unix)]
-        let received = if let Some(slice) =
-            receive_deadline.filter(|slice| request_deadline.is_none_or(|request| *slice < request))
-        {
-            self.selected_io
-                .as_mut()
-                .ok_or(TransportError::Closed)
-                .and_then(|io| io.recv_slice_with_source(cx, slice, request_deadline))
-        } else {
-            self.recv_next_child_frame(cx, deadline)
+        let received = {
+            let caller_slice =
+                receive_deadline.filter(|at| request_deadline.is_none_or(|hard| *at < hard));
+            let mut active = callbacks;
+            loop {
+                // The peer may be waiting for our callback before it can
+                // finish this frame. A worker check must not end the turn.
+                let check = (active != 0)
+                    .then(|| Instant::now() + REVERSE_CALLBACK_POLL_SLICE)
+                    .filter(|at| deadline.is_none_or(|end| *at < end));
+                let Some(slice) = check.or(caller_slice) else {
+                    break self.recv_next_child_frame(cx, deadline);
+                };
+                let Some(io) = self.selected_io.as_mut() else {
+                    break Err(TransportError::Closed);
+                };
+                match io.receiver.recv_slice_with_source(cx, slice, request_deadline) {
+                    Ok(Some(frame)) => break Ok(frame),
+                    Err(error) => break Err(error),
+                    Ok(None) if check.is_none() => {
+                        break Err(TransportError::ReceiveDeadlineExceeded);
+                    }
+                    Ok(None) => {
+                        active = self
+                            .drain_completed_reverse_callbacks()
+                            .map_err(|error| self.terminate_connection(error))?;
+                    }
+                }
+            }
         };
         #[cfg(not(unix))]
-        let received = self.recv_next_child_frame(cx, deadline);
+        let received = {
+            let _ = callbacks;
+            self.recv_next_child_frame(cx, deadline)
+        };
         let (frame, received_at) = match received {
             Ok(frame) => frame,
             Err(TransportError::ReceiveDeadlineExceeded) if !self.transport_is_closed() => {
@@ -69105,6 +69108,149 @@ IFS= read -r end
         client
             .close()
             .expect("selected shared-half callback cleanup");
+    }
+
+    #[cfg(unix)]
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn multiplexed_stdio_supervises_callbacks_while_waiting_for_a_frame() {
+        use std::sync::{OnceLock, TryLockError};
+
+        let response = r#"{"jsonrpc":"2.0","id":2,"result":{"n":1.2300e+2}}"#;
+        for cut in [0, response.find("2300").unwrap()] {
+            let (prefix, suffix) = response.split_at(cut);
+            let script = format!(
+                r#"
+                IFS= read -r request || exit 90
+                printf '%s\n' '{{"jsonrpc":"2.0","method":"roots/list","id":41}}'
+                printf '%s' '{prefix}'
+                IFS= read -r reply || exit 91
+                case "$reply" in *'"id":41'*) ;; *) exit 92 ;; esac
+                case "$reply" in *'"uri":"file:///ready"'*) ;; *) exit 93 ;; esac
+                printf '%s\n' '{suffix}'
+                IFS= read -r followup || exit 94
+                printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+                IFS= read -r until_close || exit 0
+            "#
+            );
+            for panic in [false, true] {
+                // Arm only after the callback frame has been admitted. The
+                // next reader lock proves the client entered the next read.
+                let reader = Arc::new(OnceLock::<SharedStdioRecv>::new());
+                let observed = Arc::new(AtomicBool::new(false));
+                let handlers = ReverseRequestHandlers::new().with_roots_list({
+                    let reader = Arc::clone(&reader);
+                    let observed = Arc::clone(&observed);
+                    move |cx, _, _| {
+                        let reader = Arc::clone(&reader);
+                        let observed = Arc::clone(&observed);
+                        Box::pin(async move {
+                            let bound = Instant::now() + Duration::from_secs(2);
+                            while !reader.get().is_some_and(|input| {
+                                matches!(input.0.try_lock(), Err(TryLockError::WouldBlock))
+                            }) {
+                                assert!(Instant::now() < bound, "reader did not enter the pipe");
+                                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+                            }
+                            observed.store(true, Ordering::Release);
+                            let delay = REVERSE_CALLBACK_POLL_SLICE * 3;
+                            asupersync::time::sleep(cx.now(), delay).await;
+                            assert!(!panic, "planted failure while the peer awaits roots");
+                            Ok(ListRootsResult::new(vec![fastmcp_protocol::Root::new(
+                                "file:///ready",
+                            )]))
+                        })
+                    }
+                });
+                let mut client = make_shell_scripted_initialized_client_with_reverse_handlers(
+                    &script,
+                    Duration::from_secs(3),
+                    handlers,
+                );
+                let cx = Cx::for_request();
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let mut ping = executor.execute(&cx, "ping", None).unwrap();
+                client.drive_multiplexed_stdio(&cx).unwrap();
+                let input = SharedStdioRecv(Arc::clone(&client.transport));
+                assert!(reader.set(input).is_ok());
+                let turn = client.drive_multiplexed_stdio(&cx);
+                assert!(observed.load(Ordering::Acquire));
+                assert!(cx.checkpoint().is_ok());
+                if panic {
+                    let error = turn.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert_eq!(error.message, "Client reverse callback task panicked");
+                    let pending = executor.try_take_response(&mut ping).unwrap_err();
+                    assert_eq!(pending.message, error.message);
+                    assert!(client.transport_is_closed());
+                    assert!(client.child.is_none());
+                } else {
+                    turn.unwrap();
+                    let (reply, raw) = executor
+                        .try_take_response_with_raw_result(&mut ping)
+                        .unwrap()
+                        .expect("a worker check must not return a frame-less turn");
+                    assert_eq!(reply.id, Some(RequestId::Number(2)));
+                    assert_eq!(raw.as_deref(), Some(r#"{"n":1.2300e+2}"#));
+                    let mut next = executor.execute(&cx, "ping", None).unwrap();
+                    client.drive_multiplexed_stdio(&cx).unwrap();
+                    let reply = executor.try_take_response(&mut next).unwrap().unwrap();
+                    assert_eq!(reply.id, Some(RequestId::Number(3)));
+                    client.close().unwrap();
+                }
+                assert!(client.reverse_callback_pool.tasks.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn multiplexed_stdio_callback_checks_preserve_the_reader_deadline() {
+        let script = r#"
+            printf '%s\n%s' '{"jsonrpc":"2.0","method":"roots/list","id":41}' '{"jsonrpc":"2.0",'
+            IFS= read -r request || exit 91
+            IFS= read -r until_close || exit 0
+        "#;
+        let handlers = ReverseRequestHandlers::new().with_roots_list(|worker, _, _| {
+            Box::pin(async move {
+                let (_hold, mut wait) = asupersync::channel::oneshot::channel::<()>();
+                let _ = wait.recv(worker).await;
+                Err(McpError::request_cancelled())
+            })
+        });
+        let mut client = make_shell_scripted_initialized_client_with_reverse_handlers(
+            script,
+            Duration::from_secs(2),
+            handlers,
+        );
+        let cx = Cx::for_request();
+        let startup = Instant::now() + Duration::from_secs(2);
+        let admitted = client.drive_multiplexed_stdio_turn_until(&cx, Some(startup));
+        assert!(admitted.unwrap());
+        let soft = Instant::now() + REVERSE_CALLBACK_POLL_SLICE * 4;
+        let consumed = client.drive_multiplexed_stdio_turn_until(&cx, Some(soft));
+        assert!(!consumed.unwrap());
+        assert!(Instant::now() >= soft);
+        assert!(!client.transport_is_closed());
+        assert!(client.transport.lock().unwrap().has_buffered_input());
+        assert_eq!(client.reverse_callback_pool.tasks.lock().unwrap().len(), 1);
+
+        // A real request deadline still terminates a retained partial frame.
+        let executor = client.multiplexed_stdio_executor().unwrap();
+        let limit = Duration::from_millis(250);
+        let policy = RequestTimeoutPolicy::new(limit, limit).unwrap();
+        let mut ping = executor
+            .execute_with_timeout_policy(&cx, "ping", None, policy)
+            .unwrap();
+        let hard = executor.next_pending_deadline().unwrap();
+        let error = client.drive_multiplexed_stdio(&cx).unwrap_err();
+        assert!(Instant::now() >= hard);
+        assert_eq!(error.message, "Request timed out");
+        let pending = executor.try_take_response(&mut ping).unwrap_err();
+        assert_eq!(pending.message, error.message);
+        assert!(client.transport_is_closed());
+        assert!(client.child.is_none());
+        assert!(client.reverse_callback_pool.tasks.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]
