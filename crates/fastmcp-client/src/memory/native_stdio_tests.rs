@@ -1308,22 +1308,26 @@ fn async_stdio_client_yields_during_ready_input_while_writes_are_blocked() {
     });
 }
 
+fn queue_control_backlog(cx: &Cx, client: &AsyncStdioClient) {
+    for id in 100..180_i64 {
+        let source = serde_json::to_vec(&JsonRpcRequest::new(
+            "roots/list",
+            Some(serde_json::json!({})),
+            id,
+        ))
+        .unwrap();
+        client
+            .executor
+            .drive_frame(cx, ReceivedTransportFrame::admit(source).unwrap())
+            .unwrap();
+    }
+}
+
 #[test]
 fn async_stdio_client_yields_while_flushing_a_ready_control_backlog() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;
-        for id in 100..180_i64 {
-            let source = serde_json::to_vec(&JsonRpcRequest::new(
-                "roots/list",
-                Some(serde_json::json!({})),
-                id,
-            ))
-            .unwrap();
-            client
-                .executor
-                .drive_frame(&cx, ReceivedTransportFrame::admit(source).unwrap())
-                .unwrap();
-        }
+        queue_control_backlog(&cx, &client);
         let mut flushing = Box::pin(client.flush_deferred_controls(&cx));
         assert!(poll_once(flushing.as_mut()).await.is_pending());
         assert!((2..=65).contains(&peer.messages().len()));
@@ -1339,6 +1343,70 @@ fn async_stdio_client_yields_while_flushing_a_ready_control_backlog() {
             ));
         }
         assert!(!client.has_pending_protocol_work());
+    });
+}
+
+#[test]
+fn async_stdio_client_cancel_at_batch_yield_leaves_next_control_unselected() {
+    run(|cx| async move {
+        for resume in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            let mut sibling = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            queue_control_backlog(&cx, &client);
+            let stopped = McpRequestCancellation::new();
+            let mut sending = Box::pin(client.execute_core(
+                &cx,
+                &stopped,
+                "tools/list",
+                serde_json::json!({}),
+            ));
+            assert!(poll_once(sending.as_mut()).await.is_pending());
+            let sent = peer.messages().len();
+            assert!((3..=66).contains(&sent));
+            stopped.cancel();
+            if resume {
+                assert_eq!(
+                    sending.await.unwrap_err().code,
+                    McpErrorCode::RequestCancelled
+                );
+            } else {
+                drop(sending);
+            }
+            assert_eq!(peer.messages().len(), sent);
+
+            // Resuming a stopped call must leave the same queue as dropping
+            // it at the yield. The next control has never owned the writer.
+            client.cancel(&cx, &mut sibling).unwrap();
+            let mut next = client
+                .execute_core(&cx, &live, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let messages = peer.messages();
+            assert_eq!(messages.len(), 84);
+            assert!(matches!(
+                &messages[sent],
+                JsonRpcMessage::Request(cancel)
+                    if cancel.method == "notifications/cancelled"
+                        && cancel.params.as_ref().unwrap()["requestId"] == 2
+            ));
+            let replies = messages[2..sent].iter().chain(&messages[sent + 1..83]);
+            for (id, message) in (100..180).zip(replies) {
+                assert!(matches!(
+                    message,
+                    JsonRpcMessage::Response(reply)
+                        if reply.id == Some(RequestId::Number(id))
+                            && reply.error.as_ref().unwrap().code.as_i32() == Some(-32601)
+                ));
+            }
+            assert_eq!(next.request_id(), &RequestId::Number(3));
+            peer.result(3, tools());
+            final_result(&cx, &mut client, &mut next).await;
+            assert!(!client.is_closed());
+        }
     });
 }
 

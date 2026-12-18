@@ -267,6 +267,9 @@ async fn await_io<T>(
             Poll::Pending => {}
         }
         if let Some(timer) = timeout.as_mut() {
+            // A pending adapter can stop the caller inside its poll. Observe
+            // that stop before a timer refusal can retire a reusable endpoint.
+            stdio_checkpoint(cx)?;
             // A retained driver is not authority to use time under a narrower
             // host scope. Check after applying that scope on every pending
             // poll, before Sleep can fall back to ambient OS timing when the
@@ -1048,6 +1051,7 @@ mod tests {
         waker: Mutex<Option<Waker>>,
         polls: AtomicUsize,
         eof: AtomicBool,
+        expire_on_idle: Option<Cx>,
     }
 
     impl Feed {
@@ -1071,6 +1075,10 @@ mod tests {
             let mut bytes = self.0.bytes.lock().unwrap();
             if bytes.is_empty() && !self.0.eof.load(Ordering::SeqCst) {
                 *self.0.waker.lock().unwrap() = Some(task.waker().clone());
+                drop(bytes);
+                if let Some(cx) = &self.0.expire_on_idle {
+                    cx.cancel_with(asupersync::CancelKind::Deadline, None);
+                }
                 return Poll::Pending;
             }
             while output.remaining() > 0 {
@@ -1090,6 +1098,7 @@ mod tests {
         flush_ready: AtomicBool,
         dropped: AtomicBool,
         cancel_on_flush: Option<Cx>,
+        cancel_on_pending: Option<Cx>,
     }
 
     impl Output {
@@ -1101,6 +1110,7 @@ mod tests {
                 flush_ready: AtomicBool::new(true),
                 dropped: AtomicBool::new(false),
                 cancel_on_flush: None,
+                cancel_on_pending: None,
             })
         }
     }
@@ -1130,6 +1140,10 @@ mod tests {
                 .saturating_sub(committed.len())
                 .min(bytes.len());
             if count == 0 {
+                drop(committed);
+                if let Some(cx) = &self.0.cancel_on_pending {
+                    cx.set_cancel_requested(true);
+                }
                 return Poll::Pending;
             }
             committed.extend_from_slice(&bytes[..count]);
@@ -1138,6 +1152,9 @@ mod tests {
 
         fn poll_flush(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<io::Result<()>> {
             if !self.0.flush_ready.load(Ordering::SeqCst) {
+                if let Some(cx) = &self.0.cancel_on_pending {
+                    cx.set_cancel_requested(true);
+                }
                 return Poll::Pending;
             }
             if let Some(cx) = &self.0.cancel_on_flush {
@@ -2330,13 +2347,99 @@ mod tests {
             }
         }
 
+        fn driverless_caller() -> Cx {
+            let cx = Cx::for_testing_with_budget(
+                Budget::INFINITE.with_deadline(Time::from_nanos(u64::MAX)),
+            );
+            assert!(cx.timer_driver().is_none());
+            cx
+        }
+
+        #[test]
+        fn pending_read_expiry_precedes_timer_refusal_and_preserves_prefix() {
+            let source = br#"{"jsonrpc":"2.0","method":"test/expiry","id":103}"#;
+            for mask in [CapMask::all(), no_time()] {
+                for expire in [false, true] {
+                    let caller = driverless_caller();
+                    let feed = Arc::new(Feed {
+                        expire_on_idle: expire.then(|| caller.clone()),
+                        ..Feed::default()
+                    });
+                    feed.push(&source[..17]);
+                    let mut transport = AsyncStdioTransport::from_io(
+                        FeedReader(Arc::clone(&feed)),
+                        Vec::<u8>::new(),
+                    );
+                    let result = scoped(&caller, mask, || ready(transport.recv_async(&caller)));
+                    assert_eq!(feed.polls.load(Ordering::SeqCst), 2);
+                    if !expire {
+                        let expected = if mask == no_time() {
+                            io::ErrorKind::PermissionDenied
+                        } else {
+                            io::ErrorKind::Unsupported
+                        };
+                        assert!(matches!(
+                            result,
+                            Err(TransportError::Io(error)) if error.kind() == expected
+                        ));
+                        assert!(transport.is_closed());
+                        continue;
+                    }
+                    assert!(matches!(result, Err(TransportError::Timeout)));
+                    assert!(!transport.is_closed());
+                    feed.push(&source[17..]);
+                    feed.push(b"\n");
+                    let frame = ready(transport.recv_with_source_async(&Cx::for_testing())).unwrap();
+                    assert_eq!(frame.source(), source);
+                }
+            }
+        }
+
+        #[test]
+        fn pending_writer_cancellation_precedes_timer_refusal_at_each_stage() {
+            let request = JsonRpcRequest::new("test/stop", None, 104);
+            let wire = Codec::new().encode_ndjson_request(&request).unwrap();
+            let message = JsonRpcMessage::Request(request);
+            for (stage, accepted) in [
+                (Stage::Write, 0),
+                (Stage::Write, 5),
+                (Stage::Flush, wire.len()),
+                (Stage::Shutdown, 0),
+            ] {
+                for mask in [CapMask::all(), no_time()] {
+                    let caller = driverless_caller();
+                    let mut output = blocked_output(stage, accepted);
+                    Arc::get_mut(&mut output).unwrap().cancel_on_pending = Some(caller.clone());
+                    let mut transport = AsyncStdioTransport::from_io(
+                        FeedReader(Arc::new(Feed::default())),
+                        TestWriter(Arc::clone(&output)),
+                    );
+                    let result = scoped(&caller, mask, || {
+                        ready(perform(&mut transport, &caller, stage, &message))
+                    });
+                    assert!(matches!(result, Err(TransportError::Cancelled)));
+                    assert_eq!(output.bytes.lock().unwrap().as_slice(), &wire[..accepted]);
+                    let reusable = matches!(stage, Stage::Write) && accepted == 0;
+                    assert_eq!(transport.is_closed(), !reusable);
+                    assert_eq!(output.dropped.load(Ordering::SeqCst), !reusable);
+                    output.allowance.store(usize::MAX, Ordering::SeqCst);
+                    let retry = ready(transport.send_async(&Cx::for_testing(), &message));
+                    if reusable {
+                        retry.unwrap();
+                        assert_eq!(*output.bytes.lock().unwrap(), wire);
+                    } else {
+                        assert!(matches!(retry, Err(TransportError::Closed)));
+                        assert_eq!(output.bytes.lock().unwrap().as_slice(), &wire[..accepted]);
+                    }
+                }
+            }
+        }
+
         #[test]
         fn ready_stdio_needs_neither_unused_time_authority_nor_a_timer_driver() {
             with_deadline(|cx, _clock, timer| {
                 let restricted = scoped(cx, no_time(), || Cx::current().unwrap());
-                let driverless = Cx::for_testing_with_budget(
-                    Budget::INFINITE.with_deadline(Time::from_nanos(u64::MAX)),
-                );
+                let driverless = driverless_caller();
                 for caller in [cx, &restricted, &driverless] {
                     let source = br#"{"jsonrpc":"2.0","method":"test/ready","id":98}"#;
                     let wire = [source.as_slice(), b"\n"].concat();

@@ -435,6 +435,16 @@ impl ClientSender {
                 "Native control requires native byte I/O",
             ));
         };
+        // The batch may have yielded since the queue was inspected. Refresh
+        // priorities and check the driver before it can reserve a receipt,
+        // its deadline or the writer on behalf of a stopped caller.
+        let maintenance = executor.poll_timeouts_at(cx, Instant::now());
+        subscriptions.discard_failed_events();
+        maintenance?;
+        if let Some(error) = executor.terminal_error() {
+            return Err(error);
+        }
+        checkpoint(cx, cancellation)?;
         let StdioClientSender {
             writer,
             control,
@@ -508,12 +518,6 @@ impl ClientSender {
             });
             pending.writing.insert(Box::pin(writing))
         };
-        let maintenance = executor.poll_timeouts_at(cx, Instant::now());
-        subscriptions.discard_failed_events();
-        maintenance?;
-        if let Some(error) = executor.terminal_error() {
-            return Err(error);
-        }
         let turn = {
             // Let the write observe its own expiry and retire the connection.
             // A shorter driving call may still stop waiting independently.
