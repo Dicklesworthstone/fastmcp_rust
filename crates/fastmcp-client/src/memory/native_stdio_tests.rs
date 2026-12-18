@@ -603,6 +603,59 @@ fn async_stdio_proxy_reverse_reply_precedes_only_an_unstarted_line() {
 }
 
 #[test]
+fn async_stdio_catalog_yield_after_staging_preserves_unwritten_id() {
+    run(|cx| async move {
+        let caller = Cx::for_testing();
+        assert!(caller.timer_driver().is_none());
+        for cancel in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let live = McpRequestCancellation::new();
+            // Discovery and twenty round trips use 63 ready turns (reserve,
+            // write, read). The next reserve stages ID 22 just before yield.
+            for id in 2..=21 {
+                peer.result(id, tools());
+                client.list_tools(&caller, &live, None).await.unwrap();
+            }
+            let executor = client.executor.clone();
+            let token = McpRequestCancellation::new();
+            let params = fastmcp_protocol::ListToolsParams::default();
+            let mut waiting = Box::pin(client.list_all_tools(&caller, &token, params));
+            assert!(poll_once(waiting.as_mut()).await.is_pending());
+            let records = executor.pending_records();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].request_id, RequestId::Number(22));
+            assert_eq!(peer.messages().len(), 21);
+            if cancel {
+                token.cancel();
+                assert_eq!(
+                    waiting.await.unwrap_err().code,
+                    McpErrorCode::RequestCancelled
+                );
+                assert!(executor.pending_records().is_empty());
+                assert_eq!(client.next_id, 22);
+                assert_eq!(peer.messages().len(), 21);
+                peer.result(22, tools());
+                client.list_tools(&caller, &live, None).await.unwrap();
+            } else {
+                peer.result(22, tools());
+                assert_eq!(waiting.await.unwrap().pages().len(), 1);
+            }
+            let messages = peer.messages();
+            assert_eq!(messages.len(), 22);
+            for (id, message) in (2..=22).zip(messages.iter().skip(1)) {
+                assert!(matches!(
+                    message,
+                    JsonRpcMessage::Request(sent)
+                        if sent.method == "tools/list" && sent.id == Some(RequestId::Number(id))
+                ));
+            }
+            assert_eq!(client.next_id, 23);
+            assert!(!client.has_pending_protocol_work());
+        }
+    });
+}
+
+#[test]
 fn async_stdio_catalog_yields_without_time_authority_only_for_ready_input() {
     use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
 

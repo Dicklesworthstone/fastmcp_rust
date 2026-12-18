@@ -1783,6 +1783,9 @@ pub struct McpAppsWireHost<T, P> {
     configuration: McpAppsWireHostConfiguration,
     sandbox_policy: Option<fastmcp_protocol::McpAppsSandboxPolicy>,
     policy: P,
+    // Only the native Memory forwarding constructor binds a driver here.
+    // An embedder policy has no authority to bypass the callback deadline.
+    pub(crate) forwarding_wait: crate::OperationWait,
     state: McpAppsWireHostState,
     /// Frames received while an admitted View request is still executing.
     /// They are replayed through normal admission once that request resolves.
@@ -2605,9 +2608,18 @@ async fn receive_wire_host_frame<T: McpAppsWireBridgeTransport>(
     .await
 }
 
-async fn await_wire_operation<T>(
+fn await_wire_operation<T>(
     caller: &Cx,
     deadline: &WireHostDeadline,
+    operation: impl Future<Output = Result<T, McpAppsHostError>>,
+) -> impl Future<Output = Result<T, McpAppsHostError>> {
+    guard_wire_operation(caller, deadline, &crate::OperationWait::External, operation)
+}
+
+async fn guard_wire_operation<T>(
+    caller: &Cx,
+    deadline: &WireHostDeadline,
+    wait: &crate::OperationWait,
     operation: impl Future<Output = Result<T, McpAppsHostError>>,
 ) -> Result<T, McpAppsHostError> {
     // Call sites defer external callback factories in async blocks so their
@@ -2656,14 +2668,14 @@ async fn await_wire_operation<T>(
                 if owner_timer_available && timer.as_mut().poll(task).is_ready() {
                     return Poll::Ready(Err(McpAppsHostError::DeadlineExceeded));
                 }
-                match operation.as_mut().poll(task) {
-                    Poll::Pending
+                match wait.poll(operation.as_mut(), task) {
+                    (Poll::Pending, false)
                         if !owner_timer_available
                             || (caller_timer.is_some() && !caller_timer_available) =>
                     {
                         Poll::Ready(Err(McpAppsHostError::TimerUnavailable))
                     }
-                    other => other,
+                    (other, _) => other,
                 }
             })
         })
@@ -2744,6 +2756,7 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
             configuration,
             sandbox_policy: None,
             policy,
+            forwarding_wait: crate::OperationWait::External,
             state: McpAppsWireHostState::default(),
             deferred_view_frames: VecDeque::new(),
             deferred_view_requests: BTreeSet::new(),
@@ -2789,6 +2802,7 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
                 forwarding: self.policy,
                 effects,
             },
+            forwarding_wait: self.forwarding_wait,
             state: self.state,
             deferred_view_frames: self.deferred_view_frames,
             deferred_view_requests: self.deferred_view_requests,
@@ -3477,7 +3491,7 @@ impl<T: McpAppsWireBridgeTransport, P: McpAppsWireHostPolicy> McpAppsWireHost<T,
                     .as_ref()
                     .map_or(params.as_ref(), |request| Some(&request.params)),
             );
-            await_wire_operation(cx, &deadline, operation).await
+            guard_wire_operation(cx, &deadline, &self.forwarding_wait, operation).await
         });
         let mut deferred_error = None;
         loop {
@@ -4667,18 +4681,24 @@ impl AppsServerTaskCancellationState {
         };
         let owner = wire_caller_snapshot(&pending.owner);
         let cancellation = McpRequestCancellation::new();
-        crate::wait_for_mrtr_operation(&owner, Some(&cancellation), pending.deadline, async {
-            crate::task_wait::admit_input_retention(&pending.task)?;
-            client
-                .cancel_apps_task(
-                    &owner,
-                    &cancellation,
-                    pending.deadline,
-                    pending.task.base().task_id.clone(),
-                )
-                .await
-                .map_err(McpAppsHostError::Core)
-        })
+        crate::guard_mrtr_operation(
+            &owner,
+            Some(&cancellation),
+            pending.deadline,
+            client.apps_operation_wait(),
+            async {
+                crate::task_wait::admit_input_retention(&pending.task)?;
+                client
+                    .cancel_apps_task(
+                        &owner,
+                        &cancellation,
+                        pending.deadline,
+                        pending.task.base().task_id.clone(),
+                    )
+                    .await
+                    .map_err(McpAppsHostError::Core)
+            },
+        )
         .await
     }
 }
@@ -4688,6 +4708,10 @@ impl AppsServerTaskCancellationState {
 // drop. The Host owns consent and one bounded MRTR/Task observation operation.
 #[allow(async_fn_in_trait)]
 pub(crate) trait McpAppsServerInputClient {
+    fn apps_operation_wait(&self) -> crate::OperationWait {
+        crate::OperationWait::External
+    }
+
     fn prepare_apps_server_input(
         &self,
         cx: &Cx,
@@ -5284,10 +5308,11 @@ impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
                             McpError::invalid_params("Invalid Apps Task input responses")
                         })?;
                         self.approve_task(&task).await?;
-                        crate::wait_for_mrtr_operation(
+                        crate::guard_mrtr_operation(
                             self.cx,
                             Some(self.cancellation),
                             self.deadline,
+                            client.apps_operation_wait(),
                             client.update_apps_task(
                                 self.cx,
                                 self.cancellation,
@@ -5323,10 +5348,11 @@ impl<E: McpAppsWireHostEffects> AppsServerInputOperation<'_, E> {
             }
             self.approve_task(&task).await?;
             polls += 1;
-            task = crate::wait_for_mrtr_operation(
+            task = crate::guard_mrtr_operation(
                 self.cx,
                 Some(self.cancellation),
                 self.deadline,
+                client.apps_operation_wait(),
                 client.get_apps_task(self.cx, self.cancellation, self.deadline, task_id.clone()),
             )
             .await?;
@@ -5475,7 +5501,8 @@ pub(crate) async fn dispatch_apps_server_input<
             crate::MAX_MRTR_TOTAL_INPUT_RESPONSES,
         )?,
     )?;
-    let result = crate::wait_for_mrtr_operation(cx, Some(cancellation), deadline, async {
+    let wait = client.apps_operation_wait();
+    let result = crate::guard_mrtr_operation(cx, Some(cancellation), deadline, wait, async {
         if method == McpAppsRoutedMethod::ToolsCall {
             let request: fastmcp_protocol::McpAppsToolCallParams =
                 serde_json::from_value(params.clone()).map_err(|_| invalid())?;

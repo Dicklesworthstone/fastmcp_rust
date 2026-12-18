@@ -20,9 +20,9 @@ use super::{MemoryClient, MemoryClientBuilder, MemoryRequestEvent, SubmissionAtt
 use crate::execution::{MrtrDriver, MrtrDriverLimits};
 use crate::{
     FinalCachePolicy, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES,
-    MrtrInputResponses, MrtrResponderFuture, MrtrWait, OperationMrtrResponder,
-    ReverseRequestHandlers, SyncMrtrResponderFn, check_mrtr_operation, guard_mrtr_operation,
-    mrtr_input_required_for_method, mrtr_operation_deadline, mrtr_retry_parameters,
+    MrtrInputResponses, MrtrResponderFuture, OperationMrtrResponder, ReverseRequestHandlers,
+    SyncMrtrResponderFn, check_mrtr_operation, guard_mrtr_operation, mrtr_input_required_for_method,
+    mrtr_operation_deadline, mrtr_retry_parameters,
 };
 
 #[cfg(feature = "tasks")]
@@ -364,6 +364,7 @@ impl MemoryClient {
         // The operation guard can stop before polling a suspended send again.
         // Keep that round's execution alive until we inspect its elected reply.
         let mut staged = SubmissionAttempt::default();
+        let wait = self.drive_batch.wait();
         let operation = async {
             let mut parameters = original_parameters.clone();
             let mut first_round = true;
@@ -441,7 +442,7 @@ impl MemoryClient {
             cx,
             Some(cancellation),
             deadline,
-            MrtrWait::MemoryDriver,
+            wait,
             operation,
         ))
         .await;

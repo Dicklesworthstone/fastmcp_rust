@@ -1431,21 +1431,44 @@ fn wait_for_mrtr_operation<T, E>(
 where
     E: From<McpError>,
 {
-    guard_mrtr_operation(cx, cancellation, deadline, MrtrWait::External, operation)
+    guard_mrtr_operation(
+        cx,
+        cancellation,
+        deadline,
+        OperationWait::External,
+        operation,
+    )
 }
 
-enum MrtrWait {
+enum OperationWait {
     External,
-    // Only for the caller-driven client. Each physical wait has its own
-    // timer check and each responder is guarded as external work.
-    MemoryDriver,
+    MemoryDriver(Arc<AtomicU64>),
+}
+
+impl OperationWait {
+    /// Only the exclusively borrowed driver can advance its counter. Compare
+    /// across this poll so nested guards see the same yield, and a later
+    /// callback cannot spend an earlier wake or one from another connection.
+    fn poll<F: Future>(
+        &self,
+        operation: Pin<&mut F>,
+        task: &mut std::task::Context<'_>,
+    ) -> (std::task::Poll<F::Output>, bool) {
+        let Self::MemoryDriver(yields) = self else {
+            return (operation.poll(task), false);
+        };
+        let before = yields.load(Ordering::Relaxed);
+        let result = operation.poll(task);
+        let yielded = result.is_pending() && before != yields.load(Ordering::Relaxed);
+        (result, yielded)
+    }
 }
 
 async fn guard_mrtr_operation<T, E>(
     cx: &Cx,
     cancellation: Option<&McpRequestCancellation>,
     deadline: Instant,
-    wait: MrtrWait,
+    wait: OperationWait,
     operation: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E>
 where
@@ -1473,7 +1496,7 @@ where
             if cancelled.as_mut().poll(task_cx).is_ready() {
                 return std::task::Poll::Ready(Err(McpError::request_cancelled().into()));
             }
-            let result = operation.as_mut().poll(task_cx);
+            let (result, yielded) = wait.poll(operation.as_mut(), task_cx);
             // A callback may cancel its owner or finish after the deadline in
             // this same poll. Its late result must never authorize another RPC.
             if let Err(error) = check_mrtr_operation(cx, cancellation, deadline) {
@@ -1481,11 +1504,7 @@ where
             }
             if result.is_pending() {
                 let current = Cx::current().expect("MRTR caller is installed");
-                // With no timer a real wait has already failed in the inner
-                // guard. A cooperative driver yield scheduled its own wake.
-                if matches!(wait, MrtrWait::MemoryDriver)
-                    && (!current.capabilities().time || current.timer_driver().is_none())
-                {
+                if yielded && (!current.capabilities().time || current.timer_driver().is_none()) {
                     return result;
                 }
                 if !current.capabilities().time {

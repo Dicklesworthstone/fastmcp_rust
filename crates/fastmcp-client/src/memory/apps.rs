@@ -125,7 +125,8 @@ impl MemoryClient {
     {
         let activation_proof = self.apps_activation_proof()?;
         checkpoint(cx, &McpRequestCancellation::new())?;
-        Ok(McpAppsWireHost::new_negotiated(
+        let wait = self.drive_batch.wait();
+        let mut host = McpAppsWireHost::new_negotiated(
             transport,
             configuration,
             McpAppsMemoryClientWirePolicy {
@@ -135,7 +136,9 @@ impl MemoryClient {
                 task_cancellation: AppsServerTaskCancellationState::default(),
             },
             activation_proof,
-        ))
+        );
+        host.forwarding_wait = wait;
+        Ok(host)
     }
 
     async fn request_apps_core_prepared(
@@ -187,6 +190,10 @@ impl MemoryClient {
 }
 
 impl McpAppsServerInputClient for MemoryClient {
+    fn apps_operation_wait(&self) -> crate::OperationWait {
+        self.drive_batch.wait()
+    }
+
     fn prepare_apps_server_input(&self, cx: &Cx, parameters: Value) -> McpResult<(Instant, Value)> {
         if !self.mcp_apps_active() {
             return Err(McpError::invalid_request(
@@ -305,7 +312,7 @@ impl McpAppsMemoryClientWirePolicy<'_> {
             &cx,
             Some(&cancellation),
             deadline,
-            crate::MrtrWait::MemoryDriver,
+            self.client.apps_operation_wait(),
             self.client.flush_controls(&cx, &cancellation, deadline),
         )
         .await;
@@ -406,7 +413,7 @@ impl McpAppsWireHostPolicy for McpAppsMemoryClientWirePolicy<'_> {
             cx,
             Some(cancellation),
             deadline,
-            crate::MrtrWait::MemoryDriver,
+            self.client.apps_operation_wait(),
             self.client.request_apps_core_prepared(
                 cx,
                 cancellation,
@@ -873,9 +880,7 @@ mod tests {
                     assert_eq!(stop.params.unwrap()["requestId"], id);
                 }
 
-                for id in 100..180 {
-                    respond(&mut peer, &cx, id, json!({})).await;
-                }
+                queue_ready_burst(&mut peer, &cx).await;
                 let payload = json!({"resources": [], "ttlMs": 0, "cacheScope": "private"});
                 if !missing {
                     let mut result = payload.clone();
@@ -893,7 +898,7 @@ mod tests {
                 let request = next_request(&mut peer, &cx).await;
                 assert_eq!(request.method, "resources/list");
                 assert_eq!(request.id, Some(RequestId::Number(82)));
-                assert_eq!(policy.client.take_uncorrelated_responses().len(), 80);
+                assert_drained_burst(policy.client);
                 if missing {
                     assert!(matches!(
                         result,
@@ -913,6 +918,143 @@ mod tests {
         });
     }
 
+    fn catalog_binding() -> McpAppsCatalogBinding {
+        McpAppsCatalogBinding {
+            view_id: "view".into(),
+            resource_uri: "ui://view".into(),
+            origin: "https://view.example".into(),
+            principal_id: "owner".into(),
+            server_id: "memory-peer".into(),
+            revision: "one".into(),
+        }
+    }
+
+    async fn queue_ready_burst(peer: &mut MemoryTransport, cx: &Cx) {
+        for id in 100..180 {
+            respond(peer, cx, id, json!({})).await;
+        }
+    }
+
+    fn assert_drained_burst(client: &mut MemoryClient) {
+        let replies = client.take_uncorrelated_responses();
+        assert_eq!(replies.len(), 80);
+        for (id, reply) in (100..180).zip(replies) {
+            assert_eq!(reply.id, Some(RequestId::Number(id)));
+        }
+        assert!(client.take_uncorrelated_responses().is_empty());
+    }
+
+    #[test]
+    fn memory_apps_public_host_timerless_catalog_rejects_a_real_wait() {
+        run(|cx| async move {
+            let caller = Cx::for_testing();
+            assert!(caller.timer_driver().is_none());
+            for missing in [false, true] {
+                let (mut client, mut peer, _) =
+                    connect(&cx, builder(), json!({(APPS): {}}), 81).await;
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+                let mut host = client
+                    .mcp_apps_wire_host(&caller, transport, configuration())
+                    .unwrap();
+                host.bind_server_catalogs(catalog_binding(), true).unwrap();
+                activate(&mut host, &mut view, &cx).await;
+                queue_ready_burst(&mut peer, &cx).await;
+                let payload = json!({"resources": [], "ttlMs": 0, "cacheScope": "private"});
+                if !missing {
+                    let mut page = payload.clone();
+                    page["resultType"] = json!("complete");
+                    respond(&mut peer, &cx, 2, page).await;
+                }
+                enqueue(&mut view, &cx, "page", "resources/list", json!({})).await;
+                let mut drive = Box::pin(host.process_next(&caller));
+                poll_pending(&mut drive).await;
+                drive.await.unwrap();
+                let response = view_response(&mut view, &cx).await;
+                assert_eq!(response["id"], "page");
+                let request = next_request(&mut peer, &cx).await;
+                assert_eq!(request.id, Some(RequestId::Number(2)));
+                assert_eq!(request.method, "resources/list");
+                if missing {
+                    assert_eq!(response["error"]["code"], -32_000);
+                    assert!(response.get("result").is_none());
+                    let stop = next_request(&mut peer, &cx).await;
+                    assert_eq!(stop.method, "notifications/cancelled");
+                    assert_eq!(stop.params.unwrap()["requestId"], 2);
+                } else {
+                    assert_eq!(response["result"], payload);
+                }
+                drop(host);
+                assert_drained_burst(&mut client);
+                client.close(&cx).unwrap();
+                assert!(peer.recv_async(&cx).await.is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn memory_apps_public_host_yields_only_for_its_own_ready_driver() {
+        run(|cx| async move {
+            let caller = Cx::for_testing();
+            assert!(caller.timer_driver().is_none());
+            for allowed in [true, false] {
+                let (mut client, mut peer, _) =
+                    connect(&cx, builder(), json!({(APPS): {}}), 83).await;
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+                let mut host = client
+                    .mcp_apps_wire_host(&caller, transport, configuration())
+                    .unwrap()
+                    .with_effects(InputEffects {
+                        allowed,
+                        calls: Arc::clone(&calls),
+                    });
+                activate(&mut host, &mut view, &cx).await;
+                respond(&mut peer, &cx, 2, callable_tools(&["interactive"])).await;
+                queue_ready_burst(&mut peer, &cx).await;
+                respond(&mut peer, &cx, 3, input_required("private-round")).await;
+                respond(&mut peer, &cx, 4, complete("approved")).await;
+                enqueue(
+                    &mut view,
+                    &cx,
+                    "invoke",
+                    "tools/call",
+                    json!({"name": "interactive"}),
+                )
+                .await;
+                let mut drive = Box::pin(host.process_next(&caller));
+                poll_pending(&mut drive).await;
+                assert!(calls.lock().unwrap().is_empty());
+                drive.await.unwrap();
+                let response = view_response(&mut view, &cx).await;
+                assert_eq!(response["id"], "invoke");
+                assert!(!response.to_string().contains("private-round"));
+                assert_eq!(calls.lock().unwrap().len(), 1);
+                for (id, method) in [(2, "tools/list"), (3, "tools/call")] {
+                    let sent = next_request(&mut peer, &cx).await;
+                    assert_eq!(sent.id, Some(RequestId::Number(id)));
+                    assert_eq!(sent.method, method);
+                }
+                if allowed {
+                    assert_eq!(response["result"]["content"][0]["text"], "approved");
+                    let retry = next_request(&mut peer, &cx).await;
+                    assert_eq!(retry.id, Some(RequestId::Number(4)));
+                    assert_eq!(retry.method, "tools/call");
+                    let params = retry.params.unwrap();
+                    assert_eq!(params["requestState"], "private-round");
+                    assert_eq!(params["inputResponses"], input_response());
+                } else {
+                    assert_eq!(response["error"]["code"], -32_000);
+                    assert!(response.get("result").is_none());
+                }
+                drop(host);
+                assert_drained_burst(&mut client);
+                assert_eq!(client.next_id, if allowed { 5 } else { 4 });
+                client.close(&cx).unwrap();
+                assert!(peer.recv_async(&cx).await.is_err());
+            }
+        });
+    }
+
     #[test]
     fn memory_apps_public_host_forwards_reused_methods_with_fresh_core_ids() {
         run(|cx| async move {
@@ -921,18 +1063,7 @@ mod tests {
             let mut host = client
                 .mcp_apps_wire_host(&cx, transport, configuration())
                 .unwrap();
-            host.bind_server_catalogs(
-                McpAppsCatalogBinding {
-                    view_id: "view".into(),
-                    resource_uri: "ui://view".into(),
-                    origin: "https://view.example".into(),
-                    principal_id: "owner".into(),
-                    server_id: "memory-peer".into(),
-                    revision: "one".into(),
-                },
-                true,
-            )
-            .unwrap();
+            host.bind_server_catalogs(catalog_binding(), true).unwrap();
             activate(&mut host, &mut view, &cx).await;
             for (offset, (method, params, payload)) in [
                 ("tools/call", json!({"name": "ordinary"}), json!({"content": [{"type": "text", "text": "ordinary"}]})),
@@ -1528,6 +1659,77 @@ mod tests {
                 panic!("expected one request from the pending Apps operation");
             };
             request
+        }
+
+        #[test]
+        fn memory_apps_pending_task_policy_cannot_inherit_a_catalog_yield() {
+            struct ConsultPeer(MemoryClient);
+
+            impl McpAppsWireHostEffects for ConsultPeer {
+                async fn server_task_policy(
+                    &mut self,
+                    cx: &Cx,
+                    cancellation: &McpRequestCancellation,
+                    _params: &Value,
+                ) -> Result<Option<McpAppsServerTaskPolicy>, McpAppsHostError> {
+                    // A self-wake on this independent connection is still
+                    // pending user work as far as the View is concerned.
+                    self.0.list_tools(cx, cancellation, None).await?;
+                    Ok(None)
+                }
+            }
+
+            run(|cx| async move {
+                let caller = Cx::for_testing();
+                assert!(caller.timer_driver().is_none());
+                for pending in [false, true] {
+                    let (mut client, mut peer, _) =
+                        connect(&cx, builder(), json!({(APPS): {}}), 82).await;
+                    let (other, mut advisor, _) =
+                        connect(&cx, builder(), json!({(APPS): {}}), 81).await;
+                    let (transport, mut view) = mcp_apps_in_memory_wire_pair(4);
+                    let mut host = client
+                        .mcp_apps_wire_host(&caller, transport, configuration())
+                        .unwrap()
+                        .with_effects(ConsultPeer(other));
+                    activate(&mut host, &mut view, &cx).await;
+                    queue_ready_burst(&mut peer, &cx).await;
+                    respond(&mut peer, &cx, 2, callable_tools(&["job"])).await;
+                    respond(&mut peer, &cx, 3, complete("done")).await;
+                    if pending {
+                        queue_ready_burst(&mut advisor, &cx).await;
+                    }
+                    respond(&mut advisor, &cx, 2, tools()).await;
+                    let response = request(
+                        &mut host,
+                        &mut view,
+                        &caller,
+                        "policy",
+                        "tools/call",
+                        json!({"name": "job"}),
+                    )
+                    .await;
+                    for endpoint in [&mut peer, &mut advisor] {
+                        let list = next_request(endpoint, &cx).await;
+                        assert_eq!(list.method, "tools/list");
+                        assert_eq!(list.id, Some(RequestId::Number(2)));
+                    }
+                    if pending {
+                        assert_eq!(response["error"]["code"], -32_000);
+                        assert!(response.get("result").is_none());
+                    } else {
+                        assert_eq!(response["result"]["content"][0]["text"], "done");
+                        let sent = next_request(&mut peer, &cx).await;
+                        assert_eq!(sent.method, "tools/call");
+                        assert_eq!(sent.id, Some(RequestId::Number(3)));
+                    }
+                    drop(host);
+                    assert_drained_burst(&mut client);
+                    assert_eq!(client.next_id, if pending { 3 } else { 4 });
+                    client.close(&cx).unwrap();
+                    assert!(peer.recv_async(&cx).await.is_err());
+                }
+            });
         }
 
         #[test]

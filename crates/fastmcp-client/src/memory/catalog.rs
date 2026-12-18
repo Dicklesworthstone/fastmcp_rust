@@ -10,7 +10,7 @@ use fastmcp_protocol::{
 };
 use serde_json::Value;
 
-use super::{MemoryClient, checkpoint, wait_turn};
+use super::{MemoryClient, TurnSource, checkpoint, wait_turn};
 use crate::cache::final_cache_hints;
 use crate::{
     CollectedCatalog, FinalCachePageState, FinalCachePolicy, FinalCacheResultSet, PaginationBudget,
@@ -332,6 +332,7 @@ impl MemoryClient {
         // This future owns its page execution. Dropping it at the traversal
         // boundary either releases an unpublished reservation or retires that
         // exact committed request through the existing executor tombstone path.
+        let wait = self.drive_batch.wait();
         let mut request = pin!(self.cached_core_request(
             cx,
             cancellation,
@@ -345,7 +346,7 @@ impl MemoryClient {
             match wait_turn(
                 cx,
                 cancellation,
-                None,
+                TurnSource::Catalog(&wait),
                 Some(budget.deadline),
                 request.as_mut(),
             )

@@ -6,8 +6,8 @@
 //! ingress, cancellation, subscription, and typed-result machinery.
 
 use super::{
-    DriveBatch, MemoryExecutor, Submission, admit_frame, checkpoint, fail_transport, subscriptions,
-    transport_error_to_mcp, wait_turn,
+    DriveBatch, MemoryExecutor, Submission, TurnSource, admit_frame, checkpoint, fail_transport,
+    subscriptions, transport_error_to_mcp, wait_turn,
 };
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
@@ -316,6 +316,7 @@ impl ClientSender {
         deadline: Instant,
         before_send: &mut F,
         publication: Submission<&PublicationObservation>,
+        batch: &mut DriveBatch,
     ) -> McpResult<()>
     where
         F: FnMut() -> McpResult<()>,
@@ -328,7 +329,6 @@ impl ClientSender {
         })?;
         // Preserve the application owner, admission deadline and read budget
         // across controls discovered after the request was staged.
-        let mut batch = DriveBatch::default();
         while !self
             .write_stdio(
                 receiver,
@@ -340,7 +340,7 @@ impl ClientSender {
                 &message,
                 before_send,
                 publication,
-                &mut batch,
+                batch,
             )
             .await?
         {
@@ -351,7 +351,7 @@ impl ClientSender {
                 cx,
                 cancellation,
                 deadline,
-                &mut batch,
+                batch,
             )
             .await?;
         }
@@ -448,7 +448,7 @@ impl ClientSender {
                         if let Some(result) = wait_turn(
                             &origin,
                             &original_cancellation,
-                            Some(&guard.executor),
+                            TurnSource::Transport(&guard.executor),
                             Some(control_deadline),
                             sending.as_mut(),
                         )
@@ -488,7 +488,7 @@ impl ClientSender {
             wait_turn(
                 cx,
                 cancellation,
-                Some(executor),
+                TurnSource::Transport(executor),
                 driver_deadline,
                 progress.as_mut(),
             )
@@ -689,7 +689,7 @@ impl ClientSender {
                 match wait_turn(
                     cx,
                     cancellation,
-                    Some(executor),
+                    TurnSource::Transport(executor),
                     Some(deadline),
                     progress.as_mut(),
                 )

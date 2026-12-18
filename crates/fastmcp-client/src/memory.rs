@@ -13,6 +13,7 @@ use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -104,15 +105,25 @@ const TASKS_EXTENSION_NAME: &str = "io.modelcontextprotocol/tasks";
 /// before starting more work so the previous turn's result, error or
 /// publication is visible without another poll.
 #[derive(Default)]
-struct DriveBatch(usize);
+struct DriveBatch {
+    turns: usize,
+    yields: Arc<AtomicU64>,
+}
 
 impl DriveBatch {
+    fn wait(&self) -> crate::OperationWait {
+        crate::OperationWait::MemoryDriver(Arc::clone(&self.yields))
+    }
+
     async fn before_turn(&mut self) {
-        if self.0 == 64 {
-            self.0 = 0;
+        if self.turns == 64 {
+            self.turns = 0;
+            // The counter is observed only around synchronous polls. It
+            // carries no data between threads and never controls admission.
+            self.yields.fetch_add(1, Ordering::Relaxed);
             asupersync::runtime::yield_now().await;
         }
-        self.0 += 1;
+        self.turns += 1;
     }
 }
 
@@ -2154,6 +2165,7 @@ impl MemoryClient {
                 deadline,
                 before_send,
                 publication,
+                io.drive_batch,
             )
             .await
     }
@@ -2189,7 +2201,15 @@ impl MemoryClient {
                 }
                 receiving.as_mut().poll(task).map(Err)
             }));
-            match wait_turn(cx, cancellation, Some(executor), None, progress.as_mut()).await? {
+            match wait_turn(
+                cx,
+                cancellation,
+                TurnSource::Transport(executor),
+                None,
+                progress.as_mut(),
+            )
+            .await?
+            {
                 Some(Ok(Ok(permit))) => {
                     if let Err(error) =
                         executor.commit_external_control(|message| permit.send(message))
@@ -2220,7 +2240,15 @@ impl MemoryClient {
                     Err(error) => Poll::Ready(Err(error)),
                 }
             }));
-            match wait_turn(cx, cancellation, Some(executor), None, progress.as_mut()).await? {
+            match wait_turn(
+                cx,
+                cancellation,
+                TurnSource::Transport(executor),
+                None,
+                progress.as_mut(),
+            )
+            .await?
+            {
                 Some(Ok(Some(Ok(frame)))) => {
                     admit_frame(executor, io.subscriptions, cx, frame)?;
                 }
@@ -2344,7 +2372,7 @@ async fn reserve_capacity<'a>(
             wait_turn(
                 cx,
                 cancellation,
-                Some(executor),
+                TurnSource::Transport(executor),
                 Some(deadline),
                 progress.as_mut(),
             )
@@ -2364,6 +2392,11 @@ async fn reserve_capacity<'a>(
     }
 }
 
+enum TurnSource<'a> {
+    Transport(&'a MemoryExecutor),
+    Catalog(&'a crate::OperationWait),
+}
+
 /// Returns after one operation or a bounded maintenance tick. The operation
 /// remains pinned by its caller across ticks, preserving channel waiter order.
 /// Pass the executor for physical I/O. Higher-level waits must still poll
@@ -2371,10 +2404,14 @@ async fn reserve_capacity<'a>(
 async fn wait_turn<F: Future>(
     cx: &Cx,
     cancellation: &McpRequestCancellation,
-    transport: Option<&MemoryExecutor>,
+    source: TurnSource<'_>,
     deadline: Option<Instant>,
     mut operation: Pin<&mut F>,
 ) -> McpResult<Option<F::Output>> {
+    let (transport, wait) = match source {
+        TurnSource::Transport(executor) => (Some(executor), &crate::OperationWait::External),
+        TurnSource::Catalog(wait) => (None, wait),
+    };
     let mut cancelled = pin!(cancellation.cancelled());
     let mut timer = None;
     poll_fn(|task| {
@@ -2394,17 +2431,15 @@ async fn wait_turn<F: Future>(
         }
         // Ready is an atomic channel commitment. Never turn it into a local
         // cancellation after publication or after consuming an ingress frame.
-        if let Poll::Ready(result) = operation.as_mut().poll(task) {
+        let (result, yielded) = wait.poll(operation.as_mut(), task);
+        if let Poll::Ready(result) = result {
             return Poll::Ready(Ok(Some(result)));
         }
         if cx.timer_driver().is_none()
             || !cx.capabilities().time
             || Cx::current().is_some_and(|ambient| !ambient.capabilities().time)
         {
-            // A catalog page wraps this same guard around every physical
-            // wait. Only a self-waking batch yield can reach the outer
-            // guard as Pending without an authorized timer.
-            if transport.is_none() {
+            if yielded {
                 return Poll::Pending;
             }
             return Poll::Ready(Err(McpError::invalid_params(
