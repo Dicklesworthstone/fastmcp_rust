@@ -4632,7 +4632,6 @@ impl ReverseCallbackPool {
         P: Send + 'static,
         R: serde::Serialize + Send + 'static,
     {
-        self.reap_finished_tasks()?;
         let mut tasks = self
             .tasks
             .lock()
@@ -24705,16 +24704,25 @@ impl Client {
         self.reverse_request_handlers.unbind_inbound_legacy_reverse()
     }
 
-    fn server_request_response(&mut self, request: &JsonRpcRequest) -> Option<JsonRpcMessage> {
-        match live_server_request_dispatch(
+    fn server_request_response(
+        &mut self,
+        request: &JsonRpcRequest,
+    ) -> McpResult<Option<JsonRpcMessage>> {
+        // A worker may have failed during the receive. Reap here, before
+        // dispatch maps admission errors into replies to the new request.
+        if let Err(error) = self.drain_completed_reverse_callbacks() {
+            return Err(self.terminate_connection(error));
+        }
+        let dispatch = live_server_request_dispatch(
             self.session.selected_era(),
             self.handshake_era(),
             &self.reverse_request_handlers,
             &self.reverse_callback_pool,
             request,
-        )? {
-            LiveServerRequestDispatch::Immediate(response) => Some(response),
-            LiveServerRequestDispatch::CallbackAdmitted => None,
+        );
+        match dispatch {
+            Some(LiveServerRequestDispatch::Immediate(response)) => Ok(Some(response)),
+            Some(LiveServerRequestDispatch::CallbackAdmitted) | None => Ok(None),
         }
     }
 
@@ -27330,7 +27338,7 @@ impl Client {
         let JsonRpcMessage::Request(request) = frame.into_message() else {
             unreachable!("the frame was checked as a JSON-RPC request")
         };
-        if let Some(response) = self.server_request_response(&request)
+        if let Some(response) = self.server_request_response(&request)?
             && let Err(error) = self.send_server_response_during_receive(response)
         {
             return Err(self.terminate_connection(error));
@@ -28357,7 +28365,7 @@ impl Client {
             let JsonRpcMessage::Request(request) = frame.into_message() else {
                 unreachable!("the frame was checked as a JSON-RPC request")
             };
-            if let Some(response) = self.server_request_response(&request) {
+            if let Some(response) = self.server_request_response(&request)? {
                 if let Err(error) = self.send_server_response_during_receive(response) {
                     return Err(self.terminate_connection(error));
                 }
@@ -28731,7 +28739,11 @@ impl Client {
             let JsonRpcMessage::Request(request) = frame.into_message() else {
                 unreachable!("the frame was checked as a JSON-RPC request")
             };
-            if let Some(response) = self.server_request_response(&request) {
+            let Ok(response) = self.server_request_response(&request) else {
+                // The connection failed, but this request already timed out.
+                return timeout;
+            };
+            if let Some(response) = response {
                 if let Err(error) = self.send_bounded_control_message(response) {
                     let _ = self.terminate_connection(error);
                 }
@@ -28944,7 +28956,7 @@ impl Client {
                 let JsonRpcMessage::Request(request) = frame.into_message() else {
                     unreachable!("the frame was checked as a JSON-RPC request")
                 };
-                if let Some(response) = self.server_request_response(&request) {
+                if let Some(response) = self.server_request_response(&request)? {
                     if let Err(error) = self.send_server_response_during_receive(response) {
                         return Err(self.terminate_connection(error));
                     }
@@ -29318,7 +29330,7 @@ impl Client {
                     continue;
                 }
 
-                if let Some(response) = self.server_request_response(request) {
+                if let Some(response) = self.server_request_response(request)? {
                     if let Err(error) = self.send_server_response_during_receive(response) {
                         return Err(self.terminate_connection(error));
                     }
@@ -69093,6 +69105,98 @@ IFS= read -r end
         client
             .close()
             .expect("selected shared-half callback cleanup");
+    }
+
+    #[cfg(unix)]
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn stdio_reverse_callback_panic_cannot_answer_a_reused_id() {
+        // Queue both frames on the pipe. Admit the second only once the
+        // first worker has finished, before another path observes its join.
+        let script = r#"
+            callback='{"jsonrpc":"2.0","method":"roots/list","id":41}'
+            printf '%s\n' "$callback" "$callback"
+            IFS= read -r first || exit 91
+            IFS= read -r second || exit 92
+            IFS= read -r request || exit 93
+            case "$request" in *'"method":"test/replies"'*) ;; *) exit 94 ;; esac
+            printf '{"jsonrpc":"2.0","id":2,"result":{"replies":[%s,%s]}}\n' "$first" "$second"
+            IFS= read -r until_close || exit 0
+        "#;
+        for panic in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let handlers = ReverseRequestHandlers::new().with_roots_list({
+                let calls = Arc::clone(&calls);
+                move |_, _, _| {
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        assert!(!panic, "planted reverse callback failure");
+                        Ok(ListRootsResult::new(vec![fastmcp_protocol::Root::new(
+                            format!("file:///root-{index}"),
+                        )]))
+                    })
+                }
+            });
+            let mut client = make_shell_scripted_initialized_client_with_reverse_handlers(
+                script,
+                Duration::from_secs(2),
+                handlers,
+            );
+            let receive = |client: &mut Client| {
+                let cx = client.cx.clone();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let (frame, received_at) =
+                    client.recv_next_child_frame(&cx, Some(deadline)).unwrap();
+                client.process_selected_ingress_frame(&cx, frame, received_at)
+            };
+            let wait_for_worker = |client: &Client| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    {
+                        let tasks = client.reverse_callback_pool.tasks.lock().unwrap();
+                        assert_eq!(tasks.len(), 1);
+                        if tasks[0].2.is_finished() {
+                            return;
+                        }
+                    }
+                    assert!(Instant::now() < deadline, "callback did not retire");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            receive(&mut client).unwrap();
+            wait_for_worker(&client);
+            if panic {
+                let mut waiter = client.responses.register(RequestId::Number(99)).unwrap();
+                let error = receive(&mut client).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.message, "Client reverse callback task panicked");
+                assert_eq!(waiter.try_response().unwrap_err().message, error.message);
+                assert!(client.responses.register(RequestId::Number(100)).is_err());
+                assert!(!client.is_initialized());
+                assert!(client.transport_is_closed());
+                assert!(client.child.is_none());
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            } else {
+                receive(&mut client).unwrap();
+                wait_for_worker(&client);
+                let result: serde_json::Value = client
+                    .send_request("test/replies", serde_json::json!({}))
+                    .unwrap();
+                let replies = result["replies"].as_array().unwrap();
+                assert_eq!(replies.len(), 2);
+                for (index, reply) in replies.iter().enumerate() {
+                    assert_eq!(reply["id"], 41);
+                    assert_eq!(
+                        reply["result"]["roots"][0]["uri"],
+                        format!("file:///root-{index}")
+                    );
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert!(client.is_initialized());
+                client.close().unwrap();
+            }
+            assert!(client.reverse_callback_pool.tasks.lock().unwrap().is_empty());
+        }
     }
 
     #[cfg(unix)]

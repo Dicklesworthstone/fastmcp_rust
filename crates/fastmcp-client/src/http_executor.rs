@@ -12811,7 +12811,7 @@ impl LegacySseReverseCallbackDispatcher {
         P: Send + 'static,
         R: serde::Serialize + Send + 'static,
     {
-        self.reap_for_dispatch()?;
+        self.reap_for_dispatch(None)?;
         let mut tasks = self.tasks.lock().map_err(|_| {
             McpError::internal_error("Legacy reverse callback task registry failed")
         })?;
@@ -12866,7 +12866,7 @@ impl LegacySseReverseCallbackDispatcher {
         persistent_state: Arc<std::sync::Mutex<LegacySsePersistentState>>,
         response: JsonRpcMessage,
     ) -> McpResult<()> {
-        self.reap_for_dispatch()?;
+        self.reap_for_dispatch(None)?;
         let mut tasks = self.tasks.lock().map_err(|_| {
             McpError::internal_error("Legacy reverse callback task registry failed")
         })?;
@@ -12911,45 +12911,43 @@ impl LegacySseReverseCallbackDispatcher {
     // A dispatch can observe a failed worker before the reader does. Keep
     // the failure visible to the reader and all subsequent admissions, but
     // allow reconnect cleanup to drain the stopped generation separately.
-    fn reap_for_dispatch(&self) -> McpResult<usize> {
-        let active = self.reap_finished_tasks()?;
+    fn reap_for_dispatch(&self, reader: Option<&mut Context<'_>>) -> McpResult<usize> {
+        let active = self.reap_finished_tasks(reader)?;
         self.state.terminal_error().map_or(Ok(active), Err)
     }
 
-    /// Nonblockingly joins every finished callback before its handle can be
-    /// dropped. A completed panic makes the connection fail closed rather
-    /// than silently disappearing during a later admission pass.
-    fn reap_finished_tasks(&self) -> McpResult<usize> {
+    /// Join completed callbacks and register the SSE reader on pending ones.
+    /// Admission and reconnect scans must leave the reader's waker intact.
+    fn reap_finished_tasks(&self, mut reader: Option<&mut Context<'_>>) -> McpResult<usize> {
         let mut tasks = self.tasks.lock().map_err(|_| {
             McpError::internal_error("Legacy reverse callback task registry failed")
         })?;
-        let mut active = Vec::with_capacity(tasks.len());
         let mut panicked = false;
-        for (request_id, cancellation, mut task) in std::mem::take(&mut *tasks) {
-            match task.try_join() {
-                Ok(None) => active.push((request_id, cancellation, task)),
-                Ok(Some(())) | Err(asupersync::runtime::JoinError::Cancelled(_)) => {
-                    if let (Some(request_id), Some(cancellation)) =
-                        (request_id.as_ref(), cancellation.as_ref())
-                    {
-                        self.state.complete(request_id, cancellation);
-                    }
+        tasks.retain_mut(|(request_id, cancellation, task)| {
+            let result = if let Some(reader) = reader.as_deref_mut() {
+                match task.poll_join(reader) {
+                    Poll::Pending => return true,
+                    Poll::Ready(result) => result,
                 }
-                Err(
-                    asupersync::runtime::JoinError::Panicked(_)
-                    | asupersync::runtime::JoinError::PolledAfterCompletion,
-                ) => {
-                    if let (Some(request_id), Some(cancellation)) =
-                        (request_id.as_ref(), cancellation.as_ref())
-                    {
-                        self.state.complete(request_id, cancellation);
-                    }
-                    panicked = true;
+            } else {
+                match task.try_join() {
+                    Ok(None) => return true,
+                    Ok(Some(())) => Ok(()),
+                    Err(error) => Err(error),
                 }
+            };
+            if let (Some(id), Some(token)) = (request_id.as_ref(), cancellation.as_ref()) {
+                self.state.complete(id, token);
             }
-        }
-        let active_count = active.len();
-        *tasks = active;
+            panicked |= matches!(
+                result,
+                Err(asupersync::runtime::JoinError::Panicked(_)
+                    | asupersync::runtime::JoinError::PolledAfterCompletion)
+            );
+            false
+        });
+        let active_count = tasks.len();
+        drop(tasks);
         if panicked {
             let error = McpError::internal_error("Legacy reverse callback task panicked");
             self.state.fail_connection(error.clone());
@@ -13309,13 +13307,6 @@ impl LegacySsePersistentReceiver {
                     );
                     break;
                 }
-                if let Err(error) = task_reverse_callbacks.reap_for_dispatch() {
-                    stop_legacy_persistent_state(
-                        &task_state,
-                        Some(LegacySseHttpClientError::ReverseCallbackFailed(error)),
-                    );
-                    break;
-                }
                 if task_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -13331,6 +13322,13 @@ impl LegacySsePersistentReceiver {
                             || owner_cx.checkpoint().is_err()
                         {
                             return Poll::Ready(Err(LegacySseHttpClientError::Cancelled));
+                        }
+                        // A peer awaiting our callback reply may send nothing else.
+                        // Observe worker retirement even while this read is pending.
+                        let callbacks = task_reverse_callbacks.reap_for_dispatch(Some(task_cx));
+                        if let Err(error) = callbacks {
+                            let failure = LegacySseHttpClientError::ReverseCallbackFailed(error);
+                            return Poll::Ready(Err(failure));
                         }
                         let result = receive.as_mut().poll(task_cx);
                         if owner_cx.checkpoint().is_err() {
@@ -13574,7 +13572,7 @@ impl LegacySsePersistentReceiver {
             };
             let callbacks = self
                 .reverse_callbacks
-                .reap_finished_tasks()
+                .reap_finished_tasks(None)
                 .map_err(ClientHttpConnectionError::LegacyReconnectCleanup)?;
             if reader_finished && callbacks == 0 {
                 return Ok(());
@@ -17754,12 +17752,12 @@ mod tests {
                     }
                     assert!(!dispatcher.cancel(&RequestId::Number(42)));
                     assert!(dispatcher.cancel(&RequestId::Number(41)));
-                    while dispatcher.reap_finished_tasks().unwrap() > 1 {
+                    while dispatcher.reap_finished_tasks(None).unwrap() > 1 {
                         tick().await;
                     }
                     assert_eq!(gate.state.lock().unwrap().active, 1);
                     release.send(()).unwrap();
-                    while dispatcher.reap_finished_tasks().unwrap() != 0 {
+                    while dispatcher.reap_finished_tasks(None).unwrap() != 0 {
                         tick().await;
                     }
                 };
@@ -17797,22 +17795,33 @@ mod tests {
             let runtime = RuntimeBuilder::current_thread().build().unwrap();
             let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
             let dispatcher = super::LegacySseReverseCallbackDispatcher::new();
+            let (release, mut wait) = oneshot::channel::<()>();
             let worker = cx
-                .spawn(move |_| async move {
+                .spawn(move |worker_cx| async move {
+                    wait.recv(&worker_cx).await.unwrap();
                     assert!(!panic, "planted reverse callback failure");
                 })
                 .unwrap();
+            dispatcher.tasks.lock().unwrap().push((None, None, worker));
+            let wakes = Arc::new(CountingWake::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut reader = Context::from_waker(&waker);
+            assert_eq!(dispatcher.reap_for_dispatch(Some(&mut reader)).unwrap(), 1);
+            assert_eq!(dispatcher.reap_for_dispatch(None).unwrap(), 1);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+            release.send(&cx, ()).unwrap();
             runtime.block_on(async {
                 let deadline = Instant::now() + LEGACY_TEST_PEER_BOUND;
-                while !worker.is_finished() {
-                    assert!(Instant::now() < deadline);
+                while wakes.0.load(Ordering::SeqCst) == 0
+                    || !dispatcher.tasks.lock().unwrap()[0].2.is_finished()
+                {
+                    assert!(Instant::now() < deadline, "worker did not wake its reader");
                     asupersync::time::sleep(cx.now(), LEGACY_TEST_PEER_POLL_INTERVAL).await;
                 }
             });
-            dispatcher.tasks.lock().unwrap().push((None, None, worker));
             assert!(!dispatcher.cancel(&RequestId::Number(41)));
-            for _ in 0..2 {
-                let result = dispatcher.reap_for_dispatch();
+            for observer in [None, Some(&mut reader)] {
+                let result = dispatcher.reap_for_dispatch(observer);
                 if panic {
                     let error = result.unwrap_err();
                     assert_eq!(error.code, fastmcp_core::McpErrorCode::InternalError);
@@ -17821,7 +17830,143 @@ mod tests {
                     assert_eq!(result.unwrap(), 0);
                 }
             }
-            assert_eq!(dispatcher.reap_finished_tasks().unwrap(), 0);
+            assert_eq!(dispatcher.reap_finished_tasks(None).unwrap(), 0);
+        }
+    }
+
+    #[cfg(feature = "legacy-2024-11-05")]
+    #[test]
+    fn legacy_sse_silent_peer_observes_callback_failure() {
+        use fastmcp_protocol::{ListRootsResult, Root, RootsCapability};
+
+        for panic in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let sse_target = format!("http://{address}/legacy-sse");
+            let message_target = format!("http://{address}/legacy-message");
+            let advertised = message_target.clone();
+            let (start, committed) = mpsc::sync_channel(1);
+            let (done, stopped) = mpsc::sync_channel(1);
+            let peer = thread::spawn(move || {
+                let accept = || {
+                    let deadline = Instant::now() + LEGACY_TEST_PEER_BOUND;
+                    accept_legacy_test_peer(&listener, &stopped, deadline)
+                        .unwrap()
+                        .expect("expected a legacy HTTP request")
+                };
+                let mut sse = accept();
+                assert!(read_request(&mut sse).head.starts_with("GET /legacy-sse "));
+                begin_chunked_sse(&mut sse);
+                let endpoint = format!("event: endpoint\ndata: {advertised}\n\n");
+                write_chunked_sse_event(&mut sse, &endpoint);
+                let mut post = accept();
+                let ping: serde_json::Value =
+                    serde_json::from_slice(&read_request(&mut post).body).unwrap();
+                assert_eq!(ping["id"], 1);
+                assert_eq!(ping["method"], "ping");
+                write_response(&mut post, 202, "application/json", b"");
+                committed.recv_timeout(LEGACY_TEST_PEER_BOUND).unwrap();
+                write_chunked_sse_event(
+                    &mut sse,
+                    concat!(
+                        "event: message\ndata: ",
+                        "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"roots/list\"}\n\n"
+                    ),
+                );
+                if !panic {
+                    let mut reply = accept();
+                    let response: serde_json::Value =
+                        serde_json::from_slice(&read_request(&mut reply).body).unwrap();
+                    assert_eq!(response["id"], 41);
+                    assert_eq!(response["result"]["roots"][0]["uri"], "file:///ready");
+                    write_response(&mut reply, 202, "application/json", b"");
+                    write_chunked_sse_event(
+                        &mut sse,
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n",
+                    );
+                }
+                // Neither another event nor EOF can rescue a stranded waiter.
+                stopped.recv_timeout(LEGACY_TEST_PEER_BOUND * 2).unwrap();
+                assert!(matches!(
+                    listener.accept(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                ));
+            });
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            let mut connection = runtime
+                .block_on(ClientHttpConnection::connect(
+                    &cx,
+                    plan(
+                        "http://127.0.0.1:9/mcp",
+                        &sse_target,
+                        &message_target,
+                        ProtocolPolicy::LegacyOnly,
+                    ),
+                    ClientInfo {
+                        name: "callback-reader".to_owned(),
+                        version: "1.0.0".to_owned(),
+                    },
+                    ClientCapabilities {
+                        roots: Some(RootsCapability::default()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            let handlers = ReverseRequestHandlers::new().with_roots_list(move |_, _, _| {
+                Box::pin(async move {
+                    asupersync::runtime::yield_now().await;
+                    assert!(!panic, "planted reverse callback failure");
+                    Ok(ListRootsResult::new(vec![Root::new("file:///ready")]))
+                })
+            });
+            connection
+                .set_legacy_reverse_request_handlers(handlers)
+                .unwrap();
+            let mut request = runtime
+                .block_on(connection.start_legacy_request(
+                    &cx,
+                    "ping",
+                    serde_json::json!({}),
+                    RequestId::Number(1),
+                ))
+                .unwrap();
+            let receiver = connection.legacy_persistent_receiver().unwrap();
+            start.send(()).unwrap();
+            let result = runtime.block_on(async {
+                let wait = request.wait(&cx);
+                asupersync::time::timeout(cx.now(), LEGACY_TEST_PEER_BOUND, wait).await
+            });
+            let result = result.expect("the waiter must finish while the peer is still silent");
+            assert!(cx.checkpoint().is_ok());
+            {
+                let state = receiver.state.lock().unwrap();
+                assert!(state.pending.is_empty());
+                assert_eq!(state.stopped, panic);
+            }
+            if panic {
+                let ClientHttpConnectionError::LegacyPersistentReceiverFailed(source) =
+                    result.unwrap_err()
+                else {
+                    panic!("missing callback failure");
+                };
+                let LegacySseHttpClientError::ReverseCallbackFailed(error) = source.as_ref() else {
+                    panic!("unexpected receiver failure: {source:?}");
+                };
+                assert_eq!(error.code, fastmcp_core::McpErrorCode::InternalError);
+                assert_eq!(error.message, "Legacy reverse callback task panicked");
+            } else {
+                let JsonRpcMessage::Response(response) = result.unwrap() else {
+                    panic!("missing correlated ping response");
+                };
+                assert_eq!(response.id, Some(RequestId::Number(1)));
+                assert_eq!(response.result, Some(serde_json::json!({})));
+            }
+            runtime.block_on(receiver.retire_with_cx(&cx)).unwrap();
+            assert!(receiver.reverse_callbacks.tasks.lock().unwrap().is_empty());
+            done.send(()).unwrap();
+            peer.join().unwrap();
         }
     }
 
@@ -17893,7 +18038,7 @@ mod tests {
                 }
                 runtime.block_on(async {
                     let deadline = Instant::now() + LEGACY_TEST_PEER_BOUND;
-                    while dispatcher.reap_finished_tasks().unwrap() != 0 {
+                    while dispatcher.reap_finished_tasks(None).unwrap() != 0 {
                         assert!(Instant::now() < deadline, "callback POST must settle");
                         asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
                     }
