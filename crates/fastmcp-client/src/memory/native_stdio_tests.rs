@@ -603,6 +603,57 @@ fn async_stdio_proxy_reverse_reply_precedes_only_an_unstarted_line() {
 }
 
 #[test]
+fn async_stdio_catalog_yields_without_time_authority_only_for_ready_input() {
+    use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+    run(|cx| async move {
+        let restricted = {
+            let _mask = Cx::push_restriction(CapSet::<true, false, true, true, true>::MASK);
+            Cx::current().unwrap()
+        };
+        assert!(!restricted.capabilities().time);
+        for missing_result in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let token = McpRequestCancellation::new();
+            for id in 100..180 {
+                peer.result(id, serde_json::json!({}));
+            }
+            if !missing_result {
+                peer.result(2, tools());
+            }
+            let params = fastmcp_protocol::ListToolsParams::default();
+            let mut waiting = Box::pin(client.list_all_tools(&restricted, &token, params));
+            assert!(poll_once(waiting.as_mut()).await.is_pending());
+            let result = waiting.await;
+            if missing_result {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.message.contains("time capability"));
+                client.flush_deferred_controls(&cx).await.unwrap();
+                assert!(matches!(
+                    peer.messages().last(),
+                    Some(JsonRpcMessage::Request(control))
+                        if control.method == "notifications/cancelled"
+                            && control.params.as_ref().unwrap()["requestId"] == 2
+                ));
+            } else {
+                let catalog = result.unwrap();
+                assert_eq!(catalog.pages().len(), 1);
+                assert_eq!(catalog.item_count(), 0);
+                assert_eq!(peer.messages().len(), 2);
+            }
+            let replies = client.take_uncorrelated_responses();
+            assert_eq!(replies.len(), 80);
+            for (id, reply) in (100..180).zip(replies) {
+                assert_eq!(reply.id, Some(RequestId::Number(id)));
+            }
+            assert_eq!(client.next_id, 3);
+            assert!(!client.is_closed());
+        }
+    });
+}
+
+#[test]
 fn async_stdio_client_yields_to_cancellation_before_a_busy_peer_finishes() {
     run(|cx| async move {
         for cancel in [false, true] {

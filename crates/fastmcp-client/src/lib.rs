@@ -1422,10 +1422,30 @@ fn check_mrtr_operation(
 
 /// Bounds caller-owned work even when its future never arranges another wake.
 /// Only use this around work whose abandonment already owns its cleanup.
-async fn wait_for_mrtr_operation<T, E>(
+fn wait_for_mrtr_operation<T, E>(
     cx: &Cx,
     cancellation: Option<&McpRequestCancellation>,
     deadline: Instant,
+    operation: impl Future<Output = Result<T, E>>,
+) -> impl Future<Output = Result<T, E>>
+where
+    E: From<McpError>,
+{
+    guard_mrtr_operation(cx, cancellation, deadline, MrtrWait::External, operation)
+}
+
+enum MrtrWait {
+    External,
+    // Only for the caller-driven client. Each physical wait has its own
+    // timer check and each responder is guarded as external work.
+    MemoryDriver,
+}
+
+async fn guard_mrtr_operation<T, E>(
+    cx: &Cx,
+    cancellation: Option<&McpRequestCancellation>,
+    deadline: Instant,
+    wait: MrtrWait,
     operation: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E>
 where
@@ -1461,6 +1481,13 @@ where
             }
             if result.is_pending() {
                 let current = Cx::current().expect("MRTR caller is installed");
+                // With no timer a real wait has already failed in the inner
+                // guard. A cooperative driver yield scheduled its own wake.
+                if matches!(wait, MrtrWait::MemoryDriver)
+                    && (!current.capabilities().time || current.timer_driver().is_none())
+                {
+                    return result;
+                }
                 if !current.capabilities().time {
                     return std::task::Poll::Ready(Err(McpError::internal_error(
                         "MRTR operation wait requires caller time capability",

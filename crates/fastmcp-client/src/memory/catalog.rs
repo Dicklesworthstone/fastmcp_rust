@@ -482,7 +482,11 @@ mod tests {
     }
 
     async fn connected(cx: &Cx) -> (MemoryClient, MemoryTransport) {
-        let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+        connected_with_capacity(cx, 1).await
+    }
+
+    async fn connected_with_capacity(cx: &Cx, capacity: usize) -> (MemoryClient, MemoryTransport) {
+        let (transport, mut peer) = create_memory_transport_pair_with_capacity(capacity);
         peer.send_async(
             cx,
             &response(
@@ -782,6 +786,70 @@ mod tests {
             );
             assert_eq!(client.next_id, 8);
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_cache_yields_before_reuse_and_rechecks_queued_invalidations() {
+        run(|cx| async move {
+            for cancel in [false, true] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let token = McpRequestCancellation::new();
+                peer.send_async(&cx, &response(2, fresh_page("tools/list", "before", None)))
+                    .await
+                    .unwrap();
+                client.list_tools(&cx, &token, None).await.unwrap();
+                receive(&cx, &mut peer, "tools/list", Some(2)).await;
+
+                // Reach a real cooperative break with an idle peer. A cache
+                // hit must still observe input arriving during this break.
+                let mut hits = 0;
+                loop {
+                    let mut replay = Box::pin(client.list_tools(&cx, &token, None));
+                    if let Poll::Ready(result) =
+                        poll_fn(|task| Poll::Ready(replay.as_mut().poll(task))).await
+                    {
+                        assert_eq!(page_name(&result.unwrap()), "before");
+                        hits += 1;
+                        assert!(hits <= 64, "cache hits must yield");
+                        continue;
+                    }
+                    peer.send_async(
+                        &cx,
+                        &catalog_notification("notifications/tools/list_changed", None),
+                    )
+                    .await
+                    .unwrap();
+                    if cancel {
+                        token.cancel();
+                        assert_eq!(replay.await.unwrap_err().code, McpErrorCode::RequestCancelled);
+                    } else {
+                        poll_fn(|task| {
+                            assert!(replay.as_mut().poll(task).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        receive(&cx, &mut peer, "tools/list", Some(3)).await;
+                        peer.send_async(&cx, &response(3, fresh_page("tools/list", "after", None)))
+                            .await
+                            .unwrap();
+                        assert_eq!(page_name(&replay.await.unwrap()), "after");
+                    }
+                    break;
+                }
+                assert!(hits > 0);
+                let stats = client.final_result_cache_stats();
+                assert_eq!(stats.hits, hits);
+                assert_eq!(stats.invalidations, u64::from(!cancel));
+                assert_eq!(client.next_id, if cancel { 3 } else { 4 });
+                if cancel {
+                    // The stopped probe left the frame for the next caller.
+                    let live = McpRequestCancellation::new();
+                    client.drive_once(&cx, &live).await.unwrap();
+                }
+                assert_eq!(client.take_server_notifications().len(), 1);
+                assert_eq!(client.final_result_cache_stats().invalidations, 1);
+            }
         });
     }
 
@@ -1129,6 +1197,59 @@ mod tests {
             }
             assert_eq!(client.next_id, 6, "one-page APIs never follow nextCursor");
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_catalog_ready_pages_yield_without_requiring_a_timer() {
+        run(|cx| async move {
+            let caller = Cx::for_testing();
+            assert!(caller.timer_driver().is_none());
+            for missing_last in [false, true] {
+                let (mut client, mut peer) = connected_with_capacity(&cx, 40).await;
+                let token = McpRequestCancellation::new();
+                // Forty sends plus forty receives cross a batch boundary.
+                // Withhold only the last reply to force a real I/O wait.
+                for id in 2..=41 {
+                    if missing_last && id == 41 {
+                        break;
+                    }
+                    let name = format!("tool-{id}");
+                    let cursor = (id < 41).then_some("more");
+                    let result = page("tools/list", Some(&name), cursor, "private");
+                    peer.send_async(&cx, &response(id, result)).await.unwrap();
+                }
+                let mut collecting =
+                    Box::pin(collect(&mut client, &caller, &token, "tools/list", None));
+                poll_fn(|task| {
+                    assert!(collecting.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                let result = collecting.await;
+                assert_eq!(client.next_id, 42);
+                for id in 2..=41 {
+                    let request = receive(&cx, &mut peer, "tools/list", Some(id)).await;
+                    assert_parameters(request, (id > 2).then_some("more"));
+                }
+                if missing_last {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert!(error.message.contains("timer driver"));
+                    client.flush_deferred_controls(&cx).await.unwrap();
+                    let stop = receive(&cx, &mut peer, "notifications/cancelled", None).await;
+                    assert_eq!(stop.params.unwrap()["requestId"], 41);
+                } else {
+                    let catalog = result.unwrap();
+                    assert_eq!(catalog.item_count(), 40);
+                    assert_eq!(catalog.pages().len(), 40);
+                    for (id, result) in (2..=41).zip(catalog.pages()) {
+                        assert_eq!(page_name(result), format!("tool-{id}"));
+                    }
+                    assert!(!client.executor.has_external_controls(&cx).unwrap());
+                }
+                ordinary_survives(&cx, &mut client, &mut peer).await;
+            }
         });
     }
 

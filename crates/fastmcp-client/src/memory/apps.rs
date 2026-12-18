@@ -301,10 +301,11 @@ impl McpAppsMemoryClientWirePolicy<'_> {
         };
         let cx = self.cleanup_cx.clone();
         let cancellation = McpRequestCancellation::new();
-        let result = crate::wait_for_mrtr_operation(
+        let result = crate::guard_mrtr_operation(
             &cx,
             Some(&cancellation),
             deadline,
+            crate::MrtrWait::MemoryDriver,
             self.client.flush_controls(&cx, &cancellation, deadline),
         )
         .await;
@@ -401,10 +402,11 @@ impl McpAppsWireHostPolicy for McpAppsMemoryClientWirePolicy<'_> {
         let (deadline, parameters) = self
             .client
             .prepare_apps_server_input(cx, parameters.unwrap_or_else(|| serde_json::json!({})))?;
-        let result = crate::wait_for_mrtr_operation(
+        let result = crate::guard_mrtr_operation(
             cx,
             Some(cancellation),
             deadline,
+            crate::MrtrWait::MemoryDriver,
             self.client.request_apps_core_prepared(
                 cx,
                 cancellation,
@@ -829,6 +831,84 @@ mod tests {
                     json!({"mimeTypes": [generic_mime]})
                 );
                 client.close(&cx).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn memory_apps_driverless_ready_catalog_and_cleanup_preserve_timer_checks() {
+        run(|cx| async move {
+            let caller = Cx::for_testing();
+            assert!(caller.timer_driver().is_none());
+            for missing in [false, true] {
+                let (mut client, mut peer, _) =
+                    connect(&cx, builder(), json!({(APPS): {}}), 81).await;
+                let token = McpRequestCancellation::new();
+                let mut owners = Vec::new();
+                for id in 2..82 {
+                    let owner = client
+                        .execute_core(&cx, &token, "tools/list", json!({}))
+                        .await
+                        .unwrap();
+                    let request = next_request(&mut peer, &cx).await;
+                    assert_eq!(request.id, Some(RequestId::Number(id)));
+                    owners.push(owner);
+                }
+                // Queue all controls before driving any of them.
+                for owner in owners {
+                    drop(owner);
+                }
+                let mut policy = McpAppsMemoryClientWirePolicy {
+                    client: &mut client,
+                    cleanup_cx: caller.clone(),
+                    cleanup_deadline: None,
+                    task_cancellation: AppsServerTaskCancellationState::default(),
+                };
+                let mut cleanup = Box::pin(policy.settle_apps_transport());
+                poll_pending(&mut cleanup).await;
+                cleanup.await.unwrap();
+                for id in 2..82 {
+                    let stop = next_request(&mut peer, &cx).await;
+                    assert_eq!(stop.method, "notifications/cancelled");
+                    assert_eq!(stop.params.unwrap()["requestId"], id);
+                }
+
+                for id in 100..180 {
+                    respond(&mut peer, &cx, id, json!({})).await;
+                }
+                let payload = json!({"resources": [], "ttlMs": 0, "cacheScope": "private"});
+                if !missing {
+                    let mut result = payload.clone();
+                    result["resultType"] = json!("complete");
+                    respond(&mut peer, &cx, 82, result).await;
+                }
+                let mut listing = Box::pin(policy.dispatch_reused_request(
+                    &caller,
+                    &token,
+                    McpAppsRoutedMethod::ResourcesList,
+                    Some(json!({})),
+                ));
+                poll_pending(&mut listing).await;
+                let result = listing.await;
+                let request = next_request(&mut peer, &cx).await;
+                assert_eq!(request.method, "resources/list");
+                assert_eq!(request.id, Some(RequestId::Number(82)));
+                assert_eq!(policy.client.take_uncorrelated_responses().len(), 80);
+                if missing {
+                    assert!(matches!(
+                        result,
+                        Err(McpAppsHostError::Core(error))
+                            if error.code == fastmcp_core::McpErrorCode::InvalidParams
+                                && error.message.contains("timer driver")
+                    ));
+                    policy.settle_apps_transport().await.unwrap();
+                    let stop = next_request(&mut peer, &cx).await;
+                    assert_eq!(stop.method, "notifications/cancelled");
+                    assert_eq!(stop.params.unwrap()["requestId"], 82);
+                } else {
+                    assert_eq!(result.unwrap(), payload);
+                }
+                assert!(!policy.client.executor.has_external_controls(&cx).unwrap());
             }
         });
     }

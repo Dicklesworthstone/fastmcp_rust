@@ -1983,6 +1983,9 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
     ) -> McpResult<bool> {
         for _ in 0..MAX_CACHE_INGRESS_FRAMES {
+            // A stream of cache hits can stay ready indefinitely. Yield
+            // before probing so a newly queued invalidation still wins.
+            self.drive_batch.before_turn().await;
             checkpoint(cx, cancellation)?;
             self.poll_timeouts(cx)?;
             self.ensure_open()?;
@@ -2398,6 +2401,12 @@ async fn wait_turn<F: Future>(
             || !cx.capabilities().time
             || Cx::current().is_some_and(|ambient| !ambient.capabilities().time)
         {
+            // A catalog page wraps this same guard around every physical
+            // wait. Only a self-waking batch yield can reach the outer
+            // guard as Pending without an authorized timer.
+            if transport.is_none() {
+                return Poll::Pending;
+            }
             return Poll::Ready(Err(McpError::invalid_params(
                 "Pending memory client execution requires caller time capability and timer driver",
             )));

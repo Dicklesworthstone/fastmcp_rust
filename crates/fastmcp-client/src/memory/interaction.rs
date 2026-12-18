@@ -20,9 +20,9 @@ use super::{MemoryClient, MemoryClientBuilder, MemoryRequestEvent, SubmissionAtt
 use crate::execution::{MrtrDriver, MrtrDriverLimits};
 use crate::{
     FinalCachePolicy, MAX_MRTR_CONTINUATION_ROUNDS, MAX_MRTR_TOTAL_INPUT_RESPONSES,
-    MrtrInputResponses, MrtrResponderFuture, OperationMrtrResponder, ReverseRequestHandlers,
-    SyncMrtrResponderFn, check_mrtr_operation, mrtr_input_required_for_method,
-    mrtr_operation_deadline, mrtr_retry_parameters, wait_for_mrtr_operation,
+    MrtrInputResponses, MrtrResponderFuture, MrtrWait, OperationMrtrResponder,
+    ReverseRequestHandlers, SyncMrtrResponderFn, check_mrtr_operation, guard_mrtr_operation,
+    mrtr_input_required_for_method, mrtr_operation_deadline, mrtr_retry_parameters,
 };
 
 #[cfg(feature = "tasks")]
@@ -437,10 +437,11 @@ impl MemoryClient {
                     mrtr_retry_parameters(original_parameters.clone(), input_required, responses)?;
             }
         };
-        let outcome: McpResult<()> = Box::pin(wait_for_mrtr_operation(
+        let outcome: McpResult<()> = Box::pin(guard_mrtr_operation(
             cx,
             Some(cancellation),
             deadline,
+            MrtrWait::MemoryDriver,
             operation,
         ))
         .await;
@@ -538,7 +539,16 @@ mod tests {
         builder: MemoryClientBuilder,
         extensions: Value,
     ) -> (MemoryClient, MemoryTransport) {
-        let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+        connected_with_capacity(cx, builder, extensions, 1).await
+    }
+
+    async fn connected_with_capacity(
+        cx: &Cx,
+        builder: MemoryClientBuilder,
+        extensions: Value,
+        capacity: usize,
+    ) -> (MemoryClient, MemoryTransport) {
+        let (transport, mut peer) = create_memory_transport_pair_with_capacity(capacity);
         peer.send_async(
             cx,
             &response(
@@ -1937,6 +1947,70 @@ mod tests {
             client.list_tools(&cx, &cancellation, None).await.unwrap();
             let _peer = serving.join(&cx).await.unwrap();
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_mrtr_ready_rounds_yield_but_pending_callbacks_still_require_a_timer() {
+        run(|cx| async move {
+            let caller = Cx::for_testing();
+            assert!(caller.timer_driver().is_none());
+            for stalled in [false, true] {
+                let (mut client, mut peer) =
+                    connected_with_capacity(&cx, explicit_builder(), json!({}), 82).await;
+                for id in 100..180 {
+                    peer.send_async(&cx, &response(id, json!({}))).await.unwrap();
+                }
+                peer.send_async(&cx, &response(2, input("first")))
+                    .await
+                    .unwrap();
+                peer.send_async(&cx, &response(3, Verb::Tool.completed()))
+                    .await
+                    .unwrap();
+                let token = McpRequestCancellation::new();
+                let mut calls = 0;
+                let mut operation = Box::pin(Verb::Tool.call_with_async_responder(
+                    &caller,
+                    &mut client,
+                    &token,
+                    Instant::now() + Duration::from_secs(5),
+                    |_, input| {
+                        calls += 1;
+                        Box::pin(async move {
+                            if stalled {
+                                std::future::pending::<()>().await;
+                            }
+                            answer_roots(input)
+                        })
+                    },
+                ));
+                poll_fn(|task| {
+                    assert!(operation.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                let result = operation.await;
+                assert_eq!(calls, 1);
+                assert_eq!(client.take_uncorrelated_responses().len(), 80);
+                receive(&cx, &mut peer, "tools/call", 2).await;
+                if stalled {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InternalError);
+                    assert_eq!(
+                        error.message,
+                        "MRTR operation wait requires caller timer driver"
+                    );
+                    assert_eq!(client.next_id, 3);
+                } else {
+                    Verb::Tool.assert_completed(result.unwrap());
+                    let retry = receive(&cx, &mut peer, "tools/call", 3).await;
+                    let params = retry.params.unwrap();
+                    assert_eq!(params["requestState"], "first");
+                    assert_eq!(params["inputResponses"]["roots"], json!({"roots":[]}));
+                    assert_eq!(client.next_id, 4);
+                }
+                assert!(!client.has_pending_protocol_work());
+            }
         });
     }
 
