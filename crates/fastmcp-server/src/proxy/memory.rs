@@ -144,6 +144,14 @@ impl ProxyMemoryClient {
         Ok(())
     }
 
+    // A callback can stop the request while the outer driver is still
+    // polling. Signal its local token before the client accepts more input.
+    fn propagate_stop(&self, ctx: &McpContext, cancellation: &McpRequestCancellation) {
+        if self.stop.is_cancel_requested() || ctx.ensure_live().is_err() {
+            cancellation.cancel();
+        }
+    }
+
     async fn lock_open_client(&self, ctx: &McpContext) -> McpResult<OwnedMutexGuard<MemoryClient>> {
         Box::pin(async move {
             self.ensure_open()?;
@@ -394,31 +402,53 @@ impl ProxyAsyncRequest for MemoryCoreRequest {
                         ctx.cx(), &cancellation, method, parameters, &implementation, &capabilities,
                     ).await?
                 };
+                let mut invalid_log = false;
                 loop {
-                    let mut log_error = None;
+                    self.backend.propagate_stop(ctx, &cancellation);
                     let event = turn.client.next_event_with_server_notifications(
                         ctx.cx(), &cancellation, &mut execution, &mut |notification| {
-                            if notification.method != "notifications/message" || log_error.is_some() {
+                            self.backend.propagate_stop(ctx, &cancellation);
+                            if cancellation.is_cancel_requested()
+                                || notification.method != "notifications/message"
+                            {
                                 return;
                             }
                             match ServerNotification::decode(&notification) {
                                 Ok(ServerNotification::Message(message)) => {
                                     relay_upstream_log_message(ctx, &message);
+                                    self.backend.propagate_stop(ctx, &cancellation);
                                 }
                                 _ => {
-                                    log_error = Some(McpError::invalid_request(
-                                        "Proxy memory upstream returned an invalid log notification",
-                                    ));
+                                    invalid_log = true;
                                     cancellation.cancel();
                                 }
                             }
                         },
                     ).await;
-                    if let Some(error) = log_error {
-                        return Err(error);
+                    if invalid_log {
+                        // Cancellation retires a pending call before any more reads.
+                        // A receipt elected during flush can still be behind buffered
+                        // progress. Discard that progress without relaying it.
+                        match event {
+                            Ok(Some(MemoryRequestEvent::Notification(_))) if self.allow_tasks => {
+                                continue;
+                            }
+                            Ok(Some(MemoryRequestEvent::Result(result)))
+                                if self.allow_tasks && super::final_result_retains_task(&result) =>
+                            {
+                                return Ok(*result);
+                            }
+                            _ => return Err(McpError::invalid_request(
+                                "Proxy memory upstream returned an invalid log notification",
+                            )),
+                        }
                     }
                     match event? {
                         Some(MemoryRequestEvent::Notification(notification)) => {
+                            self.backend.propagate_stop(ctx, &cancellation);
+                            if cancellation.is_cancel_requested() {
+                                continue;
+                            }
                             match ServerNotification::decode(&notification) {
                                 Ok(ServerNotification::Progress(progress)) => on_progress(progress),
                                 _ => return Err(McpError::invalid_request(

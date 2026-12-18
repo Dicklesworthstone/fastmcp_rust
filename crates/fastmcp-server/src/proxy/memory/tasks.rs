@@ -106,7 +106,13 @@ impl PreparedProxyMemoryTaskRequest {
             };
             let _ = turn.client.take_server_notifications();
             let cancellation = McpRequestCancellation::new();
-            let mut forward_log = |message| relay_upstream_log_message(ctx, &message);
+            let mut forward_log = |message| {
+                backend.propagate_stop(ctx, &cancellation);
+                if !cancellation.is_cancel_requested() {
+                    relay_upstream_log_message(ctx, &message);
+                    backend.propagate_stop(ctx, &cancellation);
+                }
+            };
             let outcome = Box::pin(drive_native_request(
                 ctx,
                 &cancellation,
