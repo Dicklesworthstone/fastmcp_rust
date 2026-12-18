@@ -501,15 +501,150 @@ mod typed_client {
 
     #[test]
     fn modern_channel_handoff_correlates_replies_and_cancels_on_loss() {
-        run_channel_handoff(false);
+        run_channel_handoff(|cx, mut client, mut relay, _| async move {
+            let live = McpRequestCancellation::new();
+            let value = "résumé 東京\\literal\nline";
+            let mut call = client
+                .execute_core(
+                    &cx,
+                    &live,
+                    "tools/call",
+                    json!({"name":"memory_echo","arguments":{"value":value}}),
+                )
+                .await
+                .unwrap();
+            relay.exchange(&cx, 2, "tools/call").await;
+            let source = relay.replies.peek_source_async(&cx).await.unwrap();
+            let reply = ReceivedTransportFrame::admit(source).unwrap();
+            let raw = reply.raw_result().unwrap();
+            let wrong_id = format!(r#"{{"jsonrpc":"2.0","result":{raw},"id":"2"}}"#);
+            let altered = ReceivedTransportFrame::admit(wrong_id.into_bytes()).unwrap();
+            assert_eq!(altered.raw_result(), reply.raw_result());
+            relay
+                .to_client
+                .reserve_send_async(&cx)
+                .await
+                .unwrap()
+                .send_frame(altered)
+                .unwrap();
+            // The uncorrelated reply occupies the only slot. Abandoning
+            // this send must leave the matching reply available exactly once.
+            {
+                let mut blocked = std::pin::pin!(relay.deliver(&cx));
+                pending(blocked.as_mut()).await;
+            }
+            assert_eq!(
+                relay.replies.peek_source_async(&cx).await.unwrap(),
+                reply.source()
+            );
+            let mut result = Box::pin(finish(&cx, &mut client, &live, &mut call));
+            pending(result.as_mut()).await;
+            relay.deliver(&cx).await;
+            assert_echo(result.await, value);
+
+            let owner = McpRequestCancellation::new();
+            let mut list = client
+                .execute_core(&cx, &owner, "tools/list", json!({}))
+                .await
+                .unwrap();
+            relay.exchange(&cx, 3, "tools/list").await;
+            {
+                let mut waiting = Box::pin(client.next_event(&cx, &live, &mut list));
+                pending(waiting.as_mut()).await;
+                owner.cancel();
+                drop(relay);
+                assert_eq!(
+                    waiting.await.unwrap_err().code,
+                    McpErrorCode::RequestCancelled
+                );
+            }
+            assert!(!live.is_cancel_requested());
+            assert!(
+                client
+                    .next_event(&cx, &live, &mut list)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            client.close(&cx).unwrap();
+        });
     }
 
     #[test]
     fn idle_relay_observes_client_close_while_the_server_is_live() {
-        run_channel_handoff(true);
+        run_channel_handoff(|cx, mut client, mut relay, stopped| async move {
+            // Keep the server and its input channel alive. Only the
+            // client going away can end this pending reply transfer.
+            let mut idle = Box::pin(relay.replies.forward_to_async(&cx, &mut relay.to_client));
+            pending(idle.as_mut()).await;
+            client.close(&cx).unwrap();
+            assert!(matches!(idle.await, Err(TransportError::Closed)));
+            assert!(relay.to_client.is_closed());
+            assert!(!relay.replies.is_closed());
+            assert!(!stopped.load(Ordering::Acquire));
+        });
     }
 
-    fn run_channel_handoff(close_while_idle: bool) {
+    #[test]
+    fn terminal_client_reply_releases_blocked_relay_before_explicit_close() {
+        use std::task::{Context, Wake, Waker};
+
+        struct Signal(AtomicBool);
+
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        fn park<F: Future>(future: Pin<&mut F>) -> Arc<Signal> {
+            let signal = Arc::new(Signal(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&signal));
+            assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+            assert!(!signal.0.load(Ordering::Acquire));
+            signal
+        }
+
+        run_channel_handoff(|cx, mut client, mut relay, stopped| async move {
+            let live = McpRequestCancellation::new();
+            let mut list = client
+                .execute_core(&cx, &live, "tools/list", json!({}))
+                .await
+                .unwrap();
+            relay.exchange(&cx, 2, "tools/list").await;
+            let source = relay.replies.peek_source_async(&cx).await.unwrap().to_vec();
+            // Fill the client queue ahead of the real server result.
+            let refusal = JsonRpcResponse::error(
+                None,
+                fastmcp_rust::McpError::invalid_request("request refused").into(),
+            );
+            relay
+                .to_client
+                .send_async(&cx, &JsonRpcMessage::Response(refusal))
+                .await
+                .unwrap();
+            let mut reading = Box::pin(relay.requests.recv_async(&cx));
+            let mut writing = Box::pin(relay.replies.forward_to_async(&cx, &mut relay.to_client));
+            let reader = park(reading.as_mut());
+            let writer = park(writing.as_mut());
+            let error = client.next_event(&cx, &live, &mut list).await.unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            assert_eq!(error.message, "Peer response omitted a request ID");
+            assert!(client.is_closed());
+            // Check each registration before polling either future again.
+            assert!(reader.0.load(Ordering::Acquire));
+            assert!(writer.0.load(Ordering::Acquire));
+            assert!(matches!(reading.await, Err(TransportError::Closed)));
+            assert!(matches!(writing.await, Err(TransportError::Closed)));
+            assert_eq!(relay.replies.peek_source_async(&cx).await.unwrap(), source);
+            assert!(!stopped.load(Ordering::Acquire));
+            client.close(&cx).unwrap();
+        });
+    }
+
+    fn run_channel_handoff<F: Future<Output = ()>>(
+        scenario: impl FnOnce(Cx, modern::MemoryClient, Relay, Arc<AtomicBool>) -> F,
+    ) {
         let runtime = RuntimeBuilder::current_thread()
             .blocking_threads(0, 0)
             .build()
@@ -542,90 +677,8 @@ mod typed_client {
                 pending(connecting.as_mut()).await;
                 relay.exchange(&cx, 1, "server/discover").await;
                 relay.deliver(&cx).await;
-                let mut client = connecting.await.unwrap();
-
-                if close_while_idle {
-                    // Keep the server and its input channel alive. Only the
-                    // client going away can end this pending reply transfer.
-                    let mut idle =
-                        Box::pin(relay.replies.forward_to_async(&cx, &mut relay.to_client));
-                    pending(idle.as_mut()).await;
-                    client.close(&cx).unwrap();
-                    assert!(matches!(idle.await, Err(TransportError::Closed)));
-                    assert!(relay.to_client.is_closed());
-                    assert!(!relay.replies.is_closed());
-                    assert!(!stopped.load(Ordering::Acquire));
-                    drop(relay);
-                    serving.join(&cx).await.unwrap().unwrap();
-                    assert!(stopped.load(Ordering::Acquire));
-                    return;
-                }
-
-                let live = McpRequestCancellation::new();
-                let value = "résumé 東京\\literal\nline";
-                let mut call = client
-                    .execute_core(
-                        &cx,
-                        &live,
-                        "tools/call",
-                        json!({"name":"memory_echo","arguments":{"value":value}}),
-                    )
-                    .await
-                    .unwrap();
-                relay.exchange(&cx, 2, "tools/call").await;
-                let source = relay.replies.peek_source_async(&cx).await.unwrap();
-                let reply = ReceivedTransportFrame::admit(source).unwrap();
-                let raw = reply.raw_result().unwrap();
-                let wrong_id = format!(r#"{{"jsonrpc":"2.0","result":{raw},"id":"2"}}"#);
-                let altered = ReceivedTransportFrame::admit(wrong_id.into_bytes()).unwrap();
-                assert_eq!(altered.raw_result(), reply.raw_result());
-                relay
-                    .to_client
-                    .reserve_send_async(&cx)
-                    .await
-                    .unwrap()
-                    .send_frame(altered)
-                    .unwrap();
-                // The uncorrelated reply occupies the only slot. Abandoning
-                // this send must leave the matching reply available exactly once.
-                {
-                    let mut blocked = std::pin::pin!(relay.deliver(&cx));
-                    pending(blocked.as_mut()).await;
-                }
-                assert_eq!(
-                    relay.replies.peek_source_async(&cx).await.unwrap(),
-                    reply.source()
-                );
-                let mut result = Box::pin(finish(&cx, &mut client, &live, &mut call));
-                pending(result.as_mut()).await;
-                relay.deliver(&cx).await;
-                assert_echo(result.await, value);
-
-                let owner = McpRequestCancellation::new();
-                let mut list = client
-                    .execute_core(&cx, &owner, "tools/list", json!({}))
-                    .await
-                    .unwrap();
-                relay.exchange(&cx, 3, "tools/list").await;
-                {
-                    let mut waiting = Box::pin(client.next_event(&cx, &live, &mut list));
-                    pending(waiting.as_mut()).await;
-                    owner.cancel();
-                    drop(relay);
-                    assert_eq!(
-                        waiting.await.unwrap_err().code,
-                        McpErrorCode::RequestCancelled
-                    );
-                }
-                assert!(!live.is_cancel_requested());
-                assert!(
-                    client
-                        .next_event(&cx, &live, &mut list)
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-                client.close(&cx).unwrap();
+                let client = connecting.await.unwrap();
+                Box::pin(scenario(cx.clone(), client, relay, Arc::clone(&stopped))).await;
                 serving.join(&cx).await.unwrap().unwrap();
                 assert!(stopped.load(Ordering::Acquire));
             })

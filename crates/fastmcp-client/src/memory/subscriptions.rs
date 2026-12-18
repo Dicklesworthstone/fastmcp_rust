@@ -362,6 +362,9 @@ impl MemorySubscriptionRegistry {
     /// an already elected successful or peer-teardown terminal outcome remain
     /// readable through their handles, including after connection close.
     pub(super) fn discard_failed_events(&mut self) {
+        if self.queued_event_bytes() == 0 {
+            return;
+        }
         for owner in self.owners.values().filter_map(Weak::upgrade) {
             lock(&owner).discard_failed_events();
         }
@@ -2413,14 +2416,24 @@ mod tests {
                 };
                 assert_eq!(error.message, "Client cancellation control queue is full");
                 assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+                // Check before another client turn can mask a missed release.
+                // The peer can still drain the earlier request exactly once.
+                assert!(matches!(
+                    peer.send_async(&cx, &reverse).await,
+                    Err(TransportError::Closed)
+                ));
+                let sent = receive(&cx, &mut peer, "tools/list").await;
+                assert_eq!(sent.id, Some(RequestId::Number(3)));
+                assert!(matches!(
+                    peer.recv_async(&cx).await,
+                    Err(TransportError::Closed)
+                ));
                 let failure = client
                     .next_subscription_event(&cx, &live, &mut owner)
                     .await
                     .unwrap_err();
                 assert_eq!(failure.message, error.message);
                 assert!(!live.is_cancel_requested());
-                let sent = receive(&cx, &mut peer, "tools/list").await;
-                assert_eq!(sent.id, Some(RequestId::Number(3)));
             }
         });
     }

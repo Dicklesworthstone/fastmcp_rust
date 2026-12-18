@@ -95,7 +95,8 @@ impl PublicationObservation {
 
 pub(super) enum ClientReceiver {
     Memory(MemoryRecvHalf),
-    Stdio(Option<NativeReader>),
+    Stdio(NativeReader),
+    Closed,
 }
 
 pub(super) struct StdioClientSender {
@@ -114,7 +115,7 @@ impl StdioClientSender {
 }
 
 pub(super) enum ClientSender {
-    Memory(MemorySendHalf),
+    Memory(Option<MemorySendHalf>),
     Stdio(Box<StdioClientSender>),
 }
 
@@ -165,7 +166,7 @@ pub(super) fn memory_halves(transport: MemoryTransport) -> (ClientReceiver, Clie
     let (receiver, sender) = transport.into_split();
     (
         ClientReceiver::Memory(receiver),
-        ClientSender::Memory(sender),
+        ClientSender::Memory(Some(sender)),
     )
 }
 
@@ -182,7 +183,7 @@ where
     let writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(writer);
     let (receiver, sender) = AsyncStdioTransport::from_io(reader, writer).into_split();
     (
-        ClientReceiver::Stdio(Some(receiver)),
+        ClientReceiver::Stdio(receiver),
         ClientSender::Stdio(Box::new(StdioClientSender {
             writer: Some(sender),
             input,
@@ -194,7 +195,7 @@ where
 
 impl ClientReceiver {
     pub(super) fn has_buffered_stdio_frame(&self) -> bool {
-        matches!(self, Self::Stdio(Some(reader)) if reader.can_recv_without_io())
+        matches!(self, Self::Stdio(reader) if reader.can_recv_without_io())
     }
 
     // Memory delivers whole frames. Native stdio can suspend mid-frame or
@@ -202,8 +203,8 @@ impl ClientReceiver {
     pub(super) fn idle_after_pending(&self) -> bool {
         match self {
             Self::Memory(receiver) => !receiver.is_closed(),
-            Self::Stdio(Some(receiver)) => receiver.last_read_was_idle(),
-            Self::Stdio(None) => false,
+            Self::Stdio(receiver) => receiver.last_read_was_idle(),
+            Self::Closed => false,
         }
     }
 
@@ -215,23 +216,19 @@ impl ClientReceiver {
     ) -> Result<(ReceivedTransportFrame, Instant), TransportError> {
         let frame = match self {
             Self::Memory(receiver) => receiver.recv_with_source_async(cx).await,
-            Self::Stdio(Some(receiver)) => receiver.recv_with_source_async(cx).await,
-            Self::Stdio(None) => Err(TransportError::Closed),
+            Self::Stdio(receiver) => receiver.recv_with_source_async(cx).await,
+            Self::Closed => Err(TransportError::Closed),
         }?;
         Ok((frame, Instant::now()))
     }
 
     pub(super) fn close(&mut self, cx: &Cx) -> Result<(), TransportError> {
-        match self {
-            Self::Memory(receiver) => receiver.close(cx),
-            Self::Stdio(receiver) => {
-                // Explicit close, like Drop, releases the owned handle even
-                // after its caller has stopped. It never starts a shutdown
-                // future or writes through an unauthorized context.
-                receiver.take();
-                Ok(())
-            }
+        if let Self::Memory(receiver) = self {
+            receiver.close(cx)?;
         }
+        // Native teardown only releases the handle, even for a stopped caller.
+        *self = Self::Closed;
+        Ok(())
     }
 }
 
@@ -240,7 +237,7 @@ impl ClientSender {
     /// ceiling for the lifetime of this sender.
     pub(super) fn outbound_codec(&self) -> Codec {
         let mut codec = Codec::new();
-        if let Self::Memory(sender) = self {
+        if let Self::Memory(Some(sender)) = self {
             let limit = sender
                 .max_message_size()
                 .min(MAX_CLIENT_TRANSPORT_SOURCE_BYTES);
@@ -262,12 +259,16 @@ impl ClientSender {
         matches!(self, Self::Stdio(_))
     }
 
-    /// Release terminal native I/O without driving a flush or shutdown.
-    /// Memory channels have separate half-close and draining semantics.
-    pub(super) fn release_stdio(&mut self, receiver: &mut ClientReceiver) {
-        if let (Self::Stdio(sender), ClientReceiver::Stdio(reader)) = (self, receiver) {
-            reader.take();
-            sender.release();
+    /// The executor has retired the whole connection. Stop accepting input
+    /// and wake blocked peers even if the caller keeps its failed client.
+    /// Dropping the Memory sender leaves committed requests on the peer.
+    pub(super) fn release_after_failure(&mut self, receiver: &mut ClientReceiver) {
+        *receiver = ClientReceiver::Closed;
+        match self {
+            Self::Memory(sender) => {
+                sender.take();
+            }
+            Self::Stdio(sender) => sender.release(),
         }
     }
 
@@ -276,10 +277,11 @@ impl ClientSender {
         cx: &'a Cx,
     ) -> Result<ClientSendPermit<'a>, TransportError> {
         match self {
-            Self::Memory(sender) => sender
+            Self::Memory(Some(sender)) => sender
                 .reserve_send_async(cx)
                 .await
                 .map(ClientSendPermit::Memory),
+            Self::Memory(None) => Err(TransportError::Closed),
             Self::Stdio(stdio) => match &mut **stdio {
                 StdioClientSender {
                     writer: Some(writer),
@@ -294,7 +296,8 @@ impl ClientSender {
 
     pub(super) fn close(&mut self, cx: &Cx) -> Result<(), TransportError> {
         match self {
-            Self::Memory(sender) => sender.close(cx),
+            Self::Memory(Some(sender)) => sender.close(cx),
+            Self::Memory(None) => Ok(()),
             Self::Stdio(stdio) => {
                 stdio.release();
                 Ok(())

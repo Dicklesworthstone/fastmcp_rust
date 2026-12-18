@@ -396,6 +396,10 @@ impl MemoryClientBuilder {
 /// deadlines and the 30-second send-admission bound remain observable even if
 /// the peer is silent. There is no blocking-pool or reactor requirement.
 ///
+/// A terminal connection failure releases both endpoints by the end of the
+/// client turn. If a detached handle triggers failure, the next admission
+/// releases them. The peer can still drain previously committed requests.
+///
 /// [`fastmcp_core::OperatorSnapshot::capture`] observes the live executor's
 /// admission state without sending, receiving, or servicing queued controls.
 /// A closed client continues to report its terminal executor state.
@@ -428,14 +432,11 @@ struct ClientIo<'a> {
 
 impl Drop for ClientIo<'_> {
     fn drop(&mut self) {
-        // A dropped application send unwinds its transport and write guards
-        // first. Control overflow can also fail a Memory connection. Neither
-        // path guarantees another poll to release failed listeners' data.
-        if (self.sender.is_stdio() || self.subscriptions.queued_event_bytes() != 0)
-            && self.executor.terminal_error().is_some()
-        {
+        // Write guards unwind first. A terminal turn can leave a peer
+        // waiting on either channel even when there are no listeners.
+        if self.executor.terminal_error().is_some() {
             self.subscriptions.discard_failed_events();
-            self.sender.release_stdio(self.receiver);
+            self.sender.release_after_failure(self.receiver);
         }
     }
 }
@@ -1814,11 +1815,11 @@ impl MemoryClient {
     }
 
     fn ensure_open(&mut self) -> McpResult<()> {
-        // A detached request can overflow the control queue in Drop. Its
-        // handle owns no I/O, so release it on the next client admission.
+        // A detached request can overflow the control queue in Drop. Only
+        // the client owns the endpoints, so release them on next admission.
         self.check_open().inspect_err(|_| {
             self.subscriptions.discard_failed_events();
-            self.sender.release_stdio(&mut self.receiver);
+            self.sender.release_after_failure(&mut self.receiver);
         })
     }
 
@@ -3752,6 +3753,65 @@ mod tests {
             result(&cx, &mut client, &mut good).await;
             client.close(&cx).unwrap();
             other.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_client_terminal_failure_disconnects_both_halves_without_explicit_close() {
+        run(|cx| async move {
+            for correlated in [true, false] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let live = McpRequestCancellation::new();
+                let mut owner = client
+                    .execute_core(&cx, &live, "tools/list", json!({}))
+                    .await
+                    .unwrap();
+                receive(&cx, &mut peer, "tools/list", Some(2)).await;
+                let reply = JsonRpcResponse::error(
+                    correlated.then_some(RequestId::Number(2)),
+                    McpError::invalid_request("request refused").into(),
+                );
+                peer.send_async(&cx, &JsonRpcMessage::Response(reply))
+                    .await
+                    .unwrap();
+                let failure = client.next_event(&cx, &live, &mut owner).await.unwrap_err();
+                assert_eq!(failure.code, McpErrorCode::InvalidRequest);
+                assert_eq!(client.is_closed(), !correlated);
+                assert!(!client.is_native_stdio());
+                if correlated {
+                    assert_eq!(failure.message, "request refused");
+                    let mut next = client
+                        .execute_core(&cx, &live, "tools/list", json!({}))
+                        .await
+                        .unwrap();
+                    receive(&cx, &mut peer, "tools/list", Some(3)).await;
+                    peer.send_async(&cx, &response(3, tools())).await.unwrap();
+                    assert!(matches!(
+                        result(&cx, &mut client, &mut next).await,
+                        CoreResult::Final(FinalCoreResult::ToolsList { .. })
+                    ));
+                } else {
+                    assert_eq!(failure.message, "Peer response omitted a request ID");
+                    let (mut requests, mut replies) = peer.into_split();
+                    assert!(matches!(
+                        replies.send_async(&cx, &response(2, tools())).await,
+                        Err(TransportError::Closed)
+                    ));
+                    assert!(matches!(
+                        requests.recv_async(&cx).await,
+                        Err(TransportError::Closed)
+                    ));
+                }
+                assert!(
+                    client
+                        .next_event(&cx, &live, &mut owner)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                client.close(&cx).unwrap();
+                client.close(&cx).unwrap();
+            }
         });
     }
 
