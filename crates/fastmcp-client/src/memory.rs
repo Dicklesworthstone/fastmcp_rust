@@ -100,6 +100,22 @@ const MAX_CACHE_INGRESS_FRAMES: usize = 64;
 // This exclusion also applies when the typed Tasks implementation is absent.
 const TASKS_EXTENSION_NAME: &str = "io.modelcontextprotocol/tasks";
 
+/// An immediately ready transport need never suspend on its own. Yield
+/// before starting more work so the previous turn's result, error or
+/// publication is visible without another poll.
+#[derive(Default)]
+struct DriveBatch(usize);
+
+impl DriveBatch {
+    async fn before_turn(&mut self) {
+        if self.0 == 64 {
+            self.0 = 0;
+            asupersync::runtime::yield_now().await;
+        }
+        self.0 += 1;
+    }
+}
+
 /// The executor owns correlation, never the memory channel's actual I/O.
 #[derive(Debug)]
 struct ExternalMemoryTransport;
@@ -395,6 +411,8 @@ impl MemoryClientBuilder {
 /// A caller timer driver is required when an operation must wait: response
 /// deadlines and the 30-second send-admission bound remain observable even if
 /// the peer is silent. There is no blocking-pool or reactor requirement.
+/// During bursts of ready frames, the driver yields between batches so
+/// sibling tasks on the caller's runtime can run and request cancellation.
 ///
 /// A terminal connection failure releases both endpoints by the end of the
 /// client turn. If a detached handle triggers failure, the next admission
@@ -406,6 +424,9 @@ impl MemoryClientBuilder {
 pub struct MemoryClient {
     receiver: ClientReceiver,
     sender: ClientSender,
+    // A ready response can immediately lead to another wait or a control
+    // write. Keep one budget across those transitions and across owners.
+    drive_batch: DriveBatch,
     executor: MemoryExecutor,
     pub(super) owner: Arc<()>,
     session: ClientSession,
@@ -425,6 +446,7 @@ pub struct MemoryClient {
 struct ClientIo<'a> {
     sender: &'a mut ClientSender,
     receiver: &'a mut ClientReceiver,
+    drive_batch: &'a mut DriveBatch,
     executor: &'a MemoryExecutor,
     subscriptions: &'a mut subscriptions::MemorySubscriptionRegistry,
     cx: &'a Cx,
@@ -463,6 +485,7 @@ impl MemoryClient {
         ClientIo {
             sender: &mut self.sender,
             receiver: &mut self.receiver,
+            drive_batch: &mut self.drive_batch,
             executor: &self.executor,
             subscriptions: &mut self.subscriptions,
             cx,
@@ -681,6 +704,7 @@ impl MemoryClient {
         .with_mcp_apps_settings(mcp_apps_settings.clone());
         let mut client = Self {
             receiver,
+            drive_batch: DriveBatch::default(),
             executor: RequestExecutor::with_external_driver(
                 ExternalMemoryTransport,
                 ProtocolEra::Modern2026,
@@ -2073,6 +2097,7 @@ impl MemoryClient {
                         cx,
                         cancellation,
                         deadline,
+                        io.drive_batch,
                     )
                     .await?;
                 continue;
@@ -2136,6 +2161,7 @@ impl MemoryClient {
         cancellation: &McpRequestCancellation,
     ) -> McpResult<()> {
         let io = self.io_turn(cx);
+        io.drive_batch.before_turn().await;
         let executor = io.executor;
         if executor.has_external_controls(cx)? {
             if io.sender.is_stdio() {
@@ -2293,6 +2319,7 @@ async fn reserve_capacity<'a>(
     let subscriptions = &mut *io.subscriptions;
     let mut sending = pin!(io.sender.reserve_send_async(cx));
     loop {
+        io.drive_batch.before_turn().await;
         let maintenance = executor.poll_timeouts_at(cx, Instant::now());
         subscriptions.discard_failed_events();
         maintenance?;
@@ -3177,6 +3204,70 @@ mod tests {
             assert!(client.take_cancellation_events().is_empty());
             let _peer = server.join(&cx).await.unwrap();
             client.close(&cx).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_client_yields_between_ready_frames_during_capacity_and_result_waits() {
+        use fastmcp_transport::memory::channel;
+
+        async fn poll_pending(work: impl Future) {
+            let mut work = pin!(work);
+            poll_fn(|task| {
+                assert!(work.as_mut().poll(task).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+
+        run(|cx| async move {
+            for wait_for_capacity in [false, true] {
+                let (requests, incoming) = channel(1);
+                let (replies, outgoing) = channel(81);
+                let mut peer = MemoryTransport::from_channels(replies, incoming);
+                peer.send_async(&cx, &response(1, discovery())).await.unwrap();
+                let mut client = MemoryClient::connect(
+                    &cx,
+                    MemoryTransport::from_channels(requests, outgoing),
+                    info(),
+                    ClientCapabilities::default(),
+                )
+                .await
+                .unwrap();
+                receive(&cx, &mut peer, "server/discover", Some(1)).await;
+                let live = McpRequestCancellation::new();
+                let mut owner = client
+                    .execute_core(&cx, &live, "tools/list", json!({}))
+                    .await
+                    .unwrap();
+                // Keep the outbound slot full and the entire inbound burst
+                // immediately readable, including the real result at its tail.
+                for id in 100..180 {
+                    peer.send_async(&cx, &response(id, json!({}))).await.unwrap();
+                }
+                peer.send_async(&cx, &response(2, tools())).await.unwrap();
+                if wait_for_capacity {
+                    poll_pending(client.execute_core(&cx, &live, "tools/list", json!({}))).await;
+                } else {
+                    poll_pending(client.next_event(&cx, &live, &mut owner)).await;
+                }
+                let mut seen = client.take_uncorrelated_responses();
+                assert!((1..=64).contains(&seen.len()));
+                assert_eq!(client.next_id, 3);
+                assert!(client.take_cancellation_events().is_empty());
+                receive(&cx, &mut peer, "tools/list", Some(2)).await;
+                assert!(matches!(
+                    result(&cx, &mut client, &mut owner).await,
+                    CoreResult::Final(FinalCoreResult::ToolsList { .. })
+                ));
+                drop(owner);
+                seen.extend(client.take_uncorrelated_responses());
+                assert_eq!(seen.len(), 80);
+                for (id, reply) in (100..180).zip(seen) {
+                    assert_eq!(reply.id, Some(RequestId::Number(id)));
+                }
+                assert!(!client.has_pending_protocol_work());
+            }
         });
     }
 

@@ -6,7 +6,7 @@
 //! ingress, cancellation, subscription, and typed-result machinery.
 
 use super::{
-    MemoryExecutor, Submission, admit_frame, checkpoint, fail_transport, subscriptions,
+    DriveBatch, MemoryExecutor, Submission, admit_frame, checkpoint, fail_transport, subscriptions,
     transport_error_to_mcp, wait_turn,
 };
 use std::future::{Future, poll_fn};
@@ -328,7 +328,7 @@ impl ClientSender {
         })?;
         // Preserve the application owner, admission deadline and read budget
         // across controls discovered after the request was staged.
-        let mut ready_frames = 0;
+        let mut batch = DriveBatch::default();
         while !self
             .write_stdio(
                 receiver,
@@ -340,7 +340,7 @@ impl ClientSender {
                 &message,
                 before_send,
                 publication,
-                &mut ready_frames,
+                &mut batch,
             )
             .await?
         {
@@ -351,6 +351,7 @@ impl ClientSender {
                 cx,
                 cancellation,
                 deadline,
+                &mut batch,
             )
             .await?;
         }
@@ -366,19 +367,24 @@ impl ClientSender {
         cx: &Cx,
         cancellation: &McpRequestCancellation,
         deadline: Instant,
+        batch: &mut DriveBatch,
     ) -> McpResult<()> {
-        while !self
-            .drive_control_turn(
-                receiver,
-                executor,
-                subscriptions,
-                cx,
-                cancellation,
-                deadline,
-            )
-            .await?
-        {}
-        Ok(())
+        loop {
+            batch.before_turn().await;
+            if self
+                .drive_control_turn(
+                    receiver,
+                    executor,
+                    subscriptions,
+                    cx,
+                    cancellation,
+                    deadline,
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
     }
 
     /// Drives at most one incoming frame, timer turn, or completed control.
@@ -571,7 +577,7 @@ impl ClientSender {
         message: &JsonRpcMessage,
         before_send: &mut F,
         publication: Submission<&PublicationObservation>,
-        ready_frames: &mut usize,
+        batch: &mut DriveBatch,
     ) -> McpResult<bool>
     where
         F: FnMut() -> McpResult<()>,
@@ -616,9 +622,9 @@ impl ClientSender {
                     line_written.store(true, Ordering::Relaxed);
                 },
             ));
-            const PROXY_READ_BATCH: usize = 64;
             let proxy = matches!(publication, Submission::Proxy);
             loop {
+                batch.before_turn().await;
                 // A stalled writer can become writable while a sibling is
                 // receiving a batch of lines. Preserve their earlier ownership
                 // until the delimiter is written, then give flush priority.
@@ -695,15 +701,6 @@ impl ClientSender {
                     Some(WriteTurn::Sent(Err(error))) => break Err(transport_error_to_mcp(error)),
                     Some(WriteTurn::Received(Ok(frame))) => {
                         admit_frame(executor, subscriptions, cx, frame)?;
-                        // A continuously readable peer must still let the
-                        // caller cancel or run other work between batches.
-                        if proxy && !line_written.load(Ordering::Relaxed) {
-                            *ready_frames += 1;
-                            if *ready_frames == PROXY_READ_BATCH {
-                                asupersync::runtime::yield_now().await;
-                                *ready_frames = 0;
-                            }
-                        }
                         // Service a reverse reply before another ready frame
                         // can consume a control slot. Never split a line.
                         if !started.load(Ordering::Relaxed) && executor.has_external_controls(cx)? {
