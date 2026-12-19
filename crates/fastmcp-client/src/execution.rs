@@ -6014,8 +6014,24 @@ impl<T> RequestExecution<T> {
             })
     }
 
-    /// Catalog data lives outside the executor. Check its exact generation
-    /// before either the listener or the resource relay drains that data.
+    /// Once a listener leaves routing, its unread events can live only as
+    /// long as this generation's successful response or peer teardown.
+    pub(super) fn subscription_queue_deadline(&self) -> Option<Instant> {
+        let mut state = self.state.borrow_mut();
+        let key = state.prepare_event_read(self);
+        let reason = state.terminal_records.get(&key)?.terminal_reason;
+        if !matches!(
+            reason,
+            ExecutionTerminalReason::FinalResponse
+                | ExecutionTerminalReason::PeerSubscriptionTeardown
+        ) {
+            return None;
+        }
+        Some(state.terminal_retention.get(&key)?.expires_at)
+    }
+
+    /// Catalog and Memory data live outside the executor. Check their exact
+    /// generation before a listener or resource relay drains that data.
     pub(super) fn subscription_event_status(&self) -> McpResult<Option<ExecutionTerminalReason>> {
         let mut state = self.state.borrow_mut();
         let key = state.prepare_event_read(self);
@@ -17238,6 +17254,58 @@ mod tests {
             })),
             id,
         )
+    }
+
+    #[test]
+    fn subscription_queue_deadline_tracks_only_the_owned_receipt() {
+        let cx = Cx::for_testing();
+        let (transport, _peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(4);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let listen = |id| {
+            executor
+                .execute_subscription_with_retained_lifetime(
+                    &cx,
+                    catalog_subscription_request(id),
+                    SubscriptionTimeoutPolicy::default(),
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let mut owner = listen(73);
+        let mut sibling = listen(74);
+        let mut stopped = listen(75);
+        assert_eq!(owner.subscription_queue_deadline(), None);
+        executor.accept_subscription_teardown(&cx, &mut owner).unwrap();
+        let complete = response(
+            74,
+            serde_json::json!({
+                "resultType": "complete",
+                "_meta": {"io.modelcontextprotocol/subscriptionId": 74},
+            }),
+        );
+        executor.drive_frame(&cx, source_frame(complete)).unwrap();
+        executor.cancel(&cx, &mut stopped).unwrap();
+        assert!(stopped.terminal_error().is_some());
+        assert_eq!(stopped.subscription_queue_deadline(), None);
+
+        let key = (RequestId::Number(73), owner.generation());
+        let other = (RequestId::Number(74), sibling.generation());
+        let expiry = executor.state.borrow().terminal_retention[&key].expires_at;
+        let retained = executor.state.borrow().terminal_retention[&other].expires_at;
+        assert_eq!(owner.subscription_queue_deadline(), Some(expiry));
+        assert_eq!(sibling.subscription_queue_deadline(), Some(retained));
+        {
+            let mut state = executor.state.borrow_mut();
+            state.terminal_retention.get_mut(&key).unwrap().expires_at = Instant::now();
+        }
+        assert_eq!(owner.subscription_queue_deadline(), None);
+        assert!(owner.terminal_reason().is_none());
+        assert_eq!(sibling.subscription_queue_deadline(), Some(retained));
+        let reply = executor.try_take_response(&mut sibling).unwrap().unwrap();
+        assert_eq!(reply.id, Some(RequestId::Number(74)));
+        assert_eq!(sibling.subscription_queue_deadline(), None);
     }
 
     #[test]

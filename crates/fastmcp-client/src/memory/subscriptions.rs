@@ -246,16 +246,7 @@ impl SubscriptionState {
     }
 
     fn discard_failed_events(&mut self) {
-        // The executor bounds terminal receipt retention independently of this
-        // handle. Once both the pending owner and its receipt are gone, queued
-        // data is no longer observable through take_event and must be released.
-        let receipt_unavailable =
-            !self.inner.is_pending_subscription() && self.inner.terminal_reason().is_none();
-        if receipt_unavailable
-            || (self.inner.terminal_error().is_some()
-                && self.inner.terminal_reason()
-                    != Some(ExecutionTerminalReason::PeerSubscriptionTeardown))
-        {
+        if !self.events.is_empty() && self.inner.subscription_event_status().is_err() {
             self.clear_events();
         }
     }
@@ -286,26 +277,17 @@ impl SubscriptionState {
         if self.finished {
             return cleanup.map(|()| SubscriptionPoll::Finished);
         }
-        let peer_cancelled =
-            self.inner.terminal_reason() == Some(ExecutionTerminalReason::PeerSubscriptionTeardown);
-        if !self.inner.is_pending_subscription() && self.inner.terminal_reason().is_none() {
-            self.clear_events();
-            self.finished = true;
-            return Err(executor
-                .try_take_response(&mut self.inner)
-                .err()
-                .unwrap_or_else(|| {
-                    McpError::invalid_request("Memory subscription terminal receipt is unavailable")
-                }));
-        }
-        if let Some(error) = self.inner.terminal_error()
-            && !peer_cancelled
-        {
-            self.clear_events();
-            self.finished = true;
-            let _ = executor.try_take_response(&mut self.inner);
-            return Err(error);
-        }
+        let reason = match self.inner.subscription_event_status() {
+            Ok(reason) => reason,
+            Err(error) => {
+                self.clear_events();
+                self.finished = true;
+                // Consume the elected failure once and preserve the executor's
+                // distinction between expired and already consumed receipts.
+                let failure = executor.try_take_response(&mut self.inner).err();
+                return Err(failure.unwrap_or(error));
+            }
+        };
         // A listener failure wins over a sibling's cleanup failure. Otherwise
         // report failed cleanup without spending any elected event or receipt.
         cleanup?;
@@ -314,17 +296,17 @@ impl SubscriptionState {
             drop(reservation);
             return Ok(SubscriptionPoll::Event(event));
         }
-        if peer_cancelled {
-            // Consume the selected executor failure exactly once, retaining the
-            // distinction between peer teardown and every local failure cause.
-            let _ = executor.try_take_response(&mut self.inner);
-            self.finished = true;
-            return Ok(SubscriptionPoll::Event(MemorySubscriptionEvent::Terminal));
-        }
         let response = match executor.try_take_response_with_raw_result(&mut self.inner) {
             Ok(response) => response,
             Err(error) => {
                 self.finished = true;
+                // Expiry between the status check and consumption must not
+                // turn a missing receipt into a successful teardown.
+                if reason == Some(ExecutionTerminalReason::PeerSubscriptionTeardown)
+                    && error.code == McpErrorCode::RequestCancelled
+                {
+                    return Ok(SubscriptionPoll::Event(MemorySubscriptionEvent::Terminal));
+                }
                 return Err(error);
             }
         };
@@ -363,6 +345,10 @@ impl SubscriptionState {
 #[derive(Debug, Default)]
 pub(super) struct MemorySubscriptionRegistry {
     owners: HashMap<CorrelationKey, Weak<Mutex<SubscriptionState>>>,
+    // Unread terminal queues have no routing authority or active listener
+    // slot. Track them weakly until their receipt expires. Generations break
+    // ties when multiple receipts have the same clock reading.
+    retired_queues: BTreeMap<(Instant, u64), Weak<Mutex<SubscriptionState>>>,
     queue_budget: Arc<SubscriptionQueueBudget>,
     catalog_generations: [u64; 3],
     // The same ingress owner admits notifications during ordinary reads,
@@ -376,12 +362,38 @@ impl MemorySubscriptionRegistry {
         self.queue_budget.bytes.load(Ordering::Acquire)
     }
 
+    fn reclaim_retired_queues(&mut self) {
+        self.retired_queues.retain(|_, retired| {
+            retired.upgrade().is_some_and(|owner| {
+                let mut state = lock(&owner);
+                state.discard_failed_events();
+                !state.events.is_empty()
+            })
+        });
+    }
+
+    // Deadlines are fixed when the executor elects a terminal outcome.
+    // A normal drive only needs to visit queues whose receipts are due.
+    fn discard_expired_queues(&mut self, now: Instant) {
+        while let Some(entry) = self.retired_queues.first_entry()
+            && entry.key().0 <= now
+        {
+            if let Some(owner) = entry.remove().upgrade() {
+                lock(&owner).clear_events();
+            }
+        }
+    }
+
     /// Releases data belonging to cancelled or failed executions. Queues with
     /// an already elected successful or peer-teardown terminal outcome remain
     /// readable through their handles, including after connection close.
     pub(super) fn discard_failed_events(&mut self) {
         if self.queued_event_bytes() == 0 {
+            self.retired_queues.clear();
             return;
+        }
+        if !self.retired_queues.is_empty() {
+            self.discard_expired_queues(Instant::now());
         }
         for owner in self.owners.values().filter_map(Weak::upgrade) {
             lock(&owner).discard_failed_events();
@@ -442,11 +454,24 @@ impl MemorySubscriptionRegistry {
     }
 
     fn ensure_capacity(&mut self) -> McpResult<()> {
-        self.owners.retain(|_, owner| {
-            owner.upgrade().is_some_and(|owner| {
+        // Compact before adding registrations, bounding cleanup by the
+        // executor's retained receipts even if callers drop handles in bulk.
+        self.reclaim_retired_queues();
+        self.owners.retain(|_, registration| {
+            registration.upgrade().is_some_and(|owner| {
                 let mut state = lock(&owner);
-                state.discard_failed_events();
-                !state.finished && state.inner.is_pending_subscription()
+                if !state.finished && state.inner.is_pending_subscription() {
+                    return true;
+                }
+                if !state.events.is_empty() {
+                    if let Some(deadline) = state.inner.subscription_queue_deadline() {
+                        let key = (deadline, state.inner.generation());
+                        self.retired_queues.insert(key, registration.clone());
+                    } else {
+                        state.clear_events();
+                    }
+                }
+                false
             })
         });
         if self.owners.len() >= MAX_SUBSCRIPTIONS {
@@ -532,6 +557,15 @@ impl MemorySubscriptionRegistry {
                 || method == "notifications/subscriptions/acknowledged"
                 || method == "notifications/tasks");
         };
+        // A detached reader can consume its receipt ahead of the deadline.
+        // Reclaim before an otherwise valid frame loses its reservation.
+        if method != "notifications/cancelled"
+            && !self.retired_queues.is_empty()
+            && frame.source().len()
+                > MAX_CONNECTION_QUEUED_EVENT_BYTES.saturating_sub(self.queued_event_bytes())
+        {
+            self.reclaim_retired_queues();
+        }
         let mut state = lock(&owner);
         if state.finished || !state.inner.accepts_subscription_frame() {
             return Ok(true);
@@ -2590,6 +2624,206 @@ mod tests {
                     drop(sibling);
                 }
             }
+        });
+    }
+
+    async fn retire_queued_listener(
+        cx: &Cx,
+        client: &mut MemoryClient,
+        peer: &mut MemoryTransport,
+        token: &McpRequestCancellation,
+        peer_teardown: bool,
+    ) -> (MemorySubscriptionExecution, MemorySubscriptionExecution) {
+        let owner = open(cx, client, peer, token).await;
+        let ack = acknowledgement(2, json!({"toolsListChanged": true}));
+        peer.send_async(cx, &ack).await.unwrap();
+        client.drive_once(cx, token).await.unwrap();
+        let terminal = if peer_teardown {
+            notification("notifications/cancelled", 2, json!({"requestId": 2}))
+        } else {
+            response(
+                2,
+                json!({
+                    "resultType": "complete",
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": 2},
+                }),
+            )
+        };
+        peer.send_async(cx, &terminal).await.unwrap();
+        client.drive_once(cx, token).await.unwrap();
+        let sibling = open(cx, client, peer, token).await;
+        let key = owner.request_id().correlation_key().unwrap();
+        assert!(!client.subscriptions.owners.contains_key(&key));
+        assert_eq!(client.subscriptions.retired_queues.len(), 1);
+        assert_eq!(
+            client.subscriptions.queued_event_bytes(),
+            serde_json::to_vec(&ack).unwrap().len()
+        );
+        (owner, sibling)
+    }
+
+    #[test]
+    fn memory_retired_queues_reclaim_unavailable_receipts_before_admission() {
+        run(|cx| async move {
+            for peer_teardown in [false, true] {
+                for at_deadline in [false, true] {
+                    let (mut client, mut peer) = connected(&cx).await;
+                    let token = McpRequestCancellation::new();
+                    let (mut owner, _sibling) =
+                        retire_queued_listener(&cx, &mut client, &mut peer, &token, peer_teardown)
+                            .await;
+                    let retained = client.subscriptions.queued_event_bytes();
+                    let expiry = lock(&owner.state)
+                        .inner
+                        .subscription_queue_deadline()
+                        .unwrap();
+                    client
+                        .subscriptions
+                        .discard_expired_queues(expiry - Duration::from_nanos(1));
+                    assert_eq!(client.subscriptions.queued_event_bytes(), retained);
+                    // Remove the exact receipt without sleeping through its TTL.
+                    let outcome = client
+                        .executor
+                        .try_take_response(&mut lock(&owner.state).inner);
+                    if peer_teardown {
+                        assert_eq!(outcome.unwrap_err().code, McpErrorCode::RequestCancelled);
+                    } else {
+                        assert_eq!(outcome.unwrap().unwrap().id, Some(RequestId::Number(2)));
+                    }
+                    if !at_deadline {
+                        let third = open(&cx, &mut client, &mut peer, &token).await;
+                        assert_eq!(third.request_id(), &RequestId::Number(4));
+                        assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+                        ordinary_survives(&cx, &mut client, &mut peer).await;
+                    } else if peer_teardown {
+                        // Age the registration too. An ordinary request must
+                        // run cleanup even with no new listener or pressure.
+                        let queues = &mut client.subscriptions.retired_queues;
+                        let ((deadline, generation), weak) = queues.pop_first().unwrap();
+                        assert_eq!(deadline, expiry);
+                        assert_eq!(generation, lock(&owner.state).inner.generation());
+                        queues.insert((Instant::now(), generation), weak);
+                        ordinary_survives(&cx, &mut client, &mut peer).await;
+                    } else {
+                        client.subscriptions.discard_expired_queues(expiry);
+                    }
+                    assert!(client.subscriptions.retired_queues.is_empty());
+                    assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+                    assert!(lock(&owner.state).events.is_empty());
+                    assert_eq!(
+                        owner.try_next_event(&cx, &token).unwrap_err().code,
+                        McpErrorCode::InvalidRequest
+                    );
+                    assert!(owner.try_next_event(&cx, &token).unwrap().is_none());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn memory_retired_queues_release_pressure_without_stealing_elected_events() {
+        run(|cx| async move {
+            for consumed in [false, true] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let token = McpRequestCancellation::new();
+                let (mut owner, mut sibling) =
+                    retire_queued_listener(&cx, &mut client, &mut peer, &token, false).await;
+                let retained = client.subscriptions.queued_event_bytes();
+                let next = acknowledgement(3, json!({"toolsListChanged": true}));
+                assert_eq!(serde_json::to_vec(&next).unwrap().len(), retained);
+                // One equal-sized frame fits exactly if the first charge is released.
+                let padding = client
+                    .subscriptions
+                    .queue_budget
+                    .reserve(MAX_CONNECTION_QUEUED_EVENT_BYTES - retained)
+                    .unwrap();
+                if consumed {
+                    let reply = client
+                        .executor
+                        .try_take_response(&mut lock(&owner.state).inner)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(reply.id, Some(RequestId::Number(2)));
+                }
+                peer.send_async(&cx, &next).await.unwrap();
+                client.drive_once(&cx, &token).await.unwrap();
+                assert_eq!(
+                    client.subscriptions.queued_event_bytes(),
+                    MAX_CONNECTION_QUEUED_EVENT_BYTES
+                );
+                if consumed {
+                    assert!(lock(&owner.state).events.is_empty());
+                    assert!(matches!(
+                        sibling.try_next_event(&cx, &token).unwrap(),
+                        Some(MemorySubscriptionEvent::Acknowledged { .. })
+                    ));
+                    assert!(!client.executor.has_external_controls(&cx).unwrap());
+                } else {
+                    let error = sibling.try_next_event(&cx, &token).unwrap_err();
+                    assert_eq!(
+                        error.message,
+                        "Memory connection subscription event byte bound exceeded"
+                    );
+                    assert!(matches!(
+                        owner.try_next_event(&cx, &token).unwrap(),
+                        Some(MemorySubscriptionEvent::Acknowledged { .. })
+                    ));
+                    assert!(matches!(
+                        owner.try_next_event(&cx, &token).unwrap(),
+                        Some(MemorySubscriptionEvent::Terminal)
+                    ));
+                    assert!(owner.terminal_result().is_some());
+                    assert!(owner.try_next_event(&cx, &token).unwrap().is_none());
+                    client.drive_once(&cx, &token).await.unwrap();
+                    let cancelled = receive(&cx, &mut peer, "notifications/cancelled").await;
+                    assert_eq!(cancelled.params.unwrap()["requestId"], 3);
+                }
+                drop(padding);
+                assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+                ordinary_survives(&cx, &mut client, &mut peer).await;
+            }
+        });
+    }
+
+    #[test]
+    fn memory_retired_queues_preserve_active_capacity_and_drop_ownership() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let token = McpRequestCancellation::new();
+            let (owner, sibling) =
+                retire_queued_listener(&cx, &mut client, &mut peer, &token, true).await;
+            let retained = client.subscriptions.queued_event_bytes();
+            let mut active = vec![sibling];
+            for _ in 1..MAX_SUBSCRIPTIONS {
+                active.push(open(&cx, &mut client, &mut peer, &token).await);
+            }
+            let next_id = client.next_id;
+            assert_eq!(
+                client
+                    .subscribe(&cx, &token, tools_filter())
+                    .await
+                    .unwrap_err()
+                    .code,
+                McpErrorCode::InvalidParams
+            );
+            assert_eq!(client.next_id, next_id);
+            peer.send_async(
+                &cx,
+                &notification("notifications/tools/list_changed", 2, json!({})),
+            )
+            .await
+            .unwrap();
+            client.drive_once(&cx, &token).await.unwrap();
+            assert_eq!(client.subscriptions.queued_event_bytes(), retained);
+            let weak = Arc::downgrade(&owner.state);
+            drop(owner);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+            client.poll_timeouts(&cx).unwrap();
+            assert!(client.subscriptions.retired_queues.is_empty());
+            assert!(!client.executor.has_external_controls(&cx).unwrap());
+            assert_eq!(client.executor.pending_records().len(), active.len());
+            ordinary_survives(&cx, &mut client, &mut peer).await;
         });
     }
 
