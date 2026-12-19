@@ -5608,6 +5608,9 @@ pub(crate) async fn dispatch_apps_server_input<
 pub struct McpAppsClientWirePolicy<'client> {
     client: &'client mut crate::Client,
     task_cancellation: AppsServerTaskCancellationState,
+    // Outlives a dropped process_next future. Only a forwarding operation
+    // can leave a stdio control to flush before the next View read.
+    stdio_cleanup_pending: bool,
 }
 
 impl<'client> McpAppsClientWirePolicy<'client> {
@@ -5615,6 +5618,7 @@ impl<'client> McpAppsClientWirePolicy<'client> {
         Self {
             client,
             task_cancellation: AppsServerTaskCancellationState::default(),
+            stdio_cleanup_pending: false,
         }
     }
 }
@@ -5622,7 +5626,7 @@ impl<'client> McpAppsClientWirePolicy<'client> {
 impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
     fn cancelled(
         &mut self,
-        cx: &Cx,
+        _cx: &Cx,
         _request_id: &McpAppsJsonRpcRequestId,
         _params: &McpAppsCancelledControlParams,
     ) -> Result<(), McpAppsHostError> {
@@ -5631,7 +5635,7 @@ impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
         // executor here turns that drop into its one bounded upstream
         // cancellation control without reading the stdio response stream again.
         self.client
-            .service_multiplexed_stdio(cx)
+            .service_multiplexed_stdio()
             .map_err(McpAppsHostError::Core)
     }
 
@@ -5651,15 +5655,21 @@ impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
     }
 
     fn transport_cleanup(&mut self) -> McpAppsWireHostCleanup<'_> {
-        #[cfg(all(unix, feature = "tasks"))]
-        {
-            McpAppsWireHostCleanup::native(self.task_cancellation.settle(self.client))
+        if !self.stdio_cleanup_pending {
+            return McpAppsWireHostCleanup::default();
         }
-        #[cfg(not(all(unix, feature = "tasks")))]
-        {
+        McpAppsWireHostCleanup::native(async move {
+            // A deadline or abandoned drive skips the explicit cancellation
+            // hook. Service releases queued by Drop without reading a frame
+            // or granting permission to cancel a remote Task.
+            self.client.service_multiplexed_stdio()?;
+            #[cfg(all(unix, feature = "tasks"))]
+            self.task_cancellation.settle(self.client).await?;
+            #[cfg(not(all(unix, feature = "tasks")))]
             self.task_cancellation.clear();
-            McpAppsWireHostCleanup::default()
-        }
+            self.stdio_cleanup_pending = false;
+            Ok(())
+        })
     }
 
     async fn dispatch_reused_request(
@@ -5669,35 +5679,10 @@ impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
         method: McpAppsRoutedMethod,
         params: Option<Value>,
     ) -> Result<Value, McpAppsHostError> {
-        #[cfg(unix)]
-        if matches!(
-            method,
-            McpAppsRoutedMethod::ToolsCall | McpAppsRoutedMethod::ResourcesRead
-        ) {
-            return dispatch_apps_server_input(
-                self.client,
-                cx,
-                cancellation,
-                method,
-                params,
-                &mut (),
-                &mut self.task_cancellation,
-            )
-            .await;
-        }
-        #[cfg(not(unix))]
-        if method == McpAppsRoutedMethod::ToolsCall {
-            // The portable fallback has no bounded asynchronous catalog
-            // admission. It must not bypass the visibility gate above.
-            return Err(wire_policy_denied());
-        }
-        self.client
-            .forward_mcp_apps_reused_core(cx, cancellation, method, params)
+        self.dispatch_reused_request_with_effects(cx, cancellation, method, params, &mut ())
             .await
-            .map_err(McpAppsHostError::Core)
     }
 
-    #[cfg(unix)]
     async fn dispatch_reused_request_with_effects<E: McpAppsWireHostEffects>(
         &mut self,
         cx: &Cx,
@@ -5706,24 +5691,35 @@ impl McpAppsWireHostPolicy for McpAppsClientWirePolicy<'_> {
         params: Option<Value>,
         effects: &mut E,
     ) -> Result<Value, McpAppsHostError> {
-        if matches!(
-            method,
-            McpAppsRoutedMethod::ToolsCall | McpAppsRoutedMethod::ResourcesRead
-        ) {
-            dispatch_apps_server_input(
-                self.client,
-                cx,
-                cancellation,
-                method,
-                params,
-                effects,
-                &mut self.task_cancellation,
-            )
-            .await
-        } else {
-            self.dispatch_reused_request(cx, cancellation, method, params)
+        #[cfg(not(unix))]
+        let _ = effects;
+        self.stdio_cleanup_pending = true;
+        let result = match method {
+            #[cfg(unix)]
+            McpAppsRoutedMethod::ToolsCall | McpAppsRoutedMethod::ResourcesRead => {
+                dispatch_apps_server_input(
+                    self.client,
+                    cx,
+                    cancellation,
+                    method,
+                    params,
+                    effects,
+                    &mut self.task_cancellation,
+                )
                 .await
-        }
+            }
+            // The portable fallback cannot enforce catalog visibility.
+            #[cfg(not(unix))]
+            McpAppsRoutedMethod::ToolsCall => Err(wire_policy_denied()),
+            _ => self
+                .client
+                .forward_mcp_apps_reused_core(cx, cancellation, method, params)
+                .await
+                .map_err(McpAppsHostError::Core),
+        };
+        // An inner deadline may have dropped a pending MRTR request.
+        self.stdio_cleanup_pending = result.is_err();
+        result
     }
 }
 
@@ -6464,6 +6460,107 @@ mod tests {
             assert_eq!(second["id"], "view-second");
             assert_eq!(second["result"], catalog_page(method, None));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_stdio_catalog_drive_flushes_before_next_view_frame() {
+        use std::io::Read;
+
+        let script = r#"
+IFS= read -r catalog || exit 10
+case "$catalog" in *'"method":"resources/list"'*'"id":2'*) ;; *) exit 11 ;; esac
+printf T >&2
+IFS= read -r control || exit 12
+printf '%s\n' "$control" >&2
+IFS= read -r fresh || exit 13
+case "$fresh" in *'"method":"resources/list"'*'"id":3'*) ;; *) exit 14 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","resources":[{"name":"entry","uri":"test://entry"}],"ttlMs":1000,"cacheScope":"private"}}'
+while IFS= read -r unexpected; do exit 15; done
+"#;
+        block_on(async {
+            let cx = Cx::current().unwrap();
+            for explicit in [true, false] {
+                let (mut client, mut peer) =
+                    crate::tests::make_scripted_apps_cancellation_client(script, cx.clone());
+                let (transport, mut view) = mcp_apps_in_memory_wire_pair(8);
+                let mut host = client
+                    .mcp_apps_wire_host(transport, wire_configuration())
+                    .unwrap();
+                host.bind_server_catalogs(catalog_binding(), true).unwrap();
+                activate_stateful_wire_host(&mut host, &mut view, &cx, None).await;
+                view.send_to_host(
+                    &cx,
+                    json!({"jsonrpc":"2.0","id":"page","method":"resources/list","params":{}})
+                        .to_string(),
+                )
+                .await
+                .unwrap();
+                let mut pending = Box::pin(host.process_next(&cx));
+                poll_fn(|task| {
+                    assert!(pending.as_mut().poll(task).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                let mut accepted = [0];
+                peer.read_exact(&mut accepted).unwrap();
+                assert_eq!(accepted, *b"T");
+                if explicit {
+                    view.send_to_host(
+                        &cx,
+                        json!({
+                            "jsonrpc":"2.0","method":"notifications/cancelled",
+                            "params":{"requestId":"page"}
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .unwrap();
+                    pending.await.unwrap();
+                } else {
+                    drop(pending);
+                    let mut idle = Box::pin(host.process_next(&cx));
+                    poll_fn(|task| {
+                        assert!(idle.as_mut().poll(task).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                // No further View frame or core request has driven the writer.
+                let control = serde_json::Deserializer::from_reader(&peer)
+                    .into_iter::<Value>()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(control["method"], "notifications/cancelled");
+                assert_eq!(control["params"]["requestId"], 2);
+                let id = McpAppsJsonRpcRequestId::string("page".into()).unwrap();
+                let correlation = host
+                    .admission
+                    .clone()
+                    .complete_error(McpAppsBridgeDirection::ViewToHost, &id);
+                if explicit {
+                    assert_eq!(correlation, Err(McpAppsBridgeError::UnknownCorrelation));
+                } else {
+                    assert_eq!(correlation, Ok(McpAppsRoutedMethod::ResourcesList));
+                }
+                let fresh = stateful_wire_request(
+                    &mut host,
+                    &mut view,
+                    &cx,
+                    "fresh",
+                    "resources/list",
+                    json!({}),
+                )
+                .await;
+                assert_eq!(
+                    fresh["result"],
+                    catalog_page(McpAppsRoutedMethod::ResourcesList, None)
+                );
+                drop(host);
+                client.close_with_cx(&cx).await.unwrap();
+            }
+        });
     }
 
     #[cfg(unix)]

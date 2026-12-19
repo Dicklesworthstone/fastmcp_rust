@@ -25879,11 +25879,13 @@ impl Client {
     /// stdio receive turn. This is the cancellation commit path for a dropped
     /// Apps forwarding handle.
     #[cfg(feature = "apps")]
-    pub(crate) fn service_multiplexed_stdio(&mut self, cx: &Cx) -> McpResult<()> {
-        let executor = self.multiplexed_stdio_executor()?;
-        executor
-            .service(cx)
-            .map_err(|error| self.terminate_connection(error))
+    pub(crate) fn service_multiplexed_stdio(&mut self) -> McpResult<()> {
+        self.check_stdio_connection()?;
+        let Some(executor) = &self.multiplexed_executor else {
+            return Ok(());
+        };
+        let service = executor.service(&self.cx);
+        service.map_err(|error| self.terminate_connection(error))
     }
 
     /// The request that proves the selected peer is answering.
@@ -27383,9 +27385,7 @@ impl Client {
         method: fastmcp_protocol::McpAppsRoutedMethod,
         params: Option<serde_json::Value>,
     ) -> McpResult<serde_json::Value> {
-        if cx.checkpoint().is_err() {
-            return Err(McpError::request_cancelled());
-        }
+        check_request_cancellation(cx, Some(cancellation))?;
         if !self.mcp_apps_active() {
             return Err(McpError::invalid_request(
                 "MCP Apps reused methods require the current bilateral activation receipt",
@@ -27450,9 +27450,6 @@ impl Client {
         let parameters = parameters.map_err(|_| {
             McpError::internal_error("Apps bridge parameters could not form a core request")
         })?;
-        if cancellation.is_cancel_requested() {
-            return Err(McpError::request_cancelled());
-        }
         // This fallback has no Host effect policy that can authorize a durable Task.
         let parameters = self.prepare_ordinary_core_parameters(parameters)?;
         let core_request = self
@@ -27467,22 +27464,20 @@ impl Client {
                 "Apps core request could not be encoded in the negotiated protocol era",
             )
         })?;
+        self.service_multiplexed_stdio()?;
         let executor = self.multiplexed_stdio_executor()?;
-        if let Some(error) = self.responses.terminal_error() {
-            return Err(error);
-        }
-        executor
-            .service(cx)
-            .map_err(|error| self.terminate_connection(error))?;
         // The parameters are already admitted. Preparing them again would
         // restore negotiated Tasks without this View's creation consent.
-        let mut execution =
-            self.finish_stdio_submission(executor.execute_prepared(cx, core_method, parameters))?;
+        let submission =
+            executor.execute_prepared_with_cancellation(cx, cancellation, core_method, parameters);
+        let mut execution = self.finish_stdio_submission(submission)?;
 
         loop {
-            if cancellation.is_cancel_requested() {
-                self.cancel_request(execution.request_id().clone(), None)?;
-                return Err(McpError::request_cancelled());
+            if let Err(error) = check_request_cancellation(cx, Some(cancellation)) {
+                // Only this execution owns the multiplexed correlation. Its
+                // caller can stop without stopping the shared reader or writer.
+                self.cancel_yielding_stdio_request(&mut execution)?;
+                return Err(error);
             }
             if let Some((mut response, raw_result, _, receipt)) =
                 executor.try_take_received_response(&mut execution)?
@@ -27508,11 +27503,8 @@ impl Client {
             // arrives. A bounded ingress turn followed by an async yield lets
             // the outer Apps bridge poll its independent View-control receive
             // and cancel this exact request-owned execution.
-            let receive_deadline = Instant::now()
-                .checked_add(Duration::from_millis(10))
-                .unwrap_or_else(Instant::now);
-            self.drive_multiplexed_stdio_until(cx, Some(receive_deadline))?;
-            asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            self.drive_yielding_stdio_slice()?;
+            asupersync::runtime::yield_now().await;
         }
     }
 
@@ -67195,7 +67187,10 @@ exec sleep 2
     }
 
     #[cfg(all(unix, feature = "apps"))]
-    fn make_scripted_apps_cancellation_client(script: &str, cx: Cx) -> (Client, UnixStream) {
+    pub(super) fn make_scripted_apps_cancellation_client(
+        script: &str,
+        cx: Cx,
+    ) -> (Client, UnixStream) {
         let (control, peer_control) =
             UnixStream::pair().expect("create the real stdio Apps acceptance barrier");
         control
@@ -67236,6 +67231,92 @@ exec sleep 2
         );
         install_test_mcp_apps_activation(&mut client);
         (client, control)
+    }
+
+    #[cfg(all(unix, feature = "apps"))]
+    #[test]
+    fn apps_stdio_catalog_cancellation_preserves_sibling_and_reuse() {
+        use fastmcp_protocol::McpAppsRoutedMethod::ResourcesList;
+
+        let script = r#"
+IFS= read -r sibling || exit 10
+case "$sibling" in *'"method":"prompts/list"'*'"id":2'*) ;; *) exit 11 ;; esac
+IFS= read -r catalog || exit 12
+case "$catalog" in *'"method":"resources/list"'*'"id":3'*) ;; *) exit 13 ;; esac
+printf T >&2
+IFS= read -r mode <&2 || exit 14
+if [ "$mode" = cancel ]; then
+    IFS= read -r control || exit 15
+    printf '%s\n' "$control" >&2
+fi
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","resources":[],"ttlMs":0,"cacheScope":"private"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","prompts":[{"name":"sibling"}],"ttlMs":0,"cacheScope":"private"}}'
+IFS= read -r probe || exit 16
+case "$probe" in *'"method":"server/discover"'*'"id":4'*) ;; *) exit 17 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{}}'
+while IFS= read -r unexpected; do exit 18; done
+"#;
+        block_on(async {
+            let cx = Cx::current().unwrap();
+            for mode in ["complete", "cancel", "parked"] {
+                let (mut client, mut peer) =
+                    make_scripted_apps_cancellation_client(script, cx.clone());
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let mut sibling = executor
+                    .execute(&cx, "prompts/list", Some(serde_json::json!({})))
+                    .unwrap();
+                let stopped = McpRequestCancellation::new();
+                stopped.cancel();
+                let error = client
+                    .forward_mcp_apps_reused_core(&cx, &stopped, ResourcesList, None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert_eq!(client.peek_next_request_id(), 3);
+
+                let token = McpRequestCancellation::new();
+                let mut request =
+                    Box::pin(client.forward_mcp_apps_reused_core(&cx, &token, ResourcesList, None));
+                let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(request.as_mut().poll(&mut task).is_pending());
+                let mut accepted = [0];
+                peer.read_exact(&mut accepted).unwrap();
+                assert_eq!(accepted, *b"T");
+                if mode == "complete" {
+                    peer.write_all(b"complete\n").unwrap();
+                    let page = request.await.unwrap();
+                    assert_eq!(page["resources"], serde_json::json!([]));
+                } else {
+                    peer.write_all(b"cancel\n").unwrap();
+                    token.cancel();
+                    if mode == "parked" {
+                        // A clone servicing the connection while the owner is
+                        // parked must see its token and leave the sibling live.
+                        executor.service(&cx).unwrap();
+                        assert_eq!(executor.executor.pending_records().len(), 1);
+                    }
+                    let error = request.await.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    // Observe the control before another drive could flush a
+                    // dropped request. The late result must miss its sibling.
+                    let control = serde_json::Deserializer::from_reader(&peer)
+                        .into_iter::<serde_json::Value>()
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(control["method"], "notifications/cancelled");
+                    assert_eq!(control["params"]["requestId"], 3);
+                }
+                let response = client.wait_multiplexed_request(&cx, &mut sibling).unwrap();
+                assert_eq!(response.result.unwrap()["prompts"][0]["name"], "sibling");
+                assert!(executor.executor.pending_records().is_empty());
+                client
+                    .ping_with_cx(&cx, &McpRequestCancellation::new())
+                    .await
+                    .unwrap();
+                client.close_with_cx(&cx).await.unwrap();
+            }
+        });
     }
 
     #[cfg(all(unix, feature = "apps"))]
