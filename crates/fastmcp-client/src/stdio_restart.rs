@@ -1690,6 +1690,10 @@ while IFS= read -r request; do
         *'"method":"notifications/cancelled"'*)
             printf '%s\n' cancel >> "$SUPERVISION_LOG"
             ;;
+        *'"method":"tools/call"'*'"name":"held"'*)
+            # Leave a sibling outstanding while a blocking call owns ingress.
+            printf '%s\n' held >> "$SUPERVISION_LOG"
+            ;;
         *'"method":"tools/call"'*)
             case "$SUPERVISION_MODE" in
                 malformed)
@@ -2720,6 +2724,106 @@ done
                 owner.close_with_cx(&cx).await.unwrap();
                 assert!(owner.client().child_cleanup_complete());
                 assert!(owner.restartable_exit().is_none());
+            });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn supervised_stdio_blocking_request_recovers_only_after_proven_exit() {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        // EOF can precede process exit. Observe the exact child without
+        // reaping it, leaving the supervisor to collect its own evidence.
+        fn exit_before_receive(child: Pid) -> rustix::io::Result<Option<i32>> {
+            let limit = Instant::now() + Duration::from_secs(1);
+            let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+            while Instant::now() < limit {
+                match waitid(WaitId::Pid(child), flags) {
+                    Ok(Some(status)) => return Ok(status.exit_status()),
+                    Ok(None) | Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(error),
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(None)
+        }
+
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for mode in ["effect", "live-eof", "malformed"] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, mode, quick_policy(2)).await;
+                    let client = owner.client_mut().unwrap();
+                    let child = Pid::from_child(client.child.as_ref().unwrap());
+                    let executor = client.multiplexed_stdio_executor().unwrap();
+                    let mut sibling = executor
+                        .execute(
+                            &cx,
+                            "tools/call",
+                            Some(json!({"name": "held", "arguments": {}})),
+                        )
+                        .unwrap();
+                    let cancellation = McpRequestCancellation::new();
+                    let mut exit = Ok(None);
+                    let error = client
+                        .request_core_with_cancellation(
+                            &cx,
+                            &cancellation,
+                            "tools/call",
+                            json!({"name": "effect", "arguments": {}}),
+                            |_| {
+                                if mode != "live-eof" {
+                                    exit = exit_before_receive(child);
+                                }
+                            },
+                        )
+                        .unwrap_err();
+                    if mode != "live-eof" {
+                        assert_eq!(exit, Ok(Some(23)), "{mode}");
+                    }
+                    let pending = executor.try_take_response(&mut sibling).unwrap_err();
+                    assert_eq!(pending.code, error.code);
+                    assert_eq!(pending.message, error.message);
+                    assert_eq!(pending.data, error.data);
+                    assert!(owner.cleanly_settled());
+                    assert_eq!(owner.restart_attempts(), 0);
+                    assert_eq!(fixture.count("start"), 1);
+                    let interrupted = StdioInterruptedRequest::from_error(&error);
+                    if mode == "effect" {
+                        let interrupted = interrupted.unwrap();
+                        assert_eq!(interrupted.generation, 1);
+                        assert_eq!(interrupted.process_exit.unwrap().code, Some(23));
+                        assert_eq!(owner.restartable_exit(), interrupted.process_exit);
+                        let recovery = owner.recover(&cx, &cancellation).await.unwrap();
+                        assert_eq!((recovery.generation, recovery.attempts), (2, 1));
+                        assert_eq!(fixture.count("discovery"), 2);
+                        assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                        assert_eq!(fixture.count("list"), 1);
+                        assert_eq!(fixture.count("effect"), 1);
+                    } else {
+                        let expected = if mode == "live-eof" {
+                            assert_eq!(fixture.count("stdout-closed"), 1);
+                            "Transport closed"
+                        } else {
+                            crate::TRANSPORT_CODEC_ERROR
+                        };
+                        assert_eq!(error.message, expected);
+                        assert!(interrupted.is_none());
+                        assert!(owner.restartable_exit().is_none());
+                        assert!(matches!(
+                            owner.recover(&cx, &cancellation).await,
+                            Err(StdioRestartError::NotRestartable)
+                        ));
+                        assert_eq!(owner.generation(), 1);
+                        assert_eq!(owner.restart_attempts(), 0);
+                        assert_eq!(fixture.count("start"), 1);
+                    }
+                    assert_eq!(fixture.count("held"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
             });
     }
 

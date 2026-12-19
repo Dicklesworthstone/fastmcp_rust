@@ -28870,10 +28870,9 @@ impl Client {
                         McpError::request_cancelled(),
                     ));
                 }
-                Err(error) => {
-                    let error = transport_error_to_mcp(error);
-                    return Err(self.terminate_connection(error));
-                }
+                // Preserve the transport classification until a supervised
+                // owner can check for a natural child exit before cleanup.
+                Err(error) => return Err(self.terminate_stdio_transport_error(error)),
             };
             if let Some(kind) = deadlines.expired_at(received_at) {
                 return Err(self.finish_timeout_after_complete_frame(
