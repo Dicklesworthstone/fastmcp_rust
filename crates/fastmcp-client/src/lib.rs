@@ -7067,7 +7067,9 @@ struct WebSocketSubscriptionDelivery<N> {
     accepted_filter: Option<SubscriptionFilter>,
     acknowledgement_delivered: bool,
     pending_notifications: VecDeque<N>,
-    terminal_response: Option<(JsonRpcResponse, Option<String>)>,
+    /// Already checked on ingress. Even a peer error follows earlier events,
+    /// whereas a local protocol failure fences delivery immediately.
+    terminal_response: Option<McpResult<()>>,
     peer_teardown: bool,
     terminal_error: Option<McpError>,
     cleanup_pending: bool,
@@ -7084,6 +7086,37 @@ enum WebSocketDeliveryEvent<N> {
     Acknowledged(SubscriptionFilter),
     Notification(N),
     Terminal,
+}
+
+#[cfg(feature = "websocket-experimental")]
+fn decode_websocket_subscription_success(
+    request_id: &RequestId,
+    request: &CoreRequest,
+    response: &JsonRpcResponse,
+    raw_result: Option<&str>,
+) -> McpResult<(RequestId, CompleteResult<FinalSubscriptionsListenResult>)> {
+    let raw = raw_result.ok_or_else(|| {
+        McpError::invalid_request("WebSocket subscription terminal has no admitted result source")
+    })?;
+    let value = response.result.as_ref().ok_or_else(|| {
+        McpError::invalid_request("WebSocket subscription terminal response has no result")
+    })?;
+    let CoreResult::Final(FinalCoreResult::SubscriptionsListen {
+        result,
+        subscription_id,
+        ..
+    }) = decode_core_result_from_source(request, value, Some(raw))?
+    else {
+        return Err(McpError::invalid_request(
+            "WebSocket subscription terminal result is not subscriptions/listen",
+        ));
+    };
+    if !subscription_id.correlates_with(request_id) {
+        return Err(McpError::invalid_request(
+            "WebSocket subscription terminal ID does not match its listener",
+        ));
+    }
+    Ok((subscription_id, result))
 }
 
 #[cfg(feature = "websocket-experimental")]
@@ -7151,6 +7184,40 @@ impl<N> WebSocketSubscriptionDelivery<N> {
         Ok(true)
     }
 
+    fn park_terminal(
+        &mut self,
+        response: &JsonRpcResponse,
+        raw_result: Option<&str>,
+    ) -> McpResult<()> {
+        if self.terminal_error.is_some() || self.peer_teardown {
+            return Ok(());
+        }
+        if self.finished || self.terminal_response.is_some() {
+            return Err(McpError::invalid_request(
+                "WebSocket listener received a duplicate terminal response",
+            ));
+        }
+        let outcome = if let Some(error) = &response.error {
+            // A peer can reject the listen before acknowledging it.
+            Err(json_rpc_error_to_mcp(error.clone()))
+        } else {
+            if self.accepted_filter.is_none() {
+                return Err(McpError::invalid_request(
+                    "WebSocket subscription terminated before acknowledgement",
+                ));
+            }
+            decode_websocket_subscription_success(
+                &self.request_id,
+                &self.core_request,
+                response,
+                raw_result,
+            )?;
+            Ok(())
+        };
+        self.terminal_response = Some(outcome);
+        Ok(())
+    }
+
     fn begin_retirement(&mut self, error: McpError) {
         self.pending_notifications.clear();
         self.terminal_response = None;
@@ -7197,44 +7264,11 @@ impl<N> WebSocketSubscriptionDelivery<N> {
                 Err(McpError::request_cancelled())
             };
         }
-        let Some((response, raw_result)) = self.terminal_response.take() else {
+        let Some(outcome) = self.terminal_response.take() else {
             return Ok(None);
         };
         self.finished = true;
-        if let Some(error) = response.error {
-            return Err(json_rpc_error_to_mcp(error));
-        }
-        let raw = raw_result.as_deref().ok_or_else(|| {
-            McpError::invalid_request(
-                "WebSocket subscriptions/listen response lost its admitted result source",
-            )
-        })?;
-        let result = decode_core_result_from_source(
-            &self.core_request,
-            response.result.as_ref().ok_or_else(|| {
-                McpError::invalid_request("WebSocket subscription terminal response has no result")
-            })?,
-            Some(raw),
-        )?;
-        let CoreResult::Final(FinalCoreResult::SubscriptionsListen {
-            subscription_id, ..
-        }) = result
-        else {
-            return Err(McpError::invalid_request(
-                "WebSocket subscription terminal result is not subscriptions/listen",
-            ));
-        };
-        if !subscription_id.correlates_with(&self.request_id) {
-            return Err(McpError::invalid_request(
-                "WebSocket subscription terminal ID does not match its request",
-            ));
-        }
-        if self.accepted_filter.is_none() {
-            return Err(McpError::invalid_request(
-                "WebSocket subscription terminated before acknowledgement",
-            ));
-        }
-        Ok(Some(WebSocketDeliveryEvent::Terminal))
+        outcome.map(|()| Some(WebSocketDeliveryEvent::Terminal))
     }
 }
 
@@ -9163,38 +9197,10 @@ where
             if self.discard_retired_websocket_response(response) {
                 continue;
             }
-            if self
-                .live_catalog_subscription
-                .as_ref()
-                .is_some_and(|subscription| {
-                    response.id.as_ref().is_some_and(|response_id| {
-                        response_id.correlates_with(&subscription.request_id)
-                    })
-                })
-            {
-                let response = response.clone();
-                let raw_result = raw_result_from_admitted_response(&response, frame, "WebSocket")?;
-                if let Err(error) = self.park_websocket_listen_terminal(response, raw_result) {
-                    return Err(self.terminal_callback_error(cx, error).await);
-                }
-                continue;
-            }
-            #[cfg(feature = "tasks")]
-            if self
-                .live_task_subscription
-                .as_ref()
-                .is_some_and(|subscription| {
-                    response.id.as_ref().is_some_and(|response_id| {
-                        response_id.correlates_with(&subscription.request_id)
-                    })
-                })
-            {
-                let response = response.clone();
-                let raw_result = raw_result_from_admitted_response(&response, frame, "WebSocket")?;
-                if let Err(error) = self.park_websocket_listen_terminal(response, raw_result) {
-                    return Err(self.terminal_callback_error(cx, error).await);
-                }
-                continue;
+            match self.park_websocket_listen_terminal(&frame) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => return Err(self.terminal_callback_error(cx, error).await),
             }
             return Err(self
                 .close_after_protocol_error(
@@ -11236,9 +11242,7 @@ where
                     if self.discard_retired_websocket_response(response) {
                         continue;
                     }
-                    let response = response.clone();
-                    let raw = raw_result_from_admitted_response(&response, frame, "WebSocket")?;
-                    match self.park_websocket_listen_terminal(response, raw) {
+                    match self.park_websocket_listen_terminal(&frame) {
                         Ok(true) => {}
                         Ok(false) => {
                             return Err(self
@@ -12388,43 +12392,23 @@ where
                     if let Some(error) = response.error.clone() {
                         return Err(json_rpc_error_to_mcp(error));
                     }
-                    let response = response.clone();
-                    let source = raw_result_from_admitted_response(&response, frame, "WebSocket")?
-                        .ok_or_else(|| McpError::invalid_request(
-                            "WebSocket subscription terminal response has no admitted result source",
-                        ))?;
-                    let result = decode_core_result_from_source(
-                        &core_request,
-                        response.result.as_ref().ok_or_else(|| {
-                            McpError::invalid_request(
-                                "WebSocket subscription response has no result",
-                            )
-                        })?,
-                        Some(&source),
-                    )?;
-                    let CoreResult::Final(FinalCoreResult::SubscriptionsListen {
-                        result: terminal,
-                        subscription_id,
-                        ..
-                    }) = result
-                    else {
-                        return Err(McpError::invalid_request(
-                            "WebSocket subscription terminal result is not subscriptions/listen",
-                        ));
-                    };
-                    if !subscription_id.correlates_with(&request_id) {
+                    let Some(accepted_filter) = accepted_filter else {
                         return Err(self
                             .close_after_protocol_error(
                                 cx,
-                                "WebSocket subscription terminal ID does not match its listener",
+                                "WebSocket subscription terminated before acknowledgement",
                             )
                             .await);
-                    }
-                    let accepted_filter = accepted_filter.ok_or_else(|| {
-                        McpError::invalid_request(
-                            "WebSocket subscription terminated before acknowledgement",
-                        )
-                    })?;
+                    };
+                    let (subscription_id, terminal) = match decode_websocket_subscription_success(
+                        &request_id,
+                        &core_request,
+                        response,
+                        frame.raw_result(),
+                    ) {
+                        Ok(success) => success,
+                        Err(error) => return Err(self.terminal_callback_error(cx, error).await),
+                    };
                     return Ok(SubscriptionListenCollector {
                         subscription_id,
                         accepted_filter,
@@ -12953,10 +12937,7 @@ where
                     if self.discard_retired_websocket_response(response) {
                         continue;
                     }
-                    let response = response.clone();
-                    let raw_result =
-                        raw_result_from_admitted_response(&response, frame, "WebSocket")?;
-                    match self.park_websocket_listen_terminal(response, raw_result) {
+                    match self.park_websocket_listen_terminal(&frame) {
                         Ok(true) => {}
                         Ok(false) => {
                             return Err(self
@@ -12983,61 +12964,31 @@ where
         }
     }
 
-    fn park_websocket_listen_terminal(
-        &mut self,
-        response: JsonRpcResponse,
-        raw_result: Option<String>,
-    ) -> McpResult<bool> {
-        if self
-            .live_catalog_subscription
-            .as_ref()
-            .is_some_and(|subscription| {
-                response.id.as_ref().is_some_and(|response_id| {
-                    response_id.correlates_with(&subscription.request_id)
-                })
-            })
+    /// Validate on the sole receive path. An unrelated RPC or a cache hit can
+    /// otherwise complete before the listener's owner polls its next event.
+    fn park_websocket_listen_terminal(&self, frame: &ReceivedTransportFrame) -> McpResult<bool> {
+        let JsonRpcMessage::Response(response) = frame.message() else {
+            return Ok(false);
+        };
+        let Some(id) = response.id.as_ref() else {
+            return Ok(false);
+        };
+        if let Some(subscription) = self.live_catalog_subscription.as_ref()
+            && id.correlates_with(&subscription.request_id)
         {
-            let subscription = self.live_catalog_subscription.as_mut().ok_or_else(|| {
-                McpError::invalid_request("No live final catalog WebSocket subscription is active")
+            update_websocket_delivery(&subscription.delivery, |state| {
+                state.park_terminal(response, frame.raw_result())
             })?;
-            return update_websocket_delivery(&subscription.delivery, |state| {
-                if state.terminal_error.is_some() || state.peer_teardown {
-                    return Ok(true);
-                }
-                if state.finished || state.terminal_response.is_some() {
-                    return Err(McpError::invalid_request(
-                        "WebSocket catalog listener received a duplicate terminal response",
-                    ));
-                }
-                state.terminal_response = Some((response, raw_result));
-                Ok(true)
-            });
+            return Ok(true);
         }
         #[cfg(feature = "tasks")]
-        if self
-            .live_task_subscription
-            .as_ref()
-            .is_some_and(|subscription| {
-                response.id.as_ref().is_some_and(|response_id| {
-                    response_id.correlates_with(&subscription.request_id)
-                })
-            })
+        if let Some(subscription) = self.live_task_subscription.as_ref()
+            && id.correlates_with(&subscription.request_id)
         {
-            let subscription = self.live_task_subscription.as_mut().ok_or_else(|| {
-                McpError::invalid_request("No live final Tasks WebSocket subscription is active")
+            update_websocket_delivery(&subscription.delivery, |state| {
+                state.park_terminal(response, frame.raw_result())
             })?;
-            return update_websocket_delivery(&subscription.delivery, |state| {
-                if state.terminal_error.is_some() || state.peer_teardown {
-                    return Ok(true);
-                }
-                if state.finished || state.terminal_response.is_some() {
-                    return Err(McpError::invalid_request(
-                        "WebSocket Tasks listener received a duplicate terminal response",
-                    ));
-                }
-                state.terminal_response = Some((response, raw_result));
-                Ok(true)
-            });
+            return Ok(true);
         }
         Ok(false)
     }
@@ -13455,10 +13406,7 @@ where
                     if self.discard_retired_websocket_response(response) {
                         continue;
                     }
-                    let response = response.clone();
-                    let raw_result =
-                        raw_result_from_admitted_response(&response, frame, "WebSocket")?;
-                    match self.park_websocket_listen_terminal(response, raw_result) {
+                    match self.park_websocket_listen_terminal(&frame) {
                         Ok(true) => {}
                         Ok(false) => {
                             return Err(self
@@ -43965,6 +43913,71 @@ IFS= read -r end || exit 0
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
+    fn websocket_subscription_checks_terminal_before_cache_replay() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for (ack, owner, valid) in [
+                (true, serde_json::json!(3.0), true),
+                (false, serde_json::json!(3.0), false),
+                (true, serde_json::json!("3"), false),
+                (true, serde_json::Value::Null, false),
+            ] {
+                let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+                write_server_text_frame(
+                    &mut peer,
+                    &websocket_cache_test_response(2, "tools/list", "warm", None, "private"),
+                )
+                .await;
+                client.list_tools(&cx, None).await.unwrap();
+                client
+                    .open_subscriptions_listener(&cx, websocket_catalog_test_filter())
+                    .await
+                    .unwrap();
+                if ack {
+                    write_server_text_frame(
+                        &mut peer,
+                        &websocket_subscription_test_ack(
+                            3,
+                            serde_json::json!({"toolsListChanged":true}),
+                        ),
+                    )
+                    .await;
+                }
+                let terminal = serde_json::json!({
+                    "jsonrpc":"2.0","id":3,"result":{
+                        "resultType":"complete",
+                        "_meta":{"io.modelcontextprotocol/subscriptionId":owner},
+                    }
+                });
+                write_server_text_frame(&mut peer, &terminal.to_string()).await;
+                let before = client.final_result_cache_stats();
+                assert_eq!(before.fills, 1);
+                let result = client.list_tools(&cx, None).await;
+                assert_eq!(client.next_id, 4);
+                if valid {
+                    assert!(result.unwrap().encode().unwrap().contains("warm"));
+                    assert_eq!(client.final_result_cache_stats().hits, before.hits + 1);
+                    let live = McpRequestCancellation::new();
+                    assert!(matches!(
+                        client.next_subscription_event(&cx, &live).await.unwrap(),
+                        StdioSubscriptionEvent::Acknowledged(_)
+                    ));
+                    assert!(matches!(
+                        client.next_subscription_event(&cx, &live).await.unwrap(),
+                        StdioSubscriptionEvent::Terminal
+                    ));
+                    client.close(&cx).await.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                    assert!(client.closed && client.close_settled);
+                    assert_eq!(client.final_result_cache_stats(), before);
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
     fn cache_03_websocket_ready_subscription_frames_retain_their_listener_owner() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -48390,6 +48403,105 @@ IFS= read -r end || exit 0
 
     #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
     #[test]
+    fn websocket_subscription_checks_terminal_before_continuing_sibling_rpc() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for tasks in [false, true] {
+                for case in ["complete", "mismatch", "rejected"] {
+                    let (mut client, mut peer) = websocket_subscription_test_client(
+                        &cx,
+                        SubscriptionTimeoutPolicy::default(),
+                        tasks,
+                        false,
+                    )
+                    .await;
+                    let filter = if tasks {
+                        serde_json::json!({"taskIds":["job-a"]})
+                    } else {
+                        serde_json::json!({"toolsListChanged":true})
+                    };
+                    if tasks {
+                        client
+                            .open_final_task_subscription_listener(
+                                &cx,
+                                serde_json::from_value(filter.clone()).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                    } else {
+                        client
+                            .open_subscriptions_listener(&cx, websocket_catalog_test_filter())
+                            .await
+                            .unwrap();
+                    }
+                    let ack = websocket_subscription_test_ack(2, filter);
+                    write_server_text_frame(&mut peer, &ack).await;
+                    let terminal = match case {
+                        "mismatch" => serde_json::json!({
+                            "jsonrpc":"2.0","id":2,"result":{
+                                "resultType":"complete",
+                                "_meta":{"io.modelcontextprotocol/subscriptionId":3},
+                            }
+                        })
+                        .to_string(),
+                        "rejected" => serde_json::json!({
+                            "jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"refused"},
+                        })
+                        .to_string(),
+                        _ => websocket_subscription_test_terminal(2),
+                    };
+                    write_server_text_frame(&mut peer, &terminal).await;
+                    write_server_text_frame(
+                        &mut peer,
+                        &websocket_cache_test_response(3, "tools/list", "sibling", None, "private"),
+                    )
+                    .await;
+                    let result = client.list_tools(&cx, None).await;
+                    if case == "mismatch" {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                        assert_eq!(client.final_result_cache_stats().fills, 0);
+                        assert!(client.closed && client.close_settled);
+                        continue;
+                    }
+                    assert!(result.unwrap().encode().unwrap().contains("sibling"));
+                    let live = McpRequestCancellation::new();
+                    let outcome = if tasks {
+                        assert!(matches!(
+                            client
+                                .next_final_task_subscription_event(&cx, &live)
+                                .await
+                                .unwrap(),
+                            StdioTaskSubscriptionEvent::Acknowledged(_)
+                        ));
+                        client
+                            .next_final_task_subscription_event(&cx, &live)
+                            .await
+                            .map(|event| matches!(event, StdioTaskSubscriptionEvent::Terminal))
+                    } else {
+                        assert!(matches!(
+                            client.next_subscription_event(&cx, &live).await.unwrap(),
+                            StdioSubscriptionEvent::Acknowledged(_)
+                        ));
+                        client
+                            .next_subscription_event(&cx, &live)
+                            .await
+                            .map(|event| matches!(event, StdioSubscriptionEvent::Terminal))
+                    };
+                    if case == "rejected" {
+                        let error = outcome.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                        assert_eq!(error.message, "refused");
+                    } else {
+                        assert!(outcome.unwrap());
+                    }
+                    client.close(&cx).await.unwrap();
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    #[test]
     fn websocket_task_listener_checks_catalog_changes_against_acknowledged_filter() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -50941,6 +51053,68 @@ IFS= read -r end || exit 0
                 client.next_id, next_id,
                 "terminal reuse makes no transport contact"
             );
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_collector_rejects_unacknowledged_or_malformed_success_before_reuse() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for case in ["complete", "early", "missing", "rejected"] {
+                let (mut client, mut peer) = websocket_subscription_test_client(
+                    &cx,
+                    SubscriptionTimeoutPolicy::default(),
+                    false,
+                    false,
+                )
+                .await;
+                if matches!(case, "complete" | "missing") {
+                    let ack = websocket_subscription_test_ack(
+                        2,
+                        serde_json::json!({"toolsListChanged":true}),
+                    );
+                    write_server_text_frame(&mut peer, &ack).await;
+                }
+                let terminal = match case {
+                    "missing" => serde_json::json!({
+                        "jsonrpc":"2.0","id":2,"result":{"resultType":"complete"},
+                    })
+                    .to_string(),
+                    "rejected" => serde_json::json!({
+                        "jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"refused"},
+                    })
+                    .to_string(),
+                    _ => websocket_subscription_test_terminal(2),
+                };
+                write_server_text_frame(&mut peer, &terminal).await;
+                write_server_text_frame(
+                    &mut peer,
+                    &websocket_cache_test_response(3, "tools/list", "next", None, "private"),
+                )
+                .await;
+                let result = client
+                    .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
+                    .await;
+                match case {
+                    "complete" => assert_eq!(result.unwrap().subscription_id, RequestId::Number(2)),
+                    "rejected" => {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                        assert_eq!(error.message, "refused");
+                    }
+                    _ => {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                        assert!(client.closed && client.close_settled);
+                        assert!(client.list_tools(&cx, None).await.is_err());
+                        assert_eq!(client.next_id, 3);
+                        continue;
+                    }
+                }
+                let next = client.list_tools(&cx, None).await.unwrap();
+                assert!(next.encode().unwrap().contains("next"));
+                client.close(&cx).await.unwrap();
+            }
         });
     }
 
