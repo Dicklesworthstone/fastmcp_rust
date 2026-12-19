@@ -24770,6 +24770,28 @@ impl Client {
         result
     }
 
+    /// Cancellation is a successful no-op if a clone already failed the
+    /// request. Settle that loss too, without turning retirement into a
+    /// second failure. A failed control write still reports cleanup errors.
+    fn finish_stdio_cancellation(&mut self, result: McpResult<()>) -> McpResult<()> {
+        let connection = self.check_stdio_connection();
+        if result.is_err() {
+            connection?;
+        }
+        result
+    }
+
+    /// A parked waiter may resume after a clone failed the connection. Its
+    /// terminal was already elected, possibly even before the failed write.
+    /// Settle the child and retain cleanup errors on the client without
+    /// replacing a response, local cancellation or the original loss evidence.
+    fn finish_stdio_poll<T>(&mut self, result: McpResult<Option<T>>) -> McpResult<Option<T>> {
+        if !matches!(result, Ok(None)) {
+            let _ = self.check_stdio_connection();
+        }
+        result
+    }
+
     fn drain_completed_reverse_callbacks(&mut self) -> McpResult<usize> {
         self.reverse_callback_pool
             .check_completed()
@@ -25015,9 +25037,9 @@ impl Client {
         self.finish_stdio_submission(executor.execute_prepared(cx, method, params))
     }
 
-    /// Starts one exact-2024 stdio request without waiting so the caller can
-    /// yield while reverse `sampling/createMessage` / `roots/list` run on the
-    /// inbound serve runtime.
+    /// Starts one negotiated stdio request without waiting. For exact-2024,
+    /// the caller can yield while reverse `sampling/createMessage` / `roots/list`
+    /// run on the inbound serve runtime.
     ///
     /// The sequential `request_core_with_cancellation` path parks the current
     /// thread in `recv`. That freezes both the reverse-callback tasks (spawned
@@ -25200,9 +25222,10 @@ impl Client {
         let executor = self.multiplexed_stdio_executor()?;
         // Take the terminal and its stream atomically before applying caller
         // cancellation. A fully validated Task is already durable upstream.
-        let terminal = executor
+        let polled = executor
             .executor
             .try_take_response_with_raw_result_and_stream(&mut execution.execution.execution);
+        let terminal = self.finish_stdio_poll(polled);
         let Some((response, raw_result, stream)) = terminal.map_err(|error| {
             if cancelled {
                 McpError::request_cancelled()
@@ -25402,7 +25425,7 @@ impl Client {
     ) -> McpResult<Option<String>> {
         let executor = self.multiplexed_stdio_executor()?;
         let already_consumed = request.execution.execution.is_completed();
-        let terminal = executor
+        let polled = executor
             .executor
             .try_take_response_with_raw_result_and_stream(&mut request.execution.execution)
             .map_err(|error| {
@@ -25415,7 +25438,8 @@ impl Client {
                 } else {
                     error
                 }
-            })?;
+            });
+        let terminal = self.finish_stdio_poll(polled)?;
         if cancelled {
             // Consume a ready terminal too: a caller retaining this handle
             // must not recover its rejected success on a later poll.
@@ -25501,16 +25525,15 @@ impl Client {
     }
 
     /// Cancels one yielding stdio request through the connection-owned executor.
+    /// A handle from another client or generation, or one whose result was
+    /// already consumed, is rejected locally without sending a control.
     pub fn cancel_yielding_stdio_request(
         &mut self,
         execution: &mut StdioRequestExecution,
     ) -> McpResult<()> {
         let executor = self.multiplexed_stdio_executor()?;
         let connection_cx = self.cx.clone();
-        executor
-            .cancel(&connection_cx, execution)
-            .and_then(|()| executor.service(&connection_cx))
-            .map_err(|error| self.terminate_connection(error))
+        self.cancel_multiplexed_request_with_connection_cx(&connection_cx, &executor, execution)
     }
 
     /// Waits for one multiplexed request through the same sole ingress path
@@ -25531,7 +25554,8 @@ impl Client {
         let executor = self.multiplexed_stdio_executor()?;
         let connection_cx = self.cx.clone();
         loop {
-            if let Some(response) = executor.try_take_response(execution)? {
+            let polled = executor.try_take_response(execution);
+            if let Some(response) = self.finish_stdio_poll(polled)? {
                 return Ok(response);
             }
             if cx.checkpoint().is_err() {
@@ -25618,7 +25642,8 @@ impl Client {
         }
 
         loop {
-            if let Some(response) = executor.try_take_response_with_raw_result(&mut execution)? {
+            let polled = executor.try_take_response_with_raw_result(&mut execution);
+            if let Some(response) = self.finish_stdio_poll(polled)? {
                 return Ok(response);
             }
             if cx.checkpoint().is_err() {
@@ -25765,10 +25790,12 @@ impl Client {
         executor: &StdioRequestExecutor,
         execution: &mut StdioRequestExecution,
     ) -> McpResult<()> {
-        executor
+        // Foreign, pre-restart and consumed handles are rejected before any
+        // write. Only an executor failure can retire this connection.
+        let cancellation = executor
             .cancel(connection_cx, execution)
-            .and_then(|()| executor.service(connection_cx))
-            .map_err(|error| self.terminate_connection(error))
+            .and_then(|()| executor.service(connection_cx));
+        self.finish_stdio_cancellation(cancellation)
     }
 
     /// Admits and routes one selected stdio frame for every request-owned
@@ -27479,9 +27506,8 @@ impl Client {
                 self.cancel_yielding_stdio_request(&mut execution)?;
                 return Err(error);
             }
-            if let Some((mut response, raw_result, _, receipt)) =
-                executor.try_take_received_response(&mut execution)?
-            {
+            let polled = executor.try_take_received_response(&mut execution);
+            if let Some((mut response, raw_result, _, receipt)) = self.finish_stdio_poll(polled)? {
                 let result = response
                     .result
                     .take()
@@ -31808,7 +31834,7 @@ impl Client {
                 .executor
                 .cancel(cx, &mut subscription.execution)
         };
-        match cancellation {
+        match self.finish_stdio_cancellation(cancellation) {
             Ok(()) => {
                 self.live_catalog_subscription = None;
                 Ok(())
@@ -32164,7 +32190,8 @@ impl Client {
                 .map_err(|error| self.terminate_connection(error))?;
         }
         self.harvest_live_catalog_subscription_notifications()?;
-        if let Some(event) = self.take_ready_catalog_subscription_event(preserve_connection_loss)? {
+        let ready = self.take_ready_catalog_subscription_event(preserve_connection_loss);
+        if let Some(event) = self.finish_stdio_poll(ready)? {
             return Ok(Some(event));
         }
         self.drive_multiplexed_stdio_until(
@@ -32176,7 +32203,8 @@ impl Client {
             return Err(McpError::request_cancelled());
         }
         self.harvest_live_catalog_subscription_notifications()?;
-        self.take_ready_catalog_subscription_event(preserve_connection_loss)
+        let ready = self.take_ready_catalog_subscription_event(preserve_connection_loss);
+        self.finish_stdio_poll(ready)
     }
 
     /// Moves already-queued connection notifications into the live catalog
@@ -32340,7 +32368,7 @@ impl Client {
                 .executor
                 .cancel_tasks_subscription(cx, &mut subscription.execution)
         };
-        match cancellation {
+        match self.finish_stdio_cancellation(cancellation) {
             Ok(()) => {
                 self.live_task_subscription = None;
                 Ok(())
@@ -32420,7 +32448,8 @@ impl Client {
                 .service(&self.cx)
                 .map_err(|error| self.terminate_connection(error))?;
         }
-        if let Some(event) = self.take_ready_final_task_subscription_event()? {
+        let ready = self.take_ready_final_task_subscription_event();
+        if let Some(event) = self.finish_stdio_poll(ready)? {
             return Ok(Some(event));
         }
         self.drive_multiplexed_stdio_until(
@@ -32431,7 +32460,8 @@ impl Client {
             self.cancel_live_final_task_subscription(&self.cx.clone())?;
             return Err(McpError::request_cancelled());
         }
-        self.take_ready_final_task_subscription_event()
+        let ready = self.take_ready_final_task_subscription_event();
+        self.finish_stdio_poll(ready)
     }
 
     #[cfg(feature = "tasks")]
@@ -33450,7 +33480,7 @@ impl Client {
             } else {
                 None
             };
-            let mut terminal = executor
+            let polled = executor
                 .executor
                 .try_take_received_response(&mut execution.execution)
                 .map_err(|error| {
@@ -33468,7 +33498,8 @@ impl Client {
                         // not revoke a sibling's independent result authority.
                         error
                     }
-                })?;
+                });
+            let mut terminal = self.finish_stdio_poll(polled)?;
             if let Some(error) = stopped {
                 if terminal.is_none() {
                     self.cancel_multiplexed_request_with_connection_cx(
@@ -73953,6 +73984,80 @@ IFS= read -r second || exit 91
     }
 
     #[cfg(unix)]
+    #[test]
+    fn yielding_stdio_foreign_and_consumed_cancellation_leave_both_clients_live() {
+        let script = r#"
+IFS= read -r first || exit 10
+IFS= read -r sibling || exit 11
+IFS= read -r control || exit 12
+printf '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private","first":%s,"sibling":%s,"control":%s}}\n' "$first" "$sibling" "$control"
+IFS= read -r reuse || exit 13
+case "$reuse" in *'"method":"tools/list"'*) ;; *) exit 14 ;; esac
+printf '{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}\n'
+while IFS= read -r unexpected; do exit 16; done
+"#;
+        let connect = || {
+            make_shell_scripted_initialized_client_for_version(
+                script,
+                Duration::from_secs(2),
+                MODERN_PROTOCOL_VERSION,
+            )
+        };
+        let mut first = connect();
+        let mut second = connect();
+        let owned = first
+            .start_yielding_stdio_request("tools/list", None)
+            .unwrap();
+        let mut foreign = second
+            .start_yielding_stdio_request("tools/list", None)
+            .unwrap();
+        assert_eq!(owned.request_id(), foreign.request_id());
+        let error = first
+            .cancel_yielding_stdio_request(&mut foreign)
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidParams);
+        for (client, mut handle) in [(&mut first, owned), (&mut second, foreign)] {
+            assert!(client.is_initialized());
+            assert_eq!(client.peek_next_request_id(), 3);
+            assert!(
+                client
+                    .try_take_yielding_stdio_response(&mut handle)
+                    .unwrap()
+                    .is_none()
+            );
+            // The sibling must reach the peer before the one authorized
+            // control, even when both clients allocated the same wire ID.
+            let mut next = client
+                .start_yielding_stdio_request("tools/list", None)
+                .unwrap();
+            client.cancel_yielding_stdio_request(&mut handle).unwrap();
+            let cancelled = client
+                .try_take_yielding_stdio_response(&mut handle)
+                .unwrap_err();
+            assert_eq!(cancelled.code, McpErrorCode::RequestCancelled);
+            let consumed = client
+                .cancel_yielding_stdio_request(&mut handle)
+                .unwrap_err();
+            assert_eq!(consumed.code, McpErrorCode::InvalidRequest);
+            assert_eq!(client.peek_next_request_id(), 4);
+            let response = client
+                .wait_multiplexed_request(&Cx::for_request(), &mut next)
+                .unwrap();
+            assert_eq!(response.id, Some(RequestId::Number(3)));
+            let wire = response.result.unwrap();
+            assert_eq!(wire["first"]["method"], "tools/list");
+            assert_eq!(wire["first"]["id"], 2);
+            assert_eq!(wire["sibling"]["method"], "tools/list");
+            assert_eq!(wire["sibling"]["id"], 3);
+            assert_eq!(wire["control"]["method"], "notifications/cancelled");
+            assert_eq!(wire["control"]["params"]["requestId"], 2);
+            assert!(wire["control"].get("id").is_none());
+            assert!(client.list_tools().unwrap().is_empty());
+            client.close().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[cfg(feature = "legacy-2024-11-05")]
     #[test]
     fn negotiated_stdio_executor_clones_route_reordered_exact_result_sources() {
@@ -86941,6 +87046,9 @@ exec sleep 5
                 if mode == "write-failure" {
                     let error = result.unwrap_err();
                     assert_ne!(error.code, McpErrorCode::RequestCancelled);
+                    assert!(!client.is_initialized());
+                    assert!(client.child_cleanup_complete());
+                    assert!(client.transport_is_closed());
                     assert_eq!(client.live_task_subscription.is_some(), tasks);
                     assert_eq!(client.live_catalog_subscription.is_some(), !tasks);
                     let again = subscription_probe_next(&mut client, &caller_cx, &cancellation, tasks).await.unwrap_err();

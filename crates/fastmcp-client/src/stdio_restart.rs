@@ -1693,6 +1693,11 @@ while IFS= read -r request; do
         *'"method":"tools/call"'*'"name":"held"'*)
             # Leave a sibling outstanding while a blocking call owns ingress.
             printf '%s\n' held >> "$SUPERVISION_LOG"
+            if [ "$SUPERVISION_MODE" = held-live-stdin ]; then
+                exec 0<&-
+                printf '%s\n' stdin-closed >> "$SUPERVISION_LOG"
+                exec sleep 30
+            fi
             ;;
         *'"method":"tools/call"'*)
             case "$SUPERVISION_MODE" in
@@ -2828,6 +2833,290 @@ done
     }
 
     #[test]
+    fn supervised_stdio_stale_cancellation_cannot_close_a_replacement() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let fixture = Fixture::new();
+                let mut owner = fixture.connect(&cx, "effect", quick_policy(2)).await;
+                let (executor, mut stale, loss) = crash(&mut owner, &cx).await;
+                let interrupted = StdioInterruptedRequest::from_error(&loss).unwrap();
+                let recovery = owner
+                    .recover(&cx, &McpRequestCancellation::new())
+                    .await
+                    .unwrap();
+                assert_eq!(recovery.generation, 2);
+                let fresh = owner.client_mut().unwrap();
+                let mut sibling = fresh
+                    .start_multiplexed_request(&cx, "tools/list", Some(json!({})))
+                    .unwrap();
+                let before = fresh.peek_next_request_id();
+                let error = fresh.cancel_yielding_stdio_request(&mut stale).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(fresh.peek_next_request_id(), before);
+                assert!(fresh.is_initialized());
+                assert!(!fresh.transport_is_closed());
+                let response = fresh.wait_multiplexed_request(&cx, &mut sibling).unwrap();
+                assert_eq!(response.result.unwrap()["tools"], json!([]));
+                let old_error = executor.try_take_response(&mut stale).unwrap_err();
+                assert_eq!(
+                    StdioInterruptedRequest::from_error(&old_error),
+                    Some(interrupted)
+                );
+                assert!(fresh.list_tools().unwrap().is_empty());
+                assert_eq!(fixture.count("cancel"), 0);
+                assert_eq!(fixture.count("list"), 2);
+                assert_eq!(fixture.count("effect"), 1);
+                assert_eq!(fixture.count("start"), 2);
+                owner.close_with_cx(&cx).await.unwrap();
+            });
+    }
+
+    fn fail_cloned_sender(executor: &StdioRequestExecutor, cx: &Cx) -> StdioInterruptedRequest {
+        let failure = executor
+            .execute(cx, "tools/list", Some(json!({})))
+            .unwrap_err();
+        let lost = StdioInterruptedRequest::from_error(&failure).unwrap();
+        assert_eq!(lost.process_exit, None);
+        lost
+    }
+
+    #[test]
+    fn supervised_stdio_wait_settles_cloned_failure_without_rewriting_terminals() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for mode in ["ready", "cancelled", "lost"] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, "effect", quick_policy(2)).await;
+                    let client = owner.client_mut().unwrap();
+                    let mut target = if mode == "ready" {
+                        let request = client
+                            .start_multiplexed_request(&cx, "tools/list", Some(json!({})))
+                            .unwrap();
+                        client.drive_multiplexed_stdio(&cx).unwrap();
+                        request
+                    } else {
+                        client
+                            .start_multiplexed_request(
+                                &cx,
+                                "tools/call",
+                                Some(json!({"name": "held", "arguments": {}})),
+                            )
+                            .unwrap()
+                    };
+                    if mode == "cancelled" {
+                        client.cancel_yielding_stdio_request(&mut target).unwrap();
+                    }
+                    let (executor, mut effect) = issue_effect(&mut owner, &cx);
+                    wait_for_exit(&mut owner, &cx).await;
+                    let lost = fail_cloned_sender(&executor, &cx);
+                    let observed = owner
+                        .client_mut()
+                        .unwrap()
+                        .wait_multiplexed_request(&cx, &mut target);
+                    match mode {
+                        "ready" => {
+                            assert_eq!(observed.unwrap().result.unwrap()["tools"], json!([]));
+                        }
+                        "cancelled" => {
+                            assert_eq!(observed.unwrap_err().code, McpErrorCode::RequestCancelled);
+                        }
+                        _ => assert_eq!(
+                            StdioInterruptedRequest::from_error(&observed.unwrap_err()),
+                            Some(lost)
+                        ),
+                    }
+                    assert!(owner.cleanly_settled());
+                    assert_eq!(owner.restartable_exit().unwrap().code, Some(23));
+                    let old_error = executor.try_take_response(&mut effect).unwrap_err();
+                    assert_eq!(StdioInterruptedRequest::from_error(&old_error), Some(lost));
+                    assert_eq!(fixture.count("list"), usize::from(mode == "ready"));
+                    assert_eq!(fixture.count("cancel"), usize::from(mode == "cancelled"));
+                    assert_eq!(fixture.count("effect"), 1);
+                    assert_eq!(fixture.count("start"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_parked_request_settles_cloned_failure_on_resume() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for typed in [false, true] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture
+                        .connect(&cx, "held-live-stdin", quick_policy(2))
+                        .await;
+                    let executor = owner.client().multiplexed_stdio_executor().unwrap();
+                    let cancellation = McpRequestCancellation::new();
+                    let client = owner.client_mut().unwrap();
+                    let mut pending = Box::pin(async {
+                        let params = json!({"name": "held", "arguments": {}});
+                        if typed {
+                            client
+                                .request_core_with_cx(&cx, &cancellation, "tools/call", params)
+                                .await
+                                .unwrap_err()
+                        } else {
+                            client
+                                .request_with_cx(&cx, "tools/call", Some(params))
+                                .await
+                                .unwrap_err()
+                        }
+                    });
+                    poll_fn(|task_cx| {
+                        assert!(pending.as_mut().poll(task_cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    // The child closes stdin only after receiving the parked
+                    // request. Keep stdout open so no read can supply EOF.
+                    wait_for_stdin_marker(&cx, &fixture).await;
+                    let lost = fail_cloned_sender(&executor, &cx);
+                    let observed = pending.await;
+                    assert_eq!(StdioInterruptedRequest::from_error(&observed), Some(lost));
+                    assert!(!owner.client().is_initialized());
+                    assert!(owner.cleanly_settled());
+                    assert!(owner.restartable_exit().is_none());
+                    assert!(matches!(
+                        owner.recover(&cx, &cancellation).await,
+                        Err(StdioRestartError::NotRestartable)
+                    ));
+                    assert_eq!(fixture.count("held"), 1);
+                    assert_eq!(fixture.count("list"), 0);
+                    assert_eq!(fixture.count("start"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_listener_observation_of_clone_loss_preserves_opt_in() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for supervised in [false, true] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, "effect", quick_policy(2)).await;
+                    let old = open_catalog(&mut owner, &cx).await;
+                    let (executor, mut effect) = issue_effect(&mut owner, &cx);
+                    wait_for_exit(&mut owner, &cx).await;
+                    let lost = fail_cloned_sender(&executor, &cx);
+                    let cancellation = McpRequestCancellation::new();
+                    let observed = if supervised {
+                        let error = owner
+                            .next_subscription_event_with_cx(&cx, &cancellation)
+                            .await
+                            .unwrap_err();
+                        let StdioRestartError::Subscription(error) = error else {
+                            panic!("expected subscription loss, got {error:?}");
+                        };
+                        error
+                    } else {
+                        owner
+                            .client_mut()
+                            .unwrap()
+                            .next_subscription_event_with_cx(&cx, &cancellation)
+                            .await
+                            .unwrap_err()
+                    };
+                    assert_eq!(StdioInterruptedRequest::from_error(&observed), Some(lost));
+                    assert!(owner.cleanly_settled());
+                    assert_eq!(owner.restartable_exit().unwrap().code, Some(23));
+                    let old_error = executor.try_take_response(&mut effect).unwrap_err();
+                    assert_eq!(StdioInterruptedRequest::from_error(&old_error), Some(lost));
+                    let recovery = owner.recover(&cx, &cancellation).await.unwrap();
+                    assert_eq!(recovery.generation, 2);
+                    if supervised {
+                        let restored = recovery.catalog_subscription.unwrap();
+                        assert_eq!(restored.previous_subscription_id, old);
+                        assert_ne!(restored.subscription_id, old);
+                        let ack = owner
+                            .next_subscription_event_with_cx(&cx, &cancellation)
+                            .await
+                            .unwrap();
+                        assert!(matches!(
+                            ack,
+                            StdioSubscriptionEvent::Acknowledged(filter)
+                                if filter == catalog_filter(),
+                        ));
+                        assert!(matches!(
+                            owner
+                                .next_subscription_event_with_cx(&cx, &cancellation)
+                                .await
+                                .unwrap(),
+                            StdioSubscriptionEvent::Notification(
+                                crate::ServerNotification::ToolsListChanged(_)
+                            ),
+                        ));
+                    } else {
+                        assert!(recovery.catalog_subscription.is_none());
+                    }
+                    assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                    assert_eq!(fixture.count("listen"), 1 + usize::from(supervised));
+                    assert_eq!(fixture.count("list"), 1);
+                    assert_eq!(fixture.count("effect"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_cancel_after_cloned_loss_settles_owner_without_replaying() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for listener in [false, true] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, "effect", quick_policy(2)).await;
+                    if listener {
+                        open_catalog(&mut owner, &cx).await;
+                    }
+                    let (executor, mut effect) = issue_effect(&mut owner, &cx);
+                    wait_for_exit(&mut owner, &cx).await;
+                    let lost = fail_cloned_sender(&executor, &cx);
+                    if listener {
+                        owner.cancel_live_catalog_subscription(&cx).unwrap();
+                    } else {
+                        owner
+                            .client_mut()
+                            .unwrap()
+                            .cancel_yielding_stdio_request(&mut effect)
+                            .unwrap();
+                    }
+                    assert!(owner.cleanly_settled());
+                    assert_eq!(owner.restartable_exit().unwrap().code, Some(23));
+                    let old_error = executor.try_take_response(&mut effect).unwrap_err();
+                    assert_eq!(StdioInterruptedRequest::from_error(&old_error), Some(lost));
+                    let recovery = owner
+                        .recover(&cx, &McpRequestCancellation::new())
+                        .await
+                        .unwrap();
+                    assert!(recovery.catalog_subscription.is_none());
+                    assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                    assert_eq!(fixture.count("listen"), usize::from(listener));
+                    assert_eq!(fixture.count("cancel"), 0);
+                    assert_eq!(fixture.count("list"), 1);
+                    assert_eq!(fixture.count("effect"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
     fn supervised_stdio_owner_settles_cloned_send_failure_before_blocking_call() {
         asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -3011,12 +3300,16 @@ done
             });
     }
 
-    async fn wait_for_closed_stdin(cx: &Cx, fixture: &Fixture, owner: &mut SupervisedStdioClient) {
+    async fn wait_for_stdin_marker(cx: &Cx, fixture: &Fixture) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while fixture.count("stdin-closed") == 0 {
             assert!(Instant::now() < deadline);
             asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
         }
+    }
+
+    async fn wait_for_closed_stdin(cx: &Cx, fixture: &Fixture, owner: &mut SupervisedStdioClient) {
+        wait_for_stdin_marker(cx, fixture).await;
         let child = owner.client.child.as_mut().unwrap();
         assert!(child.try_wait().unwrap().is_none());
     }
