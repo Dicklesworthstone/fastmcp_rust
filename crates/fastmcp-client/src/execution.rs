@@ -24,6 +24,8 @@ use fastmcp_core::{
     Sha256Digest, sha256_bounded,
 };
 use fastmcp_protocol::common_types::ExactNonNegativeJsonNumber;
+#[cfg(feature = "tasks")]
+use fastmcp_protocol::methods::NOTIFICATIONS_SUBSCRIPTIONS_ACKNOWLEDGED;
 use fastmcp_protocol::methods::{
     FINAL_2026_07_28_METHODS, Final2026EnvelopeKind, Final2026Peer, INITIALIZE,
     LEGACY_2024_11_05_METHODS, Legacy2024Direction, Legacy2024EnvelopeKind, SUBSCRIPTIONS_LISTEN,
@@ -39,15 +41,15 @@ use fastmcp_protocol::tasks_extension::{
 use fastmcp_protocol::{
     CancellationSender, CancellationWireMessage, CancelledParams, CoreDispatchError, CoreRequest,
     CoreResult, CoreResultDiscriminatorPolicy, CorrelationKey, DecodedResult, ExactJsonValue,
-    FINAL_SUBSCRIPTION_ID_META_KEY, FinalCancelledNotificationParams, FinalCoreResult,
-    JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, ProgressMarker, RawJsonTopLevel, RequestId,
-    ResultPeerDiagnostic, ResultPeerEra, ServerNotification, admit_raw_json_for_value,
-    decode_peer_cache_ttl, decode_peer_result,
+    FinalCancelledNotificationParams, FinalCoreResult, JsonRpcMessage, JsonRpcRequest,
+    JsonRpcResponse, ProgressMarker, RawJsonTopLevel, RequestId, ResultPeerDiagnostic,
+    ResultPeerEra, ServerNotification, admit_raw_json_for_value, decode_peer_cache_ttl,
+    decode_peer_result,
 };
 #[cfg(feature = "tasks")]
 use fastmcp_protocol::{
-    FinalSubscriptionsAcknowledgedNotificationParams, FinalSubscriptionsListenParams,
-    SubscriptionFilter,
+    FINAL_SUBSCRIPTION_ID_META_KEY, FinalSubscriptionsAcknowledgedNotificationParams,
+    FinalSubscriptionsListenParams, SubscriptionFilter,
 };
 use fastmcp_transport::{ReceivedTransportFrame, Transport, TransportError, TransportSendError};
 use serde_json::Value;
@@ -1020,6 +1022,15 @@ enum ExecutionRegistration {
     TaskSubscription(SubscriptionFilter),
 }
 
+// Both listeners use subscriptions/listen. Keep the decoder selected at
+// registration even after the request's filter and queue have been released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubscriptionKind {
+    Core,
+    #[cfg(feature = "tasks")]
+    Tasks,
+}
+
 #[derive(Debug)]
 struct PendingExecution {
     record: PendingRequestRecord,
@@ -1043,6 +1054,7 @@ struct PendingExecution {
     advertised_progress_key: Option<CorrelationKey>,
     last_progress: Option<ExactNonNegativeJsonNumber>,
     method: String,
+    subscription: Option<SubscriptionKind>,
     extension_result: Option<ClientExtensionResultAdmission>,
 }
 
@@ -1318,6 +1330,28 @@ impl Drop for TaskNotificationReservation {
 
 #[cfg(feature = "tasks")]
 impl TaskSubscription {
+    fn validate_acknowledgement(
+        &self,
+        request_id: &RequestId,
+        params: &Value,
+    ) -> McpResult<SubscriptionFilter> {
+        if self.accepted_filter.is_some() {
+            return Err(McpError::invalid_request(
+                "Tasks subscription received a duplicate acknowledgement",
+            ));
+        }
+        let acknowledgement: FinalSubscriptionsAcknowledgedNotificationParams =
+            serde_json::from_value(params.clone()).map_err(|_| {
+                McpError::invalid_request("Tasks subscription acknowledgement is invalid")
+            })?;
+        crate::validate_subscription_acknowledgement(
+            request_id,
+            &self.requested_filter,
+            &acknowledgement,
+        )?;
+        Ok(acknowledgement.notifications)
+    }
+
     fn admits_notification(&self, bytes: usize) -> bool {
         self.notifications.len() < MAX_TASK_SUBSCRIPTION_QUEUED_EVENTS
             && self
@@ -1617,7 +1651,7 @@ struct Tombstone {
     expires_at: Instant,
     /// Retired subscription traffic remains owned by this bounded correlation
     /// record; it cannot become an event of a replacement listener.
-    subscription: bool,
+    subscription: Option<SubscriptionKind>,
     /// Peer-produced terminal outcomes remain observable as duplicate
     /// diagnostics; abandoned-owner finals are silently discarded instead.
     retain_late_response_diagnostic: bool,
@@ -1860,6 +1894,15 @@ impl<T> ExecutorState<T> {
             .filter(|pending| self.is_routable(pending))
     }
 
+    // The server cancellation codec has already checked any subscriptionId
+    // metadata against requestId. Only a published listener can be torn down.
+    fn owns_subscription_teardown(&self, request_id: &RequestId) -> bool {
+        request_id.correlation_key().is_ok_and(|key| {
+            self.routable_request(&key)
+                .is_some_and(|pending| pending.subscription.is_some())
+        })
+    }
+
     fn progress_owner(&self, key: &CorrelationKey) -> Option<&PendingExecution> {
         let mut owners = self
             .routable_requests()
@@ -2011,14 +2054,17 @@ impl<T> ExecutorState<T> {
             .retain(|_, tombstone| tombstone.expires_at > now);
     }
 
-    fn is_retired_subscription_id(&self, subscription_id: &RequestId) -> bool {
-        subscription_id
-            .correlation_key()
-            .ok()
-            .and_then(|key| self.tombstones.get(&key))
-            .is_some_and(|tombstone| {
-                tombstone.subscription && tombstone.expires_at > Instant::now()
-            })
+    fn retired_subscription(&self, key: &CorrelationKey) -> Option<SubscriptionKind> {
+        self.tombstones
+            .get(key)
+            .filter(|receipt| receipt.expires_at > Instant::now())
+            .and_then(|receipt| receipt.subscription)
+    }
+
+    #[cfg(feature = "tasks")]
+    fn routable_task_subscription(&self, key: &CorrelationKey) -> Option<&PendingExecution> {
+        self.routable_request(key)
+            .filter(|pending| pending.subscription == Some(SubscriptionKind::Tasks))
     }
 
     fn retain_terminal(
@@ -2134,7 +2180,7 @@ impl<T> ExecutorState<T> {
             Tombstone {
                 generation,
                 expires_at: now.checked_add(retention).unwrap_or(now),
-                subscription: pending.method == SUBSCRIPTIONS_LISTEN,
+                subscription: pending.subscription,
                 retain_late_response_diagnostic: false,
             },
         );
@@ -2909,9 +2955,9 @@ where
     /// set of subscription identities. An ordinary request grants no event
     /// suppression authority, and expired records are never treated as live.
     pub(crate) fn is_retired_subscription_id(&self, subscription_id: &RequestId) -> bool {
-        self.state
-            .borrow()
-            .is_retired_subscription_id(subscription_id)
+        subscription_id
+            .correlation_key()
+            .is_ok_and(|key| self.state.borrow().retired_subscription(&key).is_some())
     }
 
     /// Reserve a blocking stdio call's token before publication. The sole
@@ -3035,22 +3081,7 @@ where
         else {
             return false;
         };
-        if let Some(metadata_subscription_id) = params
-            .meta
-            .as_ref()
-            .and_then(|metadata| metadata.get(FINAL_SUBSCRIPTION_ID_META_KEY))
-            .and_then(|value| serde_json::from_value::<RequestId>(value.clone()).ok())
-            && !metadata_subscription_id.correlates_with(&params.request_id)
-        {
-            return false;
-        }
-        state.routable_requests().any(|pending| {
-            pending.method == SUBSCRIPTIONS_LISTEN
-                && pending
-                    .record
-                    .request_id
-                    .correlates_with(&params.request_id)
-        })
+        state.owns_subscription_teardown(&params.request_id)
     }
 
     /// Starts one request-owned execution after its request is committed.
@@ -3402,8 +3433,8 @@ where
         });
         #[cfg(feature = "tasks")]
         let method = request.method.clone();
-        let extension_result = match registration {
-            Some(ExecutionRegistration::Extension(admission)) => Some(admission),
+        let (extension_result, subscription) = match registration {
+            Some(ExecutionRegistration::Extension(admission)) => (Some(admission), None),
             #[cfg(feature = "tasks")]
             Some(ExecutionRegistration::TaskSubscription(requested_filter)) => {
                 state.task_subscriptions.insert(
@@ -3416,9 +3447,12 @@ where
                         retained_bytes: 0,
                     },
                 );
-                None
+                (None, Some(SubscriptionKind::Tasks))
             }
-            None => None,
+            None => (
+                None,
+                (request.method == SUBSCRIPTIONS_LISTEN).then_some(SubscriptionKind::Core),
+            ),
         };
         state.pending.insert(
             correlation_key.clone(),
@@ -3443,6 +3477,7 @@ where
                 advertised_progress_key,
                 last_progress: None,
                 method: request.method,
+                subscription,
                 extension_result,
             },
         );
@@ -3852,11 +3887,7 @@ where
                     state.prune_retained_terminals(received_at);
                 }
                 #[cfg(feature = "tasks")]
-                if self.route_task_subscription_acknowledgement_locked(
-                    state,
-                    request,
-                    received_at,
-                )? || self.route_task_subscription_notification_locked(
+                if self.route_task_subscription_notification_locked(
                     cx,
                     state,
                     request,
@@ -4304,35 +4335,22 @@ where
         }
         let state = self.state.borrow();
         let task_event = notification.method == TASK_STATUS_NOTIFICATION;
+        // Keep unrelated status traffic on the shared executor queue while
+        // listeners are present. Only the locked router can admit an update.
         if task_event && !state.task_subscriptions.is_empty() {
             return true;
         }
-        if !task_event && notification.method != "notifications/subscriptions/acknowledged" {
+        if !task_event && notification.method != NOTIFICATIONS_SUBSCRIPTIONS_ACKNOWLEDGED {
             return false;
         }
-        let Some(subscription_id) = notification
-            .params
-            .as_ref()
-            .and_then(|params| params.get("_meta"))
-            .and_then(|meta| meta.get(FINAL_SUBSCRIPTION_ID_META_KEY))
-            .and_then(|id| serde_json::from_value::<RequestId>(id.clone()).ok())
-        else {
+        let Some(key) = notification.params.as_ref().and_then(subscription_event_key) else {
             return false;
         };
-        if task_event {
-            return state.is_retired_subscription_id(&subscription_id);
+        // Catalog acknowledgements keep their own decoder even after retirement.
+        if let Some(kind) = state.retired_subscription(&key) {
+            return task_event || kind == SubscriptionKind::Tasks;
         }
-        // Catalog and Tasks listeners share ingress. Claim only the exact
-        // Tasks owner; a catalog acknowledgement must reach its own harvester.
-        let Ok(key) = subscription_id.correlation_key() else {
-            return false;
-        };
-        state.routable_request(&key).is_some_and(|pending| {
-            state.task_subscriptions.contains_key(&(
-                pending.record.request_id.clone(),
-                pending.record.execution_generation,
-            ))
-        })
+        state.routable_task_subscription(&key).is_some()
     }
 
     /// Returns snapshots of every active request correlation.
@@ -4539,7 +4557,7 @@ where
         let is_active_modern_subscription = state.result_peer_era == ResultPeerEra::Modern
             && state.routable_request(&key).is_some_and(|pending| {
                 pending.record.execution_generation == execution.generation
-                    && pending.method == SUBSCRIPTIONS_LISTEN
+                    && pending.subscription.is_some()
             });
         if !is_active_modern_subscription {
             return Err(McpError::invalid_request(
@@ -4586,7 +4604,7 @@ where
             McpError::invalid_params("Subscription execution has an invalid request ID")
         })?;
         if state.routable_request(&key).is_none_or(|pending| {
-            pending.record.execution_generation != owner.1 || pending.method != SUBSCRIPTIONS_LISTEN
+            pending.record.execution_generation != owner.1 || pending.subscription.is_none()
         }) {
             return Ok(());
         }
@@ -5009,13 +5027,13 @@ where
             Tombstone {
                 generation,
                 expires_at,
-                subscription: pending.method == SUBSCRIPTIONS_LISTEN,
+                subscription: pending.subscription,
                 retain_late_response_diagnostic: true,
             },
         );
         let accepts_task_result =
             state.result_peer_era == ResultPeerEra::Modern && pending.method == TOOLS_CALL;
-        let retain_subscription_listen = pending.method == SUBSCRIPTIONS_LISTEN;
+        let retain_subscription_listen = pending.subscription.is_some();
         let decoded = match DecodedFinalResponse::admit(
             response,
             raw_result,
@@ -5336,7 +5354,7 @@ where
             Tombstone {
                 generation,
                 expires_at,
-                subscription: pending.method == SUBSCRIPTIONS_LISTEN,
+                subscription: pending.subscription,
                 retain_late_response_diagnostic: false,
             },
         );
@@ -5407,28 +5425,11 @@ where
                 }
             }
             CancellationWireMessage::Modern2026 { params, .. } => {
-                if let Some(metadata_subscription_id) = params
-                    .meta
-                    .as_ref()
-                    .and_then(|metadata| metadata.get(FINAL_SUBSCRIPTION_ID_META_KEY))
-                    .and_then(|value| serde_json::from_value::<RequestId>(value.clone()).ok())
-                    && !metadata_subscription_id.correlates_with(&params.request_id)
-                {
-                    return Ok(true);
-                }
-                let active_subscription_id = state.routable_requests().find_map(|pending| {
-                    (pending.method == SUBSCRIPTIONS_LISTEN
-                        && pending
-                            .record
-                            .request_id
-                            .correlates_with(&params.request_id))
-                    .then(|| pending.record.request_id.clone())
-                });
-                if let Some(active_subscription_id) = active_subscription_id {
+                if state.owns_subscription_teardown(&params.request_id) {
                     self.cancel_pending_without_notification_locked(
                         cx,
                         state,
-                        &active_subscription_id,
+                        &params.request_id,
                         ExecutionTerminalReason::PeerSubscriptionTeardown,
                     )?;
                 }
@@ -5446,74 +5447,6 @@ where
     }
 
     #[cfg(feature = "tasks")]
-    fn route_task_subscription_acknowledgement_locked(
-        &self,
-        state: &mut ExecutorState<T>,
-        notification: &JsonRpcRequest,
-        received_at: Instant,
-    ) -> McpResult<bool> {
-        if notification.id.is_some()
-            || notification.method != "notifications/subscriptions/acknowledged"
-            || state.task_subscriptions.is_empty()
-        {
-            return Ok(false);
-        }
-        let Some(params) = notification.params.clone() else {
-            return Ok(false);
-        };
-        let acknowledgement: FinalSubscriptionsAcknowledgedNotificationParams =
-            serde_json::from_value(params).map_err(|_| {
-                McpError::invalid_request("Tasks subscription acknowledgement is invalid")
-            })?;
-        let Some(subscription_id) = acknowledgement
-            .meta
-            .as_ref()
-            .and_then(|metadata| metadata.get(FINAL_SUBSCRIPTION_ID_META_KEY))
-            .and_then(|value| serde_json::from_value::<RequestId>(value.clone()).ok())
-        else {
-            return Ok(false);
-        };
-        let Some((owned_subscription_id, generation)) = state
-            .routable_requests()
-            .find(|pending| pending.record.request_id.correlates_with(&subscription_id))
-            .map(|pending| {
-                (
-                    pending.record.request_id.clone(),
-                    pending.record.execution_generation,
-                )
-            })
-        else {
-            return Ok(false);
-        };
-        let key = (owned_subscription_id, generation);
-        let Some(subscription) = state.task_subscriptions.get(&key) else {
-            return Ok(false);
-        };
-        if subscription.accepted_filter.is_some() {
-            return Err(McpError::invalid_request(
-                "Tasks subscription received a duplicate acknowledgement",
-            ));
-        }
-        validate_task_subscription_filter(
-            &subscription.requested_filter,
-            &acknowledgement.notifications,
-        )?;
-        let subscription = state.task_subscriptions.get_mut(&key).ok_or_else(|| {
-            McpError::internal_error("Tasks subscription disappeared during acknowledgement")
-        })?;
-        subscription.accepted_filter = Some(acknowledgement.notifications);
-        if let Some(pending) = state
-            .pending
-            .get_mut(&subscription_id.correlation_key().map_err(|_| {
-                McpError::invalid_request("Tasks subscription acknowledgement ID is invalid")
-            })?)
-        {
-            Self::record_subscription_activity_at(pending, received_at)?;
-        }
-        Ok(true)
-    }
-
-    #[cfg(feature = "tasks")]
     fn route_task_subscription_notification_locked(
         &self,
         cx: &ExecutionTurn<'_>,
@@ -5522,42 +5455,41 @@ where
         source: Option<&[u8]>,
         received_at: Instant,
     ) -> McpResult<bool> {
-        if notification.id.is_some() || notification.method != TASK_STATUS_NOTIFICATION {
+        let acknowledgement = notification.method == NOTIFICATIONS_SUBSCRIPTIONS_ACKNOWLEDGED;
+        if notification.id.is_some()
+            || (!acknowledgement && notification.method != TASK_STATUS_NOTIFICATION)
+        {
             return Ok(false);
         }
         let Some(params) = notification.params.as_ref() else {
             return Ok(false);
         };
-        // Select the owner from the already-admitted frame before allocating
-        // another representation of a potentially large completed Task result.
-        let Some(subscription_id) = params
-            .get("_meta")
-            .and_then(|metadata| metadata.get(FINAL_SUBSCRIPTION_ID_META_KEY))
-            .and_then(|value| serde_json::from_value::<RequestId>(value.clone()).ok())
-        else {
+        // Select the exact routable generation before decoding a filter or
+        // copying a potentially large completed result from a shared stream.
+        let Some(correlation) = subscription_event_key(params) else {
             return Ok(false);
         };
-        // Retired data must not escape into the generic peer-activity queue,
-        // including when no other Task listener remains on the connection.
-        if state.is_retired_subscription_id(&subscription_id) {
+        if let Some(kind) = state.retired_subscription(&correlation) {
+            return Ok(!acknowledgement || kind == SubscriptionKind::Tasks);
+        }
+        let Some(pending) = state.routable_task_subscription(&correlation) else {
+            return Ok(false);
+        };
+        let key = (
+            pending.record.request_id.clone(),
+            pending.record.execution_generation,
+        );
+        let subscription = state.task_subscriptions.get_mut(&key).ok_or_else(|| {
+            McpError::internal_error("Tasks subscription disappeared during event routing")
+        })?;
+        if acknowledgement {
+            let accepted = subscription.validate_acknowledgement(&key.0, params)?;
+            if let Some(pending) = state.pending.get_mut(&correlation) {
+                Self::record_subscription_activity_at(pending, received_at)?;
+            }
+            subscription.accepted_filter = Some(accepted);
             return Ok(true);
         }
-        let Some((owned_subscription_id, generation)) = state
-            .routable_requests()
-            .find(|pending| pending.record.request_id.correlates_with(&subscription_id))
-            .map(|pending| {
-                (
-                    pending.record.request_id.clone(),
-                    pending.record.execution_generation,
-                )
-            })
-        else {
-            return Ok(false);
-        };
-        let key = (owned_subscription_id, generation);
-        let Some(subscription) = state.task_subscriptions.get(&key) else {
-            return Ok(false);
-        };
         let Some(accepted_filter) = subscription.accepted_filter.as_ref() else {
             return Err(McpError::invalid_request(
                 "Tasks subscription event arrived before acknowledgement",
@@ -5620,9 +5552,9 @@ where
                 "Tasks subscription event taskId is outside the acknowledged filter",
             ));
         }
-        let subscription = state.task_subscriptions.get_mut(&key).ok_or_else(|| {
-            McpError::internal_error("Tasks subscription disappeared during event routing")
-        })?;
+        if let Some(pending) = state.pending.get_mut(&correlation) {
+            Self::record_subscription_activity_at(pending, received_at)?;
+        }
         subscription.retained_bytes += bytes;
         subscription
             .notifications
@@ -5630,13 +5562,6 @@ where
                 notification: task_notification,
                 reservation,
             });
-        if let Some(pending) = state.pending.get_mut(
-            &subscription_id
-                .correlation_key()
-                .map_err(|_| McpError::invalid_request("Tasks subscription event ID is invalid"))?,
-        ) {
-            Self::record_subscription_activity_at(pending, received_at)?;
-        }
         Ok(true)
     }
 
@@ -5968,31 +5893,12 @@ fn cancellation_control_message_for_era(
 }
 
 #[cfg(feature = "tasks")]
-fn validate_task_subscription_filter(
-    requested_filter: &SubscriptionFilter,
-    accepted_filter: &SubscriptionFilter,
-) -> McpResult<()> {
-    let requested_task_ids = task_subscription_ids(requested_filter)
-        .map_err(|_| McpError::internal_error("Tasks subscription request filter is invalid"))?
-        .ok_or_else(|| McpError::internal_error("Tasks subscription omitted its taskIds filter"))?;
-    let accepted_task_ids = task_subscription_ids(accepted_filter).map_err(|_| {
-        McpError::invalid_request("Tasks subscription acknowledgement filter is invalid")
-    })?;
-    if let Some(accepted_task_ids) = accepted_task_ids {
-        // Typed decoding still validates and counts every repeated Task ID;
-        // accepted membership is a set operation without rewriting those IDs.
-        for task_id in &accepted_task_ids {
-            if !requested_task_ids
-                .iter()
-                .any(|requested| requested == task_id)
-            {
-                return Err(McpError::invalid_request(
-                    "Tasks subscription acknowledgement contains an unrequested taskId",
-                ));
-            }
-        }
-    }
-    Ok(())
+fn subscription_event_key(params: &Value) -> Option<CorrelationKey> {
+    let id = params.get("_meta")?.get(FINAL_SUBSCRIPTION_ID_META_KEY)?;
+    serde_json::from_value::<RequestId>(id.clone())
+        .ok()?
+        .correlation_key()
+        .ok()
 }
 
 /// One request-owned response stream handle.
@@ -6063,7 +5969,7 @@ impl<T> RequestExecution<T> {
         let state = self.state.borrow();
         state.pending.get(&key).is_some_and(|pending| {
             pending.record.execution_generation == self.generation
-                && pending.method == SUBSCRIPTIONS_LISTEN
+                && pending.subscription.is_some()
                 && eligible(&state, pending)
         })
     }
@@ -8785,13 +8691,21 @@ mod tests {
 
     #[cfg(feature = "tasks")]
     fn tasks_subscription_acknowledgement(id: i64, task_id: &TaskId) -> JsonRpcMessage {
-        JsonRpcMessage::Request(JsonRpcRequest::notification(
+        JsonRpcMessage::Request(task_filter_acknowledgement(
+            &Value::from(id),
+            &serde_json::json!({"taskIds": [task_id]}),
+        ))
+    }
+
+    #[cfg(feature = "tasks")]
+    fn task_filter_acknowledgement(id: &Value, notifications: &Value) -> JsonRpcRequest {
+        JsonRpcRequest::notification(
             "notifications/subscriptions/acknowledged",
             Some(serde_json::json!({
                 "_meta": {"io.modelcontextprotocol/subscriptionId": id},
-                "notifications": {"taskIds": [task_id]},
+                "notifications": notifications,
             })),
-        ))
+        )
     }
 
     #[cfg(feature = "tasks")]
@@ -16550,6 +16464,358 @@ mod tests {
 
     #[test]
     #[cfg(feature = "tasks")]
+    fn tasks_acknowledgement_checks_the_entire_requested_subset_before_publication() {
+        use send_admission::{assert_memory_empty, assert_request, take_queued};
+        use serde_json::json;
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        let (transport, mut peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let mut listen = tasks_subscription_request(73, &task_id);
+        listen.params.as_mut().unwrap()["notifications"] = json!({
+            "taskIds": ["task-73", "task-74"],
+            "toolsListChanged": true,
+            "resourceSubscriptions": ["file:///wanted", "file:///second"],
+            "io.example/extra": {"version": 1}
+        });
+        let mut listener = executor
+            .execute_tasks_subscription(&cx, listen.clone())
+            .unwrap();
+        assert_request(take_queued(&mut peer, &cx), listen);
+        let accepted = json!({
+            "taskIds": ["task-73", "task-73"],
+            "toolsListChanged": true,
+            "resourceSubscriptions": ["file:///wanted"],
+            "io.example/extra": {"version": 1}
+        });
+        let acknowledge = |filter: &Value| {
+            let ack = task_filter_acknowledgement(&json!(73), filter);
+            executor.drive_frame(&cx, source_frame(JsonRpcMessage::Request(ack)))
+        };
+        let before = executor.pending_records();
+        let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+        for (field, value) in [
+            ("promptsListChanged", json!(true)),
+            ("resourcesListChanged", json!(true)),
+            ("toolsListChanged", json!(false)),
+            ("resourceSubscriptions", json!(["file:///other"])),
+            (
+                "resourceSubscriptions",
+                json!(["file:///wanted", "file:///wanted"]),
+            ),
+            ("io.example/extra", json!({"version": 2})),
+            ("io.example/other", json!({"version": 1})),
+            ("taskIds", json!(["task-73", "task-75"])),
+        ] {
+            let mut invalid = accepted.clone();
+            invalid[field] = value;
+            let error = acknowledge(&invalid).unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest, "{invalid}");
+            assert_eq!(executor.pending_records(), before);
+            assert!(
+                executor
+                    .tasks_subscription_acknowledgement(&listener)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+            assert!(executor.take_notifications().is_empty());
+            assert_memory_empty(&mut peer, &cx);
+        }
+        acknowledge(&accepted).unwrap();
+        let after = executor.pending_records();
+        let duplicate = acknowledge(&accepted).unwrap_err();
+        assert_eq!(duplicate.code, McpErrorCode::InvalidRequest);
+        // A requested but omitted task must never enter the accepted queue.
+        let omitted = TaskId::parse("task-74").unwrap();
+        let frame = source_frame(tasks_status_notification(73, &omitted));
+        let error = executor.drive_frame(&cx, frame).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert_eq!(bytes.load(Ordering::Acquire), 0);
+        assert!(executor.take_notifications().is_empty());
+        assert_eq!(executor.pending_records(), after);
+        for message in [
+            tasks_status_notification(73, &task_id),
+            task_listener_completion(73, 73),
+        ] {
+            executor.drive_frame(&cx, source_frame(message)).unwrap();
+        }
+        let (filter, updates) = executor.wait_tasks_subscription(&cx, &mut listener).unwrap();
+        assert_eq!(serde_json::to_value(filter).unwrap(), accepted);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].params.task.base().task_id, task_id);
+        assert_eq!(bytes.load(Ordering::Acquire), 0);
+        assert!(executor.pending_records().is_empty());
+        assert_memory_empty(&mut peer, &cx);
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn tasks_subscription_selects_the_exact_owner_before_decoding_filters() {
+        use send_admission::{assert_memory_empty, assert_request, take_queued};
+        use serde_json::json;
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        let (transport, mut peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let catalog = catalog_subscription_request(74);
+        let mut sibling = executor
+            .execute_subscription_with_retained_lifetime(
+                &cx,
+                catalog.clone(),
+                SubscriptionTimeoutPolicy::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_request(take_queued(&mut peer, &cx), catalog);
+        let listen = tasks_subscription_request(73, &task_id);
+        let mut listener = executor
+            .execute_tasks_subscription(&cx, listen.clone())
+            .unwrap();
+        assert_request(take_queued(&mut peer, &cx), listen.clone());
+        let before = executor.pending_records();
+        let leave_for_peer = |ack: JsonRpcRequest| {
+            assert!(!executor.owns_task_subscription_notification(&ack));
+            let frame = source_frame(JsonRpcMessage::Request(ack.clone()));
+            executor.drive_frame(&cx, frame).unwrap();
+            let mut queued = executor.take_notifications();
+            assert_eq!(queued.len(), 1);
+            assert_request(JsonRpcMessage::Request(queued.remove(0)), ack);
+            assert_eq!(executor.pending_records(), before);
+        };
+        let invalid = json!({"taskIds": ["task-73"], "toolsListChanged": "invalid"});
+        leave_for_peer(task_filter_acknowledgement(&json!("73"), &invalid));
+        let catalog_filter = json!({"toolsListChanged": true});
+        leave_for_peer(task_filter_acknowledgement(&json!(74), &catalog_filter));
+
+        // A document already in progress at write time predates this owner.
+        executor.external_frame_written(&JsonRpcMessage::Request(listen), true);
+        let matching = task_filter_acknowledgement(&json!(73), &invalid);
+        leave_for_peer(matching.clone());
+        assert!(executor.owns_task_subscription_notification(&matching));
+        let frame = source_frame(JsonRpcMessage::Request(matching));
+        let error = executor.drive_frame(&cx, frame).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+        assert_eq!(executor.pending_records(), before);
+        assert!(
+            executor
+                .tasks_subscription_acknowledgement(&listener)
+                .unwrap()
+                .is_none()
+        );
+
+        let filter = json!({"taskIds": ["task-73"]});
+        let ack = task_filter_acknowledgement(&json!(73.0), &filter);
+        assert!(executor.owns_task_subscription_notification(&ack));
+        let JsonRpcMessage::Request(mut status) = tasks_status_notification(73, &task_id) else {
+            panic!("expected a Tasks notification");
+        };
+        status.params.as_mut().unwrap()["_meta"][FINAL_SUBSCRIPTION_ID_META_KEY] = json!(73.0);
+        for message in [
+            JsonRpcMessage::Request(ack),
+            task_listener_completion(74, 74),
+            JsonRpcMessage::Request(status),
+            task_listener_completion(73, 73),
+        ] {
+            executor.drive_frame(&cx, source_frame(message)).unwrap();
+        }
+        let response = executor.try_take_response(&mut sibling).unwrap().unwrap();
+        assert_eq!(response.id, Some(RequestId::Number(74)));
+        let late_catalog = task_filter_acknowledgement(&json!(74), &catalog_filter);
+        assert!(!executor.owns_task_subscription_notification(&late_catalog));
+        let frame = source_frame(JsonRpcMessage::Request(late_catalog.clone()));
+        executor.drive_frame(&cx, frame).unwrap();
+        let mut queued = executor.take_notifications();
+        assert_eq!(queued.len(), 1);
+        assert_request(JsonRpcMessage::Request(queued.remove(0)), late_catalog);
+        let (accepted, updates) = executor.wait_tasks_subscription(&cx, &mut listener).unwrap();
+        assert_eq!(serde_json::to_value(accepted).unwrap(), filter);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].params.task.base().task_id, task_id);
+        assert!(executor.take_notifications().is_empty());
+        assert!(executor.pending_records().is_empty());
+        assert_memory_empty(&mut peer, &cx);
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn tasks_acknowledgements_and_status_do_not_escape_retired_listeners() {
+        use send_admission::{assert_cancellation, assert_memory_empty, assert_request, take_queued};
+        use serde_json::json;
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        let filter = json!({"taskIds": ["task-73"]});
+        for cancelled in [false, true] {
+            let (transport, mut peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let listen = tasks_subscription_request(73, &task_id);
+            let mut listener = executor
+                .execute_tasks_subscription(&cx, listen.clone())
+                .unwrap();
+            assert_request(take_queued(&mut peer, &cx), listen.clone());
+            if cancelled {
+                executor.cancel(&cx, &mut listener).unwrap();
+                assert_cancellation(&mut peer, &cx, 73);
+                let error = executor
+                    .try_take_tasks_subscription_terminal(&mut listener)
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            } else {
+                for message in [
+                    tasks_subscription_acknowledgement(73, &task_id),
+                    task_listener_completion(73, 73),
+                ] {
+                    executor.drive_frame(&cx, source_frame(message)).unwrap();
+                }
+                let (accepted, events) =
+                    executor.wait_tasks_subscription(&cx, &mut listener).unwrap();
+                assert_eq!(serde_json::to_value(accepted).unwrap(), filter);
+                assert!(events.is_empty());
+            }
+            assert!(executor.state.borrow().task_subscriptions.is_empty());
+            let mut ordinary = executor.execute(&cx, request(74)).unwrap();
+            assert_request(take_queued(&mut peer, &cx), request(74));
+            let reply = response(74, json!({"resultType": "complete", "content": []}));
+            executor.drive_frame(&cx, source_frame(reply)).unwrap();
+            let ordinary_reply = executor.try_take_response(&mut ordinary).unwrap().unwrap();
+            assert_eq!(ordinary_reply.id, Some(RequestId::Number(74)));
+
+            let check_routing = |message: JsonRpcMessage, retired: bool| {
+                let JsonRpcMessage::Request(event) = message else {
+                    panic!("expected a subscription notification");
+                };
+                assert_eq!(executor.owns_task_subscription_notification(&event), retired);
+                let frame = source_frame(JsonRpcMessage::Request(event.clone()));
+                executor.drive_frame(&cx, frame).unwrap();
+                let mut queued = executor.take_notifications();
+                if retired {
+                    assert!(queued.is_empty());
+                } else {
+                    assert_eq!(queued.len(), 1);
+                    assert_request(JsonRpcMessage::Request(queued.remove(0)), event);
+                }
+            };
+            let alias = task_filter_acknowledgement(&json!(73.0), &filter);
+            check_routing(JsonRpcMessage::Request(alias), true);
+            check_routing(tasks_status_notification(73, &task_id), true);
+            check_routing(tasks_subscription_acknowledgement(74, &task_id), false);
+            check_routing(tasks_status_notification(74, &task_id), false);
+            let key = RequestId::Number(73).correlation_key().unwrap();
+            executor
+                .state
+                .borrow_mut()
+                .tombstones
+                .get_mut(&key)
+                .unwrap()
+                .expires_at = Instant::now();
+            check_routing(tasks_subscription_acknowledgement(73, &task_id), false);
+            check_routing(tasks_status_notification(73, &task_id), false);
+            let mut next = queued_task_listener(&executor, &cx, &task_id);
+            assert_ne!(next.generation(), listener.generation());
+            assert_request(take_queued(&mut peer, &cx), listen);
+            executor
+                .drive_frame(&cx, source_frame(task_listener_completion(73, 73)))
+                .unwrap();
+            let (accepted, events) = executor.wait_tasks_subscription(&cx, &mut next).unwrap();
+            assert_eq!(serde_json::to_value(accepted).unwrap(), filter);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].params.task.base().task_id, task_id);
+            assert!(executor.pending_records().is_empty());
+            assert!(executor.take_notifications().is_empty());
+            assert_memory_empty(&mut peer, &cx);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn modern_subscription_teardown_uses_the_committed_generation_and_wire_identity() {
+        use send_admission::{assert_memory_empty, assert_request, take_queued};
+        use serde_json::json;
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for tasks in [false, true] {
+            let (transport, mut peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut sibling = executor.execute(&cx, request(74)).unwrap();
+            assert_request(take_queued(&mut peer, &cx), request(74));
+            let (listen, mut listener) = if tasks {
+                let listen = tasks_subscription_request(73, &task_id);
+                let owner = executor
+                    .execute_tasks_subscription(&cx, listen.clone())
+                    .unwrap();
+                (listen, owner)
+            } else {
+                let listen = catalog_subscription_request(73);
+                let owner = executor
+                    .execute_subscription_with_retained_lifetime(
+                        &cx,
+                        listen.clone(),
+                        SubscriptionTimeoutPolicy::default(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                (listen, owner)
+            };
+            assert_request(take_queued(&mut peer, &cx), listen.clone());
+            let before = executor.pending_records();
+            let deliver = |id: &Value, metadata: &Value, owned: bool| {
+                let control = JsonRpcRequest::notification(
+                    "notifications/cancelled",
+                    Some(json!({
+                        "requestId": id,
+                        "_meta": {"io.modelcontextprotocol/subscriptionId": metadata}
+                    })),
+                );
+                assert_eq!(executor.owns_modern_subscription_cancellation(&control), owned);
+                let frame = source_frame(JsonRpcMessage::Request(control));
+                executor.drive_frame(&cx, frame).unwrap();
+            };
+            executor.external_frame_written(&JsonRpcMessage::Request(listen), true);
+            deliver(&json!(73.0), &json!(73), false);
+            deliver(&json!("73"), &json!("73"), false);
+            deliver(&json!(73.0), &json!(74), false);
+            deliver(&json!(73.0), &Value::Null, false);
+            deliver(&json!(74), &json!(74), false);
+            assert_eq!(executor.pending_records(), before);
+            assert!(executor.take_cancellation_events().is_empty());
+            assert!(executor.terminal_records().is_empty());
+            assert_memory_empty(&mut peer, &cx);
+
+            deliver(&json!(73.0), &json!(73), true);
+            deliver(&json!(73.0), &json!(73), false);
+            let reason = ExecutionTerminalReason::PeerSubscriptionTeardown;
+            assert_eq!(listener.terminal_reason(), Some(reason));
+            assert_eq!(
+                executor.take_cancellation_events(),
+                vec![CancellationRequested {
+                    request_id: RequestId::Number(73),
+                    reason,
+                }]
+            );
+            let error = executor.try_take_response(&mut listener).unwrap_err();
+            assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            assert!(executor.take_notifications().is_empty());
+            assert_memory_empty(&mut peer, &cx);
+            let reply = response(74, json!({"resultType": "complete", "content": []}));
+            executor.drive_frame(&cx, source_frame(reply)).unwrap();
+            let response = executor.try_take_response(&mut sibling).unwrap().unwrap();
+            assert_eq!(response.id, Some(RequestId::Number(74)));
+            assert!(executor.pending_records().is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
     fn task_subscription_renews_at_receipt_even_after_dispatch_delay() {
         let cx = Cx::for_testing();
         let task_id = TaskId::parse("task-73").unwrap();
@@ -16767,7 +17033,7 @@ mod tests {
         assert!(executor.state.borrow().transport.sent.is_empty());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, feature = "tasks"))]
     fn catalog_subscription_request(id: i64) -> JsonRpcRequest {
         JsonRpcRequest::new(
             SUBSCRIPTIONS_LISTEN,
