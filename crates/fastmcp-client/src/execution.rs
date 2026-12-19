@@ -13,7 +13,7 @@ use std::ops::ControlFlow;
 #[cfg(feature = "tasks")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use asupersync::Cx;
@@ -1174,7 +1174,12 @@ impl OwnerDropped {
 /// negotiated stdio client uses its own sole ingress arbiter and shared
 /// response registry; this wrapper removes the old `Rc<RefCell<_>>` ownership
 /// from public request handles.
-struct SharedExecutorState<T>(Arc<Mutex<ExecutorState<T>>>);
+struct SharedExecutorState<T> {
+    inner: Arc<Mutex<ExecutorState<T>>>,
+    // A stdio writer can hold the state lock for the entire native commit.
+    // Let the owning client check the first failure without waiting behind it.
+    terminal_error: Arc<OnceLock<McpError>>,
+}
 
 impl<T> std::fmt::Debug for SharedExecutorState<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1187,17 +1192,23 @@ impl<T> std::fmt::Debug for SharedExecutorState<T> {
 
 impl<T> Clone for SharedExecutorState<T> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            inner: Arc::clone(&self.inner),
+            terminal_error: Arc::clone(&self.terminal_error),
+        }
     }
 }
 
 impl<T> SharedExecutorState<T> {
     fn new(state: ExecutorState<T>) -> Self {
-        Self(Arc::new(Mutex::new(state)))
+        Self {
+            terminal_error: Arc::clone(&state.terminal_error),
+            inner: Arc::new(Mutex::new(state)),
+        }
     }
 
     fn borrow(&self) -> MutexGuard<'_, ExecutorState<T>> {
-        self.0
+        self.inner
             .lock()
             .expect("request executor state mutex poisoned")
     }
@@ -1207,11 +1218,11 @@ impl<T> SharedExecutorState<T> {
     }
 
     fn try_borrow_mut(&self) -> Result<MutexGuard<'_, ExecutorState<T>>, ()> {
-        self.0.try_lock().map_err(|_| ())
+        self.inner.try_lock().map_err(|_| ())
     }
 
     fn ptr_eq(left: &Self, right: &Self) -> bool {
-        Arc::ptr_eq(&left.0, &right.0)
+        Arc::ptr_eq(&left.inner, &right.inner)
     }
 }
 
@@ -1690,7 +1701,7 @@ struct ExecutorState<T> {
     task_subscription_bytes: Arc<AtomicUsize>,
     next_generation: u64,
     result_peer_era: ResultPeerEra,
-    terminal_error: Option<McpError>,
+    terminal_error: Arc<OnceLock<McpError>>,
     /// Opt-in subprocess supervision publishes loss before send-side fanout.
     /// Only the owning Client can combine this local provenance with OS exit
     /// evidence; ordinary/custom/WebSocket executors leave both fields empty.
@@ -1971,10 +1982,9 @@ impl<T> ExecutorState<T> {
         reason: ExecutionTerminalReason,
         disposition: ExecutorTerminalDisposition,
     ) {
-        if self.terminal_error.is_some() {
+        if self.terminal_error.set(error.clone()).is_err() {
             return;
         }
-        self.terminal_error = Some(error.clone());
         self.terminal_disposition = Some(disposition);
         self.tombstones.clear();
         self.cancel_reverse_requests();
@@ -2077,7 +2087,7 @@ impl<T> Clone for RequestExecutor<T> {
 
 impl<T> OperatorSnapshotSource<OperatorExecutorCapacity> for RequestExecutor<T> {
     fn operator_snapshot(&self) -> Result<OperatorExecutorSnapshot, OperatorSnapshotError> {
-        let state = self.state.0.try_lock().map_err(|error| match error {
+        let state = self.state.inner.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => OperatorSnapshotError::Busy,
             TryLockError::Poisoned(_) => OperatorSnapshotError::Poisoned,
         })?;
@@ -2100,7 +2110,7 @@ impl<T> OperatorSnapshotSource<OperatorExecutorCapacity> for RequestExecutor<T> 
             || state.terminal_disposition == Some(ExecutorTerminalDisposition::OwnerStopped)
         {
             OperatorExecutorState::Stopped
-        } else if state.terminal_error.is_some() {
+        } else if state.terminal_error.get().is_some() {
             OperatorExecutorState::Failed
         } else if state.next_generation == u64::MAX {
             OperatorExecutorState::GenerationExhausted
@@ -2199,7 +2209,7 @@ where
                 task_subscription_bytes: Arc::new(AtomicUsize::new(0)),
                 next_generation: 0,
                 result_peer_era,
-                terminal_error: None,
+                terminal_error: Arc::new(OnceLock::new()),
                 #[cfg(unix)]
                 stdio_supervision_generation: None,
                 #[cfg(unix)]
@@ -2441,7 +2451,7 @@ where
             McpError::invalid_params("External commitment requires a valid request ID")
         })?;
         let mut state = self.state.borrow_mut();
-        if let Some(error) = &state.terminal_error {
+        if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
         let Some(pending) = state.pending.get_mut(&key) else {
@@ -2496,7 +2506,7 @@ where
                 "Executor does not own external writes",
             ));
         }
-        if let Some(error) = &state.terminal_error {
+        if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
         Ok(state
@@ -2523,7 +2533,7 @@ where
         control: PreparedExternalControl,
     ) -> McpResult<()> {
         let mut state = self.state.borrow_mut();
-        if let Some(error) = &state.terminal_error {
+        if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
         match control {
@@ -2644,7 +2654,7 @@ where
                 "Final extension notifications require the modern protocol era",
             ));
         }
-        if let Some(error) = &state.terminal_error {
+        if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
         if state.shutdown {
@@ -2772,7 +2782,7 @@ where
         };
         let mut state = loop {
             check_caller()?;
-            match self.state.0.try_lock() {
+            match self.state.inner.try_lock() {
                 Ok(state) => break state,
                 Err(TryLockError::Poisoned(_)) => {
                     return Err(McpError::internal_error("Request executor state poisoned"));
@@ -2788,7 +2798,7 @@ where
         self.drain_abandoned_locked(&turn, &mut state)?;
         self.expire_timeouts_locked(&turn, &mut state, Instant::now())?;
         check_caller()?;
-        if let Some(error) = &state.terminal_error {
+        if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
         if state.shutdown || !state.deferred_cancellations.is_empty() {
@@ -3146,7 +3156,7 @@ where
                 "Client request executor is shut down",
             ));
         }
-        if let Some(error) = &state.terminal_error {
+        if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
         if state.pending.contains_key(&correlation_key) {
@@ -3599,7 +3609,7 @@ where
         if retry_rejections && !peer_request {
             self.service_deferred_rejections_locked(cx, &mut state, true)?;
         }
-        Ok(state.terminal_error.clone())
+        Ok(state.terminal_error.get().cloned())
     }
 
     fn claim_ingress_owner_locked(
@@ -3633,7 +3643,7 @@ where
         // routing the frame cannot extend a timer or erase on-time activity.
         let observed_at = received_at.unwrap_or_else(Instant::now);
         self.expire_timeouts_locked(cx, state, observed_at)?;
-        if let Some(error) = &state.terminal_error {
+        if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
         Ok(observed_at)
@@ -3759,7 +3769,7 @@ where
                 "Client request executor is shut down",
             ));
         }
-        if let Some(error) = &state.terminal_error {
+        if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
         if response.validate().is_err() {
@@ -4228,7 +4238,7 @@ where
                 "Client request executor is shut down",
             ));
         }
-        if state.terminal_error.is_some() {
+        if state.terminal_error.get().is_some() {
             return Err(McpError::internal_error(
                 "Client request executor connection is no longer usable",
             ));
@@ -4483,7 +4493,7 @@ where
     /// Lets the owning client publish an executor-selected failure before
     /// admitting another request or allocating its next correlation ID.
     pub(crate) fn terminal_error(&self) -> Option<McpError> {
-        self.state.borrow().terminal_error.clone()
+        self.state.terminal_error.get().cloned()
     }
 
     #[cfg(unix)]
@@ -4500,7 +4510,7 @@ where
                             )
                     }))
         );
-        debug_assert!(state.terminal_error.is_none());
+        debug_assert!(state.terminal_error.get().is_none());
         // Supervised stdio supports Modern, Legacy, and Auto-fallback connections.
         state.stdio_supervision_generation = Some(generation);
     }
@@ -4566,9 +4576,9 @@ where
         state.deferred_cancellations.clear();
         state.deferred_rejections.clear();
         state.shutdown_error = cleanup_error;
-        state.terminal_error.get_or_insert_with(|| {
-            McpError::internal_error("Client request executor is shut down")
-        });
+        state
+            .terminal_error
+            .get_or_init(|| McpError::internal_error("Client request executor is shut down"));
         state.shutdown_error.clone().map_or(Ok(()), Err)
     }
 
@@ -4609,7 +4619,7 @@ where
     ) -> McpError {
         let transport_error = send_failure_cause(error);
         #[cfg(unix)]
-        if state.terminal_error.is_none() {
+        if state.terminal_error.get().is_none() {
             if let (Some(generation), Some(kind)) = (
                 state.stdio_supervision_generation,
                 crate::stdio_restart::StdioDisconnectKind::from_transport(&transport_error),
@@ -9545,6 +9555,38 @@ mod tests {
     }
 
     #[test]
+    fn executor_terminal_observation_does_not_wait_for_the_writer() {
+        let cx = fastmcp_core::block_on(async { Cx::current().unwrap() });
+        let (transport, _peer) = fastmcp_transport::memory::create_memory_transport_pair();
+        let executor = RequestExecutor::new(transport);
+        for failed in [false, true] {
+            if failed {
+                executor.fail_connection(McpError::internal_error("private first failure"));
+                executor.stop_connection(McpError::internal_error("later stop"));
+            }
+            let observer = executor.clone();
+            // Simulate the exclusion held by an in-flight native write. Drop
+            // the guard before asserting so a regression cannot wedge teardown.
+            let writer = executor.state.borrow_mut();
+            let mut task = cx
+                .spawn(move |_| async move { observer.terminal_error() })
+                .unwrap();
+            let limit = Instant::now() + Duration::from_secs(2);
+            while !task.is_finished() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let observed = task.try_join();
+            drop(writer);
+            let error = observed.unwrap().expect("observation waited for the writer");
+            assert_eq!(
+                error.as_ref().map(|error| error.message.as_str()),
+                failed.then_some("private first failure")
+            );
+            assert!(!format!("{executor:?}").contains("private first failure"));
+        }
+    }
+
+    #[test]
     fn observed_frame_reports_only_the_connection_failure_elected_by_this_turn() {
         let cx = Cx::for_testing();
         for id in [Some(RequestId::Number(42)), None] {
@@ -10368,13 +10410,13 @@ mod tests {
             let error = executor.wait(&stopped, &mut cancelled).unwrap_err();
             assert_eq!(error.code, McpErrorCode::RequestCancelled);
             assert_eq!(executor.pending_records().len(), 1);
-            assert!(executor.state.borrow().terminal_error.is_none());
+            assert!(executor.state.borrow().terminal_error.get().is_none());
             assert_eq!(executor.state.borrow().deferred_cancellations.len(), 1);
             executor
                 .poll_timeouts_at(&stopped, Instant::now())
                 .expect("a stopped service turn leaves cancellation queued");
             assert_eq!(executor.state.borrow().deferred_cancellations.len(), 1);
-            assert!(executor.state.borrow().terminal_error.is_none());
+            assert!(executor.state.borrow().terminal_error.get().is_none());
 
             peer.send(
                 &connection_cx,
@@ -10526,7 +10568,7 @@ mod tests {
             assert_eq!(pending(executor).as_slice(), before);
             let state = executor.state.borrow();
             assert_eq!(state.next_generation, 2);
-            assert!(state.terminal_error.is_none());
+            assert!(state.terminal_error.get().is_none());
             assert!(state.completed.is_empty());
             assert!(state.terminal_records.is_empty());
             assert!(state.tombstones.is_empty());
@@ -12033,7 +12075,7 @@ mod tests {
             assert_eq!(state.deferred_cancellations.len(), 1);
             assert_eq!(state.next_generation, 1);
             assert!(state.pending.is_empty());
-            assert!(state.terminal_error.is_none());
+            assert!(state.terminal_error.get().is_none());
         }
         let corrected = executor.execute(&cx, request(42)).unwrap();
         let state = executor.state.borrow();
@@ -12077,7 +12119,7 @@ mod tests {
             assert_eq!(control.method, "notifications/cancelled");
             assert_eq!(state.next_generation, 1);
             assert!(state.pending.is_empty());
-            assert!(state.terminal_error.is_none());
+            assert!(state.terminal_error.get().is_none());
         }
         let corrected = executor.execute(&cx, request(42)).unwrap();
         assert_eq!(corrected.request_id(), &RequestId::Number(42));
@@ -12116,7 +12158,7 @@ mod tests {
             let committed_requests = if driver == "wait" { 3 } else { 2 };
             {
                 let state = executor.state.borrow();
-                assert!(state.terminal_error.is_none());
+                assert!(state.terminal_error.get().is_none());
                 assert_eq!(state.transport.sent.len(), committed_requests);
                 assert_eq!(state.transport.received.len(), 1);
                 assert_eq!(state.pending.len(), 1);
@@ -12136,7 +12178,7 @@ mod tests {
                 Some(RequestId::Number(42))
             );
             let state = executor.state.borrow();
-            assert!(state.terminal_error.is_none());
+            assert!(state.terminal_error.get().is_none());
             assert!(state.pending.is_empty());
             assert!(state.deferred_cancellations.is_empty());
             assert_eq!(
@@ -12451,7 +12493,7 @@ mod tests {
             panic!("replacement commits only after the old control");
         };
         assert_eq!(application.id.as_ref(), Some(replacement.request_id()));
-        assert!(state.terminal_error.is_none());
+        assert!(state.terminal_error.get().is_none());
     }
 
     #[test]
@@ -12505,7 +12547,7 @@ mod tests {
         assert_eq!(state.transport.sent.len(), 2);
         assert!(state.deferred_cancellations.is_empty());
         assert!(state.pending.is_empty());
-        assert!(state.terminal_error.is_some());
+        assert!(state.terminal_error.get().is_some());
     }
 
     #[test]
@@ -13670,7 +13712,7 @@ mod tests {
         assert_ne!(error.code, McpErrorCode::RequestCancelled);
         let state = executor.state.borrow();
         assert!(state.shutdown);
-        assert!(state.terminal_error.is_some());
+        assert!(state.terminal_error.get().is_some());
         assert!(state.deferred_cancellations.is_empty());
         assert!(state.pending.is_empty());
     }
@@ -13690,7 +13732,7 @@ mod tests {
         assert_ne!(error.code, McpErrorCode::RequestCancelled);
         let state = executor.state.borrow();
         assert!(state.shutdown);
-        assert!(state.terminal_error.is_some());
+        assert!(state.terminal_error.get().is_some());
         assert!(state.pending.is_empty());
         assert_eq!(state.terminal_records.len(), 1);
         drop(state);
@@ -14176,7 +14218,7 @@ mod tests {
                 assert_eq!(state.next_generation, 0);
                 assert!(state.pending.is_empty());
                 assert!(state.task_subscriptions.is_empty());
-                assert!(state.terminal_error.is_none());
+                assert!(state.terminal_error.get().is_none());
             }
             let accepted = start(request.clone()).unwrap();
             assert_eq!(accepted.request_id(), &RequestId::Number(72));

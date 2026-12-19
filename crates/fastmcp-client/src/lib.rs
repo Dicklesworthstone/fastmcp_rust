@@ -22522,6 +22522,9 @@ impl StdioRequestExecutor {
         absolute_deadline: Option<Instant>,
     ) -> McpResult<StdioRequestExecution> {
         timeout_policy.validate()?;
+        if let Some(error) = self.executor.terminal_error() {
+            return Err(error);
+        }
         let parameters = self
             .decorate_modern_request_parameters(Some(parameters), StdioRequestMetadata::Prepared)?;
         let id = next_stdio_request_id(&self.next_id)?;
@@ -23766,10 +23769,8 @@ impl Client {
         operation_deadline: Option<Instant>,
         caller: Option<(&Cx, &McpRequestCancellation)>,
     ) -> McpResult<()> {
+        self.check_stdio_connection()?;
         self.drain_completed_reverse_callbacks()?;
-        if let Some(error) = self.responses.terminal_error() {
-            return Err(error);
-        }
         // Already initialized - nothing to do
         if self.initialized.load(Ordering::SeqCst) {
             return Ok(());
@@ -24090,10 +24091,8 @@ impl Client {
     pub(crate) fn ensure_initialized_for_auto_modern_probe(
         &mut self,
     ) -> McpResult<Option<AutoStdioFallbackSignal>> {
+        self.check_stdio_connection()?;
         self.drain_completed_reverse_callbacks()?;
-        if let Some(error) = self.responses.terminal_error() {
-            return Err(error);
-        }
         if self.initialized.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -24746,6 +24745,31 @@ impl Client {
         self.reverse_callback_pool.cancel(&params.request_id)
     }
 
+    /// A detached sender can retire its executor between owner turns. Settle
+    /// that failure before spending another ID or waiting on the child again.
+    fn check_stdio_connection(&mut self) -> McpResult<()> {
+        if let Some(error) = self.responses.terminal_error() {
+            return Err(error);
+        }
+        if let Some(error) = self
+            .multiplexed_executor
+            .as_ref()
+            .and_then(|executor| executor.executor.terminal_error())
+        {
+            return Err(self.terminate_connection(error));
+        }
+        Ok(())
+    }
+
+    /// Only the client owns the process. A failed commit must reach its
+    /// cleanup path here, while a local admission refusal leaves siblings live.
+    fn finish_stdio_submission<T>(&mut self, result: McpResult<T>) -> McpResult<T> {
+        if result.is_err() {
+            self.check_stdio_connection()?;
+        }
+        result
+    }
+
     fn drain_completed_reverse_callbacks(&mut self) -> McpResult<usize> {
         self.reverse_callback_pool
             .check_completed()
@@ -24965,9 +24989,7 @@ impl Client {
         method: impl Into<String>,
         params: Option<serde_json::Value>,
     ) -> McpResult<StdioRequestExecution> {
-        if let Some(error) = self.responses.terminal_error() {
-            return Err(error);
-        }
+        self.check_stdio_connection()?;
         if cx.checkpoint().is_err()
             || cx
                 .budget()
@@ -24990,12 +25012,7 @@ impl Client {
             }
             None => None,
         };
-        match executor.execute_prepared(cx, method, params) {
-            Err(error) if executor.executor.terminal_error().is_some() => {
-                Err(self.terminate_connection(error))
-            }
-            result => result,
-        }
+        self.finish_stdio_submission(executor.execute_prepared(cx, method, params))
     }
 
     /// Starts one exact-2024 stdio request without waiting so the caller can
@@ -25151,19 +25168,20 @@ impl Client {
         let executor = self.multiplexed_stdio_executor()?;
         // Do not prepare the parameters again: that would re-advertise Tasks.
         // The connection owns I/O; the caller owns only this execution.
-        executor.service(&self.cx)?;
+        self.finish_stdio_submission(executor.service(&self.cx))?;
         // Servicing predecessor cleanup may consume the remaining operation
         // budget. Recheck immediately before allocating or committing this
         // round, as for ordinary yielding requests.
         if let Some(deadline) = operation_deadline {
             check_mrtr_operation(cx, cancellation, deadline)?;
         }
-        let execution = match cancellation {
+        let submission = match cancellation {
             Some(cancellation) => {
                 executor.execute_prepared_with_cancellation(cx, cancellation, method, parameters)
             }
             None => executor.execute_prepared(cx, method, parameters),
-        }?;
+        };
+        let execution = self.finish_stdio_submission(submission)?;
         Ok(StdioFinalMrtrExecution {
             request,
             execution,
@@ -25351,7 +25369,7 @@ impl Client {
         }
         // Keep the admitted Tasks metadata and the request's originating
         // lifetime. Shared service must not borrow a stopped caller's context.
-        let execution = match cancellation {
+        let submission = match cancellation {
             Some(cancellation) => executor.execute_prepared_with_cancellation(
                 cx,
                 cancellation,
@@ -25359,14 +25377,8 @@ impl Client {
                 Some(parameters),
             ),
             None => executor.execute_prepared(cx, method, Some(parameters)),
-        }
-        .map_err(|error| {
-            if executor.executor.terminal_error().is_some() {
-                self.terminate_connection(error)
-            } else {
-                error
-            }
-        })?;
+        };
+        let execution = self.finish_stdio_submission(submission)?;
         Ok(StdioFinalTaskExecution {
             execution,
             method,
@@ -25791,6 +25803,7 @@ impl Client {
         cx: &Cx,
         receive_deadline: Option<Instant>,
     ) -> McpResult<bool> {
+        self.check_stdio_connection()?;
         let callbacks = self.drain_completed_reverse_callbacks()?;
         let executor = self.multiplexed_stdio_executor()?;
         // Keep an expiring request's read boundary even when service retires
@@ -25934,22 +25947,25 @@ impl Client {
     /// Claim the token before taking the writer. Executor clones acquire
     /// their state lock before writing, so the reverse order can deadlock.
     fn reserve_stdio_progress(
-        &self,
+        &mut self,
         cx: &Cx,
         params: &serde_json::Value,
         cancellation: Option<&McpRequestCancellation>,
         operation_deadline: Option<Instant>,
     ) -> McpResult<Option<Arc<CorrelationKey>>> {
-        match &self.multiplexed_executor {
-            Some(executor) => executor.executor.reserve_sequential_progress(
-                &self.cx,
-                params,
-                cx,
-                cancellation,
-                operation_deadline,
-            ),
-            None => Ok(None),
-        }
+        let Some(executor) = &self.multiplexed_executor else {
+            return Ok(None);
+        };
+        // Reservation can flush an abandoned sibling's cancellation before
+        // claiming a token. A failed control write also needs owner cleanup.
+        let reservation = executor.executor.reserve_sequential_progress(
+            &self.cx,
+            params,
+            cx,
+            cancellation,
+            operation_deadline,
+        );
+        self.finish_stdio_submission(reservation)
     }
 
     /// Generates the next request ID.
@@ -26360,18 +26376,14 @@ impl Client {
             .session
             .admit_final_extension_method(extension_id, method)?;
         let executor = self.multiplexed_stdio_executor()?;
-        let execution = match executor.execute_final_extension_with_cancellation(
+        let submission = executor.execute_final_extension_with_cancellation(
             cx,
             cancellation,
             extension_id,
             method,
             parameters,
-        ) {
-            Err(error) if executor.executor.terminal_error().is_some() => {
-                return Err(self.terminate_connection(error));
-            }
-            result => result?,
-        };
+        );
+        let execution = self.finish_stdio_submission(submission)?;
         self.wait_yielding_prepared_execution_until(
             cx,
             cancellation,
@@ -26410,12 +26422,8 @@ impl Client {
         }
         self.ensure_initialized_with_cx(cx).await?;
         let executor = self.multiplexed_stdio_executor()?;
-        match executor.notify_final_extension(cx, extension_id, method, parameters) {
-            Err(error) if executor.executor.terminal_error().is_some() => {
-                Err(self.terminate_connection(error))
-            }
-            result => result,
-        }
+        let submission = executor.notify_final_extension(cx, extension_id, method, parameters);
+        self.finish_stdio_submission(submission)
     }
 
     /// Sends one already-admitted final Tasks request and decodes its exact
@@ -27468,12 +27476,8 @@ impl Client {
             .map_err(|error| self.terminate_connection(error))?;
         // The parameters are already admitted. Preparing them again would
         // restore negotiated Tasks without this View's creation consent.
-        let mut execution = match executor.execute_prepared(cx, core_method, parameters) {
-            Err(error) if executor.executor.terminal_error().is_some() => {
-                return Err(self.terminate_connection(error));
-            }
-            result => result?,
-        };
+        let mut execution =
+            self.finish_stdio_submission(executor.execute_prepared(cx, core_method, parameters))?;
 
         loop {
             if cancellation.is_cancel_requested() {
@@ -28848,6 +28852,7 @@ impl Client {
                 return Err(McpError::request_cancelled());
             }
 
+            self.check_stdio_connection()?;
             // A busy peer can keep the pipe readable across every slice.
             // Check before each read, even when the last turn had a frame.
             if self.session.selected_era() == Some(ProtocolEra::Legacy2024) {
@@ -29069,6 +29074,7 @@ impl Client {
                 });
             }
 
+            self.check_stdio_connection()?;
             let (frame, received_at) = match self.recv_child_callback_slice(&cx, deadlines.next()) {
                 Ok(Some(received)) => received,
                 Ok(None) => {
@@ -30296,13 +30302,14 @@ impl Client {
             || self.multiplexed_executor.is_some()
         {
             let executor = self.multiplexed_stdio_executor()?;
-            executor.service(&self.cx)?;
+            self.finish_stdio_submission(executor.service(&self.cx))?;
             if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
                 return Err(McpError::request_cancelled());
             }
             // Connection-owned I/O keeps sibling requests live. Preserve
             // the already admitted identity, capabilities and progress token.
-            let execution = executor.execute_prepared(&self.cx, "tools/call", Some(parameters))?;
+            let submission = executor.execute_prepared(&self.cx, "tools/call", Some(parameters));
+            let execution = self.finish_stdio_submission(submission)?;
             self.wait_for_final_stdio_tool_result(
                 cx,
                 cancellation,
@@ -31615,7 +31622,8 @@ impl Client {
                 )
             })?;
 
-        let _progress_owner = self.reserve_stdio_progress(&self.cx, &params_value, None, None)?;
+        let cx = self.cx.clone();
+        let _progress_owner = self.reserve_stdio_progress(&cx, &params_value, None, None)?;
         let id = self.next_request_id()?;
         let id_i64 = i64::try_from(id).expect("request ID allocator enforces the i64 bound");
         let request_id = RequestId::Number(id_i64);
@@ -31742,14 +31750,15 @@ impl Client {
                 )
             })?;
         let executor = self.multiplexed_stdio_executor()?;
-        executor.service(cx)?;
-        let execution = executor.execute_subscription_with_retained_lifetime(
+        self.finish_stdio_submission(executor.service(cx))?;
+        let submission = executor.execute_subscription_with_retained_lifetime(
             cx,
             params_value,
             timeout_policy,
             cancellation,
             absolute_deadline,
-        )?;
+        );
+        let execution = self.finish_stdio_submission(submission)?;
         self.live_catalog_subscription = Some(LiveStdioCatalogSubscription {
             executor,
             execution,
@@ -32281,12 +32290,13 @@ impl Client {
                 )
             })?;
         let executor = self.multiplexed_stdio_executor()?;
-        executor.service(&self.cx)?;
-        let execution = executor.execute_final_tasks_subscription_with_timeout_policy(
+        self.finish_stdio_submission(executor.service(&self.cx))?;
+        let submission = executor.execute_final_tasks_subscription_with_timeout_policy(
             &self.cx,
             params_value,
             timeout_policy,
-        )?;
+        );
+        let execution = self.finish_stdio_submission(submission)?;
         self.live_task_subscription = Some(LiveStdioTaskSubscription {
             executor,
             execution,
@@ -33393,7 +33403,7 @@ impl Client {
     ) -> McpResult<ReceivedPreparedResult> {
         let connection_cx = self.cx.clone();
         let executor = self.multiplexed_stdio_executor()?;
-        executor.service(&connection_cx)?;
+        self.finish_stdio_submission(executor.service(&connection_cx))?;
         if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
             return Err(McpError::request_cancelled());
         }
@@ -33405,8 +33415,9 @@ impl Client {
         // Retain the real caller and token before publication; the connection
         // context authorizes shared service and ingress, not this request's
         // lifetime when another executor runs while its future is parked.
-        let execution =
-            executor.execute_prepared_with_cancellation(cx, cancellation, method, parameters)?;
+        let submission =
+            executor.execute_prepared_with_cancellation(cx, cancellation, method, parameters);
+        let execution = self.finish_stdio_submission(submission)?;
         self.wait_yielding_prepared_execution_until(
             cx,
             cancellation,

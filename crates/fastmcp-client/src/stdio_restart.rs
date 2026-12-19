@@ -2828,6 +2828,99 @@ done
     }
 
     #[test]
+    fn supervised_stdio_owner_settles_cloned_send_failure_before_blocking_call() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for mode in ["idle-exit", "live-stdin"] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, mode, quick_policy(2)).await;
+                    if mode == "idle-exit" {
+                        wait_for_exit(&mut owner, &cx).await;
+                    } else {
+                        wait_for_closed_stdin(&cx, &fixture, &mut owner).await;
+                    }
+                    let executor = owner.client().multiplexed_stdio_executor().unwrap();
+                    let lost = executor
+                        .execute(&cx, "tools/list", Some(json!({})))
+                        .unwrap_err();
+                    let initial = StdioInterruptedRequest::from_error(&lost).unwrap();
+                    assert_eq!(initial.process_exit, None);
+                    let before = owner.client().peek_next_request_id();
+                    let error = owner.client_mut().unwrap().list_tools().unwrap_err();
+                    let observed = StdioInterruptedRequest::from_error(&error).unwrap();
+                    assert_eq!(observed.generation, initial.generation);
+                    assert_eq!(owner.client().peek_next_request_id(), before);
+                    assert!(!owner.client().is_initialized());
+                    assert!(owner.cleanly_settled());
+                    assert_eq!(fixture.count("list"), 0);
+                    let cancellation = McpRequestCancellation::new();
+                    if mode == "idle-exit" {
+                        assert_eq!(observed.process_exit.unwrap().code, Some(23));
+                        assert_eq!(owner.restartable_exit(), observed.process_exit);
+                        let fresh = owner.recover(&cx, &cancellation).await.unwrap();
+                        assert_eq!(fresh.generation, 2);
+                        assert_eq!(fixture.count("list"), 0);
+                        assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                        assert_eq!(fixture.count("list"), 1);
+                    } else {
+                        assert_eq!(observed, initial);
+                        assert!(owner.restartable_exit().is_none());
+                        assert!(matches!(
+                            owner.recover(&cx, &cancellation).await,
+                            Err(StdioRestartError::NotRestartable)
+                        ));
+                        assert_eq!(fixture.count("start"), 1);
+                    }
+                    // Later OS evidence belongs to the owner only.
+                    let old = executor.execute(&cx, "tools/list", None).unwrap_err();
+                    assert_eq!(StdioInterruptedRequest::from_error(&old), Some(initial));
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_listener_send_failure_settles_before_recovery() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let fixture = Fixture::new();
+                let mut owner = fixture.connect(&cx, "idle-exit", quick_policy(2)).await;
+                wait_for_exit(&mut owner, &cx).await;
+                let cancellation = McpRequestCancellation::new();
+                let error = owner
+                    .open_subscriptions_listener(
+                        &cx,
+                        &cancellation,
+                        catalog_filter(),
+                        SubscriptionTimeoutPolicy::default(),
+                    )
+                    .await
+                    .unwrap_err();
+                let StdioRestartError::Subscription(error) = error else {
+                    panic!("expected the failed listen submission");
+                };
+                let evidence = StdioInterruptedRequest::from_error(&error).unwrap();
+                assert_eq!(evidence.process_exit.unwrap().code, Some(23));
+                assert_eq!(owner.restartable_exit(), evidence.process_exit);
+                assert!(owner.cleanly_settled());
+                assert!(owner.catalog_subscription.is_none());
+                assert!(owner.client.live_catalog_subscription.is_none());
+                let fresh = owner.recover(&cx, &cancellation).await.unwrap();
+                assert!(fresh.catalog_subscription().is_none());
+                assert_eq!(fixture.count("listen"), 0);
+                open_catalog(&mut owner, &cx).await;
+                assert_eq!(fixture.count("listen"), 1);
+                owner.close_with_cx(&cx).await.unwrap();
+            });
+    }
+
+    #[test]
     fn supervised_stdio_idle_exit_recovers_after_the_first_send_failure() {
         asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -2855,6 +2948,8 @@ done
                     1
                 );
                 assert_eq!(fixture.count("list"), 0);
+                assert!(owner.cleanly_settled());
+                assert_eq!(owner.restartable_exit().unwrap().code, Some(23));
                 let recovery = owner
                     .recover(&cx, &McpRequestCancellation::new())
                     .await
@@ -2916,6 +3011,16 @@ done
             });
     }
 
+    async fn wait_for_closed_stdin(cx: &Cx, fixture: &Fixture, owner: &mut SupervisedStdioClient) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fixture.count("stdin-closed") == 0 {
+            assert!(Instant::now() < deadline);
+            asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
+        }
+        let child = owner.client.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+    }
+
     #[test]
     fn supervised_stdio_live_stdin_failure_has_uncertainty_but_cannot_restart() {
         asupersync::runtime::RuntimeBuilder::current_thread()
@@ -2925,21 +3030,7 @@ done
                 let cx = Cx::current().unwrap();
                 let fixture = Fixture::new();
                 let mut owner = fixture.connect(&cx, "live-stdin", quick_policy(2)).await;
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while fixture.count("stdin-closed") == 0 {
-                    assert!(Instant::now() < deadline);
-                    asupersync::time::sleep(cx.now(), Duration::from_millis(2)).await;
-                }
-                assert!(
-                    owner
-                        .client
-                        .child
-                        .as_mut()
-                        .unwrap()
-                        .try_wait()
-                        .unwrap()
-                        .is_none()
-                );
+                wait_for_closed_stdin(&cx, &fixture, &mut owner).await;
                 let error = owner
                     .client_mut()
                     .unwrap()
@@ -2954,6 +3045,8 @@ done
                 let evidence = StdioInterruptedRequest::from_error(&error).unwrap();
                 assert_eq!(evidence.process_exit, None);
                 assert!(!error.message.contains("process exited"));
+                assert!(owner.cleanly_settled());
+                assert!(!owner.client().is_initialized());
                 assert!(matches!(
                     owner.recover(&cx, &McpRequestCancellation::new()).await,
                     Err(StdioRestartError::NotRestartable)
