@@ -21845,8 +21845,6 @@ impl std::fmt::Debug for StdioFinalTaskExecution {
 struct LiveStdioTaskSubscription {
     executor: StdioRequestExecutor,
     execution: StdioRequestExecution,
-    acknowledgement_delivered: bool,
-    pending_notifications: VecDeque<FinalTaskStatusNotification>,
     /// A failed cancellation control leaves this listener owned by the client.
     /// Retain the exact failure so a later poll cannot pretend cancellation
     /// committed after the upstream writer had already failed.
@@ -32352,8 +32350,6 @@ impl Client {
         self.live_task_subscription = Some(LiveStdioTaskSubscription {
             executor,
             execution,
-            acknowledgement_delivered: false,
-            pending_notifications: VecDeque::new(),
             cancellation_failure: None,
         });
         Ok(())
@@ -32504,50 +32500,19 @@ impl Client {
     fn take_ready_final_task_subscription_event(
         &mut self,
     ) -> McpResult<Option<StdioTaskSubscriptionEvent>> {
-        if let Some(error) = self
-            .live_task_subscription
-            .as_ref()
-            .and_then(|subscription| subscription.execution.execution.terminal_error())
-        {
-            self.live_task_subscription = None;
-            return Err(error);
-        }
-        let event = {
-            let subscription = self.live_task_subscription.as_mut().ok_or_else(|| {
-                McpError::invalid_request("No live final Tasks stdio subscription is active")
-            })?;
-            if !subscription.acknowledgement_delivered
-                && let Some(acknowledged) = subscription
-                    .executor
-                    .tasks_subscription_acknowledgement(&subscription.execution)?
-            {
-                subscription.acknowledgement_delivered = true;
-                Some(StdioTaskSubscriptionEvent::Acknowledged(acknowledged))
-            } else {
-                if subscription.pending_notifications.is_empty() {
-                    subscription.pending_notifications.extend(
-                        subscription
-                            .executor
-                            .take_tasks_subscription_notifications(&subscription.execution)?,
-                    );
-                }
-                if let Some(notification) = subscription.pending_notifications.pop_front() {
-                    Some(StdioTaskSubscriptionEvent::Notification(notification))
-                } else if subscription
-                    .executor
-                    .try_take_tasks_subscription_terminal(&mut subscription.execution)?
-                    .is_some()
-                {
-                    Some(StdioTaskSubscriptionEvent::Terminal)
-                } else {
-                    None
-                }
-            }
-        };
-        if matches!(event, Some(StdioTaskSubscriptionEvent::Terminal)) {
+        let subscription = self.live_task_subscription.as_mut().ok_or_else(|| {
+            McpError::invalid_request("No live final Tasks stdio subscription is active")
+        })?;
+        let event = subscription
+            .executor
+            .executor
+            .try_take_task_subscription_event(&mut subscription.execution.execution);
+        // Invalid completions also consume their request. A failed explicit
+        // cancellation is retained separately and never reaches this poll.
+        if matches!(event, Ok(Some(StdioTaskSubscriptionEvent::Terminal)) | Err(_)) {
             self.live_task_subscription = None;
         }
-        Ok(event)
+        event
     }
 
     // ═══════════════════════════════════════════════════════════════════════

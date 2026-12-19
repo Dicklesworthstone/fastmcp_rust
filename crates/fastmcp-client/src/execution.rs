@@ -52,6 +52,8 @@ use fastmcp_protocol::{
 use fastmcp_transport::{ReceivedTransportFrame, Transport, TransportError, TransportSendError};
 use serde_json::Value;
 
+#[cfg(feature = "tasks")]
+use crate::StdioTaskSubscriptionEvent;
 use crate::session::ClientExtensionResultAdmission;
 use crate::{
     RequestTimeoutPolicy, RequestTimeoutSource, SubscriptionTimeoutPolicy, request_timeout_error,
@@ -1267,6 +1269,7 @@ enum TaskExecutionOperation {
 struct TaskSubscription {
     requested_filter: SubscriptionFilter,
     accepted_filter: Option<SubscriptionFilter>,
+    acknowledgement_delivered: bool,
     notifications: VecDeque<RetainedTaskNotification>,
     retained_bytes: usize,
 }
@@ -1275,7 +1278,7 @@ struct TaskSubscription {
 #[derive(Debug)]
 struct RetainedTaskNotification {
     notification: TaskStatusNotification,
-    _reservation: TaskNotificationReservation,
+    reservation: TaskNotificationReservation,
 }
 
 /// Capacity follows each event until ownership is transferred to its caller or
@@ -1321,6 +1324,17 @@ impl TaskSubscription {
                 .retained_bytes
                 .checked_add(bytes)
                 .is_some_and(|next| next <= MAX_TASK_SUBSCRIPTION_QUEUED_BYTES)
+    }
+
+    fn pop_event(&mut self) -> Option<StdioTaskSubscriptionEvent> {
+        if !self.acknowledgement_delivered {
+            let filter = self.accepted_filter.clone()?;
+            self.acknowledgement_delivered = true;
+            return Some(StdioTaskSubscriptionEvent::Acknowledged(filter));
+        }
+        let event = self.notifications.pop_front()?;
+        self.retained_bytes -= event.reservation.bytes;
+        Some(StdioTaskSubscriptionEvent::Notification(event.notification))
     }
 
     fn take_notifications(&mut self) -> Vec<TaskStatusNotification> {
@@ -3376,6 +3390,7 @@ where
                     TaskSubscription {
                         requested_filter,
                         accepted_filter: None,
+                        acknowledgement_delivered: false,
                         notifications: VecDeque::new(),
                         retained_bytes: 0,
                     },
@@ -4173,6 +4188,38 @@ where
             .get(&(execution.request_id.clone(), execution.generation))
             .ok_or_else(|| McpError::invalid_request("Tasks subscription is no longer active"))?;
         Ok(subscription.accepted_filter.clone())
+    }
+
+    /// Deliver one event from the owner's bounded queue. A sibling can drive
+    /// ingress between polls, so unread events must keep their reservations.
+    #[cfg(feature = "tasks")]
+    pub(super) fn try_take_task_subscription_event(
+        &self,
+        execution: &mut RequestExecution<T>,
+    ) -> McpResult<Option<StdioTaskSubscriptionEvent>> {
+        execution.ensure_owner(&self.state)?;
+        execution.ensure_task_operation(|operation| {
+            matches!(operation, TaskExecutionOperation::Subscription)
+        })?;
+        {
+            let mut state = self.state.borrow_mut();
+            let key = (execution.request_id.clone(), execution.generation);
+            let terminal = state.terminal_retention.get(&key);
+            let completed = terminal.is_some();
+            if terminal.is_some_and(|receipt| receipt.expires_at <= Instant::now()) {
+                state.release_terminal(&key);
+            }
+            if let Some(subscription) = state.task_subscriptions.get_mut(&key) {
+                let event = subscription.pop_event();
+                if event.is_some() || !completed {
+                    return Ok(event);
+                }
+            }
+        }
+        // A failure releases its queue at election. Use the same terminal
+        // consumer for that error, expiry, and a fully drained response.
+        self.try_take_tasks_subscription_terminal(execution)
+            .map(|filter| filter.map(|_| StdioTaskSubscriptionEvent::Terminal))
     }
 
     /// Takes a terminal Tasks subscription response after its ingress was
@@ -5560,7 +5607,7 @@ where
             .notifications
             .push_back(RetainedTaskNotification {
                 notification: task_notification,
-                _reservation: reservation,
+                reservation,
             });
         if let Some(pending) = state.pending.get_mut(
             &subscription_id
@@ -15245,6 +15292,61 @@ mod tests {
                 "_meta": {"io.modelcontextprotocol/subscriptionId": subscription_id},
             }),
         )
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn incremental_task_delivery_keeps_unread_bytes_charged_and_preserves_fifo() {
+        use StdioTaskSubscriptionEvent::{Acknowledged, Notification, Terminal};
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        let (transport, _peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let mut listener = queued_task_listener(&executor, &cx, &task_id);
+        let key = (RequestId::Number(73), listener.generation());
+        let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+        let first = bytes.load(Ordering::Acquire);
+        assert!(first > 0);
+        let source = completed_task_notification_source(73, &task_id, 1024);
+        executor
+            .drive_frame(&cx, task_notification_frame(&source))
+            .unwrap();
+        executor
+            .drive_frame(&cx, source_frame(task_listener_completion(73, 73)))
+            .unwrap();
+        executor.fail_connection(McpError::internal_error("peer went away"));
+
+        let mut next = || {
+            executor
+                .try_take_task_subscription_event(&mut listener)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(matches!(next(), Acknowledged(filter)
+            if task_subscription_ids(&filter).unwrap() == Some(vec![task_id.clone()])));
+        assert_eq!(bytes.load(Ordering::Acquire), first + source.len());
+        assert!(matches!(next(), Notification(event)
+            if matches!(event.params.task, Task::Working(_))));
+        assert_eq!(bytes.load(Ordering::Acquire), source.len());
+        {
+            let state = executor.state.borrow();
+            let queue = &state.task_subscriptions[&key];
+            assert_eq!(queue.notifications.len(), 1);
+            assert_eq!(queue.retained_bytes, source.len());
+        }
+        let Notification(event) = next() else {
+            panic!("the second queued status must precede the terminal response");
+        };
+        let Task::Completed { result, .. } = event.params.task else {
+            panic!("the second update must carry the exact completed result");
+        };
+        assert!(serde_json::to_string(&result).unwrap().contains("1.2300e+4"));
+        assert_eq!(bytes.load(Ordering::Acquire), 0);
+        assert!(matches!(next(), Terminal));
+        assert!(listener.is_completed());
+        assert!(executor.state.borrow().task_subscriptions.is_empty());
     }
 
     #[test]
