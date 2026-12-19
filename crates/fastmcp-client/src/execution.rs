@@ -1036,6 +1036,24 @@ struct PendingExecution {
     extension_result: Option<ClientExtensionResultAdmission>,
 }
 
+impl PendingExecution {
+    // Only the originating context supplies the clock and cancellation mask.
+    fn caller_stopped(&self) -> bool {
+        if self.caller.checkpoint().is_err() {
+            return true;
+        }
+        let Some(cancellation) = &self.request_cancellation else {
+            return false;
+        };
+        cancellation.is_cancel_requested()
+            || self
+                .caller
+                .budget()
+                .deadline
+                .is_some_and(|deadline| self.caller.now() >= deadline)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ExecutionTimeoutPolicy {
     Request(RequestTimeoutPolicy),
@@ -1976,6 +1994,61 @@ impl<T> ExecutorState<T> {
         self.finish_all(error, reason, ExecutorTerminalDisposition::Failed);
     }
 
+    fn record_cancellation(&mut self, request_id: RequestId, reason: ExecutionTerminalReason) {
+        // Observer backpressure must never block cancellation.
+        if self.cancellation_events.len() >= MAX_RETAINED_PEER_ACTIVITY {
+            let _ = self.cancellation_events.pop_front();
+        }
+        self.cancellation_events
+            .push_back(CancellationRequested { request_id, reason });
+    }
+
+    /// Retire an abandoned generation without constructing a receipt that
+    /// no waiter can consume. The caller owns the lock through selection.
+    fn abandon_pending(
+        &mut self,
+        correlation_key: CorrelationKey,
+        retention: Duration,
+    ) -> McpResult<Option<PendingCancellationControl>> {
+        let Some(pending) = self.pending.remove(&correlation_key) else {
+            return Ok(None);
+        };
+        let key = (
+            pending.record.request_id,
+            pending.record.execution_generation,
+        );
+        self.stream_notifications.remove(&key);
+        #[cfg(feature = "tasks")]
+        self.task_subscriptions.remove(&key);
+        // A complete line can receive a reply during flush. Only a confirmed
+        // flush authorizes a cancellation. The native write guard separately
+        // fails the connection if the abandoned writer accepted bytes.
+        if !pending.record.send_committed {
+            return Ok(None);
+        }
+        let (request_id, generation) = key;
+        let now = Instant::now();
+        self.tombstones.insert(
+            correlation_key,
+            Tombstone {
+                generation,
+                expires_at: now.checked_add(retention).unwrap_or(now),
+                subscription: pending.method == SUBSCRIPTIONS_LISTEN,
+                retain_late_response_diagnostic: false,
+            },
+        );
+        self.record_cancellation(request_id.clone(), ExecutionTerminalReason::CallerDropped);
+        if pending.method == INITIALIZE {
+            return Ok(None);
+        }
+        let message = cancellation_control_message_for_era(self.result_peer_era, &request_id)?;
+        Ok(Some(PendingCancellationControl {
+            request_id,
+            generation,
+            message,
+        }))
+    }
+
     fn finish_all(
         &mut self,
         error: McpError,
@@ -1994,24 +2067,25 @@ impl<T> ExecutorState<T> {
         self.deferred_rejections.clear();
         let pending = std::mem::take(&mut self.pending);
         for (_, pending) in pending {
-            let request_id = pending.record.request_id.clone();
-            // A connection-owned reader may report failure without another
-            // ordinary service turn. Do not let that path replace a stopped
-            // origin's local cancellation with its live sibling's I/O error.
-            // Observe the retained origin's clock and mask, not an ambient Cx.
-            let caller_stopped = pending.caller.checkpoint().is_err()
-                || pending
-                    .request_cancellation
-                    .as_ref()
-                    .is_some_and(|cancellation| {
-                        cancellation.is_cancel_requested()
-                            || pending
-                                .caller
-                                .budget()
-                                .deadline
-                                .is_some_and(|deadline| pending.caller.now() >= deadline)
-                    });
+            // Connection failure can arrive without a final service turn.
+            // Observe local stops before handing the error to live siblings.
+            let abandoned = pending.owner_dropped.get();
+            let caller_stopped = !abandoned && pending.caller_stopped();
+            let key = (
+                pending.record.request_id,
+                pending.record.execution_generation,
+            );
+            self.stream_notifications.remove(&key);
+            if abandoned {
+                // A contended Drop left no waiter. As on the uncontended
+                // path, an unpublished reservation has no observer event.
+                if pending.record.send_committed {
+                    self.record_cancellation(key.0, ExecutionTerminalReason::CallerDropped);
+                }
+                continue;
+            }
             let (terminal_state, terminal_reason, outcome_error) = if caller_stopped {
+                self.record_cancellation(key.0.clone(), ExecutionTerminalReason::CallerCancelled);
                 (
                     ExecutionTerminalState::Cancelled,
                     ExecutionTerminalReason::CallerCancelled,
@@ -2020,10 +2094,8 @@ impl<T> ExecutorState<T> {
             } else {
                 (ExecutionTerminalState::Failed, reason, error.clone())
             };
-            self.stream_notifications
-                .remove(&(request_id.clone(), pending.record.execution_generation));
             self.retain_terminal(
-                (request_id.clone(), pending.record.execution_generation),
+                key,
                 ExecutionTerminalRecord {
                     terminal_state,
                     terminal_reason,
@@ -2038,15 +2110,6 @@ impl<T> ExecutorState<T> {
                 },
                 ExecutionOutcome::Failure(outcome_error),
             );
-            if caller_stopped {
-                if self.cancellation_events.len() >= MAX_RETAINED_PEER_ACTIVITY {
-                    let _ = self.cancellation_events.pop_front();
-                }
-                self.cancellation_events.push_back(CancellationRequested {
-                    request_id,
-                    reason: ExecutionTerminalReason::CallerCancelled,
-                });
-            }
         }
     }
 }
@@ -3521,8 +3584,13 @@ where
         // An arbitrary synchronous Transport may block inside recv. This
         // check cannot preempt that call, but a late frame or read failure
         // must never replace a deadline that elapsed while it was blocked.
+        // Drop cannot acquire this lock during recv either. Reconcile its
+        // flag before a final can be retained for a waiter that no longer
+        // exists. Keep the tombstones admitted at the start of the read.
         let received_at = Instant::now();
-        self.expire_timeouts_locked(cx, &mut state, received_at)?;
+        for control in self.select_stopped_controls_locked(&mut state, received_at)? {
+            self.send_cancellation_control_locked(cx, &mut state, control)?;
+        }
         let message = match received {
             Ok(message) => message,
             Err(TransportError::Cancelled) if cx.cx.checkpoint().is_err() => {
@@ -4305,6 +4373,9 @@ where
 
     /// Selects explicit caller cancellation for one live execution.
     ///
+    /// Before a direct write, already-stopped siblings keep their own
+    /// outcomes. Their controls wait for the next service turn.
+    ///
     /// If `cx` has stopped, the local terminal is selected immediately and its
     /// bounded control frame is queued without attempting I/O through that
     /// context. The connection owner must service the executor with its live
@@ -4338,12 +4409,27 @@ where
             // like an already-elected terminal: no new control or mutation.
             return Ok(());
         }
-        self.cancel_pending_locked(
-            cx,
+        let selected = self.select_pending_cancellation_locked(
             &mut state,
             &execution.request_id,
             ExecutionTerminalReason::CallerCancelled,
-        )
+            true,
+        )?;
+        let Some(control) = selected else {
+            return Ok(());
+        };
+        if !Self::admit_cancellation_write(cx, &state) {
+            return state.defer_cancellation(control);
+        }
+        // Explicit cancellation bypasses ordinary service. A fatal write
+        // retires every remaining owner, so select already-due stops first.
+        // Only the requested control may spend this caller's write budget.
+        let siblings = self.select_stopped_controls_locked(&mut state, Instant::now())?;
+        self.send_admitted_cancellation_locked(cx, &mut state, control)?;
+        for sibling in siblings {
+            state.defer_cancellation(sibling)?;
+        }
+        Ok(())
     }
 
     /// Accepts a peer subscription teardown for one request-owned execution.
@@ -4900,51 +4986,69 @@ where
         state.prune_abandoned_reverse_requests();
         state.prune_tombstones(now);
         state.prune_retained_terminals(now);
-        let abandoned = state
-            .pending
-            .values()
-            .filter(|pending| pending.owner_dropped.get())
-            .map(|pending| {
-                (
-                    pending.record.request_id.clone(),
-                    pending.record.execution_generation,
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut controls = Vec::with_capacity(abandoned.len());
-        for (request_id, generation) in abandoned {
-            let cancellation = self.select_pending_cancellation_locked(
-                state,
-                &request_id,
-                ExecutionTerminalReason::CallerDropped,
-                true,
-            );
-            // A dropped owner has no waiter that can consume the local
-            // outcome, so retain only its correlation tombstone.
-            state.release_terminal(&(request_id, generation));
-            if let Some(control) = cancellation? {
-                controls.push(control);
-            }
+        // A failed older write retires every still-pending request. Elect
+        // all stops first, then give the queued controls wire priority.
+        let observed_at = received_at.unwrap_or_else(Instant::now);
+        let controls = self.select_stopped_controls_locked(state, observed_at)?;
+        if controls.is_empty() && state.deferred_cancellations.is_empty() {
+            return Ok(observed_at);
         }
-        if !controls.is_empty() || !state.deferred_cancellations.is_empty() {
-            // A failed older write fails every still-pending request. Elect
-            // all deadlines already due before that write, keeping wire order
-            // (queued controls, contended drops, then newly expired owners).
-            self.select_expired_controls_locked(
-                state,
-                received_at.unwrap_or_else(Instant::now),
-                &mut controls,
-            )?;
-            self.flush_deferred_cancellations_locked(cx, state)?;
-            for control in controls {
-                self.send_cancellation_control_locked(cx, state, control)?;
-            }
+        self.flush_deferred_cancellations_locked(cx, state)?;
+        for control in controls {
+            self.send_cancellation_control_locked(cx, state, control)?;
         }
         // Older writes can block. Reconcile stops during that work before
         // admission, but never move a reader's original frame timestamp.
         let observed_at = received_at.unwrap_or_else(Instant::now);
-        self.expire_timeouts_locked(cx, state, observed_at)?;
+        for control in self.select_stopped_controls_locked(state, observed_at)? {
+            self.send_cancellation_control_locked(cx, state, control)?;
+        }
         Ok(observed_at)
+    }
+
+    fn select_stopped_controls_locked(
+        &self,
+        state: &mut ExecutorState<T>,
+        observed_at: Instant,
+    ) -> McpResult<Vec<PendingCancellationControl>> {
+        // Scan once even on a busy reader. Drops precede newly observed
+        // expirations regardless of the pending map's iteration order.
+        let mut abandoned = Vec::new();
+        let mut expired = Vec::new();
+        for pending in state.pending.values() {
+            if pending.owner_dropped.get() {
+                abandoned.push(pending.record.correlation_key.clone());
+                continue;
+            }
+            // The native writer owns the admission deadline until flush.
+            if !pending.record.send_committed {
+                continue;
+            }
+            let reason = if pending.caller_stopped() {
+                ExecutionTerminalReason::CallerCancelled
+            } else if observed_at >= pending.record.absolute_deadline {
+                ExecutionTerminalReason::AbsoluteTimeout
+            } else if observed_at >= pending.record.idle_deadline {
+                ExecutionTerminalReason::IdleTimeout
+            } else {
+                continue;
+            };
+            expired.push((pending.record.request_id.clone(), reason));
+        }
+        let mut controls = Vec::with_capacity(abandoned.len() + expired.len());
+        for key in abandoned {
+            if let Some(control) = state.abandon_pending(key, self.tombstone_retention)? {
+                controls.push(control);
+            }
+        }
+        for (request_id, reason) in expired {
+            if let Some(control) =
+                self.select_pending_cancellation_locked(state, &request_id, reason, true)?
+            {
+                controls.push(control);
+            }
+        }
+        Ok(controls)
     }
 
     fn flush_deferred_cancellations_locked(
@@ -4977,18 +5081,30 @@ where
         Ok(())
     }
 
+    fn admit_cancellation_write(cx: &ExecutionTurn<'_>, state: &ExecutorState<T>) -> bool {
+        !state.has_external_writer()
+            && state.deferred_cancellations.is_empty()
+            && cx.checkpoint().is_ok()
+    }
+
     fn send_cancellation_control_locked(
         &self,
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
         cancellation: PendingCancellationControl,
     ) -> McpResult<()> {
-        if state.has_external_writer()
-            || !state.deferred_cancellations.is_empty()
-            || cx.checkpoint().is_err()
-        {
+        if !Self::admit_cancellation_write(cx, state) {
             return state.defer_cancellation(cancellation);
         }
+        self.send_admitted_cancellation_locked(cx, state, cancellation)
+    }
+
+    fn send_admitted_cancellation_locked(
+        &self,
+        cx: &ExecutionTurn<'_>,
+        state: &mut ExecutorState<T>,
+        cancellation: PendingCancellationControl,
+    ) -> McpResult<()> {
         if let Some(unsent) =
             self.write_admitted_cancellation_control_locked(cx, state, cancellation)?
         {
@@ -5079,11 +5195,8 @@ where
             return Ok(None);
         };
         if !pending.frame_written {
-            // This path also handles a prepared owner's Drop that could not
-            // obtain the state lock. It never published a complete request:
-            // release the reservation without a wire cancellation, tombstone,
-            // or observer event. A native partial-write guard independently
-            // terminates the connection if the abandoned writer accepted bytes.
+            // No complete request was published. Release the reservation
+            // without a wire cancellation, tombstone, or observer event.
             let pending = state
                 .pending
                 .remove(&correlation_key)
@@ -5175,16 +5288,7 @@ where
             },
             ExecutionOutcome::Failure(error),
         );
-        if state.cancellation_events.len() >= MAX_RETAINED_PEER_ACTIVITY {
-            // Cancellation is never held behind observer backpressure. The
-            // bounded observer queue evicts its oldest already-observed event
-            // so the current terminal transition retains its typed signal.
-            let _ = state.cancellation_events.pop_front();
-        }
-        state.cancellation_events.push_back(CancellationRequested {
-            request_id: owned_request_id.clone(),
-            reason,
-        });
+        state.record_cancellation(owned_request_id.clone(), reason);
         Ok(cancellation.map(|message| PendingCancellationControl {
             request_id: owned_request_id,
             generation,
@@ -5566,75 +5670,6 @@ where
             ));
         }
         Ok(params.notifications)
-    }
-
-    fn expire_timeouts_locked(
-        &self,
-        cx: &ExecutionTurn<'_>,
-        state: &mut ExecutorState<T>,
-        observed_at: Instant,
-    ) -> McpResult<()> {
-        let mut controls = Vec::new();
-        self.select_expired_controls_locked(state, observed_at, &mut controls)?;
-        for control in controls {
-            self.send_cancellation_control_locked(cx, state, control)?;
-        }
-        Ok(())
-    }
-
-    fn select_expired_controls_locked(
-        &self,
-        state: &mut ExecutorState<T>,
-        observed_at: Instant,
-        controls: &mut Vec<PendingCancellationControl>,
-    ) -> McpResult<()> {
-        let expired = state
-            .pending
-            .values()
-            // The native writer owns cancellation and its separate finite
-            // admission bound until the complete frame has been flushed.
-            // Sending a cancellation before that frame would corrupt ordering.
-            .filter(|pending| pending.record.send_committed)
-            .filter_map(|pending| {
-                // A frame may be driven by a sibling or by connection-owned
-                // ingress. Always reconcile the original caller before that
-                // frame can extend progress or win this request's terminal.
-                let reason = if pending.caller.checkpoint().is_err()
-                    || pending
-                        .request_cancellation
-                        .as_ref()
-                        .is_some_and(|cancellation| {
-                            cancellation.is_cancel_requested()
-                                || pending
-                                    .caller
-                                    .budget()
-                                    .deadline
-                                    .is_some_and(|deadline| pending.caller.now() >= deadline)
-                        }) {
-                    Some(ExecutionTerminalReason::CallerCancelled)
-                } else if observed_at >= pending.record.absolute_deadline {
-                    Some(ExecutionTerminalReason::AbsoluteTimeout)
-                } else if observed_at >= pending.record.idle_deadline {
-                    Some(ExecutionTerminalReason::IdleTimeout)
-                } else {
-                    None
-                }?;
-                Some((pending.record.request_id.clone(), reason))
-            })
-            .collect::<Vec<_>>();
-        controls.reserve(expired.len());
-        // Every observed caller stop or timeout wins its local terminal
-        // before any fallible I/O. HashMap iteration order must not turn a
-        // sibling's already-stopped lifetime into connection loss on the
-        // first failed control write.
-        for (request_id, reason) in expired {
-            if let Some(control) =
-                self.select_pending_cancellation_locked(state, &request_id, reason, true)?
-            {
-                controls.push(control);
-            }
-        }
-        Ok(())
     }
 
     fn route_stream_notification_locked(
@@ -6193,82 +6228,21 @@ impl<T> Drop for RequestExecution<T> {
         let Ok(correlation_key) = self.request_id.correlation_key() else {
             return;
         };
-        let Some(pending) = state.pending.get(&correlation_key) else {
+        if state
+            .pending
+            .get(&correlation_key)
+            .is_none_or(|pending| pending.record.execution_generation != self.generation)
+        {
             state.release_terminal(&key);
             #[cfg(feature = "tasks")]
             state.task_subscriptions.remove(&key);
             state.stream_notifications.remove(&key);
             return;
-        };
-        if pending.record.execution_generation != self.generation {
-            state.release_terminal(&key);
-            #[cfg(feature = "tasks")]
-            state.task_subscriptions.remove(&key);
-            state.stream_notifications.remove(&key);
-            return;
         }
-        let Some(pending) = state.pending.remove(&correlation_key) else {
-            return;
-        };
-        #[cfg(feature = "tasks")]
-        state
-            .task_subscriptions
-            .remove(&(self.request_id.clone(), self.generation));
-        state
-            .stream_notifications
-            .remove(&(self.request_id.clone(), self.generation));
-        if !pending.record.send_committed {
-            // An async publication abandoned before commitment has no peer
-            // request to cancel. The writer's partial-frame guard separately
-            // terminates the connection if it accepted any bytes.
-            state.release_terminal(&key);
-            return;
+        let abandoned = state.abandon_pending(correlation_key, self.tombstone_retention);
+        if let Ok(Some(control)) = abandoned {
+            let _ = state.defer_cancellation(control);
         }
-        let now = Instant::now();
-        let expires_at = now.checked_add(self.tombstone_retention).unwrap_or(now);
-        state.tombstones.insert(
-            correlation_key,
-            Tombstone {
-                generation: self.generation,
-                expires_at,
-                subscription: pending.method == SUBSCRIPTIONS_LISTEN,
-                retain_late_response_diagnostic: false,
-            },
-        );
-        let cancellation = (pending.method != INITIALIZE)
-            .then(|| cancellation_control_message_for_era(state.result_peer_era, &self.request_id))
-            .transpose()
-            .ok()
-            .flatten();
-        state.retain_terminal(
-            key.clone(),
-            ExecutionTerminalRecord {
-                terminal_state: ExecutionTerminalState::Cancelled,
-                terminal_reason: ExecutionTerminalReason::CallerDropped,
-                final_delivered: false,
-                cancellation_committed: true,
-                cancellation_transport_attempts: 0,
-                local_cancellation_event: true,
-                waiter_release: true,
-                tombstone: true,
-            },
-            ExecutionOutcome::Failure(McpError::request_cancelled()),
-        );
-        if state.cancellation_events.len() >= MAX_RETAINED_PEER_ACTIVITY {
-            let _ = state.cancellation_events.pop_front();
-        }
-        state.cancellation_events.push_back(CancellationRequested {
-            request_id: self.request_id.clone(),
-            reason: ExecutionTerminalReason::CallerDropped,
-        });
-        if let Some(message) = cancellation {
-            let _ = state.defer_cancellation(PendingCancellationControl {
-                request_id: self.request_id.clone(),
-                generation: self.generation,
-                message,
-            });
-        }
-        state.release_terminal(&key);
     }
 }
 
@@ -9169,6 +9143,65 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_external_line_needs_flush_before_cancellation() {
+        let cx = Cx::for_testing();
+        for contended in [false, true] {
+            for (written, flushed) in [(false, false), (true, false), (true, true)] {
+                let executor = external_executor();
+                let mut line = None;
+                let mut owner = executor
+                    .prepare_external(
+                        &cx,
+                        &McpRequestCancellation::new(),
+                        request(17),
+                        ExternalExecutionPolicy::Request(RequestTimeoutPolicy::default()),
+                        |message| {
+                            line = Some(message.clone());
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+                    .break_value()
+                    .unwrap();
+                if written {
+                    executor.external_frame_written(&line.unwrap(), false);
+                }
+                if flushed {
+                    executor.confirm_external_commit(&mut owner).unwrap();
+                }
+                let guard = contended.then(|| executor.state.borrow_mut());
+                drop(owner);
+                drop(guard);
+                assert_eq!(executor.has_external_controls(&cx).unwrap(), flushed);
+                assert!(executor.pending_records().is_empty());
+                assert!(executor.terminal_records().is_empty());
+                assert_eq!(executor.state.borrow().tombstones.len(), usize::from(flushed));
+                let events = executor.take_cancellation_events();
+                if flushed {
+                    assert_eq!(
+                        events,
+                        vec![CancellationRequested {
+                            request_id: RequestId::Number(17),
+                            reason: ExecutionTerminalReason::CallerDropped,
+                        }]
+                    );
+                    let control = executor.next_external_control().unwrap().unwrap();
+                    let JsonRpcMessage::Request(message) = control.message() else {
+                        panic!("a committed request must emit cancellation on drop");
+                    };
+                    assert!(message.is_notification());
+                    assert_eq!(message.method, "notifications/cancelled");
+                    assert_eq!(message.params.as_ref().unwrap()["requestId"], 17);
+                    executor.confirm_external_control(control).unwrap();
+                } else {
+                    assert!(events.is_empty());
+                }
+                assert!(executor.next_external_control().unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn external_reverse_rejection_retains_unsent_control_and_precedes_application_admission() {
         let cx = Cx::for_testing();
         let cancellation = McpRequestCancellation::new();
@@ -10586,7 +10619,7 @@ mod tests {
             )
         }
 
-        fn assert_request(actual: JsonRpcMessage, expected: JsonRpcRequest) {
+        pub(super) fn assert_request(actual: JsonRpcMessage, expected: JsonRpcRequest) {
             let JsonRpcMessage::Request(actual) = actual else {
                 panic!("the peer must receive a request or notification");
             };
@@ -10640,7 +10673,7 @@ mod tests {
             assert_eq!(executor.state.borrow().next_generation, 2);
         }
 
-        fn assert_memory_empty(peer: &mut MemoryTransport, cx: &Cx) {
+        pub(super) fn assert_memory_empty(peer: &mut MemoryTransport, cx: &Cx) {
             let mut receive = pin!(peer.recv_async(cx));
             assert!(
                 receive
@@ -10651,7 +10684,7 @@ mod tests {
             );
         }
 
-        fn take_queued(peer: &mut MemoryTransport, cx: &Cx) -> JsonRpcMessage {
+        pub(super) fn take_queued(peer: &mut MemoryTransport, cx: &Cx) -> JsonRpcMessage {
             let mut receive = pin!(peer.recv_async(cx));
             let std::task::Poll::Ready(Ok(message)) = receive
                 .as_mut()
@@ -10662,7 +10695,7 @@ mod tests {
             message
         }
 
-        fn assert_cancellation(peer: &mut MemoryTransport, cx: &Cx, id: i64) {
+        pub(super) fn assert_cancellation(peer: &mut MemoryTransport, cx: &Cx, id: i64) {
             let JsonRpcMessage::Request(control) = take_queued(peer, cx) else {
                 panic!("expected one cancellation notification");
             };
@@ -10731,6 +10764,107 @@ mod tests {
                     let reply = executor.try_take_response(&mut sibling).unwrap();
                     assert_eq!(reply, Some(complete(2)));
                 }
+                assert!(executor.terminal_records().is_empty());
+            }
+        }
+
+        #[test]
+        fn explicit_cancel_disconnect_preserves_elapsed_siblings() {
+            let cx = Cx::for_testing();
+            for elapsed in [None, Some("idle"), Some("absolute")] {
+                let (transport, mut peer) = create_memory_transport_pair_with_capacity(3);
+                let executor = RequestExecutor::new(transport);
+                let mut cancelled = executor.execute(&cx, request(1)).unwrap();
+                let mut timed = executor.execute(&cx, request(2)).unwrap();
+                let mut live = executor.execute(&cx, request(3)).unwrap();
+                for id in 1..=3 {
+                    assert_request(take_queued(&mut peer, &cx), request(id));
+                }
+                if let Some(source) = elapsed {
+                    let key = timed.request_id().correlation_key().unwrap();
+                    let mut state = executor.state.borrow_mut();
+                    let record = &mut state.pending.get_mut(&key).unwrap().record;
+                    record.idle_deadline = Instant::now();
+                    if source == "absolute" {
+                        record.absolute_deadline = record.idle_deadline;
+                    }
+                }
+                peer.close(&cx).unwrap();
+                let loss = executor.cancel(&cx, &mut cancelled).unwrap_err();
+                assert_eq!(
+                    cancelled.terminal_reason(),
+                    Some(ExecutionTerminalReason::CallerCancelled)
+                );
+                let error = executor.try_take_response(&mut cancelled).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert!(error.data.is_none());
+                assert_eq!(
+                    live.terminal_reason(),
+                    Some(ExecutionTerminalReason::ConnectionLost)
+                );
+                let sibling = executor.try_take_response(&mut live).unwrap_err();
+                assert_eq!(sibling.message, loss.message);
+                let other = executor.try_take_response(&mut timed).unwrap_err();
+                if let Some(source) = elapsed {
+                    assert_eq!(other.code, McpErrorCode::RequestCancelled);
+                    assert_eq!(other.data, Some(serde_json::json!({"timeoutSource": source})));
+                } else {
+                    assert_eq!(other.message, loss.message);
+                }
+                assert_eq!(executor.state.borrow().deferred_control_count(), 0);
+                assert!(executor.terminal_records().is_empty());
+            }
+        }
+
+        #[test]
+        fn explicit_cancel_does_not_flush_older_controls_or_send_for_siblings() {
+            let cx = Cx::for_testing();
+            for queued in [false, true] {
+                let (transport, mut peer) = create_memory_transport_pair_with_capacity(4);
+                let executor =
+                    RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+                let mut first = executor.execute(&cx, request(1)).unwrap();
+                let mut second = executor.execute(&cx, request(2)).unwrap();
+                let mut timed = executor.execute(&cx, request(3)).unwrap();
+                let mut live = executor.execute(&cx, request(4)).unwrap();
+                for id in 1..=4 {
+                    assert_request(take_queued(&mut peer, &cx), request(id));
+                }
+                let stopped = Cx::for_testing();
+                stopped.set_cancel_requested(true);
+                let service = if queued { &stopped } else { &cx };
+                executor.cancel(service, &mut first).unwrap();
+                if !queued {
+                    assert_cancellation(&mut peer, &cx, 1);
+                }
+                {
+                    let key = timed.request_id().correlation_key().unwrap();
+                    let mut state = executor.state.borrow_mut();
+                    state.pending.get_mut(&key).unwrap().record.idle_deadline = Instant::now();
+                }
+                executor.cancel(&cx, &mut second).unwrap();
+                if !queued {
+                    assert_cancellation(&mut peer, &cx, 2);
+                }
+                assert_memory_empty(&mut peer, &cx);
+                executor.poll_timeouts_at(&cx, Instant::now()).unwrap();
+                if queued {
+                    assert_cancellation(&mut peer, &cx, 1);
+                    assert_cancellation(&mut peer, &cx, 2);
+                }
+                assert_cancellation(&mut peer, &cx, 3);
+                assert_memory_empty(&mut peer, &cx);
+                for owner in [&mut first, &mut second] {
+                    let error = executor.try_take_response(owner).unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    assert!(error.data.is_none());
+                }
+                let timeout = executor.try_take_response(&mut timed).unwrap_err();
+                assert_eq!(timeout.data, Some(serde_json::json!({"timeoutSource": "idle"})));
+                peer.send(&cx, &JsonRpcMessage::Response(complete(4)))
+                    .unwrap();
+                assert_eq!(executor.wait(&cx, &mut live).unwrap(), complete(4));
+                assert_memory_empty(&mut peer, &cx);
                 assert!(executor.terminal_records().is_empty());
             }
         }
@@ -12105,6 +12239,9 @@ mod tests {
     }
 
     mod receive_interruption {
+        use super::send_admission::{
+            assert_cancellation, assert_memory_empty, assert_request, take_queued,
+        };
         use super::*;
         use fastmcp_transport::{
             ClientTransportRecvHalf, MemoryRecvHalf, MemorySendHalf, TransportRecvHalf,
@@ -12119,12 +12256,14 @@ mod tests {
             receiver: MemoryRecvHalf,
             sender: MemorySendHalf,
             cancel_on_receive: Option<Cx>,
+            drop_on_receive: Option<RequestExecution<Self>>,
             receive_attempts: usize,
         }
 
         impl MemoryReceiveProbe {
             fn begin_receive(&mut self, cx: &Cx) {
                 self.receive_attempts += 1;
+                drop(self.drop_on_receive.take());
                 if let Some(cancel) = self.cancel_on_receive.take() {
                     assert!(
                         cx.checkpoint().is_ok(),
@@ -12172,6 +12311,7 @@ mod tests {
                     receiver,
                     sender,
                     cancel_on_receive: Some(cx.clone()),
+                    drop_on_receive: None,
                     receive_attempts: 0,
                 },
                 era,
@@ -12189,6 +12329,143 @@ mod tests {
                     "isError": false,
                 }),
             )
+        }
+
+        #[test]
+        fn owner_dropped_during_receive_cannot_retain_a_late_final() {
+            for retain_source in [false, true] {
+                for abandon in [false, true] {
+                    let cx = Cx::for_testing();
+                    let (executor, mut peer) =
+                        memory_executor(&cx, ResultPeerEra::Modern, retain_source);
+                    let mut first = Some(executor.execute(&cx, request(41)).unwrap());
+                    let mut sibling = executor.execute(&cx, request(42)).unwrap();
+                    for id in [41, 42] {
+                        assert_request(take_queued(&mut peer, &cx), request(id));
+                    }
+                    let final_frame = complete(41, "first");
+                    peer.send(&cx, &final_frame).unwrap();
+                    peer.send(&cx, &complete(42, "sibling")).unwrap();
+                    {
+                        let mut state = executor.state.borrow_mut();
+                        state.transport.cancel_on_receive = None;
+                        if abandon {
+                            state.transport.drop_on_receive = first.take();
+                        }
+                    }
+                    executor.drive(&cx).unwrap();
+                    assert_eq!(executor.state.borrow().transport.receive_attempts, 1);
+                    assert!(executor.take_uncorrelated_responses().is_empty());
+                    let events = executor.take_cancellation_events();
+                    if let Some(mut first) = first {
+                        let JsonRpcMessage::Response(expected) = final_frame else {
+                            unreachable!();
+                        };
+                        let actual = executor.try_take_response(&mut first).unwrap();
+                        assert_eq!(actual, Some(expected));
+                        assert!(events.is_empty());
+                    } else {
+                        assert_eq!(
+                            events,
+                            vec![CancellationRequested {
+                                request_id: RequestId::Number(41),
+                                reason: ExecutionTerminalReason::CallerDropped,
+                            }]
+                        );
+                        assert_cancellation(&mut peer, &cx, 41);
+                    }
+                    assert!(executor.terminal_records().is_empty());
+                    assert!(executor.state.borrow().completed.is_empty());
+                    let JsonRpcMessage::Response(expected) = complete(42, "sibling") else {
+                        unreachable!();
+                    };
+                    assert_eq!(executor.wait(&cx, &mut sibling).unwrap(), expected);
+                    assert!(executor.terminal_error().is_none());
+                    assert_memory_empty(&mut peer, &cx);
+                }
+            }
+        }
+
+        #[test]
+        fn owner_dropped_during_receive_does_not_survive_a_disconnect() {
+            for retain_source in [false, true] {
+                let cx = Cx::for_testing();
+                let (executor, mut peer) =
+                    memory_executor(&cx, ResultPeerEra::Modern, retain_source);
+                let first = executor.execute(&cx, request(41)).unwrap();
+                let mut sibling = executor.execute(&cx, request(42)).unwrap();
+                for id in [41, 42] {
+                    assert_request(take_queued(&mut peer, &cx), request(id));
+                }
+                peer.close(&cx).unwrap();
+                {
+                    let mut state = executor.state.borrow_mut();
+                    state.transport.cancel_on_receive = None;
+                    state.transport.drop_on_receive = Some(first);
+                }
+                let loss = executor.drive(&cx).unwrap_err();
+                assert_eq!(
+                    executor.take_cancellation_events(),
+                    vec![CancellationRequested {
+                        request_id: RequestId::Number(41),
+                        reason: ExecutionTerminalReason::CallerDropped,
+                    }]
+                );
+                assert_eq!(
+                    sibling.terminal_reason(),
+                    Some(ExecutionTerminalReason::ConnectionLost)
+                );
+                let error = executor.try_take_response(&mut sibling).unwrap_err();
+                assert_eq!(error.message, loss.message);
+                assert!(executor.terminal_records().is_empty());
+                let state = executor.state.borrow();
+                assert_eq!(state.transport.receive_attempts, 1);
+                assert!(state.completed.is_empty());
+                assert_eq!(state.deferred_control_count(), 0);
+            }
+        }
+
+        #[test]
+        fn terminal_fanout_releases_unobserved_drops_without_writing() {
+            for stop in [false, true] {
+                for contended in [false, true] {
+                    let cx = Cx::for_testing();
+                    let (transport, mut peer) =
+                        fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+                    let executor = RequestExecutor::new(transport);
+                    let first = executor.execute(&cx, request(41)).unwrap();
+                    let mut sibling = executor.execute(&cx, request(42)).unwrap();
+                    for id in [41, 42] {
+                        assert_request(take_queued(&mut peer, &cx), request(id));
+                    }
+                    let guard = contended.then(|| executor.state.borrow_mut());
+                    drop(first);
+                    drop(guard);
+                    let error = McpError::internal_error("first disconnect");
+                    if stop {
+                        executor.stop_connection(error.clone());
+                    } else {
+                        executor.fail_connection(error.clone());
+                    }
+                    executor.fail_connection(McpError::internal_error("second disconnect"));
+                    assert_eq!(
+                        executor.take_cancellation_events(),
+                        vec![CancellationRequested {
+                            request_id: RequestId::Number(41),
+                            reason: ExecutionTerminalReason::CallerDropped,
+                        }]
+                    );
+                    let failure = executor.try_take_response(&mut sibling).unwrap_err();
+                    assert_eq!(failure.message, error.message);
+                    assert!(executor.terminal_records().is_empty());
+                    assert_memory_empty(&mut peer, &cx);
+                    let state = executor.state.borrow();
+                    assert!(state.completed.is_empty());
+                    assert!(state.terminal_expirations.is_empty());
+                    assert!(state.tombstones.is_empty());
+                    assert_eq!(state.deferred_control_count(), 0);
+                }
+            }
         }
 
         #[test]
