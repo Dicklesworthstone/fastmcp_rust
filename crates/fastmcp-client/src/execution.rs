@@ -15351,6 +15351,143 @@ mod tests {
 
     #[test]
     #[cfg(feature = "tasks")]
+    fn incremental_task_delivery_releases_only_one_slot_and_honors_failures() {
+        use StdioTaskSubscriptionEvent::{Acknowledged, Notification, Terminal};
+        use send_admission::{assert_cancellation, assert_memory_empty, assert_request, take_queued};
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for overflow in [false, true] {
+            let (transport, mut peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut listener = queued_task_listener(&executor, &cx, &task_id);
+            assert_request(
+                take_queued(&mut peer, &cx),
+                tasks_subscription_request(73, &task_id),
+            );
+            let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+            let one = bytes.load(Ordering::Acquire);
+            let limit = MAX_TASK_SUBSCRIPTION_QUEUED_EVENTS;
+            let event = || source_frame(tasks_status_notification(73, &task_id));
+            for _ in 1..limit {
+                executor.drive_frame(&cx, event()).unwrap();
+            }
+            let mut next = || executor.try_take_task_subscription_event(&mut listener);
+            assert!(matches!(next().unwrap(), Some(Acknowledged(_))));
+            assert_eq!(bytes.load(Ordering::Acquire), one * limit);
+            assert!(matches!(next().unwrap(), Some(Notification(_))));
+            assert_eq!(bytes.load(Ordering::Acquire), one * (limit - 1));
+            executor.drive_frame(&cx, event()).unwrap();
+            assert_eq!(bytes.load(Ordering::Acquire), one * limit);
+            if overflow {
+                executor.drive_frame(&cx, event()).unwrap();
+                assert_eq!(bytes.load(Ordering::Acquire), 0);
+                let error = next().unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.message, "Tasks subscription event queue is full");
+                assert_cancellation(&mut peer, &cx, 73);
+            } else {
+                let events = executor
+                    .take_tasks_subscription_notifications(&listener)
+                    .unwrap();
+                assert_eq!(events.len(), limit);
+                assert_eq!(bytes.load(Ordering::Acquire), 0);
+                assert!(
+                    executor
+                        .try_take_task_subscription_event(&mut listener)
+                        .unwrap()
+                        .is_none()
+                );
+                executor
+                    .drive_frame(&cx, source_frame(task_listener_completion(73, 73)))
+                    .unwrap();
+                assert!(matches!(
+                    executor.try_take_task_subscription_event(&mut listener),
+                    Ok(Some(Terminal))
+                ));
+            }
+            assert!(listener.is_completed());
+            assert!(executor.terminal_error().is_none());
+            assert_memory_empty(&mut peer, &cx);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn incremental_task_delivery_respects_generation_expiry_and_foreign_owners() {
+        use StdioTaskSubscriptionEvent::{Acknowledged, Notification};
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        let other_id = TaskId::parse("task-74").unwrap();
+        let (transport, _peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let (other_transport, _other_peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let other = RequestExecutor::with_protocol_era(other_transport, ProtocolEra::Modern2026);
+        let mut listener = queued_task_listener(&executor, &cx, &task_id);
+        let mut foreign = queued_task_listener(&other, &cx, &other_id);
+        let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+        let retained = bytes.load(Ordering::Acquire);
+        assert!(retained > 0);
+        assert_eq!(listener.generation(), foreign.generation());
+        let error = other
+            .try_take_task_subscription_event(&mut listener)
+            .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidParams);
+        for (owner, handle, expected) in [
+            (&executor, &mut listener, &task_id),
+            (&other, &mut foreign, &other_id),
+        ] {
+            let ack = owner.try_take_task_subscription_event(handle).unwrap();
+            assert!(matches!(ack, Some(Acknowledged(filter))
+                if task_subscription_ids(&filter).unwrap() == Some(vec![expected.clone()])));
+        }
+        assert_eq!(bytes.load(Ordering::Acquire), retained);
+        executor
+            .drive_frame(&cx, source_frame(task_listener_completion(73, 73)))
+            .unwrap();
+        let key = (RequestId::Number(73), listener.generation());
+        let correlation = key.0.correlation_key().unwrap();
+        {
+            let mut state = executor.state.borrow_mut();
+            state.terminal_retention.get_mut(&key).unwrap().expires_at = Instant::now();
+        }
+        let expired = executor
+            .try_take_task_subscription_event(&mut listener)
+            .unwrap_err();
+        assert_eq!(expired.code, McpErrorCode::InternalError);
+        assert!(expired.message.contains("terminal result expired"));
+        assert_eq!(bytes.load(Ordering::Acquire), 0);
+
+        executor
+            .state
+            .borrow_mut()
+            .tombstones
+            .get_mut(&correlation)
+            .unwrap()
+            .expires_at = Instant::now();
+        let mut replacement = queued_task_listener(&executor, &cx, &other_id);
+        assert_ne!(listener.generation(), replacement.generation());
+        let stale = executor
+            .try_take_task_subscription_event(&mut listener)
+            .unwrap_err();
+        assert_eq!(stale.message, expired.message);
+        drop(listener);
+        assert!(matches!(
+            executor.try_take_task_subscription_event(&mut replacement),
+            Ok(Some(Acknowledged(_)))
+        ));
+        let update = executor.try_take_task_subscription_event(&mut replacement);
+        assert!(matches!(update, Ok(Some(Notification(event)))
+            if event.params.task.base().task_id == other_id));
+        assert_eq!(bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
     fn completed_task_listener_survives_sibling_disconnect_and_releases_events() {
         let cx = Cx::for_testing();
         let task_id = TaskId::parse("task-73").unwrap();
