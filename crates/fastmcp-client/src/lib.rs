@@ -32150,6 +32150,36 @@ impl Client {
         }
     }
 
+    /// A failed cancellation write settles the connection for its siblings.
+    /// Deliver an already selected listener failure on this same poll, then
+    /// release its slot. Keep connection loss available for supervised recovery
+    /// and leave explicit cancellation failures with their existing owner.
+    fn finish_listener_turn<T>(
+        turn: McpResult<()>,
+        listener: &mut Option<T>,
+        request: impl FnOnce(&T) -> &StdioRequestExecution,
+    ) -> McpResult<()> {
+        let Err(failure) = turn else {
+            return Ok(());
+        };
+        if let Some(owner) = listener.as_ref() {
+            let execution = &request(owner).execution;
+            if matches!(
+                execution.terminal_reason(),
+                Some(
+                    ExecutionTerminalReason::IdleTimeout
+                        | ExecutionTerminalReason::AbsoluteTimeout
+                        | ExecutionTerminalReason::PeerProtocol
+                )
+            ) && let Some(error) = execution.terminal_error()
+            {
+                *listener = None;
+                return Err(error);
+            }
+        }
+        Err(failure)
+    }
+
     /// Takes a ready catalog listener event, or drives one bounded stdio
     /// receive turn. `None` means the bound elapsed without an event so a
     /// proxy route can drop its mutex.
@@ -32183,19 +32213,23 @@ impl Client {
             return Err(McpError::request_cancelled());
         }
         if let Some(executor) = &self.multiplexed_executor {
-            executor
+            let service = executor
                 .service(&self.cx)
-                .map_err(|error| self.terminate_connection(error))?;
+                .map_err(|error| self.terminate_connection(error));
+            Self::finish_listener_turn(service, &mut self.live_catalog_subscription, |s| {
+                &s.execution
+            })?;
         }
         self.harvest_live_catalog_subscription_notifications()?;
         let ready = self.take_ready_catalog_subscription_event(preserve_connection_loss);
         if let Some(event) = self.finish_stdio_poll(ready)? {
             return Ok(Some(event));
         }
-        self.drive_multiplexed_stdio_until(
+        let drive = self.drive_multiplexed_stdio_until(
             &self.cx.clone(),
             Some(Instant::now() + STDIO_CATALOG_LISTEN_RECEIVE_BOUND),
-        )?;
+        );
+        Self::finish_listener_turn(drive, &mut self.live_catalog_subscription, |s| &s.execution)?;
         if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
             self.cancel_live_catalog_subscription(&self.cx.clone())?;
             return Err(McpError::request_cancelled());
@@ -32442,18 +32476,22 @@ impl Client {
             return Err(McpError::request_cancelled());
         }
         if let Some(executor) = &self.multiplexed_executor {
-            executor
+            let service = executor
                 .service(&self.cx)
-                .map_err(|error| self.terminate_connection(error))?;
+                .map_err(|error| self.terminate_connection(error));
+            Self::finish_listener_turn(service, &mut self.live_task_subscription, |s| {
+                &s.execution
+            })?;
         }
         let ready = self.take_ready_final_task_subscription_event();
         if let Some(event) = self.finish_stdio_poll(ready)? {
             return Ok(Some(event));
         }
-        self.drive_multiplexed_stdio_until(
+        let drive = self.drive_multiplexed_stdio_until(
             &self.cx.clone(),
             Some(Instant::now() + STDIO_TASK_LISTEN_RECEIVE_BOUND),
-        )?;
+        );
+        Self::finish_listener_turn(drive, &mut self.live_task_subscription, |s| &s.execution)?;
         if cancellation.is_cancel_requested() || cx.checkpoint().is_err() {
             self.cancel_live_final_task_subscription(&self.cx.clone())?;
             return Err(McpError::request_cancelled());
@@ -87137,6 +87175,96 @@ exec sleep 5
     fn client_subscription_rejects_unacknowledged_events() {
         for tasks in [false, true] {
             client_subscription_probe(tasks, "bad-filter");
+        }
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn stdio_listener_timeout_keeps_its_cause_across_control_disconnect() {
+        // Close stdin before acknowledging so a failed write is guaranteed
+        // while stdout stays open. The healthy peer requires exactly one
+        // cancellation before accepting a new request.
+        let script = r#"
+IFS= read -r first || exit 90
+case "$first" in *server/discover*) ;; *) exit 91;; esac
+printf '%s\n' "$1"
+IFS= read -r listen || exit 92
+case "$listen" in *subscriptions/listen*'"id":2'*) ;; *) exit 93;; esac
+if [ "$3" = closed ]; then exec 0<&-; fi
+printf '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2},"notifications":%s}}\n' "$2"
+if [ "$3" = closed ]; then exec sleep 10; fi
+IFS= read -r cancel || exit 94
+case "$cancel" in *notifications/cancelled*'"requestId":2'*) ;; *) exit 95;; esac
+IFS= read -r list || exit 96
+case "$list" in *'"method":"tools/list"'*'"id":3'*) ;; *) exit 97;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"private"}}'
+"#;
+        let discovery = modern_tasks_discovery_response("idle-listener", serde_json::json!({}));
+        let idle = Duration::from_millis(250);
+        let policy = SubscriptionTimeoutPolicy::new(idle, Duration::from_secs(5)).unwrap();
+        for tasks in [false, true] {
+            let mut filter = SubscriptionFilter::default();
+            if tasks {
+                fastmcp_protocol::set_task_subscription_ids(
+                    &mut filter,
+                    vec![FinalTaskId::parse("task-idle").unwrap()],
+                )
+                .unwrap();
+            } else {
+                filter.tools_list_changed = Some(true);
+            }
+            let accepted = serde_json::to_string(&filter).unwrap();
+            for mode in ["open", "closed"] {
+                let cx = Cx::for_request();
+                let cancellation = McpRequestCancellation::new();
+                let mut client = Client::stdio_with_protocol_plan_with_cx(
+                    cx.clone(),
+                    "sh",
+                    &["-c", script, "listener", &discovery, &accepted, mode],
+                    ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+                )
+                .unwrap();
+                if tasks {
+                    client
+                        .open_final_task_subscription_listener_with_timeout_policy(
+                            filter.clone(),
+                            policy,
+                        )
+                        .unwrap();
+                } else {
+                    client
+                        .open_subscriptions_listener_with_timeout_policy(filter.clone(), policy)
+                        .unwrap();
+                }
+                let next = |client: &mut Client| -> McpResult<bool> {
+                    if tasks {
+                        Ok(matches!(
+                            client.next_final_task_subscription_event(&cx, &cancellation)?,
+                            StdioTaskSubscriptionEvent::Acknowledged(actual) if actual == filter
+                        ))
+                    } else {
+                        Ok(matches!(
+                            client.next_subscription_event(&cx, &cancellation)?,
+                            StdioSubscriptionEvent::Acknowledged(actual) if actual == filter
+                        ))
+                    }
+                };
+                assert!(next(&mut client).unwrap());
+                let timeout = next(&mut client).unwrap_err();
+                assert_eq!(timeout.code, McpErrorCode::RequestCancelled);
+                assert_eq!(timeout.data, Some(serde_json::json!({"timeoutSource": "idle"})));
+                assert!(client.live_task_subscription.is_none());
+                assert!(client.live_catalog_subscription.is_none());
+                let retired = next(&mut client).unwrap_err();
+                assert_eq!(retired.code, McpErrorCode::InvalidRequest);
+                if mode == "closed" {
+                    assert!(client.transport_is_closed());
+                    assert!(client.child_cleanup_complete());
+                } else {
+                    assert!(client.list_tools().unwrap().is_empty());
+                    client.close().unwrap();
+                }
+            }
         }
     }
 

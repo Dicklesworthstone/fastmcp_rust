@@ -4258,8 +4258,11 @@ where
         }
         let owned_request_id = active.request_id.clone();
         let turn = ExecutionTurn::new(cx);
-        if !state.has_external_writer() && state.deferred_control_count() != 0 {
-            self.flush_deferred_cancellations_locked(&turn, &mut state)?;
+        if !state.has_external_writer() {
+            // Validate the reverse capability first. A live reply shares
+            // egress with ordinary requests and must not overtake their
+            // cancellation controls, including drops missed under contention.
+            self.service_pending_locked(&turn, &mut state, None)?;
             self.finish_control_turn_locked(&turn, &mut state)?;
         }
         // A custom transport may never checkpoint the caller itself.
@@ -4413,12 +4416,22 @@ where
         }) {
             return Ok(());
         }
-        self.cancel_pending_locked(cx, state, &owner.0, ExecutionTerminalReason::PeerProtocol)?;
+        // The listener owns the protocol error even if the cleanup write
+        // fails the connection. Publish it before any fallible transport I/O.
+        let control = self.select_pending_cancellation_locked(
+            state,
+            &owner.0,
+            ExecutionTerminalReason::PeerProtocol,
+            true,
+        )?;
         if let Some(outcome) = state.completed.get_mut(owner) {
             *outcome = ExecutionOutcome::Failure(error);
         }
         if let Some(record) = state.terminal_records.get_mut(owner) {
             record.terminal_state = ExecutionTerminalState::Failed;
+        }
+        if let Some(control) = control {
+            self.send_cancellation_control_locked(cx, state, control)?;
         }
         Ok(())
     }
@@ -4530,9 +4543,11 @@ where
         if state.shutdown {
             return state.shutdown_error.clone().map_or(Ok(()), Err);
         }
+        // Preserve stops already due at shutdown entry. Time spent tearing
+        // down the connection is outside the response-wait budget.
         let mut cleanup_error = self
-            .flush_deferred_cancellations_locked(cx, &mut state)
-            .and_then(|()| self.finish_control_turn_locked(cx, &mut state))
+            .service_pending_locked(cx, &mut state, Some(Instant::now()))
+            .and_then(|_| self.finish_control_turn_locked(cx, &mut state))
             .err();
         state.shutdown = true;
         let request_ids = state
@@ -4677,8 +4692,8 @@ where
         }
     }
 
-    // Cancellation service runs first, before expiring origins and electing
-    // any new controls. A refused head must stay ahead of application I/O.
+    // Pending owners and their cancellations have already been serviced.
+    // A refused head must stay ahead of application I/O.
     fn finish_control_turn_locked(
         &self,
         cx: &ExecutionTurn<'_>,
@@ -10657,6 +10672,70 @@ mod tests {
         }
 
         #[test]
+        #[cfg(feature = "tasks")]
+        fn task_listener_overflow_keeps_protocol_failure_across_control_disconnect() {
+            let cx = Cx::for_testing();
+            let task = TaskId::parse("task-overflow").unwrap();
+            for disconnect in [false, true] {
+                let (transport, mut peer) = create_memory_transport_pair_with_capacity(2);
+                let executor =
+                    RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+                let listen = tasks_subscription_request(1, &task);
+                let mut listener = executor
+                    .execute_tasks_subscription(&cx, listen.clone())
+                    .unwrap();
+                let mut sibling = executor.execute(&cx, request(2)).unwrap();
+                assert_request(take_queued(&mut peer, &cx), listen);
+                assert_request(take_queued(&mut peer, &cx), request(2));
+                let ack = tasks_subscription_acknowledgement(1, &task);
+                executor.drive_frame(&cx, source_frame(ack)).unwrap();
+                let event = || source_frame(tasks_status_notification(1, &task));
+                for _ in 0..MAX_TASK_SUBSCRIPTION_QUEUED_EVENTS {
+                    executor.drive_frame(&cx, event()).unwrap();
+                }
+                let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+                assert!(bytes.load(Ordering::Acquire) > 0);
+                assert!(listener.terminal_reason().is_none());
+                if disconnect {
+                    peer.close(&cx).unwrap();
+                }
+                let overflow = executor.drive_frame(&cx, event());
+                assert_eq!(bytes.load(Ordering::Acquire), 0);
+                let terminal = executor
+                    .terminal_records()
+                    .into_iter()
+                    .find(|record| record.terminal_reason == ExecutionTerminalReason::PeerProtocol)
+                    .unwrap();
+                assert_eq!(terminal.terminal_state, ExecutionTerminalState::Failed);
+                assert_eq!(terminal.cancellation_transport_attempts, 1);
+                let error = executor
+                    .try_take_tasks_subscription_terminal(&mut listener)
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.message, "Tasks subscription event queue is full");
+                if disconnect {
+                    let loss = overflow.unwrap_err();
+                    assert_eq!(
+                        sibling.terminal_reason(),
+                        Some(ExecutionTerminalReason::ConnectionLost)
+                    );
+                    let error = executor.try_take_response(&mut sibling).unwrap_err();
+                    assert_eq!(error.message, loss.message);
+                } else {
+                    overflow.unwrap();
+                    assert_cancellation(&mut peer, &cx, 1);
+                    assert_memory_empty(&mut peer, &cx);
+                    executor
+                        .drive_frame(&cx, source_frame(JsonRpcMessage::Response(complete(2))))
+                        .unwrap();
+                    let reply = executor.try_take_response(&mut sibling).unwrap();
+                    assert_eq!(reply, Some(complete(2)));
+                }
+                assert!(executor.terminal_records().is_empty());
+            }
+        }
+
+        #[test]
         fn dropped_control_cannot_replace_an_elapsed_deadline() {
             let cx = Cx::for_testing();
             for contended in [false, true] {
@@ -10884,6 +10963,112 @@ mod tests {
             peer.send(&cx, &JsonRpcMessage::Response(complete(3)))
                 .unwrap();
             assert_eq!(executor.wait(&cx, &mut third).unwrap(), complete(3));
+        }
+
+        #[test]
+        fn reverse_reply_services_elapsed_owners_before_writing() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(1);
+            let executor = RequestExecutor::new(transport);
+            let mut timed = executor.execute(&cx, request(1)).unwrap();
+            assert_request(take_queued(&mut peer, &cx), request(1));
+            let abandoned = executor.execute(&cx, request(2)).unwrap();
+            assert_request(take_queued(&mut peer, &cx), request(2));
+            peer.send(&cx, &legacy_reverse_request(700)).unwrap();
+            executor.drive(&cx).unwrap();
+            let reverse = executor.take_reverse_requests().pop().unwrap();
+            {
+                let mut state = executor.state.borrow_mut();
+                let key = timed.request_id().correlation_key().unwrap();
+                state.pending.get_mut(&key).unwrap().record.idle_deadline = Instant::now();
+                // Leave the owner flag for the reply turn to discover.
+                drop(abandoned);
+                assert!(state.deferred_cancellations.is_empty());
+            }
+
+            // Even a matching wire ID on another connection grants no
+            // authority to flush controls or retire an owner here.
+            let (foreign_transport, mut foreign_peer) =
+                create_memory_transport_pair_with_capacity(1);
+            let foreign = RequestExecutor::new(foreign_transport);
+            foreign_peer.send(&cx, &legacy_reverse_request(700)).unwrap();
+            foreign.drive(&cx).unwrap();
+            let other = foreign.take_reverse_requests().pop().unwrap();
+            let reply = |owner| executor.respond_to_reverse_request(&cx, owner, Value::Null);
+            assert_eq!(reply(&other).unwrap_err().code, McpErrorCode::InvalidRequest);
+            assert!(timed.terminal_reason().is_none());
+            assert_memory_empty(&mut peer, &cx);
+
+            // Capacity one forces a retry for each preceding control.
+            for id in [2, 1] {
+                assert!(reply(&reverse).is_err());
+                assert!(reverse.cancellation().is_open());
+                assert!(executor.terminal_error().is_none());
+                assert_cancellation(&mut peer, &cx, id);
+            }
+            reply(&reverse).unwrap();
+            assert!(!reverse.cancellation().is_open());
+            let JsonRpcMessage::Response(response) = take_queued(&mut peer, &cx) else {
+                panic!("the third turn must answer the reverse request");
+            };
+            assert_eq!(response.id, Some(RequestId::Number(700)));
+            assert!(reply(&reverse).is_err());
+            assert_memory_empty(&mut peer, &cx);
+            let timeout = executor.try_take_response(&mut timed).unwrap_err();
+            assert_eq!(timeout.data, Some(serde_json::json!({"timeoutSource": "idle"})));
+        }
+
+        #[test]
+        fn deferred_disconnect_preserves_elapsed_owners_on_reverse_reply_and_shutdown() {
+            let cx = Cx::for_testing();
+            for shutdown in [false, true] {
+                for elapsed in [false, true] {
+                    let (transport, mut peer) = create_memory_transport_pair_with_capacity(3);
+                    let executor = RequestExecutor::new(transport);
+                    let mut target = executor.execute(&cx, request(1)).unwrap();
+                    let mut sibling = executor.execute(&cx, request(2)).unwrap();
+                    let abandoned = executor.execute(&cx, request(3)).unwrap();
+                    for id in 1..=3 {
+                        assert_request(take_queued(&mut peer, &cx), request(id));
+                    }
+                    peer.send(&cx, &legacy_reverse_request(700)).unwrap();
+                    executor.drive(&cx).unwrap();
+                    let reverse = executor.take_reverse_requests().pop().unwrap();
+                    drop(abandoned);
+                    if elapsed {
+                        let key = target.request_id().correlation_key().unwrap();
+                        let mut state = executor.state.borrow_mut();
+                        let record = &mut state.pending.get_mut(&key).unwrap().record;
+                        record.absolute_deadline = Instant::now();
+                        record.idle_deadline = record.absolute_deadline;
+                    }
+                    peer.close(&cx).unwrap();
+                    let failure = if shutdown {
+                        let first = executor.shutdown(&cx).unwrap_err();
+                        assert_eq!(executor.shutdown(&cx).unwrap_err().message, first.message);
+                        first
+                    } else {
+                        executor
+                            .respond_to_reverse_request(&cx, &reverse, Value::Null)
+                            .unwrap_err()
+                    };
+                    assert!(!reverse.cancellation().is_open());
+                    assert_eq!(executor.state.borrow().deferred_control_count(), 0);
+                    let lost = executor.try_take_response(&mut sibling).unwrap_err();
+                    assert_eq!(lost.message, failure.message);
+                    let result = executor.try_take_response(&mut target).unwrap_err();
+                    if elapsed {
+                        assert_eq!(result.code, McpErrorCode::RequestCancelled);
+                        assert_eq!(
+                            result.data,
+                            Some(serde_json::json!({"timeoutSource": "absolute"}))
+                        );
+                    } else {
+                        assert_eq!(result.message, failure.message);
+                    }
+                    assert!(executor.terminal_records().is_empty());
+                }
+            }
         }
 
         #[test]

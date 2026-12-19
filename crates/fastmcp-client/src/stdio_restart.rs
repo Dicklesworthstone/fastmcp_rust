@@ -1639,6 +1639,9 @@ while IFS= read -r request; do
         *'"method":"subscriptions/listen"'*)
             printf '%s\n' listen >> "$SUPERVISION_LOG"
             printf 'listen-id:%s\n' "$request_id" >> "$SUPERVISION_LOG"
+            if [ "$SUPERVISION_MODE" = listen-exit ] && [ "$first_process" = yes ]; then
+                exit 23
+            fi
             accepted='{"toolsListChanged":true}'
             if [ "$first_process" = no ]; then
                 case "$SUPERVISION_MODE" in
@@ -3400,6 +3403,67 @@ done
                     assert_eq!(fixture.count("effect"), 1);
                     owner.close_with_cx(&cx).await.unwrap();
                 }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_expired_listener_survives_control_loss_without_restoration() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let fixture = Fixture::new();
+                let mut owner = fixture.connect(&cx, "listen-exit", quick_policy(2)).await;
+                let cancellation = McpRequestCancellation::new();
+                let executor = owner.client().multiplexed_stdio_executor().unwrap();
+                let mut sibling = executor
+                    .execute(
+                        &cx,
+                        "tools/call",
+                        Some(json!({"name": "held", "arguments": {}})),
+                    )
+                    .unwrap();
+                let bound = Duration::from_millis(1);
+                owner
+                    .open_subscriptions_listener(
+                        &cx,
+                        &cancellation,
+                        catalog_filter(),
+                        SubscriptionTimeoutPolicy::new(bound, bound).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let deadline = executor.next_pending_deadline().unwrap();
+                wait_for_exit(&mut owner, &cx).await;
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    asupersync::time::sleep(cx.now(), remaining).await;
+                }
+
+                // The first poll selects the deadline and hits the broken
+                // pipe. Only the sibling should observe an interrupted RPC.
+                let Err(StdioRestartError::Subscription(error)) = owner
+                    .next_subscription_event_with_cx(&cx, &cancellation)
+                    .await
+                else {
+                    panic!("the listener must report its own deadline");
+                };
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert_eq!(error.data, Some(json!({"timeoutSource": "absolute"})));
+                assert!(owner.client().live_catalog_subscription.is_none());
+                assert!(owner.catalog_subscription.is_none());
+                let loss = executor.try_take_response(&mut sibling).unwrap_err();
+                let interruption = StdioInterruptedRequest::from_error(&loss).unwrap();
+                assert_eq!(interruption.generation, 1);
+                assert!(owner.cleanly_settled());
+                assert_eq!(owner.restartable_exit().unwrap().code, Some(23));
+                let recovery = owner.recover(&cx, &cancellation).await.unwrap();
+                assert!(recovery.catalog_subscription.is_none());
+                assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                assert_eq!(fixture.count("listen"), 1);
+                assert_eq!(fixture.count("held"), 1);
+                assert_eq!(fixture.count("cancel"), 0);
+                owner.close_with_cx(&cx).await.unwrap();
             });
     }
 
