@@ -1010,6 +1010,14 @@ impl std::ops::Deref for ExecutionTurn<'_> {
     }
 }
 
+// Install method-specific routing state while the send still owns the
+// executor lock. A cloned reader can observe a reply as soon as it unlocks.
+enum ExecutionRegistration {
+    Extension(ClientExtensionResultAdmission),
+    #[cfg(feature = "tasks")]
+    TaskSubscription(SubscriptionFilter),
+}
+
 #[derive(Debug)]
 struct PendingExecution {
     record: PendingRequestRecord,
@@ -1365,10 +1373,53 @@ fn task_subscription_notification_bytes(
     Ok(counter.0)
 }
 
+type ExecutionOutcome = McpResult<Box<DecodedFinalResponse>>;
+
+// Remove the whole generation in one turn. A generic response consumer
+// discards unrequested events, while a Tasks waiter receives them with the
+// same terminal even if another driver closes the connection.
+struct TakenTerminal {
+    outcome: ExecutionOutcome,
+    stream: Vec<JsonRpcRequest>,
+    #[cfg(feature = "tasks")]
+    subscription: Option<TaskSubscription>,
+}
+
+#[cfg(feature = "tasks")]
+impl TakenTerminal {
+    fn into_task_subscription(
+        self,
+        request: &CoreRequest,
+    ) -> McpResult<(SubscriptionFilter, VecDeque<RetainedTaskNotification>)> {
+        let response = self.outcome?;
+        let subscription = self
+            .subscription
+            .ok_or_else(|| McpError::invalid_request("Tasks subscription state is unavailable"))?;
+        let decoded = match response.raw_result.as_deref() {
+            Some(source) => request.decode_response_result(&response.response, source),
+            None => request.decode_response(&response.response),
+        };
+        if !matches!(
+            decoded,
+            Ok(CoreResult::Final(FinalCoreResult::SubscriptionsListen { .. }))
+        ) {
+            return Err(McpError::invalid_request(
+                "Tasks subscription terminal result is not a matching subscriptions/listen completion",
+            ));
+        }
+        let accepted = subscription.accepted_filter.ok_or_else(|| {
+            McpError::invalid_request("Tasks subscription terminated before acknowledgement")
+        })?;
+        Ok((accepted, subscription.notifications))
+    }
+}
+
+// A handle can lose the try-lock in Drop after its request leaves pending.
+// Keep its generation's signal until the outcome is consumed or released.
 #[derive(Debug)]
-enum ExecutionOutcome {
-    Response(Box<DecodedFinalResponse>),
-    Failure(McpError),
+struct TerminalRetention {
+    expires_at: Instant,
+    owner_dropped: OwnerDropped,
 }
 
 /// One admitted JSON-RPC final response and its lossless result envelope.
@@ -1707,7 +1758,7 @@ struct ExecutorState<T> {
     stream_notifications: RequestStreams,
     uncorrelated_responses: PeerQueue<JsonRpcResponse>,
     terminal_records: HashMap<(RequestId, u64), ExecutionTerminalRecord>,
-    terminal_expirations: HashMap<(RequestId, u64), Instant>,
+    terminal_retention: HashMap<(RequestId, u64), TerminalRetention>,
     cancellation_events: VecDeque<CancellationRequested>,
     deferred_cancellations: VecDeque<PendingCancellationControl>,
     // Opposite-direction request IDs do not own a client execution. Keep
@@ -1952,33 +2003,50 @@ impl<T> ExecutorState<T> {
     fn retain_terminal(
         &mut self,
         key: (RequestId, u64),
+        owner_dropped: OwnerDropped,
         record: ExecutionTerminalRecord,
         outcome: ExecutionOutcome,
     ) {
         let now = Instant::now();
         let expires_at = now.checked_add(DEFAULT_TOMBSTONE_RETENTION).unwrap_or(now);
+        // Only a delivered response can carry events through a later wait.
+        // A failure keeps its diagnostic, never the owner's byte charges.
+        if outcome.is_err() {
+            self.release_request_events(&key);
+        }
         self.terminal_records.insert(key.clone(), record);
-        self.terminal_expirations.insert(key.clone(), expires_at);
+        self.terminal_retention.insert(
+            key.clone(),
+            TerminalRetention {
+                expires_at,
+                owner_dropped,
+            },
+        );
         self.completed.insert(key, outcome);
     }
 
     fn release_terminal(&mut self, key: &(RequestId, u64)) {
         self.completed.remove(key);
         self.terminal_records.remove(key);
-        self.terminal_expirations.remove(key);
+        self.terminal_retention.remove(key);
+        self.release_request_events(key);
+    }
+
+    fn release_request_events(&mut self, key: &(RequestId, u64)) {
+        self.stream_notifications.remove(key);
+        #[cfg(feature = "tasks")]
+        self.task_subscriptions.remove(key);
     }
 
     fn prune_retained_terminals(&mut self, now: Instant) {
-        let expired = self
-            .terminal_expirations
+        let released = self
+            .terminal_retention
             .iter()
-            .filter_map(|(key, expires_at)| (*expires_at <= now).then_some(key.clone()))
+            .filter(|(_, receipt)| receipt.expires_at <= now || receipt.owner_dropped.get())
+            .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
-        for key in expired {
+        for key in released {
             self.release_terminal(&key);
-            self.stream_notifications.remove(&key);
-            #[cfg(feature = "tasks")]
-            self.task_subscriptions.remove(&key);
         }
     }
 
@@ -2017,9 +2085,7 @@ impl<T> ExecutorState<T> {
             pending.record.request_id,
             pending.record.execution_generation,
         );
-        self.stream_notifications.remove(&key);
-        #[cfg(feature = "tasks")]
-        self.task_subscriptions.remove(&key);
+        self.release_request_events(&key);
         // A complete line can receive a reply during flush. Only a confirmed
         // flush authorizes a cancellation. The native write guard separately
         // fails the connection if the abandoned writer accepted bytes.
@@ -2061,8 +2127,7 @@ impl<T> ExecutorState<T> {
         self.terminal_disposition = Some(disposition);
         self.tombstones.clear();
         self.cancel_reverse_requests();
-        #[cfg(feature = "tasks")]
-        self.task_subscriptions.clear();
+        self.prune_retained_terminals(Instant::now());
         self.deferred_cancellations.clear();
         self.deferred_rejections.clear();
         let pending = std::mem::take(&mut self.pending);
@@ -2075,8 +2140,8 @@ impl<T> ExecutorState<T> {
                 pending.record.request_id,
                 pending.record.execution_generation,
             );
-            self.stream_notifications.remove(&key);
             if abandoned {
+                self.release_request_events(&key);
                 // A contended Drop left no waiter. As on the uncontended
                 // path, an unpublished reservation has no observer event.
                 if pending.record.send_committed {
@@ -2096,6 +2161,7 @@ impl<T> ExecutorState<T> {
             };
             self.retain_terminal(
                 key,
+                pending.owner_dropped,
                 ExecutionTerminalRecord {
                     terminal_state,
                     terminal_reason,
@@ -2108,7 +2174,7 @@ impl<T> ExecutorState<T> {
                     // correlation nor a deferred control may survive it.
                     tombstone: false,
                 },
-                ExecutionOutcome::Failure(outcome_error),
+                Err(outcome_error),
             );
         }
     }
@@ -2262,7 +2328,7 @@ where
                 stream_notifications: RequestStreams::default(),
                 uncorrelated_responses: PeerQueue::new(),
                 terminal_records: HashMap::new(),
-                terminal_expirations: HashMap::new(),
+                terminal_retention: HashMap::new(),
                 cancellation_events: VecDeque::new(),
                 deferred_cancellations: VecDeque::new(),
                 deferred_rejections: VecDeque::new(),
@@ -2464,7 +2530,7 @@ where
             request,
             timeout_policy,
             Some(cancellation.clone()),
-            admission,
+            admission.map(ExecutionRegistration::Extension),
             false,
             None,
             |_, _, message| stage(message).map_err(TransportSendError::Uncertain),
@@ -3027,7 +3093,7 @@ where
             request,
             ExecutionTimeoutPolicy::Request(timeout_policy),
             None,
-            Some(admission),
+            Some(ExecutionRegistration::Extension(admission)),
             None,
         )
     }
@@ -3050,28 +3116,16 @@ where
             request,
             ExecutionTimeoutPolicy::Request(timeout_policy),
             Some(cancellation),
-            Some(admission),
+            Some(ExecutionRegistration::Extension(admission)),
             None,
         )
-    }
-
-    /// Starts a modern listener with its own bounded idle and absolute lifetime.
-    ///
-    /// Valid acknowledgements and accepted subscription events may restart its
-    /// idle timer. Progress and unrelated traffic never extend a subscription.
-    #[cfg(any(feature = "tasks", test))]
-    pub(crate) fn execute_subscription_with_timeout_policy(
-        &self,
-        cx: &Cx,
-        request: Request,
-        timeout_policy: SubscriptionTimeoutPolicy,
-    ) -> McpResult<RequestExecution<T>> {
-        self.execute_subscription_with_retained_lifetime(cx, request, timeout_policy, None, None)
     }
 
     /// Re-establishes a listener without renewing its original authority.
     /// The owner supplies the original caller, token and send-commit deadline;
     /// a stopped lifetime is rejected before any application write.
+    /// Valid acknowledgements and accepted subscription events may restart its
+    /// idle timer. Progress and unrelated traffic never extend a subscription.
     pub(crate) fn execute_subscription_with_retained_lifetime(
         &self,
         cx: &Cx,
@@ -3112,7 +3166,7 @@ where
         request: Request,
         timeout_policy: ExecutionTimeoutPolicy,
         request_cancellation: Option<&McpRequestCancellation>,
-        extension_result: Option<ClientExtensionResultAdmission>,
+        registration: Option<ExecutionRegistration>,
         before_commit: Option<&dyn Fn() -> McpResult<()>>,
     ) -> McpResult<RequestExecution<T>> {
         if self.state.borrow().has_external_writer() {
@@ -3125,7 +3179,7 @@ where
             request,
             timeout_policy,
             request_cancellation.cloned(),
-            extension_result,
+            registration,
             true,
             before_commit,
             |transport, cx, message| transport.send_with_commit_status(cx, message),
@@ -3148,7 +3202,7 @@ where
             request,
             timeout_policy,
             request_cancellation,
-            extension_result,
+            extension_result.map(ExecutionRegistration::Extension),
             true,
             None,
             commit,
@@ -3161,7 +3215,7 @@ where
         request: Request,
         timeout_policy: ExecutionTimeoutPolicy,
         request_cancellation: Option<McpRequestCancellation>,
-        extension_result: Option<ClientExtensionResultAdmission>,
+        registration: Option<ExecutionRegistration>,
         send_committed: bool,
         before_commit: Option<&dyn Fn() -> McpResult<()>>,
         commit: impl FnOnce(&mut T, &Cx, &JsonRpcMessage) -> Result<(), TransportSendError>,
@@ -3313,6 +3367,23 @@ where
         });
         #[cfg(feature = "tasks")]
         let method = request.method.clone();
+        let extension_result = match registration {
+            Some(ExecutionRegistration::Extension(admission)) => Some(admission),
+            #[cfg(feature = "tasks")]
+            Some(ExecutionRegistration::TaskSubscription(requested_filter)) => {
+                state.task_subscriptions.insert(
+                    (request_id.clone(), generation),
+                    TaskSubscription {
+                        requested_filter,
+                        accepted_filter: None,
+                        notifications: VecDeque::new(),
+                        retained_bytes: 0,
+                    },
+                );
+                None
+            }
+            None => None,
+        };
         state.pending.insert(
             correlation_key.clone(),
             PendingExecution {
@@ -3446,18 +3517,19 @@ where
     ) -> McpResult<RequestExecution<T>> {
         self.require_modern_tasks_era()?;
         let requested_filter = self.decode_tasks_subscription_request(&request)?;
-        let mut execution =
-            self.execute_subscription_with_timeout_policy(cx, request, timeout_policy)?;
-        execution.task_operation = Some(TaskExecutionOperation::Subscription);
-        self.state.borrow_mut().task_subscriptions.insert(
-            (execution.request_id.clone(), execution.generation),
-            TaskSubscription {
-                requested_filter,
-                accepted_filter: None,
-                notifications: VecDeque::new(),
-                retained_bytes: 0,
+        timeout_policy.validate()?;
+        let mut execution = self.execute_with_deadline_policy(
+            cx,
+            request,
+            ExecutionTimeoutPolicy::Subscription {
+                policy: timeout_policy,
+                retained_absolute_deadline: None,
             },
-        );
+            None,
+            Some(ExecutionRegistration::TaskSubscription(requested_filter)),
+            None,
+        )?;
+        execution.task_operation = Some(TaskExecutionOperation::Subscription);
         Ok(execution)
     }
 
@@ -3737,6 +3809,12 @@ where
                 return Ok(());
             }
             if request.is_notification() {
+                // A synchronous read holds the lock across recv. Reclaim
+                // results abandoned during that read before charging the
+                // new event against a shared stream or Tasks byte limit.
+                if state.ingress_owner == IngressOwner::SelfReader {
+                    state.prune_retained_terminals(received_at);
+                }
                 #[cfg(feature = "tasks")]
                 if self.route_task_subscription_acknowledgement_locked(
                     state,
@@ -3851,12 +3929,10 @@ where
     /// traffic for every other live execution.
     /// The caller's finite poll quota spans the entire wait, including
     /// unrelated frames and nested maintenance; it is not reset per frame.
+    /// Taking a response here discards any unread request events. Use the
+    /// stream or Tasks waiter to collect events with their final response.
     pub fn wait(&self, cx: &Cx, execution: &mut RequestExecution<T>) -> McpResult<JsonRpcResponse> {
-        let (outcome, _) = self.wait_for_terminal(cx, execution)?;
-        match outcome {
-            ExecutionOutcome::Response(response) => Ok(response.response),
-            ExecutionOutcome::Failure(error) => Err(error),
-        }
+        Ok(self.wait_for_terminal(cx, execution)?.outcome?.response)
     }
 
     /// Takes an already-routed final response without reading the transport.
@@ -3866,19 +3942,17 @@ where
     /// observe their own completed execution without accidentally claiming a
     /// second transport reader. The returned response retains the normal
     /// JSON-RPC error envelope; use [`Self::wait`] when self-reader mode is
-    /// intentionally selected instead.
+    /// intentionally selected instead. Drain any needed events before taking
+    /// the response, which releases the request's remaining queues.
     pub fn try_take_response(
         &self,
         execution: &mut RequestExecution<T>,
     ) -> McpResult<Option<JsonRpcResponse>> {
         execution.ensure_owner(&self.state)?;
-        let Some((outcome, _)) = execution.take_terminal_outcome()? else {
+        let Some(terminal) = execution.take_terminal_outcome()? else {
             return Ok(None);
         };
-        match outcome {
-            ExecutionOutcome::Response(response) => Ok(Some(response.response)),
-            ExecutionOutcome::Failure(error) => Err(error),
-        }
+        Ok(Some(terminal.outcome?.response))
     }
 
     /// Takes one already-routed final response with its exact admitted result
@@ -3919,18 +3993,16 @@ where
         )>,
     > {
         execution.ensure_owner(&self.state)?;
-        let Some((outcome, stream)) = execution.take_terminal_outcome()? else {
+        let Some(terminal) = execution.take_terminal_outcome()? else {
             return Ok(None);
         };
-        match outcome {
-            ExecutionOutcome::Response(response) => Ok(Some((
-                response.response,
-                response.raw_result,
-                stream,
-                response.received_at,
-            ))),
-            ExecutionOutcome::Failure(error) => Err(error),
-        }
+        let response = terminal.outcome?;
+        Ok(Some((
+            response.response,
+            response.raw_result,
+            terminal.stream,
+            response.received_at,
+        )))
     }
 
     /// Waits for a final response and returns preceding request-owned progress.
@@ -3943,11 +4015,8 @@ where
         cx: &Cx,
         execution: &mut RequestExecution<T>,
     ) -> McpResult<(JsonRpcResponse, Vec<JsonRpcRequest>)> {
-        let (outcome, stream) = self.wait_for_terminal(cx, execution)?;
-        match outcome {
-            ExecutionOutcome::Response(response) => Ok((response.response, stream)),
-            ExecutionOutcome::Failure(error) => Err(error),
-        }
+        let terminal = self.wait_for_terminal(cx, execution)?;
+        Ok((terminal.outcome?.response, terminal.stream))
     }
 
     /// Waits for a final response and returns its exact admitted result source.
@@ -3959,11 +4028,8 @@ where
         cx: &Cx,
         execution: &mut RequestExecution<T>,
     ) -> McpResult<(JsonRpcResponse, Option<String>)> {
-        let (outcome, _) = self.wait_for_terminal(cx, execution)?;
-        match outcome {
-            ExecutionOutcome::Response(response) => Ok((response.response, response.raw_result)),
-            ExecutionOutcome::Failure(error) => Err(error),
-        }
+        let response = self.wait_for_terminal(cx, execution)?.outcome?;
+        Ok((response.response, response.raw_result))
     }
 
     /// Waits for and decodes a final MCP result envelope.
@@ -3976,11 +4042,8 @@ where
         cx: &Cx,
         execution: &mut RequestExecution<T>,
     ) -> McpResult<(DecodedResult, Option<ResultPeerDiagnostic>)> {
-        let (outcome, _) = self.wait_for_terminal(cx, execution)?;
-        match outcome {
-            ExecutionOutcome::Response(response) => (*response).into_decoded(),
-            ExecutionOutcome::Failure(error) => Err(error),
-        }
+        let response = self.wait_for_terminal(cx, execution)?.outcome?;
+        (*response).into_decoded()
     }
 
     /// Waits for a decoded final result and all preceding request-owned progress.
@@ -3993,14 +4056,9 @@ where
         Option<ResultPeerDiagnostic>,
         Vec<JsonRpcRequest>,
     )> {
-        let (outcome, stream) = self.wait_for_terminal(cx, execution)?;
-        match outcome {
-            ExecutionOutcome::Response(response) => {
-                let (decoded, diagnostic) = (*response).into_decoded()?;
-                Ok((decoded, diagnostic, stream))
-            }
-            ExecutionOutcome::Failure(error) => Err(error),
-        }
+        let terminal = self.wait_for_terminal(cx, execution)?;
+        let (decoded, diagnostic) = (*terminal.outcome?).into_decoded()?;
+        Ok((decoded, diagnostic, terminal.stream))
     }
 
     #[cfg(feature = "tasks")]
@@ -4122,7 +4180,8 @@ where
     ///
     /// This deliberately never reads the transport.  It is the incremental
     /// companion to [`Self::wait_tasks_subscription`] for stdio relays that
-    /// must forward notifications as they arrive.
+    /// must forward notifications as they arrive. Drain notifications before
+    /// taking the terminal. Any unread notifications are released with it.
     #[cfg(feature = "tasks")]
     pub fn try_take_tasks_subscription_terminal(
         &self,
@@ -4134,71 +4193,32 @@ where
             matches!(operation, TaskExecutionOperation::Subscription)
         })?;
         let core_request = self.decode_final_core_request_from_execution(execution)?;
-        let key = (execution.request_id.clone(), execution.generation);
-        let Some(response) = self.try_take_response(execution)? else {
+        let Some(terminal) = execution.take_terminal_outcome()? else {
             return Ok(None);
         };
-        let terminal = match core_request.decode_response(&response) {
-            Ok(CoreResult::Final(FinalCoreResult::SubscriptionsListen { .. })) => Ok(()),
-            Ok(_) | Err(_) => Err(McpError::invalid_request(
-                "Tasks subscription terminal result is not a matching subscriptions/listen completion",
-            )),
-        };
-        let subscription = self
-            .state
-            .borrow_mut()
-            .task_subscriptions
-            .remove(&key)
-            .ok_or_else(|| McpError::invalid_request("Tasks subscription state is unavailable"))?;
-        terminal?;
-        subscription.accepted_filter.map(Some).ok_or_else(|| {
-            McpError::invalid_request("Tasks subscription terminated before acknowledgement")
-        })
+        let (filter, _) = terminal.into_task_subscription(&core_request)?;
+        Ok(Some(filter))
     }
 
+    /// Returns the accepted filter and notifications still queued at completion.
+    /// A refused read leaves the listener intact if no terminal was consumed.
     #[cfg(feature = "tasks")]
     pub fn wait_tasks_subscription(
         &self,
         cx: &Cx,
         execution: &mut RequestExecution<T>,
     ) -> McpResult<(SubscriptionFilter, Vec<TaskStatusNotification>)> {
-        // Reject a foreign handle BEFORE the error-cleanup path below can
-        // remove a local subscription with the same numeric ID/generation.
-        // The operation tag alone proves neither executor nor connection.
         execution.ensure_owner(&self.state)?;
         self.require_modern_tasks_era()?;
         execution.ensure_task_operation(|operation| {
             matches!(operation, TaskExecutionOperation::Subscription)
         })?;
         let core_request = self.decode_final_core_request_from_execution(execution)?;
-        let key = (execution.request_id.clone(), execution.generation);
-        let response = match self.wait(cx, execution) {
-            Ok(response) => response,
-            Err(error) => {
-                self.state.borrow_mut().task_subscriptions.remove(&key);
-                return Err(error);
-            }
-        };
-        let terminal = match core_request.decode_response(&response) {
-            Ok(CoreResult::Final(FinalCoreResult::SubscriptionsListen { .. })) => Ok(()),
-            Ok(_) | Err(_) => Err(McpError::invalid_request(
-                "Tasks subscription terminal result is not a matching subscriptions/listen completion",
-            )),
-        };
-        let subscription = self
-            .state
-            .borrow_mut()
-            .task_subscriptions
-            .remove(&key)
-            .ok_or_else(|| McpError::invalid_request("Tasks subscription state is unavailable"))?;
-        terminal?;
-        let accepted_filter = subscription.accepted_filter.ok_or_else(|| {
-            McpError::invalid_request("Tasks subscription terminated before acknowledgement")
-        })?;
+        let terminal = self.wait_for_terminal(cx, execution)?;
+        let (accepted_filter, notifications) = terminal.into_task_subscription(&core_request)?;
         Ok((
             accepted_filter,
-            subscription
-                .notifications
+            notifications
                 .into_iter()
                 .map(|retained| retained.notification)
                 .collect(),
@@ -4511,7 +4531,7 @@ where
             true,
         )?;
         if let Some(outcome) = state.completed.get_mut(owner) {
-            *outcome = ExecutionOutcome::Failure(error);
+            *outcome = Err(error);
         }
         if let Some(record) = state.terminal_records.get_mut(owner) {
             record.terminal_state = ExecutionTerminalState::Failed;
@@ -4827,7 +4847,7 @@ where
         &self,
         cx: &Cx,
         execution: &mut RequestExecution<T>,
-    ) -> McpResult<(ExecutionOutcome, Vec<JsonRpcRequest>)> {
+    ) -> McpResult<TakenTerminal> {
         execution.ensure_owner(&self.state)?;
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
@@ -4915,7 +4935,7 @@ where
             .pending
             .remove(&correlation_key)
             .expect("the exact pending owner remains live until its terminal transition");
-        let owned_request_id = pending.record.request_id.clone();
+        let owned_request_id = pending.record.request_id;
         state.tombstones.insert(
             correlation_key,
             Tombstone {
@@ -4939,11 +4959,9 @@ where
         ) {
             Ok(decoded) => decoded,
             Err(error) => {
-                state
-                    .stream_notifications
-                    .remove(&(owned_request_id.clone(), generation));
                 state.retain_terminal(
-                    (owned_request_id.clone(), generation),
+                    (owned_request_id, generation),
+                    pending.owner_dropped,
                     ExecutionTerminalRecord {
                         terminal_state: ExecutionTerminalState::Failed,
                         terminal_reason: ExecutionTerminalReason::PeerProtocol,
@@ -4954,13 +4972,14 @@ where
                         waiter_release: true,
                         tombstone: true,
                     },
-                    ExecutionOutcome::Failure(error),
+                    Err(error),
                 );
                 return Ok(());
             }
         };
         state.retain_terminal(
-            (owned_request_id.clone(), generation),
+            (owned_request_id, generation),
+            pending.owner_dropped,
             ExecutionTerminalRecord {
                 terminal_state: ExecutionTerminalState::Response,
                 terminal_reason: ExecutionTerminalReason::FinalResponse,
@@ -4971,7 +4990,7 @@ where
                 waiter_release: true,
                 tombstone: true,
             },
-            ExecutionOutcome::Response(Box::new(decoded)),
+            Ok(Box::new(decoded)),
         );
         Ok(())
     }
@@ -5205,11 +5224,9 @@ where
                 pending.record.request_id,
                 pending.record.execution_generation,
             );
-            state.stream_notifications.remove(&key);
-            #[cfg(feature = "tasks")]
-            state.task_subscriptions.remove(&key);
             state.retain_terminal(
                 key,
+                pending.owner_dropped,
                 ExecutionTerminalRecord {
                     terminal_state: ExecutionTerminalState::Cancelled,
                     terminal_reason: reason,
@@ -5220,7 +5237,7 @@ where
                     waiter_release: true,
                     tombstone: false,
                 },
-                ExecutionOutcome::Failure(McpError::request_cancelled()),
+                Err(McpError::request_cancelled()),
             );
             return Ok(None);
         }
@@ -5234,6 +5251,11 @@ where
         } else {
             None
         };
+        let expires_at = Instant::now()
+            .checked_add(self.tombstone_retention)
+            .ok_or_else(|| {
+                McpError::internal_error("Tombstone retention exceeds the clock range")
+            })?;
         let Some(mut pending) = state.pending.remove(&correlation_key) else {
             return Ok(None);
         };
@@ -5241,15 +5263,6 @@ where
         pending.record.cancellation_committed = true;
         pending.record.terminal_state = ExecutionTerminalState::Cancelled;
         let generation = pending.record.execution_generation;
-        #[cfg(feature = "tasks")]
-        state
-            .task_subscriptions
-            .remove(&(owned_request_id.clone(), generation));
-        let expires_at = Instant::now()
-            .checked_add(self.tombstone_retention)
-            .ok_or_else(|| {
-                McpError::internal_error("Tombstone retention exceeds the clock range")
-            })?;
         state.tombstones.insert(
             correlation_key,
             Tombstone {
@@ -5259,9 +5272,6 @@ where
                 retain_late_response_diagnostic: false,
             },
         );
-        state
-            .stream_notifications
-            .remove(&(owned_request_id.clone(), generation));
         let mut error = match reason {
             ExecutionTerminalReason::IdleTimeout => {
                 request_timeout_error(RequestTimeoutSource::Idle)
@@ -5276,6 +5286,7 @@ where
         error.code = McpErrorCode::RequestCancelled;
         state.retain_terminal(
             (owned_request_id.clone(), generation),
+            pending.owner_dropped,
             ExecutionTerminalRecord {
                 terminal_state: ExecutionTerminalState::Cancelled,
                 terminal_reason: reason,
@@ -5286,7 +5297,7 @@ where
                 waiter_release: true,
                 tombstone: true,
             },
-            ExecutionOutcome::Failure(error),
+            Err(error),
         );
         state.record_cancellation(owned_request_id.clone(), reason);
         Ok(cancellation.map(|message| PendingCancellationControl {
@@ -6017,7 +6028,10 @@ impl<T> RequestExecution<T> {
         if matches!(
             self.terminal_reason(),
             Some(ExecutionTerminalReason::IdleTimeout | ExecutionTerminalReason::AbsoluteTimeout)
-        ) && let Ok(Some((ExecutionOutcome::Failure(timeout), _))) = self.take_terminal_outcome()
+        ) && let Ok(Some(TakenTerminal {
+            outcome: Err(timeout),
+            ..
+        })) = self.take_terminal_outcome()
         {
             return timeout;
         }
@@ -6032,7 +6046,7 @@ impl<T> RequestExecution<T> {
             .completed
             .get(&(self.request_id.clone(), self.generation))
         {
-            Some(ExecutionOutcome::Failure(error)) => Some(error.clone()),
+            Some(Err(error)) => Some(error.clone()),
             _ => None,
         }
     }
@@ -6173,9 +6187,7 @@ impl<T> RequestExecution<T> {
             })
     }
 
-    fn take_terminal_outcome(
-        &mut self,
-    ) -> McpResult<Option<(ExecutionOutcome, Vec<JsonRpcRequest>)>> {
+    fn take_terminal_outcome(&mut self) -> McpResult<Option<TakenTerminal>> {
         if self.completed {
             return Err(McpError::invalid_request(
                 "Request execution result was already consumed",
@@ -6202,22 +6214,21 @@ impl<T> RequestExecution<T> {
             ));
         };
         state.terminal_records.remove(&key);
-        state.terminal_expirations.remove(&key);
+        state.terminal_retention.remove(&key);
         let stream = state.stream_notifications.take(&key);
         self.completed = true;
-        Ok(Some((outcome, stream)))
+        Ok(Some(TakenTerminal {
+            outcome,
+            stream,
+            #[cfg(feature = "tasks")]
+            subscription: state.task_subscriptions.remove(&key),
+        }))
     }
 }
 
 impl<T> Drop for RequestExecution<T> {
     fn drop(&mut self) {
-        let key = (self.request_id.clone(), self.generation);
         if self.completed {
-            if let Ok(mut state) = self.state.try_borrow_mut() {
-                state.release_terminal(&key);
-                #[cfg(feature = "tasks")]
-                state.task_subscriptions.remove(&key);
-            }
             return;
         }
 
@@ -6233,10 +6244,7 @@ impl<T> Drop for RequestExecution<T> {
             .get(&correlation_key)
             .is_none_or(|pending| pending.record.execution_generation != self.generation)
         {
-            state.release_terminal(&key);
-            #[cfg(feature = "tasks")]
-            state.task_subscriptions.remove(&key);
-            state.stream_notifications.remove(&key);
+            state.release_terminal(&(self.request_id.clone(), self.generation));
             return;
         }
         let abandoned = state.abandon_pending(correlation_key, self.tombstone_retention);
@@ -8191,10 +8199,11 @@ mod tests {
             // Simulate the retention deadline, not a different ID allocator:
             // run the real pruning paths while keeping the old handle alive.
             state.tombstones.get_mut(&key).unwrap().expires_at = now;
-            *state
-                .terminal_expirations
+            state
+                .terminal_retention
                 .get_mut(&(old.request_id.clone(), old.generation))
-                .unwrap() = now;
+                .unwrap()
+                .expires_at = now;
             state.prune_tombstones(now);
             state.prune_retained_terminals(now);
             assert!(!state.tombstones.contains_key(&key));
@@ -8308,10 +8317,12 @@ mod tests {
                 let mut old = executor.execute(&cx, prior).unwrap();
                 retire_and_expire(&executor, &cx, &old);
                 let mut current = executor
-                    .execute_subscription_with_timeout_policy(
+                    .execute_subscription_with_retained_lifetime(
                         &cx,
                         listen(id),
                         SubscriptionTimeoutPolicy::default(),
+                        None,
+                        None,
                     )
                     .unwrap();
                 assert_eq!(
@@ -10054,7 +10065,7 @@ mod tests {
         drive_typed(&executor, &cx, reply).unwrap();
         assert_eq!(retained(), 256);
         let key = (last.request_id().clone(), last.generation());
-        let expiry = executor.state.borrow().terminal_expirations[&key];
+        let expiry = executor.state.borrow().terminal_retention[&key].expires_at;
         executor.state.borrow_mut().prune_retained_terminals(expiry);
         assert_eq!(retained(), 0);
         assert!(last.take_stream_notifications().unwrap().is_empty());
@@ -12332,6 +12343,57 @@ mod tests {
         }
 
         #[test]
+        fn completed_drop_during_receive_releases_bytes_before_sibling_progress() {
+            for retain_source in [false, true] {
+                for abandon in [false, true] {
+                    let cx = Cx::for_testing();
+                    let (executor, mut peer) =
+                        memory_executor(&cx, ResultPeerEra::Modern, retain_source);
+                    executor.state.borrow_mut().transport.cancel_on_receive = None;
+                    let mut first = Some(executor.execute(&cx, request(41)).unwrap());
+                    let mut sibling = executor.execute(&cx, request(42)).unwrap();
+                    for id in [41, 42] {
+                        assert_request(take_queued(&mut peer, &cx), request(id));
+                    }
+                    peer.send(&cx, &sized_progress(41, 1, 256)).unwrap();
+                    peer.send(&cx, &complete(41, "first")).unwrap();
+                    executor.drive(&cx).unwrap();
+                    executor.drive(&cx).unwrap();
+                    {
+                        let mut state = executor.state.borrow_mut();
+                        assert_eq!(state.stream_notifications.bytes, 256);
+                        assert_eq!(state.completed.len(), 1);
+                        if abandon {
+                            state.transport.drop_on_receive = first.take();
+                        }
+                    }
+                    peer.send(&cx, &sized_progress(42, 1, 512)).unwrap();
+                    executor.drive(&cx).unwrap();
+                    // Observe the exact turn before another call can run maintenance.
+                    {
+                        let state = executor.state.borrow();
+                        let expected = if abandon { 512 } else { 768 };
+                        assert_eq!(state.stream_notifications.bytes, expected);
+                        assert_eq!(state.completed.len(), usize::from(!abandon));
+                    }
+                    if let Some(mut first) = first {
+                        let (reply, events) = executor.wait_with_stream(&cx, &mut first).unwrap();
+                        assert_eq!(reply.id, Some(RequestId::Number(41)));
+                        assert_eq!(events.len(), 1);
+                    }
+                    peer.send(&cx, &complete(42, "sibling")).unwrap();
+                    let (reply, events) = executor.wait_with_stream(&cx, &mut sibling).unwrap();
+                    assert_eq!(reply.id, Some(RequestId::Number(42)));
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0].params.as_ref().unwrap()["progressToken"], 42);
+                    assert_eq!(executor.state.borrow().stream_notifications.bytes, 0);
+                    assert!(executor.take_cancellation_events().is_empty());
+                    assert_memory_empty(&mut peer, &cx);
+                }
+            }
+        }
+
+        #[test]
         fn owner_dropped_during_receive_cannot_retain_a_late_final() {
             for retain_source in [false, true] {
                 for abandon in [false, true] {
@@ -12461,7 +12523,7 @@ mod tests {
                     assert_memory_empty(&mut peer, &cx);
                     let state = executor.state.borrow();
                     assert!(state.completed.is_empty());
-                    assert!(state.terminal_expirations.is_empty());
+                    assert!(state.terminal_retention.is_empty());
                     assert!(state.tombstones.is_empty());
                     assert_eq!(state.deferred_control_count(), 0);
                 }
@@ -14398,6 +14460,102 @@ mod tests {
     }
 
     #[test]
+    fn contended_completed_drop_releases_capacity_and_stream_without_cancelling() {
+        use send_admission::{assert_memory_empty, assert_request, take_queued};
+
+        let cx = Cx::for_testing();
+        for contended in [false, true] {
+            let (transport, mut peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let mut executor = RequestExecutor::new(transport);
+            executor.max_correlations = 2;
+            let first = executor.execute(&cx, request(41)).unwrap();
+            assert_request(take_queued(&mut peer, &cx), request(41));
+            peer.send(&cx, &sized_progress(41, 1, 256)).unwrap();
+            let reply = response(41, serde_json::json!({"content":[]}));
+            peer.send(&cx, &reply).unwrap();
+            executor.drive(&cx).unwrap();
+            executor.drive(&cx).unwrap();
+            // The unread result plus the tombstone fill both slots.
+            let refusal = executor.execute(&cx, request(42)).unwrap_err();
+            assert_eq!(refusal.message, "Client response correlation limit reached");
+            assert_eq!(executor.state.borrow().stream_notifications.bytes, 256);
+            assert_memory_empty(&mut peer, &cx);
+            let guard = contended.then(|| executor.state.borrow_mut());
+            drop(first);
+            drop(guard);
+
+            // No timer adjustment or explicit cleanup before new admission.
+            let mut next = executor.execute(&cx, request(42)).unwrap();
+            assert_request(take_queued(&mut peer, &cx), request(42));
+            assert!(executor.take_cancellation_events().is_empty());
+            {
+                let state = executor.state.borrow();
+                assert_eq!(state.stream_notifications.bytes, 0);
+                assert!(state.completed.is_empty());
+                assert!(state.terminal_records.is_empty());
+                assert!(state.terminal_retention.is_empty());
+            }
+            let retired = executor.execute(&cx, request(41)).unwrap_err();
+            assert_eq!(retired.message, "Tombstoned request ID cannot be reused");
+            peer.send(&cx, &reply).unwrap();
+            peer.send(&cx, &response(42, serde_json::json!({"content":[]})))
+                .unwrap();
+            let (final_response, stream) = executor.wait_with_stream(&cx, &mut next).unwrap();
+            assert_eq!(final_response.id, Some(RequestId::Number(42)));
+            assert!(stream.is_empty());
+            let duplicates = executor.take_uncorrelated_responses();
+            assert_eq!(duplicates.len(), 1);
+            assert_eq!(duplicates[0].id, Some(RequestId::Number(41)));
+            assert_memory_empty(&mut peer, &cx);
+        }
+    }
+
+    #[test]
+    fn contended_terminal_drop_keeps_deferred_control_and_live_receipts() {
+        use send_admission::{assert_cancellation, assert_memory_empty, assert_request, take_queued};
+
+        let cx = Cx::for_testing();
+        let stopped = Cx::for_testing();
+        stopped.set_cancel_requested(true);
+        let (transport, mut peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let executor = RequestExecutor::new(transport);
+        let mut first = executor.execute(&cx, request(41)).unwrap();
+        let mut sibling = executor.execute(&cx, request(42)).unwrap();
+        for id in [41, 42] {
+            assert_request(take_queued(&mut peer, &cx), request(id));
+        }
+        peer.send(&cx, &response(42, serde_json::json!({"content":[]})))
+            .unwrap();
+        executor.drive(&cx).unwrap();
+        executor.cancel(&stopped, &mut first).unwrap();
+        assert_memory_empty(&mut peer, &cx);
+        let guard = executor.state.borrow_mut();
+        drop(first);
+        drop(guard);
+        let records = executor.terminal_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].terminal_reason,
+            ExecutionTerminalReason::FinalResponse
+        );
+        executor.poll_timeouts_at(&cx, Instant::now()).unwrap();
+        assert_cancellation(&mut peer, &cx, 41);
+        let received = executor.try_take_response(&mut sibling).unwrap().unwrap();
+        assert_eq!(received.id, Some(RequestId::Number(42)));
+        assert_eq!(
+            executor.take_cancellation_events(),
+            vec![CancellationRequested {
+                request_id: RequestId::Number(41),
+                reason: ExecutionTerminalReason::CallerCancelled,
+            }]
+        );
+        assert!(executor.terminal_records().is_empty());
+        assert_memory_empty(&mut peer, &cx);
+    }
+
+    #[test]
     fn completed_terminal_retention_is_released_on_handle_drop_and_expiry() {
         let cx = Cx::for_testing();
         let mut executor = RequestExecutor::with_result_peer_era(
@@ -14449,8 +14607,10 @@ mod tests {
         executor
             .state
             .borrow_mut()
-            .terminal_expirations
-            .insert(key, Instant::now());
+            .terminal_retention
+            .get_mut(&key)
+            .unwrap()
+            .expires_at = Instant::now();
         assert_eq!(executor.terminal_records().len(), 0);
         assert_eq!(
             executor
@@ -15056,6 +15216,292 @@ mod tests {
         assert_eq!(executor.state.borrow().transport.sent.len(), 2);
         assert_eq!(executor.terminal_records().len(), 0);
         assert_eq!(executor.take_cancellation_events().len(), 0);
+    }
+
+    #[cfg(feature = "tasks")]
+    fn queued_task_listener<T: Transport>(
+        executor: &RequestExecutor<T>,
+        cx: &Cx,
+        task_id: &TaskId,
+    ) -> RequestExecution<T> {
+        let listener = executor
+            .execute_tasks_subscription(cx, tasks_subscription_request(73, task_id))
+            .unwrap();
+        for message in [
+            tasks_subscription_acknowledgement(73, task_id),
+            tasks_status_notification(73, task_id),
+        ] {
+            executor.drive_frame(cx, source_frame(message)).unwrap();
+        }
+        listener
+    }
+
+    #[cfg(feature = "tasks")]
+    fn task_listener_completion(id: i64, subscription_id: i64) -> JsonRpcMessage {
+        response(
+            id,
+            serde_json::json!({
+                "resultType": "complete",
+                "_meta": {"io.modelcontextprotocol/subscriptionId": subscription_id},
+            }),
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn completed_task_listener_survives_sibling_disconnect_and_releases_events() {
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for completed in [false, true] {
+            for incremental in [false, true] {
+                let (transport, _peer) =
+                    fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+                let executor =
+                    RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+                let mut listener = queued_task_listener(&executor, &cx, &task_id);
+                let mut sibling = executor.execute(&cx, request(74)).unwrap();
+                let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+                let retained = bytes.load(Ordering::Acquire);
+                assert!(retained > 0);
+                if completed {
+                    executor
+                        .drive_frame(&cx, source_frame(task_listener_completion(73, 73)))
+                        .unwrap();
+                }
+                executor.fail_connection(McpError::internal_error("peer went away"));
+                let failure = executor.try_take_response(&mut sibling).unwrap_err();
+                assert_eq!(failure.message, "peer went away");
+                let expected = if completed { retained } else { 0 };
+                assert_eq!(bytes.load(Ordering::Acquire), expected);
+
+                let result = if incremental {
+                    let events = executor.take_tasks_subscription_notifications(&listener);
+                    assert_eq!(events.is_ok(), completed);
+                    executor
+                        .try_take_tasks_subscription_terminal(&mut listener)
+                        .map(|filter| (filter.unwrap(), events.unwrap()))
+                } else {
+                    executor.wait_tasks_subscription(&cx, &mut listener)
+                };
+                if completed {
+                    let (filter, events) = result.unwrap();
+                    assert_eq!(
+                        task_subscription_ids(&filter).unwrap(),
+                        Some(vec![task_id.clone()])
+                    );
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0].params.task.base().task_id, task_id);
+                } else {
+                    assert_eq!(result.unwrap_err().message, "peer went away");
+                }
+                assert_eq!(bytes.load(Ordering::Acquire), 0);
+                assert!(listener.is_completed());
+                assert!(executor.terminal_records().is_empty());
+                assert!(executor.state.borrow().task_subscriptions.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn task_listener_retry_preserves_unconsumed_state_and_generic_take_releases_it() {
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for (generic, subscription_id) in [(false, 73), (false, 74), (true, 73)] {
+            let (transport, _peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut listener = queued_task_listener(&executor, &cx, &task_id);
+            let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+            let retained = bytes.load(Ordering::Acquire);
+            assert!(retained > 0);
+            // A second reader is refused while external ingress owns this connection.
+            let error = executor
+                .wait_tasks_subscription(&cx, &mut listener)
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            assert_eq!(
+                error.message,
+                "Client request executor is driven by external admitted frames"
+            );
+            assert!(!listener.is_completed());
+            assert_eq!(bytes.load(Ordering::Acquire), retained);
+            let filter = executor
+                .tasks_subscription_acknowledgement(&listener)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                task_subscription_ids(&filter).unwrap(),
+                Some(vec![task_id.clone()])
+            );
+            let completion = task_listener_completion(73, subscription_id);
+            executor.drive_frame(&cx, source_frame(completion)).unwrap();
+            if generic {
+                let response = executor.try_take_response(&mut listener).unwrap().unwrap();
+                assert_eq!(response.id, Some(RequestId::Number(73)));
+            } else if subscription_id != 73 {
+                let error = executor
+                    .wait_tasks_subscription(&cx, &mut listener)
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert!(error.message.contains("matching subscriptions/listen"));
+            } else {
+                let (accepted, events) = executor
+                    .wait_tasks_subscription(&cx, &mut listener)
+                    .unwrap();
+                assert_eq!(accepted, filter);
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].params.task.base().task_id, task_id);
+            }
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+            assert!(executor.state.borrow().task_subscriptions.is_empty());
+            assert!(listener.is_completed());
+            assert!(executor.try_take_response(&mut listener).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn failed_task_result_admission_releases_events_before_the_wait() {
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for matching in [true, false] {
+            let (transport, _peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut listener = queued_task_listener(&executor, &cx, &task_id);
+            let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+            let retained = bytes.load(Ordering::Acquire);
+            assert!(retained > 0);
+            let JsonRpcMessage::Response(reply) = task_listener_completion(73, 73) else {
+                unreachable!();
+            };
+            let source = if matching {
+                serde_json::to_string(reply.result.as_ref().unwrap()).unwrap()
+            } else {
+                "{}".to_owned()
+            };
+            executor
+                .route_response_with_raw_result(&cx, reply, Some(source))
+                .unwrap();
+            let expected = if matching { retained } else { 0 };
+            assert_eq!(bytes.load(Ordering::Acquire), expected);
+            let result = executor.wait_tasks_subscription(&cx, &mut listener);
+            if matching {
+                let (_, events) = result.unwrap();
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].params.task.base().task_id, task_id);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert_eq!(
+                    error.message,
+                    "Peer final result source differs from its typed response"
+                );
+            }
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+            assert!(executor.terminal_error().is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn contended_completed_task_drop_releases_event_bytes() {
+        use send_admission::{assert_memory_empty, assert_request, take_queued};
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for expired in [false, true] {
+            let (transport, mut peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let listener = queued_task_listener(&executor, &cx, &task_id);
+            assert_request(
+                take_queued(&mut peer, &cx),
+                tasks_subscription_request(73, &task_id),
+            );
+            executor
+                .drive_frame(&cx, source_frame(task_listener_completion(73, 73)))
+                .unwrap();
+            let mut state = executor.state.borrow_mut();
+            let bytes = Arc::clone(&state.task_subscription_bytes);
+            assert!(bytes.load(Ordering::Acquire) > 0);
+            if expired {
+                let key = (RequestId::Number(73), listener.generation());
+                state.terminal_retention.get_mut(&key).unwrap().expires_at = Instant::now();
+            } else {
+                drop(listener);
+            }
+            drop(state);
+            assert!(executor.terminal_records().is_empty());
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+            assert!(executor.state.borrow().task_subscriptions.is_empty());
+            let retired = executor
+                .execute_tasks_subscription(&cx, tasks_subscription_request(73, &task_id))
+                .unwrap_err();
+            assert_eq!(retired.message, "Tombstoned request ID cannot be reused");
+            assert!(executor.take_cancellation_events().is_empty());
+            assert_memory_empty(&mut peer, &cx);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn task_listener_registration_rejects_invalid_admission_without_publication() {
+        use send_admission::{assert_memory_empty, assert_request, take_queued};
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        let (transport, mut peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let valid = tasks_subscription_request(73, &task_id);
+        let mut invalid = valid.clone();
+        invalid.params.as_mut().unwrap()["notifications"] = serde_json::json!({});
+        let error = executor.execute_tasks_subscription(&cx, invalid).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InvalidParams);
+        assert!(executor.pending_records().is_empty());
+        assert!(executor.state.borrow().task_subscriptions.is_empty());
+        assert_memory_empty(&mut peer, &cx);
+
+        // Even a valid filter must stay unpublished if the peer queue is full.
+        let marker = || JsonRpcRequest::notification("example/changed", None);
+        for _ in 0..2 {
+            executor.send_notification(&cx, marker()).unwrap();
+        }
+        let refused = executor
+            .execute_tasks_subscription(&cx, valid.clone())
+            .unwrap_err();
+        assert!(refused.message.contains("memory transport queue is full"));
+        assert!(executor.pending_records().is_empty());
+        assert!(executor.state.borrow().task_subscriptions.is_empty());
+        assert_eq!(executor.state.borrow().next_generation, 0);
+        for _ in 0..2 {
+            assert_request(take_queued(&mut peer, &cx), marker());
+        }
+        assert_memory_empty(&mut peer, &cx);
+
+        let mut listener = executor
+            .execute_tasks_subscription(&cx, valid.clone())
+            .unwrap();
+        assert_request(take_queued(&mut peer, &cx), valid);
+        let other = TaskId::parse("task-other").unwrap();
+        let duplicate = executor
+            .execute_tasks_subscription(&cx, tasks_subscription_request(73, &other))
+            .unwrap_err();
+        assert_eq!(duplicate.message, "Duplicate in-flight request ID");
+        assert_memory_empty(&mut peer, &cx);
+        assert_eq!(executor.state.borrow().task_subscriptions.len(), 1);
+        // Also exercise the typed transport path without a retained result source.
+        peer.send(&cx, &tasks_subscription_acknowledgement(73, &task_id))
+            .unwrap();
+        peer.send(&cx, &task_listener_completion(73, 73)).unwrap();
+        let (filter, events) = executor
+            .wait_tasks_subscription(&cx, &mut listener)
+            .unwrap();
+        assert_eq!(task_subscription_ids(&filter).unwrap(), Some(vec![task_id]));
+        assert!(events.is_empty());
+        assert!(executor.state.borrow().task_subscriptions.is_empty());
     }
 
     #[test]
@@ -15780,10 +16226,12 @@ mod tests {
             RequestExecutor::with_protocol_era(ScriptedTransport::new([]), ProtocolEra::Modern2026);
         assert!(
             executor
-                .execute_subscription_with_timeout_policy(
+                .execute_subscription_with_retained_lifetime(
                     &cx,
                     request(73),
                     SubscriptionTimeoutPolicy::default(),
+                    None,
+                    None,
                 )
                 .is_err()
         );
