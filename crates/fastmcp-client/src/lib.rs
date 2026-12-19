@@ -6972,6 +6972,19 @@ struct LiveWebSocketTaskSubscription {
 
 #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
 impl LiveWebSocketTaskSubscription {
+    /// A released slot may still owe a control write. Both watch preflight
+    /// and native cleanup must distinguish it from an unread peer terminal.
+    fn is_released(&self) -> bool {
+        self.abandoned
+            || self
+                .abandonment
+                .as_ref()
+                .is_some_and(McpRequestCancellation::is_cancel_requested)
+            || inspect_websocket_delivery(&self.delivery, |state| {
+                state.finished || state.cleanup_pending
+            })
+    }
+
     fn is_terminal(&self) -> bool {
         self.delivery
             .lock()
@@ -9275,28 +9288,6 @@ where
         deadline
     }
 
-    fn reap_finished_websocket_subscriptions(&mut self) {
-        if self
-            .live_catalog_subscription
-            .as_ref()
-            .is_some_and(|subscription| {
-                inspect_websocket_delivery(&subscription.delivery, |state| state.finished)
-            })
-        {
-            self.live_catalog_subscription = None;
-        }
-        #[cfg(feature = "tasks")]
-        if self
-            .live_task_subscription
-            .as_ref()
-            .is_some_and(|subscription| {
-                inspect_websocket_delivery(&subscription.delivery, |state| state.finished)
-            })
-        {
-            self.live_task_subscription = None;
-        }
-    }
-
     fn live_subscription_interruption_pending(&self) -> bool {
         let catalog = self
             .live_catalog_subscription
@@ -9603,10 +9594,10 @@ where
         true
     }
 
-    /// Valid late extension events keep their retired request owner until its
-    /// final response arrives. They never enter a later request's callback.
-    fn discard_retired_websocket_extension_notification(
-        &self,
+    /// Every modern receive path, including a collect-to-terminal listen,
+    /// must check late frames against their original owner before dispatch.
+    async fn discard_retired_websocket_notification(
+        &mut self,
         frame: &ReceivedTransportFrame,
     ) -> McpResult<bool> {
         let JsonRpcMessage::Request(notification) = frame.message() else {
@@ -9627,9 +9618,12 @@ where
                         "WebSocket retired extension notification is not admitted",
                     )
                 })?;
+            // A peer can keep retired frames immediately ready. Yield after
+            // admission so cancellation and deadlines can advance.
+            asupersync::runtime::yield_now().await;
             return Ok(true);
         }
-        Ok(false)
+        self.discard_retired_websocket_subscription_notification(notification)
     }
 
     fn is_retired_websocket_subscription(&self, id: &RequestId) -> bool {
@@ -9893,14 +9887,7 @@ where
             ));
         };
         if self.selected_protocol_era() == ProtocolEra::Modern2026 {
-            if self.discard_retired_websocket_extension_notification(frame)? {
-                // A peer can keep retired frames immediately ready. Yield
-                // after each admitted discard so sibling cancellation and
-                // caller-clock deadlines can advance before another frame.
-                asupersync::runtime::yield_now().await;
-                return Ok(());
-            }
-            if self.discard_retired_websocket_subscription_notification(request)? {
+            if self.discard_retired_websocket_notification(frame).await? {
                 return Ok(());
             }
             #[cfg(feature = "tasks")]
@@ -12298,7 +12285,9 @@ where
         if self.closed {
             return Err(McpError::internal_error("WebSocket client is closed"));
         }
-        self.reap_finished_websocket_subscriptions();
+        // A dropped owner leaves its slot installed until the next drive.
+        // Settle it before testing exclusivity, just like an incremental open.
+        self.settle_abandoned_websocket_request().await?;
         if self.live_catalog_subscription.is_some() {
             return Err(McpError::invalid_request(
                 "A final WebSocket catalog subscription is already active on this client",
@@ -12488,7 +12477,7 @@ where
                     });
                 }
                 JsonRpcMessage::Request(request) => {
-                    match self.discard_retired_websocket_subscription_notification(request) {
+                    match self.discard_retired_websocket_notification(&frame).await {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(error) => return Err(self.terminal_callback_error(cx, error).await),
@@ -13639,17 +13628,7 @@ where
         let Some(subscription) = self.live_task_subscription.as_ref() else {
             return Ok(());
         };
-        if inspect_websocket_delivery(&subscription.delivery, |state| state.finished) {
-            self.live_task_subscription = None;
-            return Ok(());
-        }
-        if !subscription.needs_cleanup()
-            && !subscription.abandoned
-            && !subscription
-                .abandonment
-                .as_ref()
-                .is_some_and(McpRequestCancellation::is_cancel_requested)
-        {
+        if !subscription.is_released() {
             return Ok(());
         }
         if subscription.is_terminal() && !subscription.needs_cleanup() {
@@ -51329,7 +51308,7 @@ IFS= read -r end || exit 0
         (client, handle, peer_io)
     }
 
-    #[cfg(all(feature = "tasks", feature = "websocket-experimental"))]
+    #[cfg(feature = "websocket-experimental")]
     async fn websocket_handle_trace(
         cx: &Cx,
         peer_io: asupersync::net::tcp::VirtualTcpStream,
@@ -51347,7 +51326,7 @@ IFS= read -r end || exit 0
         }
         assert!(
             matches!(peer.recv(cx).await, Err(TransportError::Closed)),
-            "no implicit Task creation, update, cancellation or retry may follow"
+            "no implicit request, cancellation or retry may follow"
         );
         requests
     }

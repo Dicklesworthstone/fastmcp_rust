@@ -1239,7 +1239,7 @@ where
     fn live_watch_id(&self) -> Option<RequestId> {
         self.live_task_subscription
             .as_ref()
-            .filter(|subscription| !subscription.abandoned)
+            .filter(|subscription| !subscription.is_released())
             .map(|subscription| subscription.request_id.clone())
     }
 

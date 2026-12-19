@@ -881,3 +881,315 @@ fn websocket_listener_terminal_cannot_displace_its_own_cancellation() {
         }
     });
 }
+
+async fn queue_catalog_completion(peer: &mut asupersync::net::tcp::VirtualTcpStream, id: i64) {
+    let ack = websocket_subscription_test_ack(id, serde_json::json!({"toolsListChanged":true}));
+    write_server_text_frame(peer, &ack).await;
+    write_server_text_frame(peer, &websocket_subscription_test_terminal(id)).await;
+}
+
+#[test]
+fn websocket_collector_settles_dropped_catalog_before_reuse() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        let (mut client, mut peer) = websocket_subscription_test_client(
+            &cx,
+            SubscriptionTimeoutPolicy::default(),
+            false,
+            false,
+        )
+        .await;
+        let owner = client
+            .open_owned_subscriptions_listener(
+                &cx,
+                websocket_catalog_test_filter(),
+                FinalRequestMeta::new(ClientCapabilities::default()),
+            )
+            .await
+            .unwrap();
+        let busy = client
+            .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
+            .await
+            .unwrap_err();
+        assert_eq!(busy.code, McpErrorCode::InvalidRequest);
+        assert_eq!(client.next_id, 3);
+        drop(owner);
+
+        // Late ACK and completion belong to the cancelled listen, even though
+        // the next collector requests exactly the same filter.
+        queue_catalog_completion(&mut peer, 2).await;
+        queue_catalog_completion(&mut peer, 3).await;
+        let collected = client
+            .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
+            .await
+            .unwrap();
+        assert_eq!(collected.subscription_id, RequestId::Number(3));
+        assert_eq!(collected.accepted_filter.tools_list_changed, Some(true));
+        assert!(collected.notifications.is_empty());
+        assert!(client.retired_requests.is_empty());
+        client.close(&cx).await.unwrap();
+        let trace = websocket_handle_trace(
+            &cx,
+            peer,
+            &[
+                (SERVER_DISCOVER_METHOD, Some(1)),
+                ("subscriptions/listen", Some(2)),
+                ("notifications/cancelled", None),
+                ("subscriptions/listen", Some(3)),
+            ],
+        )
+        .await;
+        assert_eq!(trace[2].params.as_ref().unwrap()["requestId"], 2);
+    });
+}
+
+#[test]
+fn websocket_collector_keeps_unread_terminal_until_owner_release() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        let (mut client, mut peer) = websocket_subscription_test_client(
+            &cx,
+            SubscriptionTimeoutPolicy::default(),
+            false,
+            false,
+        )
+        .await;
+        let mut owner = client
+            .open_owned_subscriptions_listener(
+                &cx,
+                websocket_catalog_test_filter(),
+                FinalRequestMeta::new(ClientCapabilities::default()),
+            )
+            .await
+            .unwrap();
+        queue_catalog_completion(&mut peer, 2).await;
+        let reply = websocket_cache_test_response(3, "tools/list", "sibling", None, "private");
+        write_server_text_frame(&mut peer, &reply).await;
+        client.list_tools(&cx, None).await.unwrap();
+        let busy = client
+            .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
+            .await
+            .unwrap_err();
+        assert_eq!(busy.code, McpErrorCode::InvalidRequest);
+        assert_eq!(client.next_id, 4);
+        assert!(matches!(
+            owner
+                .try_next_event(&cx, &McpRequestCancellation::new())
+                .unwrap(),
+            Some(StdioSubscriptionEvent::Acknowledged(_))
+        ));
+        drop(owner);
+        queue_catalog_completion(&mut peer, 4).await;
+        let collected = client
+            .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
+            .await
+            .unwrap();
+        assert_eq!(collected.subscription_id, RequestId::Number(4));
+        client.close(&cx).await.unwrap();
+        // A terminal was already selected. No cancellation is due.
+        websocket_handle_trace(
+            &cx,
+            peer,
+            &[
+                (SERVER_DISCOVER_METHOD, Some(1)),
+                ("subscriptions/listen", Some(2)),
+                ("tools/list", Some(3)),
+                ("subscriptions/listen", Some(4)),
+            ],
+        )
+        .await;
+    });
+}
+
+#[test]
+fn websocket_collector_preserves_control_failure_before_allocation() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        let (io, mut peer) = stalled_cancellation_async_websocket_pair();
+        write_server_text_frame(&mut peer, &raw_modern_discovery_source("1")).await;
+        let mut client = ClientBuilder::new()
+            .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+            .connect_websocket_with_cx(&cx, AsyncWsClientTransport::from_upgraded(io))
+            .await
+            .unwrap();
+        let mut owner = client
+            .open_owned_subscriptions_listener(
+                &cx,
+                websocket_catalog_test_filter(),
+                FinalRequestMeta::new(ClientCapabilities::default()),
+            )
+            .await
+            .unwrap();
+        let cancelled = McpRequestCancellation::new();
+        cancelled.cancel();
+        assert!(owner.try_next_event(&cx, &cancelled).unwrap().is_none());
+        let error = asupersync::time::timeout(
+            cx.now(),
+            Duration::from_secs(2),
+            client.listen_subscriptions_typed(&cx, websocket_catalog_test_filter()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert_eq!(error.message, "Request timed out");
+        assert_eq!(client.next_id, 3);
+        assert!(client.closed);
+        let saved = owner.try_next_event(&cx, &cancelled).unwrap_err();
+        assert_eq!(saved.code, error.code);
+        assert_eq!(saved.message, error.message);
+        websocket_handle_trace(
+            &cx,
+            peer,
+            &[
+                (SERVER_DISCOVER_METHOD, Some(1)),
+                ("subscriptions/listen", Some(2)),
+            ],
+        )
+        .await;
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn websocket_collector_routes_late_extension_events_only_to_their_retired_owner() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for late_id in [2, 3] {
+            let (io, mut peer) = async_websocket_pair();
+            let (id, builder) = websocket_extension_notification_builder();
+            let discovery = modern_raw_extension_discovery_response(
+                "extension-notification-websocket-peer",
+                Some(serde_json::json!({"mode":"raw"})),
+            );
+            write_server_text_frame(&mut peer, &discovery).await;
+            let mut client = builder
+                .connect_websocket_with_cx(&cx, AsyncWsClientTransport::from_upgraded(io))
+                .await
+                .unwrap();
+            let first = websocket_extension_event(serde_json::json!(2), "first");
+            write_server_text_frame(&mut peer, &serde_json::to_string(&first).unwrap()).await;
+            let cancellation = McpRequestCancellation::new();
+            let mut callbacks = 0;
+            let error = client
+                .request_final_extension_with_notifications(
+                    &cx,
+                    &cancellation,
+                    &id,
+                    "example/echo",
+                    serde_json::json!({"input":"retire-after-event"}),
+                    &mut |event| {
+                        callbacks += 1;
+                        assert_eq!(event.params.unwrap()["value"], "first");
+                        cancellation.cancel();
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpErrorCode::RequestCancelled);
+            assert_eq!(callbacks, 1);
+            assert_eq!(client.retired_requests.len(), 1);
+            let late = websocket_extension_event(serde_json::json!(late_id), "late");
+            write_server_text_frame(&mut peer, &serde_json::to_string(&late).unwrap()).await;
+            write_server_text_frame(
+                &mut peer,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"echoed":"late"}}"#,
+            )
+            .await;
+            queue_catalog_completion(&mut peer, 3).await;
+            let collected = client
+                .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
+                .await;
+            if late_id == 2 {
+                let collected = collected.unwrap();
+                assert_eq!(collected.subscription_id, RequestId::Number(3));
+                assert!(collected.notifications.is_empty());
+                assert!(client.retired_requests.is_empty());
+                assert!(!client.closed);
+                client.close(&cx).await.unwrap();
+            } else {
+                assert_eq!(collected.unwrap_err().code, McpErrorCode::InvalidRequest);
+                assert!(client.closed);
+            }
+            let trace = websocket_handle_trace(
+                &cx,
+                peer,
+                &[
+                    (SERVER_DISCOVER_METHOD, Some(1)),
+                    ("example/echo", Some(2)),
+                    ("notifications/cancelled", None),
+                    ("subscriptions/listen", Some(3)),
+                ],
+            )
+            .await;
+            assert_eq!(trace[2].params.as_ref().unwrap()["requestId"], 2);
+        }
+    });
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn websocket_watch_and_collector_replace_only_released_task_owners() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        let (mut client, mut handle, mut peer) =
+            websocket_handle_client(&cx, websocket_handle_task("working")).await;
+        let owner = client
+            .open_owned_final_task_subscription_listener(
+                &cx,
+                owned_task_filter(),
+                websocket_explicit_tasks_test_metadata(),
+            )
+            .await
+            .unwrap();
+        let live = McpRequestCancellation::new();
+        assert!(matches!(
+            handle.watch_with_websocket(&cx, &mut client, &live).await,
+            Err(error) if error.code == McpErrorCode::InvalidRequest
+        ));
+        assert_eq!(client.next_id, 4);
+        drop(owner);
+
+        // Reuse the connection first through the high-level Task handle,
+        // then switch straight from a dropped watch to a catalog collector.
+        write_server_text_frame(&mut peer, &websocket_subscription_test_terminal(3)).await;
+        let ack =
+            websocket_subscription_test_ack(4, serde_json::json!({"taskIds":["handle-task"]}));
+        write_server_text_frame(&mut peer, &ack).await;
+        let mut watch = handle
+            .watch_with_websocket(&cx, &mut client, &live)
+            .await
+            .unwrap();
+        assert!(matches!(
+            watch.next_event(&cx, &live).await.unwrap(),
+            Some(FinalTaskWatchEvent::Acknowledged { .. })
+        ));
+        drop(watch);
+        write_server_text_frame(&mut peer, &websocket_subscription_test_terminal(4)).await;
+        queue_catalog_completion(&mut peer, 5).await;
+        let collected = client
+            .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
+            .await
+            .unwrap();
+        assert_eq!(collected.subscription_id, RequestId::Number(5));
+        assert!(client.retired_requests.is_empty());
+        client.close(&cx).await.unwrap();
+        let trace = websocket_handle_trace(
+            &cx,
+            peer,
+            &[
+                (SERVER_DISCOVER_METHOD, Some(1)),
+                ("tasks/get", Some(2)),
+                ("subscriptions/listen", Some(3)),
+                ("notifications/cancelled", None),
+                ("subscriptions/listen", Some(4)),
+                ("notifications/cancelled", None),
+                ("subscriptions/listen", Some(5)),
+            ],
+        )
+        .await;
+        assert_eq!(trace[3].params.as_ref().unwrap()["requestId"], 3);
+        assert_eq!(trace[5].params.as_ref().unwrap()["requestId"], 4);
+    });
+}
