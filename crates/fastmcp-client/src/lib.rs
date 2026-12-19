@@ -7117,6 +7117,40 @@ impl<N> WebSocketSubscriptionDelivery<N> {
             || self.peer_teardown
     }
 
+    /// Both listener types can request core changes. Only the destination of
+    /// an admitted change differs. A late frame must not renew either listen.
+    fn admit_core_notification(
+        &mut self,
+        notification: &ServerNotification,
+        requested: &SubscriptionFilter,
+        relations: &ResourceSubscriptionRelations,
+        received_at: asupersync::types::Time,
+        enqueue: impl FnOnce(&mut VecDeque<N>) -> McpResult<()>,
+    ) -> McpResult<bool> {
+        if self.is_terminal() {
+            return Ok(false);
+        }
+        if let ServerNotification::SubscriptionsAcknowledged(acknowledgement) = notification {
+            if self.accepted_filter.is_some() {
+                return Err(subscription_listener_protocol_error(
+                    "Subscription listener received a duplicate acknowledgement",
+                ));
+            }
+            validate_subscription_acknowledgement(&self.request_id, requested, acknowledgement)?;
+            self.accepted_filter = Some(acknowledgement.notifications.clone());
+        } else {
+            let accepted = self.accepted_filter.as_ref().ok_or_else(|| {
+                subscription_listener_protocol_error(
+                    "Subscription listener received an event before acknowledgement",
+                )
+            })?;
+            validate_subscription_notification_filter(notification, accepted, relations)?;
+            enqueue(&mut self.pending_notifications)?;
+        }
+        self.lifetime.observe_activity(received_at);
+        Ok(true)
+    }
+
     fn begin_retirement(&mut self, error: McpError) {
         self.pending_notifications.clear();
         self.terminal_response = None;
@@ -9596,27 +9630,6 @@ where
         Ok(true)
     }
 
-    fn websocket_notification_belongs_to_subscription(
-        notification: &ServerNotification,
-        request_id: &RequestId,
-    ) -> bool {
-        let metadata = match notification {
-            ServerNotification::SubscriptionsAcknowledged(params) => params.meta.as_ref(),
-            ServerNotification::ResourceUpdated(params) => params.meta.as_ref(),
-            ServerNotification::Cancelled(params) => params.meta.as_ref(),
-            ServerNotification::ResourcesListChanged(params)
-            | ServerNotification::ToolsListChanged(params)
-            | ServerNotification::PromptsListChanged(params) => {
-                params.as_ref().and_then(|params| params.meta.as_ref())
-            }
-            ServerNotification::Message(_) | ServerNotification::Progress(_) => None,
-        };
-        metadata
-            .and_then(|meta| meta.get(FINAL_SUBSCRIPTION_ID_META_KEY))
-            .and_then(|value| serde_json::from_value::<RequestId>(value.clone()).ok())
-            .is_some_and(|id| id.correlates_with(request_id))
-    }
-
     fn websocket_catalog_generation(&self, method: &str) -> u64 {
         match method {
             "tools/list" => self.tools_list_generation,
@@ -9660,98 +9673,66 @@ where
         notification: &ServerNotification,
         received_at: asupersync::types::Time,
     ) -> McpResult<bool> {
-        if let Some(subscription) = self.live_catalog_subscription.as_mut()
-            && Self::websocket_notification_belongs_to_subscription(
-                notification,
-                &subscription.request_id,
-            )
-        {
-            let admitted =
-                update_websocket_delivery(&subscription.delivery, |state| -> McpResult<bool> {
-                    if state.is_terminal() {
-                        return Ok(false);
-                    }
-                    match notification {
-                        ServerNotification::SubscriptionsAcknowledged(acknowledgement) => {
-                            if state.accepted_filter.is_some() {
-                                return Err(subscription_listener_protocol_error(
-                                    "Subscription listener received a duplicate acknowledgement",
-                                ));
-                            }
-                            validate_subscription_acknowledgement(
-                                &subscription.request_id,
-                                &subscription.requested_filter,
-                                acknowledgement,
-                            )?;
-                            state.accepted_filter = Some(acknowledgement.notifications.clone());
-                        }
-                        ServerNotification::ResourcesListChanged(_)
-                        | ServerNotification::ToolsListChanged(_)
-                        | ServerNotification::PromptsListChanged(_)
-                        | ServerNotification::ResourceUpdated(_) => {
-                            let accepted = state.accepted_filter.as_ref().ok_or_else(|| {
-                        subscription_listener_protocol_error(
-                            "Subscription listener received an event before acknowledgement",
-                        )
-                    })?;
-                            validate_subscription_notification_filter(
-                                notification,
-                                accepted,
-                                &subscription.resource_relations,
-                            )?;
-                            if state.pending_notifications.len()
-                                >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS
-                            {
-                                return Err(McpError::invalid_request(
-                                    FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
-                                ));
-                            }
-                            state.pending_notifications.push_back(notification.clone());
-                        }
-                        _ => return Ok(false),
-                    }
-                    state.lifetime.observe_activity(received_at);
-                    Ok(true)
-                })?;
-            if admitted {
-                self.observe_websocket_notification(notification);
-            } else {
-                // A late change still fences cached results, but a retired
-                // listener cannot restart a live catalog traversal.
-                self.final_result_cache
-                    .invalidate_notification(notification);
+        // Validate even with no active listener. A malformed owner cannot
+        // become a connection-level change and invalidate a cached result.
+        let Some(owner) = subscription_notification_request_id(notification)? else {
+            return Ok(false);
+        };
+        let enqueue = |queue: &mut VecDeque<ServerNotification>| {
+            if queue.len() >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                return Err(McpError::invalid_request(
+                    FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
+                ));
             }
-            return Ok(true);
-        }
-        #[cfg(feature = "tasks")]
-        if let Some(subscription) = self.live_task_subscription.as_mut()
-            && Self::websocket_notification_belongs_to_subscription(
-                notification,
-                &subscription.request_id,
-            )
-            && let ServerNotification::SubscriptionsAcknowledged(acknowledgement) = notification
+            queue.push_back(notification.clone());
+            Ok(())
+        };
+        let admitted = if let Some(subscription) = self.live_catalog_subscription.as_ref()
+            && owner.correlates_with(&subscription.request_id)
         {
-            update_websocket_delivery(&subscription.delivery, |state| -> McpResult<()> {
-                if state.is_terminal() {
-                    return Ok(());
-                }
-                if state.accepted_filter.is_some() {
-                    return Err(subscription_listener_protocol_error(
-                        "Subscription listener received a duplicate acknowledgement",
-                    ));
-                }
-                validate_subscription_acknowledgement(
-                    &subscription.request_id,
+            update_websocket_delivery(&subscription.delivery, |state| {
+                state.admit_core_notification(
+                    notification,
                     &subscription.requested_filter,
-                    acknowledgement,
-                )?;
-                state.accepted_filter = Some(acknowledgement.notifications.clone());
-                state.lifetime.observe_activity(received_at);
-                Ok(())
-            })?;
-            return Ok(true);
+                    &subscription.resource_relations,
+                    received_at,
+                    enqueue,
+                )
+            })?
+        } else {
+            #[cfg(not(feature = "tasks"))]
+            return Ok(false);
+            #[cfg(feature = "tasks")]
+            {
+                let Some(subscription) = self
+                    .live_task_subscription
+                    .as_ref()
+                    .filter(|subscription| owner.correlates_with(&subscription.request_id))
+                else {
+                    return Ok(false);
+                };
+                // A mixed listener exposes only task status on its typed queue.
+                // Its accepted core changes stay on the connection queue.
+                update_websocket_delivery(&subscription.delivery, |state| {
+                    state.admit_core_notification(
+                        notification,
+                        &subscription.requested_filter,
+                        &ResourceSubscriptionRelations::default(),
+                        received_at,
+                        |_| enqueue(&mut self.final_server_notifications),
+                    )
+                })?
+            }
+        };
+        if admitted {
+            self.observe_websocket_notification(notification);
+        } else {
+            // A late change still fences cached results, but a retired
+            // listener cannot restart a live catalog traversal.
+            self.final_result_cache
+                .invalidate_notification(notification);
         }
-        Ok(false)
+        Ok(true)
     }
 
     fn retain_modern_websocket_notification(
@@ -12589,10 +12570,16 @@ where
                             lifetime.observe_activity(received_at);
                         }
                         notification => {
-                            if !Self::websocket_notification_belongs_to_subscription(
+                            let owned = match subscription_notification_belongs_to(
                                 &notification,
                                 &request_id,
                             ) {
+                                Ok(owned) => owned,
+                                Err(error) => {
+                                    return Err(self.terminal_callback_error(cx, error).await);
+                                }
+                            };
+                            if !owned {
                                 if let Err(error) = self
                                     .handle_unsolicited_websocket_request(cx, &frame, received_at)
                                     .await
@@ -13135,6 +13122,8 @@ where
     /// Catalog [`Self::open_subscriptions_listener`] refuses `taskIds`. Call
     /// [`Self::next_final_task_subscription_event`] so this client can keep
     /// issuing `tasks/get` / `tasks/cancel` while draining status updates.
+    /// If the acknowledged filter also includes core changes, retrieve those
+    /// through [`Self::take_final_server_notifications`].
     #[cfg(feature = "tasks")]
     pub async fn open_final_task_subscription_listener(
         &mut self,
@@ -43628,6 +43617,70 @@ IFS= read -r end || exit 0
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
+    fn cache_03_websocket_checks_scope_before_replay_without_a_listener() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for (method, params, valid) in [
+                ("notifications/tools/list_changed", serde_json::json!({}), true),
+                (
+                    "notifications/tools/list_changed",
+                    serde_json::json!({"_meta":{"io.modelcontextprotocol/subscriptionId":99}}),
+                    true,
+                ),
+                (
+                    "notifications/tools/list_changed",
+                    serde_json::json!({"_meta":{"io.modelcontextprotocol/subscriptionId":null}}),
+                    false,
+                ),
+                (
+                    "notifications/subscriptions/acknowledged",
+                    serde_json::json!({"notifications":{"toolsListChanged":true}}),
+                    false,
+                ),
+            ] {
+                let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+                let page = |id, name| {
+                    websocket_cache_test_response(id, "tools/list", name, None, "private")
+                };
+                write_server_text_frame(&mut peer, &page(2, "warm")).await;
+                client.list_tools(&cx, None).await.unwrap();
+                let before = client.final_result_cache_stats();
+                assert_eq!(before.fills, 1);
+                let event = serde_json::json!({"jsonrpc":"2.0","method":method,"params":params});
+                write_server_text_frame(&mut peer, &event.to_string()).await;
+                let result = {
+                    let mut read = Box::pin(client.list_tools(&cx, None));
+                    match std::future::poll_fn(|task| Poll::Ready(read.as_mut().poll(task))).await {
+                        Poll::Ready(result) => result,
+                        Poll::Pending => {
+                            write_server_text_frame(&mut peer, &page(3, "fresh")).await;
+                            read.await
+                        }
+                    }
+                };
+                if valid {
+                    assert!(result.unwrap().encode().unwrap().contains("fresh"));
+                    assert_eq!(client.final_result_cache_stats().invalidations, 1);
+                    assert_eq!(client.tools_list_generation, 1);
+                    assert!(matches!(
+                        client.take_final_server_notifications().as_slice(),
+                        [ServerNotification::ToolsListChanged(_)]
+                    ));
+                    client.close(&cx).await.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                    assert!(client.closed && client.close_settled);
+                    assert_eq!(client.next_id, 3);
+                    assert_eq!(client.final_result_cache_stats(), before);
+                    assert_eq!(client.tools_list_generation, 0);
+                    assert!(client.take_final_server_notifications().is_empty());
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
     fn cache_03_websocket_partial_change_bypasses_replay_until_message_completion() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -48337,6 +48390,108 @@ IFS= read -r end || exit 0
 
     #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
     #[test]
+    fn websocket_task_listener_checks_catalog_changes_against_acknowledged_filter() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for case in ["accepted", "early", "subset", "late", "full"] {
+                let (mut client, mut peer) = websocket_subscription_test_client(
+                    &cx,
+                    SubscriptionTimeoutPolicy::default(),
+                    true,
+                    false,
+                )
+                .await;
+                let requested = serde_json::json!({"taskIds":["job-a"],"toolsListChanged":true});
+                client
+                    .open_final_task_subscription_listener(
+                        &cx,
+                        serde_json::from_value(requested.clone()).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let accepted = if case == "subset" {
+                    serde_json::json!({"taskIds":["job-a"]})
+                } else {
+                    requested
+                };
+                let ack = websocket_subscription_test_ack(2, accepted);
+                let terminal = websocket_subscription_test_terminal(2);
+                if case != "early" {
+                    write_server_text_frame(&mut peer, &ack).await;
+                }
+                if case == "late" {
+                    write_server_text_frame(&mut peer, &terminal).await;
+                }
+                let event = serde_json::json!({
+                    "jsonrpc":"2.0","method":"notifications/tools/list_changed",
+                    "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}},
+                })
+                .to_string();
+                if case == "full" {
+                    for _ in 0..MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
+                        write_server_text_frame(&mut peer, &event).await;
+                    }
+                }
+                write_server_text_frame(&mut peer, &event).await;
+                if case == "early" {
+                    write_server_text_frame(&mut peer, &ack).await;
+                }
+                if case != "late" {
+                    write_server_text_frame(&mut peer, &terminal).await;
+                }
+                write_server_text_frame(
+                    &mut peer,
+                    &websocket_cache_test_response(3, "tools/list", "after", None, "private"),
+                )
+                .await;
+                let result = client.list_tools(&cx, None).await;
+                let changes = client.take_final_server_notifications();
+                let count = match case {
+                    "accepted" => 1,
+                    "full" => MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS,
+                    _ => 0,
+                };
+                assert_eq!(changes.len(), count, "{case}");
+                for change in changes {
+                    assert!(matches!(change, ServerNotification::ToolsListChanged(_)));
+                }
+                assert_eq!(client.tools_list_generation, count as u64);
+                assert_eq!(
+                    client.final_result_cache_stats().invalidations,
+                    count as u64 + u64::from(case == "late")
+                );
+                if matches!(case, "accepted" | "late") {
+                    assert!(result.unwrap().encode().unwrap().contains("after"));
+                    let live = McpRequestCancellation::new();
+                    assert!(matches!(
+                        client
+                            .next_final_task_subscription_event(&cx, &live)
+                            .await
+                            .unwrap(),
+                        StdioTaskSubscriptionEvent::Acknowledged(_)
+                    ));
+                    assert!(matches!(
+                        client
+                            .next_final_task_subscription_event(&cx, &live)
+                            .await
+                            .unwrap(),
+                        StdioTaskSubscriptionEvent::Terminal
+                    ));
+                    client.close(&cx).await.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                    if case == "full" {
+                        assert_eq!(error.message, FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR);
+                    }
+                    assert!(client.closed && client.close_settled);
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "websocket-experimental", feature = "tasks"))]
+    #[test]
     fn websocket_subscription_tasks_ack_and_events_during_rpc_keep_independent_lifetimes() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -48476,6 +48631,95 @@ IFS= read -r end || exit 0
                 std::future::poll_fn(|task_cx| peer.poll_join(task_cx))
                     .await
                     .unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_subscription_checks_scope_before_incremental_and_collected_delivery() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for incremental in [false, true] {
+                for (method, scope, valid) in [
+                    ("notifications/tools/list_changed", "2.0", true),
+                    ("notifications/tools/list_changed", "null", false),
+                    ("notifications/resources/list_changed", "true", false),
+                    ("notifications/prompts/list_changed", "[]", false),
+                    ("notifications/resources/updated", "{}", false),
+                ] {
+                    let (mut client, mut peer) = websocket_subscription_test_client(
+                        &cx,
+                        SubscriptionTimeoutPolicy::default(),
+                        false,
+                        false,
+                    )
+                    .await;
+                    let ack = websocket_subscription_test_ack(
+                        2,
+                        serde_json::json!({"toolsListChanged":true}),
+                    );
+                    write_server_text_frame(&mut peer, &ack).await;
+                    let scope: serde_json::Value = serde_json::from_str(scope).unwrap();
+                    let mut event = serde_json::json!({
+                        "jsonrpc":"2.0","method":method,
+                        "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":scope}},
+                    });
+                    if method == "notifications/resources/updated" {
+                        event["params"]["uri"] = serde_json::json!("file:///owned");
+                    }
+                    write_server_text_frame(&mut peer, &event.to_string()).await;
+                    write_server_text_frame(&mut peer, &websocket_subscription_test_terminal(2))
+                        .await;
+                    let filter = websocket_catalog_test_filter();
+                    let live = McpRequestCancellation::new();
+                    let result = if incremental {
+                        client
+                            .open_subscriptions_listener(&cx, filter)
+                            .await
+                            .unwrap();
+                        assert!(matches!(
+                            client.next_subscription_event(&cx, &live).await.unwrap(),
+                            StdioSubscriptionEvent::Acknowledged(_)
+                        ));
+                        client
+                            .next_subscription_event(&cx, &live)
+                            .await
+                            .map(|event| match event {
+                                StdioSubscriptionEvent::Notification(change) => vec![change],
+                                other => panic!("expected a catalog change, got {other:?}"),
+                            })
+                    } else {
+                        client
+                            .listen_subscriptions_typed(&cx, filter)
+                            .await
+                            .map(|collected| collected.notifications)
+                    };
+                    assert!(client.take_final_server_notifications().is_empty());
+                    assert_eq!(
+                        client.final_result_cache_stats().invalidations,
+                        u64::from(valid)
+                    );
+                    assert_eq!(client.tools_list_generation, u64::from(valid));
+                    assert_eq!(client.resources_list_generation, 0);
+                    assert_eq!(client.prompts_list_generation, 0);
+                    if valid {
+                        assert!(matches!(
+                            result.unwrap().as_slice(),
+                            [ServerNotification::ToolsListChanged(_)]
+                        ));
+                        if incremental {
+                            assert!(matches!(
+                                client.next_subscription_event(&cx, &live).await.unwrap(),
+                                StdioSubscriptionEvent::Terminal
+                            ));
+                        }
+                        client.close(&cx).await.unwrap();
+                    } else {
+                        assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+                        assert!(client.closed && client.close_settled);
+                    }
+                }
             }
         });
     }
