@@ -638,3 +638,246 @@ fn websocket_owned_queue_retains_receipt_deadlines_and_waits_for_selected_cleanu
         }
     });
 }
+
+#[cfg(feature = "tasks")]
+async fn interrupted_listener_client(
+    cx: &Cx,
+    interrupted: &Cx,
+    writes: usize,
+) -> (
+    WebSocketClient<StalledCancellationWriteIo>,
+    asupersync::net::tcp::VirtualTcpStream,
+) {
+    let (mut io, mut peer) = stalled_cancellation_async_websocket_pair();
+    io.text_frames_before_stall = writes;
+    io.cancel_listener_on_response_read = Some(interrupted.clone());
+    let mut discovery = async_modern_discovery_result();
+    discovery["capabilities"] =
+        serde_json::json!({"extensions": {"io.modelcontextprotocol/tasks": {}}});
+    let response = JsonRpcResponse::success(RequestId::Number(1), discovery);
+    write_server_text_frame(&mut peer, &serde_json::to_string(&response).unwrap()).await;
+    let client = ClientBuilder::new()
+        .protocol_plan(ClientProtocolPlan::websocket(ProtocolPolicy::ModernOnly))
+        .connect_websocket_with_cx(cx, AsyncWsClientTransport::from_upgraded(io))
+        .await
+        .unwrap();
+    (client, peer)
+}
+
+#[cfg(feature = "tasks")]
+fn owned_task_filter() -> SubscriptionFilter {
+    serde_json::from_value(serde_json::json!({"taskIds":["job-a"]})).unwrap()
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn websocket_owned_terminal_precedes_sibling_cleanup_during_rpc_and_cache_drain() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for warm in [false, true] {
+            for rejected in [false, true] {
+                let sibling = cx
+                    .open_child_region(asupersync::cx::child_region::ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                // The fourth write is either the cold RPC or the second
+                // listen after priming the cache. A hit must send no RPC.
+                let (mut client, mut peer) =
+                    interrupted_listener_client(&cx, sibling.cx(), 4).await;
+                let mut owner = client
+                    .open_owned_subscriptions_listener(
+                        &cx,
+                        websocket_catalog_test_filter(),
+                        FinalRequestMeta::new(ClientCapabilities::default()),
+                    )
+                    .await
+                    .unwrap();
+                let filter = serde_json::json!({"toolsListChanged":true});
+                write_server_text_frame(&mut peer, &websocket_subscription_test_ack(2, filter))
+                    .await;
+                let live = McpRequestCancellation::new();
+                let ack = client.next_subscription_event(&cx, &live).await.unwrap();
+                assert!(matches!(ack, StdioSubscriptionEvent::Acknowledged(_)));
+                if warm {
+                    let reply =
+                        websocket_cache_test_response(3, "tools/list", "warm", None, "private");
+                    write_server_text_frame(&mut peer, &reply).await;
+                    let tools = client.list_tools(&cx, None).await.unwrap();
+                    assert!(tools.encode().unwrap().contains("warm"));
+                    assert_eq!(client.final_result_cache_stats().fills, 1);
+                }
+                client
+                    .open_final_task_subscription_listener(sibling.cx(), owned_task_filter())
+                    .await
+                    .unwrap();
+                let terminal = if rejected {
+                    r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"refused"}}"#
+                        .to_owned()
+                } else {
+                    websocket_subscription_test_terminal(2)
+                };
+                write_server_text_frame(&mut peer, &terminal).await;
+                let error = asupersync::time::timeout(
+                    cx.now(),
+                    Duration::from_secs(2),
+                    client.list_tools(&cx, None),
+                )
+                .await
+                .unwrap()
+                .unwrap_err();
+                assert!(sibling.cx().is_cancel_requested());
+                assert!(client.closed);
+                assert_eq!(error.message, "Request timed out");
+                assert_eq!(client.final_result_cache_stats().hits, 0);
+                assert_eq!(client.next_id, 5);
+                drop(client);
+                let result = owner.try_next_event(&cx, &live);
+                if rejected {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(error.message, "refused");
+                } else {
+                    assert!(matches!(
+                        result.unwrap(),
+                        Some(StdioSubscriptionEvent::Terminal)
+                    ));
+                }
+                sibling.close().await.unwrap();
+            }
+        }
+    });
+}
+
+#[cfg(feature = "tasks")]
+fn listener_terminals() -> [String; 2] {
+    [
+        websocket_subscription_test_terminal(2),
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#
+            .to_owned(),
+    ]
+}
+
+#[cfg(feature = "tasks")]
+async fn read_listener_terminal(
+    cx: &Cx,
+    client: &mut WebSocketClient<StalledCancellationWriteIo>,
+    task: bool,
+) -> McpResult<bool> {
+    let live = McpRequestCancellation::new();
+    asupersync::time::timeout(cx.now(), Duration::from_secs(2), async {
+        if task {
+            client
+                .next_final_task_subscription_event(cx, &live)
+                .await
+                .map(|event| matches!(event, StdioTaskSubscriptionEvent::Terminal))
+        } else {
+            client
+                .next_subscription_event(cx, &live)
+                .await
+                .map(|event| matches!(event, StdioSubscriptionEvent::Terminal))
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(feature = "tasks")]
+async fn drive_listener_terminal(
+    cx: &Cx,
+    task: bool,
+    terminal: &str,
+    cancel_target: bool,
+) -> McpResult<bool> {
+    let interrupted = cx
+        .open_child_region(asupersync::cx::child_region::ChildRegionSpec::inherit())
+        .await
+        .unwrap();
+    let (target, sibling) = if cancel_target {
+        (interrupted.cx(), cx)
+    } else {
+        (cx, interrupted.cx())
+    };
+    let (mut client, mut peer) = interrupted_listener_client(cx, interrupted.cx(), 3).await;
+    let live = McpRequestCancellation::new();
+    // Acknowledge the target before the third write arms cancellation.
+    if task {
+        client
+            .open_final_task_subscription_listener(target, owned_task_filter())
+            .await
+            .unwrap();
+        let ack = websocket_subscription_test_ack(2, serde_json::json!({"taskIds":["job-a"]}));
+        write_server_text_frame(&mut peer, &ack).await;
+        assert!(matches!(
+            client
+                .next_final_task_subscription_event(cx, &live)
+                .await
+                .unwrap(),
+            StdioTaskSubscriptionEvent::Acknowledged(_)
+        ));
+        client
+            .open_subscriptions_listener(sibling, websocket_catalog_test_filter())
+            .await
+            .unwrap();
+    } else {
+        client
+            .open_subscriptions_listener(target, websocket_catalog_test_filter())
+            .await
+            .unwrap();
+        let ack = websocket_subscription_test_ack(2, serde_json::json!({"toolsListChanged":true}));
+        write_server_text_frame(&mut peer, &ack).await;
+        assert!(matches!(
+            client.next_subscription_event(cx, &live).await.unwrap(),
+            StdioSubscriptionEvent::Acknowledged(_)
+        ));
+        client
+            .open_final_task_subscription_listener(sibling, owned_task_filter())
+            .await
+            .unwrap();
+    }
+    write_server_text_frame(&mut peer, terminal).await;
+    let outcome = read_listener_terminal(cx, &mut client, task).await;
+    assert!(interrupted.cx().is_cancel_requested());
+    assert_eq!(client.closed, cancel_target);
+    // An interrupted target retains its cleanup error for the next read.
+    // For an interrupted sibling, this read drives its pending cleanup.
+    let interrupted_task = if cancel_target { task } else { !task };
+    let cleanup = read_listener_terminal(cx, &mut client, interrupted_task)
+        .await
+        .unwrap_err();
+    assert_eq!(cleanup.code, McpErrorCode::InternalError);
+    assert_eq!(cleanup.message, "Request timed out");
+    assert!(client.closed);
+    drop(client);
+    interrupted.close().await.unwrap();
+    outcome
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn websocket_listener_reads_preserve_their_terminal_before_sibling_cleanup() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for task in [false, true] {
+            for terminal in listener_terminals() {
+                let result = drive_listener_terminal(&cx, task, &terminal, false).await;
+                assert!(result.unwrap(), "the received terminal must be delivered");
+            }
+        }
+    });
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn websocket_listener_terminal_cannot_displace_its_own_cancellation() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for task in [false, true] {
+            for terminal in listener_terminals() {
+                let result = drive_listener_terminal(&cx, task, &terminal, true).await;
+                let error = result.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.message, "Request timed out");
+            }
+        }
+    });
+}

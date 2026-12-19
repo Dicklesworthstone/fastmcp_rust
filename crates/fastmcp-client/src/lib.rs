@@ -7145,10 +7145,24 @@ impl<N> WebSocketSubscriptionDelivery<N> {
     }
 
     fn is_terminal(&self) -> bool {
-        self.finished
-            || self.terminal_response.is_some()
-            || self.terminal_error.is_some()
-            || self.peer_teardown
+        self.finished || self.terminal_error.is_some() || self.has_peer_terminal()
+    }
+
+    fn has_peer_terminal(&self) -> bool {
+        self.terminal_response.is_some() || self.peer_teardown
+    }
+
+    #[cfg(feature = "tasks")]
+    fn can_receive_terminal_at(
+        &self,
+        target: &RequestId,
+        abandonment: Option<&McpRequestCancellation>,
+        received_at: asupersync::types::Time,
+    ) -> bool {
+        target.correlates_with(&self.request_id)
+            && !self.is_terminal()
+            && !abandonment.is_some_and(McpRequestCancellation::is_cancel_requested)
+            && self.lifetime.expired_at(received_at).is_none()
     }
 
     /// Both listener types can request core changes. Only the destination of
@@ -8947,8 +8961,7 @@ where
                     receipt,
                 });
             }
-            self.expire_live_websocket_subscriptions_at(received_at)
-                .await?;
+            self.expire_before_websocket_frame(&frame, received_at).await?;
             let JsonRpcMessage::Response(response) = frame.message() else {
                 if let Some(observer) = callbacks.on_extension.as_mut()
                     && let Some(key) = extension_key.as_ref()
@@ -9401,6 +9414,54 @@ where
     {
         self.expire_live_websocket_subscriptions_at(self.connection_cx.now())
             .await
+    }
+
+    /// Once the last byte arrives, let an on-time terminal reach its own
+    /// listener before a sibling's cancellation write can suspend or fail.
+    /// The normal admission path still validates the frame. The next receive
+    /// turn services the sibling before reading again.
+    async fn expire_before_websocket_frame(
+        &mut self,
+        frame: &ReceivedTransportFrame,
+        at: asupersync::types::Time,
+    ) -> McpResult<()>
+    where
+        IO: Send + 'static,
+    {
+        #[cfg(feature = "tasks")]
+        if let Some(catalog) = &self.live_catalog_subscription
+            && let Some(tasks) = &self.live_task_subscription
+        {
+            let eligible = |target: &RequestId| {
+                inspect_websocket_delivery(&catalog.delivery, |state| {
+                    state.can_receive_terminal_at(target, catalog.abandonment.as_ref(), at)
+                }) || (!tasks.abandoned
+                    && inspect_websocket_delivery(&tasks.delivery, |state| {
+                        state.can_receive_terminal_at(target, tasks.abandonment.as_ref(), at)
+                    }))
+            };
+            let ready = match frame.message() {
+                JsonRpcMessage::Response(response) => response.id.as_ref().is_some_and(eligible),
+                JsonRpcMessage::Request(request) if request.method == "notifications/cancelled" => {
+                    matches!(
+                        CancellationWireMessage::decode(
+                            ProtocolEra::Modern2026,
+                            CancellationSender::Server,
+                            request,
+                        ),
+                        Ok(CancellationWireMessage::Modern2026 { params, .. })
+                            if eligible(&params.request_id)
+                    )
+                }
+                _ => false,
+            };
+            if ready {
+                return Ok(());
+            }
+        }
+        #[cfg(not(feature = "tasks"))]
+        let _ = frame;
+        self.expire_live_websocket_subscriptions_at(at).await
     }
 
     async fn expire_live_websocket_subscriptions_at(
@@ -11234,8 +11295,7 @@ where
                 }
             };
             let received_at = cx.now();
-            self.expire_live_websocket_subscriptions_at(received_at)
-                .await?;
+            self.expire_before_websocket_frame(&frame, received_at).await?;
             match frame.message() {
                 JsonRpcMessage::Request(_) => {
                     if let Err(error) = self
@@ -12943,8 +13003,7 @@ where
                 Err(error) => return Err(self.terminal_transport_error(cx, error).await),
             };
             let received_at = cx.now();
-            self.expire_live_websocket_subscriptions_at(received_at)
-                .await?;
+            self.expire_before_websocket_frame(&frame, received_at).await?;
             match frame.message() {
                 JsonRpcMessage::Response(response) => {
                     if self.discard_retired_websocket_response(response) {
@@ -12973,6 +13032,9 @@ where
                         return Err(self.terminal_callback_error(cx, error).await);
                     }
                 }
+            }
+            if inspect_websocket_delivery(&delivery, |state| state.has_peer_terminal()) {
+                return self.take_ready_catalog_subscription_event(&delivery);
             }
         }
     }
@@ -13424,8 +13486,7 @@ where
                 Err(error) => return Err(self.terminal_transport_error(cx, error).await),
             };
             let received_at = cx.now();
-            self.expire_live_websocket_subscriptions_at(received_at)
-                .await?;
+            self.expire_before_websocket_frame(&frame, received_at).await?;
             match frame.message() {
                 JsonRpcMessage::Response(response) => {
                     if self.discard_retired_websocket_response(response) {
@@ -13454,6 +13515,9 @@ where
                         return Err(self.terminal_callback_error(cx, error).await);
                     }
                 }
+            }
+            if inspect_websocket_delivery(&delivery, |state| state.has_peer_terminal()) {
+                return self.take_ready_task_subscription_event(&delivery);
             }
         }
     }
