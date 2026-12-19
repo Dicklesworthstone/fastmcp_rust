@@ -1999,12 +1999,17 @@ fn async_stdio_client_cancelled_idle_probe_skips_cache_accounting() {
         client.list_tools(&cx, &live, None).await.unwrap();
         let before = client.final_result_cache_stats();
         assert_eq!(before.fills, 1);
+        let retained = client.subscriptions.final_result_cache.retained_size();
+        assert_eq!(retained.0, 1);
+        assert!(retained.1 > 0);
         let stopped = McpRequestCancellation::new();
         peer.0.lock().unwrap().cancel_on_idle_read = Some(stopped.clone());
         let error = client.list_tools(&cx, &stopped, None).await.unwrap_err();
         assert_eq!(error.code, McpErrorCode::RequestCancelled);
         assert!(stopped.is_cancel_requested());
         assert_eq!(client.final_result_cache_stats(), before);
+        let cache = &client.subscriptions.final_result_cache;
+        assert_eq!(cache.retained_size(), retained);
         assert!(matches!(
             client.list_tools(&cx, &live, None).await.unwrap(),
             CoreResult::Final(FinalCoreResult::ToolsList { .. })
@@ -2025,7 +2030,14 @@ fn async_stdio_client_terminal_cache_probe_releases_both_handles() {
         peer.result(2, page);
         client.list_tools(&cx, &live, None).await.unwrap();
         client.list_tools(&cx, &live, None).await.unwrap();
-        assert_eq!(client.final_result_cache_stats().hits, 1);
+        let stats = client.final_result_cache_stats();
+        assert_eq!(stats.hits, 1);
+        let cache = &client.subscriptions.final_result_cache;
+        let set = crate::FinalCacheResultSet::Tools;
+        let generation = cache.begin_fetch(&set);
+        let (entries, bytes) = cache.retained_size();
+        assert_eq!(entries, 1);
+        assert!(bytes > 0);
         peer.assert_handles_dropped(false);
         let before = peer.0.lock().unwrap().output.clone();
 
@@ -2034,7 +2046,11 @@ fn async_stdio_client_terminal_cache_probe_releases_both_handles() {
         assert_eq!(error.message, crate::TRANSPORT_CODEC_ERROR);
         assert!(client.is_closed());
         peer.assert_handles_dropped(true);
-        assert_eq!(client.final_result_cache_stats().hits, 1);
+        let cache = &client.subscriptions.final_result_cache;
+        assert_eq!(cache.retained_size(), (0, 0));
+        assert_ne!(cache.begin_fetch(&set), generation);
+        assert!(client.final_result_cache_enabled());
+        assert_eq!(client.final_result_cache_stats(), stats);
         assert_eq!(peer.0.lock().unwrap().output, before);
     });
 }

@@ -504,10 +504,23 @@ impl Drop for ClientIo<'_> {
         // Write guards unwind first. A terminal turn can leave a peer
         // waiting on either channel even when there are no listeners.
         if self.executor.terminal_error().is_some() {
-            self.subscriptions.discard_failed_events();
-            self.sender.release_after_failure(self.receiver);
+            release_failed_connection(self.sender, self.receiver, self.subscriptions);
         }
     }
+}
+
+fn release_failed_connection(
+    sender: &mut ClientSender,
+    receiver: &mut ClientReceiver,
+    subscriptions: &mut subscriptions::MemorySubscriptionRegistry,
+) {
+    // A caller can keep the failed client to drain elected results. Retire
+    // cached payloads and fence outstanding fills once, even when disabled.
+    if !matches!(receiver, ClientReceiver::Closed) {
+        subscriptions.final_result_cache.clear();
+    }
+    subscriptions.discard_failed_events();
+    sender.release_after_failure(receiver);
 }
 
 impl std::fmt::Debug for MemoryClient {
@@ -1913,10 +1926,13 @@ impl MemoryClient {
 
     fn ensure_open(&mut self) -> McpResult<()> {
         // A detached request can overflow the control queue in Drop. Only
-        // the client owns the endpoints, so release them on next admission.
+        // the client owns the endpoints and cache, so retire both here.
         self.check_open().inspect_err(|_| {
-            self.subscriptions.discard_failed_events();
-            self.sender.release_after_failure(&mut self.receiver);
+            release_failed_connection(
+                &mut self.sender,
+                &mut self.receiver,
+                &mut self.subscriptions,
+            );
         })
     }
 
@@ -4070,6 +4086,16 @@ mod tests {
                     .await
                     .unwrap();
                 receive(&cx, &mut peer, "tools/list", Some(2)).await;
+                // A sibling has already populated the cache. A refusal of
+                // request 2 alone leaves the sibling's page usable.
+                let mut page = tools();
+                page["ttlMs"] = json!(60_000);
+                peer.send_async(&cx, &response(3, page)).await.unwrap();
+                client.list_tools(&cx, &live, None).await.unwrap();
+                receive(&cx, &mut peer, "tools/list", Some(3)).await;
+                let retained = client.subscriptions.final_result_cache.retained_size();
+                assert_eq!(retained.0, 1);
+                assert!(retained.1 > 0);
                 let reply = JsonRpcResponse::error(
                     correlated.then_some(RequestId::Number(2)),
                     McpError::invalid_request("request refused").into(),
@@ -4081,20 +4107,25 @@ mod tests {
                 assert_eq!(failure.code, McpErrorCode::InvalidRequest);
                 assert_eq!(client.is_closed(), !correlated);
                 assert!(!client.is_native_stdio());
+                let cache = &client.subscriptions.final_result_cache;
                 if correlated {
                     assert_eq!(failure.message, "request refused");
+                    assert_eq!(cache.retained_size(), retained);
+                    client.list_tools(&cx, &live, None).await.unwrap();
+                    assert_eq!(client.final_result_cache_stats().hits, 1);
                     let mut next = client
                         .execute_core(&cx, &live, "tools/list", json!({}))
                         .await
                         .unwrap();
-                    receive(&cx, &mut peer, "tools/list", Some(3)).await;
-                    peer.send_async(&cx, &response(3, tools())).await.unwrap();
+                    receive(&cx, &mut peer, "tools/list", Some(4)).await;
+                    peer.send_async(&cx, &response(4, tools())).await.unwrap();
                     assert!(matches!(
                         result(&cx, &mut client, &mut next).await,
                         CoreResult::Final(FinalCoreResult::ToolsList { .. })
                     ));
                 } else {
                     assert_eq!(failure.message, "Peer response omitted a request ID");
+                    assert_eq!(cache.retained_size(), (0, 0));
                     let (mut requests, mut replies) = peer.into_split();
                     assert!(matches!(
                         replies.send_async(&cx, &response(2, tools())).await,
@@ -4351,6 +4382,74 @@ mod tests {
         }
         assert!(client.executor.terminal_error().is_none());
         assert!(client.executor.has_external_controls(cx).unwrap());
+    }
+
+    #[test]
+    fn memory_client_control_overflow_retires_disabled_cache() {
+        run(|cx| async move {
+            for detached in [false, true] {
+                for overflow in [false, true] {
+                    let (mut client, mut peer) = connected(&cx).await;
+                    let live = McpRequestCancellation::new();
+                    let uri = "file:///private";
+                    let resource = json!({
+                        "resultType":"complete", "cacheScope":"private", "ttlMs":60_000,
+                        "contents":[{"uri":uri, "text":"retained resource"}],
+                    });
+                    peer.send_async(&cx, &response(2, resource)).await.unwrap();
+                    client.read_resource(&cx, &live, uri).await.unwrap();
+                    receive(&cx, &mut peer, "resources/read", Some(2)).await;
+                    client.set_final_result_cache_enabled(false);
+                    let stats = client.final_result_cache_stats();
+                    assert_eq!(stats.fills, 1);
+                    let cache = &client.subscriptions.final_result_cache;
+                    let retained = cache.retained_size();
+                    assert_eq!(retained.0, 1);
+                    assert!(retained.1 > 0);
+                    let set = crate::FinalCacheResultSet::Resource(uri.to_owned());
+                    let generation = cache.begin_fetch(&set);
+
+                    let mut request = client
+                        .execute_core(&cx, &live, "tools/list", json!({}))
+                        .await
+                        .unwrap();
+                    receive(&cx, &mut peer, "tools/list", Some(3)).await;
+                    // Only the last control slot distinguishes a recoverable
+                    // cancellation from a terminal connection failure.
+                    let limit = crate::execution::DEFAULT_MAX_IN_FLIGHT_EXECUTIONS;
+                    queue_rejections(&cx, &client, if overflow { limit } else { limit - 1 });
+                    let result = if detached {
+                        drop(request);
+                        assert_eq!(client.is_closed(), overflow);
+                        client.set_log_level_typed(crate::LoggingLevel::Warning)
+                    } else {
+                        client.cancel(&cx, &mut request)
+                    };
+                    assert_eq!(client.is_closed(), overflow);
+                    assert!(!client.final_result_cache_enabled());
+                    assert_eq!(client.final_result_cache_stats(), stats);
+                    let cache = &client.subscriptions.final_result_cache;
+                    if overflow {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.message, "Client cancellation control queue is full");
+                        assert_eq!(cache.retained_size(), (0, 0));
+                        let retired = cache.begin_fetch(&set);
+                        assert_ne!(retired, generation);
+                        let again = client.list_tools(&cx, &live, None).await.unwrap_err();
+                        assert_eq!(again.message, error.message);
+                        let cache = &client.subscriptions.final_result_cache;
+                        assert_eq!(cache.begin_fetch(&set), retired);
+                    } else {
+                        result.unwrap();
+                        assert_eq!(cache.retained_size(), retained);
+                        assert_eq!(cache.begin_fetch(&set), generation);
+                    }
+                    client.close(&cx).unwrap();
+                    let cache = &client.subscriptions.final_result_cache;
+                    assert_eq!(cache.retained_size(), (0, 0));
+                }
+            }
+        });
     }
 
     #[test]

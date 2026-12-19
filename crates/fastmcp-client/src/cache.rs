@@ -439,6 +439,11 @@ impl FinalResultCache {
         self.stats
     }
 
+    #[cfg(test)]
+    pub(crate) fn retained_size(&self) -> (usize, usize) {
+        (self.entries.len(), self.retained_bytes)
+    }
+
     /// Removes every retained entry and invalidates every outstanding fetch.
     ///
     /// Configuration and counters are preserved. If the lifecycle epoch is
