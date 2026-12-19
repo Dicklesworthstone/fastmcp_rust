@@ -9635,6 +9635,12 @@ where
         *generation = generation.wrapping_add(1);
     }
 
+    fn observe_websocket_notification(&mut self, notification: &ServerNotification) {
+        self.final_result_cache
+            .invalidate_notification(notification);
+        self.record_websocket_catalog_change(notification.method());
+    }
+
     fn invalidate_websocket_catalog_cache(&mut self, method: &str) {
         let result_set = match method {
             "tools/list" => FinalCacheResultSet::Tools,
@@ -9704,22 +9710,13 @@ where
                     state.lifetime.observe_activity(received_at);
                     Ok(true)
                 })?;
-            self.final_result_cache
-                .invalidate_notification(notification);
-            if !admitted {
-                return Ok(true);
-            }
-            match notification {
-                ServerNotification::ToolsListChanged(_) => {
-                    self.record_websocket_catalog_change("notifications/tools/list_changed");
-                }
-                ServerNotification::ResourcesListChanged(_) => {
-                    self.record_websocket_catalog_change("notifications/resources/list_changed");
-                }
-                ServerNotification::PromptsListChanged(_) => {
-                    self.record_websocket_catalog_change("notifications/prompts/list_changed");
-                }
-                _ => {}
+            if admitted {
+                self.observe_websocket_notification(notification);
+            } else {
+                // A late change still fences cached results, but a retired
+                // listener cannot restart a live catalog traversal.
+                self.final_result_cache
+                    .invalidate_notification(notification);
             }
             return Ok(true);
         }
@@ -9793,10 +9790,8 @@ where
                     FINAL_SERVER_NOTIFICATION_QUEUE_OVERFLOW_ERROR,
                 ));
             }
-            self.final_result_cache
-                .invalidate_notification(&notification);
+            self.observe_websocket_notification(&notification);
             self.final_server_notifications.push_back(notification);
-            self.record_websocket_catalog_change(&request.method);
             return Ok(true);
         };
         if self.final_progress_notifications.len() >= MAX_QUEUED_FINAL_SERVER_NOTIFICATIONS {
@@ -12604,10 +12599,12 @@ where
                                     )
                                     .await);
                             }
+                            // The change stands even if the peer later ends
+                            // this listen request with a correlated error.
+                            self.observe_websocket_notification(&notification);
                             retained_notifications.push(notification);
                             retained_event_count += 1;
                             lifetime.observe_activity(received_at);
-                            self.record_websocket_catalog_change(&request.method);
                         }
                     }
                 }
@@ -43773,6 +43770,105 @@ IFS= read -r end || exit 0
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
+    fn cache_03_websocket_collected_changes_retire_only_the_affected_results() {
+        const URI: &str = "file:///one";
+        fn reply(id: i64, tools: bool, body: &str) -> String {
+            let mut result = serde_json::json!({
+                "resultType":"complete", "ttlMs":60_000, "cacheScope":"private",
+            });
+            if tools {
+                let tool = serde_json::json!({"name":body,"inputSchema":{"type":"object"}});
+                result["tools"] = serde_json::json!([tool]);
+            } else {
+                result["contents"] = serde_json::json!([{"uri":URI,"text":body}]);
+            }
+            serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}).to_string()
+        }
+
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for tools_changed in [false, true] {
+                for peer_error in [false, true] {
+                    let (mut client, mut peer) = websocket_catalog_test_fixture(&cx, false).await;
+                    write_server_text_frame(&mut peer, &reply(2, true, "original")).await;
+                    let tools = client.list_tools(&cx, None).await.unwrap();
+                    write_server_text_frame(&mut peer, &reply(3, false, "original")).await;
+                    let resource = client.read_resource(&cx, URI).await.unwrap();
+                    assert_eq!(client.final_result_cache.retained_size().0, 2);
+
+                    let filter = SubscriptionFilter {
+                        tools_list_changed: Some(true),
+                        resource_subscriptions: Some(vec![URI.to_owned()]),
+                        ..SubscriptionFilter::default()
+                    };
+                    let ack = websocket_subscription_test_ack(4, serde_json::json!(filter));
+                    write_server_text_frame(&mut peer, &ack).await;
+                    let mut params = serde_json::json!({
+                        "_meta":{"io.modelcontextprotocol/subscriptionId":4},
+                    });
+                    let method = if tools_changed {
+                        NOTIFICATIONS_TOOLS_LIST_CHANGED
+                    } else {
+                        params["uri"] = serde_json::json!(URI);
+                        NOTIFICATIONS_RESOURCES_UPDATED
+                    };
+                    let event = serde_json::json!({
+                        "jsonrpc":"2.0","method":method,"params":params,
+                    });
+                    write_server_text_frame(&mut peer, &event.to_string()).await;
+                    let terminal = if peer_error {
+                        serde_json::json!({
+                            "jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"stopped"},
+                        })
+                        .to_string()
+                    } else {
+                        websocket_subscription_test_terminal(4)
+                    };
+                    write_server_text_frame(&mut peer, &terminal).await;
+                    let result = client.listen_subscriptions_typed(&cx, filter).await;
+                    if peer_error {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::InvalidParams);
+                        assert_eq!(error.message, "stopped");
+                    } else {
+                        let collected = result.unwrap();
+                        assert_eq!(collected.notifications.len(), 1);
+                        assert_eq!(collected.notifications[0].method(), method);
+                    }
+                    assert_eq!(client.tools_list_generation, u64::from(tools_changed));
+                    assert_eq!(client.final_result_cache_stats().invalidations, 1);
+                    assert_eq!(client.final_result_cache.retained_size().0, 1);
+                    assert!(client.take_final_server_notifications().is_empty());
+
+                    let (original, replay) = if tools_changed {
+                        (resource, client.read_resource(&cx, URI).await.unwrap())
+                    } else {
+                        (tools, client.list_tools(&cx, None).await.unwrap())
+                    };
+                    crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+                        &original.encode().unwrap(),
+                        &replay.encode().unwrap(),
+                        "an unrelated subscription event leaves the other entry intact",
+                    );
+                    assert_eq!(client.next_id, 5);
+                    assert_eq!(client.final_result_cache_stats().hits, 1);
+                    write_server_text_frame(&mut peer, &reply(5, tools_changed, "refetched")).await;
+                    let fresh = if tools_changed {
+                        client.list_tools(&cx, None).await.unwrap()
+                    } else {
+                        client.read_resource(&cx, URI).await.unwrap()
+                    };
+                    assert!(fresh.encode().unwrap().contains("refetched"));
+                    assert_eq!(client.next_id, 6);
+                    assert_eq!(client.final_result_cache_stats().fills, 3);
+                    client.close(&cx).await.unwrap();
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
     fn cache_03_websocket_ready_subscription_frames_retain_their_listener_owner() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
@@ -48274,7 +48370,7 @@ IFS= read -r end || exit 0
     fn websocket_subscription_collector_rejects_malformed_admission_without_reusable_orphan() {
         run_test(|| async {
             let cx = Cx::current().unwrap();
-            for case in ["valid", "duplicate", "malformed", "before_ack"] {
+            for case in ["valid", "duplicate", "malformed", "before_ack", "outside"] {
                 let (mut client, mut peer_io) = websocket_subscription_test_client(
                     &cx,
                     SubscriptionTimeoutPolicy::default(),
@@ -48293,6 +48389,12 @@ IFS= read -r end || exit 0
                     write_server_text_frame(&mut peer_io, &ack).await;
                 } else if case == "malformed" {
                     write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":false}}"#).await;
+                } else if case == "outside" {
+                    let event = serde_json::json!({
+                        "jsonrpc":"2.0","method":"notifications/prompts/list_changed",
+                        "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}},
+                    });
+                    write_server_text_frame(&mut peer_io, &event.to_string()).await;
                 } else {
                     write_server_text_frame(&mut peer_io, r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}"#).await;
                 }
@@ -48301,6 +48403,10 @@ IFS= read -r end || exit 0
                 let result = client
                     .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
                     .await;
+                assert_eq!(
+                    client.final_result_cache_stats().invalidations,
+                    u64::from(case == "valid")
+                );
                 if case == "valid" {
                     assert_eq!(result.unwrap().notifications.len(), 1);
                     assert!(!client.closed);
@@ -48409,6 +48515,7 @@ IFS= read -r end || exit 0
                 let result = client
                     .listen_subscriptions_typed(&cx, websocket_catalog_test_filter())
                     .await;
+                assert_eq!(client.final_result_cache_stats().invalidations, 64);
                 if count == 64 {
                     assert_eq!(result.unwrap().notifications.len(), 64);
                     assert!(!client.closed);
@@ -48723,6 +48830,7 @@ IFS= read -r end || exit 0
                 );
                 assert_eq!(collector.notifications.len(), 1);
                 assert_eq!(collector.accepted_filter.tools_list_changed, Some(true));
+                assert_eq!(client.final_result_cache_stats().invalidations, 1);
                 #[cfg(feature = "tasks")]
                 {
                     assert_eq!(collector.task_notifications.len(), 1);
