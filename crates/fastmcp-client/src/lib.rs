@@ -24181,6 +24181,7 @@ impl Client {
             self.stdio_restart_observation = Some(stdio_restart::StdioRestartObservation::Refused);
         }
         self.initialized.store(false, Ordering::SeqCst);
+        self.clear_final_result_cache();
         self.responses.fail_all(error.clone());
         if let Some(executor) = &self.multiplexed_executor {
             executor.fail_connection(error.clone());
@@ -24601,6 +24602,7 @@ impl Client {
     /// Removes all final complete-result cache entries for this client.
     pub fn clear_final_result_cache(&mut self) {
         self.final_result_cache.clear();
+        self.last_final_cache_page = None;
     }
 
     /// Drains bounded compatibility diagnostics for peer cache TTLs that were
@@ -32815,7 +32817,10 @@ impl Client {
         }
     }
 
-    fn begin_close(&self, cx: &Cx) -> McpResult<()> {
+    fn begin_close(&mut self, cx: &Cx) -> McpResult<()> {
+        // Retire private results before any fallible cleanup. A callback
+        // join or child wait can be interrupted and resumed on a later close.
+        self.clear_final_result_cache();
         // A dropped request-owned handle has no later ingress turn to flush
         // its cancellation. Service the shared executor before closing child
         // stdin so the selected-era control receives one bounded attempt.
@@ -89005,6 +89010,117 @@ IFS= read -r end || exit 0
              case \"$request\" in *'\"uri\":\"{uri}\"'*) ;; *) exit 23 ;; esac\n\
              printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}'\n"
         )
+    }
+
+    #[cfg(unix)]
+    fn stdio_private_resource_script(uri: &str) -> String {
+        let result = serde_json::json!({
+            "resultType":"complete", "ttlMs":60_000, "cacheScope":"private",
+            "contents":[{"uri":uri, "text":"held"}],
+        });
+        let mut script = stdio_catalog_test_discovery_script();
+        script.push_str(&stdio_cache_resource_exchange(2, uri, &result.to_string()));
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_stdio_terminal_failure_discards_only_the_failed_connection_cache() {
+        let uri = "file:///private";
+        for correlated in [false, true] {
+            let mut script = stdio_private_resource_script(uri);
+            let reply = serde_json::json!({
+                "jsonrpc":"2.0", "id":correlated.then_some(3),
+                "error":{"code":-32602, "message":"refused"},
+            });
+            script.push_str(&format!(
+                "IFS= read -r probe || exit 24\n\
+                 case \"$probe\" in *server/discover*) ;; *) exit 25 ;; esac\n\
+                 printf '%s\\n' '{reply}'\n\
+                 while IFS= read -r unexpected; do exit 26; done\n"
+            ));
+            let mut client = connect_stdio_catalog_test_client(&script);
+            let page = client.read_resource_typed(uri).unwrap();
+            let stats = client.final_result_cache_stats();
+            let retained = client.final_result_cache.retained_size();
+            assert_eq!(stats.fills, 1);
+            assert_eq!(retained.0, 1);
+            assert!(retained.1 > 0);
+            assert!(client.last_final_cache_page.is_some());
+            let set = FinalCacheResultSet::Resource(uri.to_owned());
+            let generation = client.final_result_cache.begin_fetch(&set);
+
+            let error = client.ping().unwrap_err();
+            assert_eq!(client.is_initialized(), correlated);
+            assert_eq!(client.final_result_cache_stats(), stats);
+            if correlated {
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert_eq!(error.message, "refused");
+                assert_eq!(client.final_result_cache.retained_size(), retained);
+                assert_eq!(client.final_result_cache.begin_fetch(&set), generation);
+                let replay = client.read_resource_typed(uri).unwrap();
+                crate::cache::assert_replay_preserves_everything_but_aged_ttl(
+                    &page.encode().unwrap(),
+                    &replay.encode().unwrap(),
+                    "a correlated refusal preserves the private resource",
+                );
+                assert_eq!(client.final_result_cache_stats().hits, 1);
+            } else {
+                assert_eq!(error.message, "Server response is missing a request ID");
+                assert!(client.transport_is_closed());
+                assert_eq!(client.final_result_cache.retained_size(), (0, 0));
+                assert!(client.last_final_cache_page.is_none());
+                assert_ne!(client.final_result_cache.begin_fetch(&set), generation);
+                let later = client.read_resource_typed(uri).unwrap_err();
+                assert_eq!(later.message, error.message);
+            }
+            assert_eq!(client.peek_next_request_id(), 4);
+            client.close().unwrap();
+            assert!(client.child_cleanup_complete());
+            assert_eq!(client.final_result_cache.retained_size(), (0, 0));
+            assert!(client.last_final_cache_page.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_03_stdio_interrupted_close_releases_results_before_child_cleanup() {
+        use std::task::Poll;
+
+        let uri = "file:///private";
+        let mut script = stdio_private_resource_script(uri);
+        // Keep the direct child alive through the first poll of the EOF grace.
+        script.push_str("exec sleep 30\n");
+        let mut client = connect_stdio_catalog_test_client(&script);
+        client.read_resource_typed(uri).unwrap();
+        client.set_final_result_cache_enabled(false);
+        let stats = client.final_result_cache_stats();
+        let (entries, bytes) = client.final_result_cache.retained_size();
+        assert_eq!(entries, 1);
+        assert!(bytes > 0);
+        assert!(client.last_final_cache_page.is_some());
+        let set = FinalCacheResultSet::Resource(uri.to_owned());
+        let generation = client.final_result_cache.begin_fetch(&set);
+
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let mut closing = Box::pin(client.close_with_cx(&cx));
+            let first = std::future::poll_fn(|task| Poll::Ready(closing.as_mut().poll(task))).await;
+            assert!(first.is_pending());
+            drop(closing);
+            assert!(!client.is_initialized());
+            assert!(!client.child_cleanup_complete());
+            assert_eq!(client.final_result_cache.retained_size(), (0, 0));
+            assert!(client.last_final_cache_page.is_none());
+            assert_ne!(client.final_result_cache.begin_fetch(&set), generation);
+            assert!(!client.final_result_cache_enabled());
+            assert_eq!(client.final_result_cache_stats(), stats);
+            client.close_with_cx(&cx).await.unwrap();
+            assert!(client.child_cleanup_complete());
+            assert!(client.transport_is_closed());
+            assert!(!client.has_pending_cleanup_error());
+            assert_eq!(client.final_result_cache.retained_size(), (0, 0));
+        });
     }
 
     #[cfg(unix)]
