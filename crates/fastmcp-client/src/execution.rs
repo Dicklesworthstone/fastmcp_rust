@@ -2662,8 +2662,7 @@ where
                 "Client request executor is shut down",
             ));
         }
-        self.drain_abandoned_locked(cx, &mut state)?;
-        self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
+        self.service_pending_locked(cx, &mut state, None)?;
         self.finish_control_turn_locked(cx, &mut state)?;
         checkpoint()?;
         if external_writes && state.deferred_control_count() != 0 {
@@ -2795,8 +2794,7 @@ where
         // As for executor admission, retire stopped owners before deciding
         // whether the token is live. The connection owns their control writes.
         let turn = ExecutionTurn::new(connection_cx);
-        self.drain_abandoned_locked(&turn, &mut state)?;
-        self.expire_timeouts_locked(&turn, &mut state, Instant::now())?;
+        self.service_pending_locked(&turn, &mut state, None)?;
         check_caller()?;
         if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
@@ -3134,11 +3132,10 @@ where
             .and_then(progress_marker_key);
 
         let mut state = self.state.borrow_mut();
-        self.drain_abandoned_locked(cx, &mut state)?;
         // Retire stopped request owners before a live sibling sends new
         // application work. Its fresh Cx is transport authority, not a way
         // to extend another execution's original lifetime.
-        self.expire_timeouts_locked(cx, &mut state, Instant::now())?;
+        self.service_pending_locked(cx, &mut state, None)?;
         self.finish_control_turn_locked(cx, &mut state)?;
         if state.has_external_writer() && state.deferred_control_count() != 0 {
             return Ok(ControlFlow::Continue(request));
@@ -3638,11 +3635,9 @@ where
         state: &mut ExecutorState<T>,
         received_at: Option<Instant>,
     ) -> McpResult<Instant> {
-        self.drain_abandoned_locked(cx, state)?;
         // Use one observation for expiry and for any idle renewal. Time spent
         // routing the frame cannot extend a timer or erase on-time activity.
-        let observed_at = received_at.unwrap_or_else(Instant::now);
-        self.expire_timeouts_locked(cx, state, observed_at)?;
+        let observed_at = self.service_pending_locked(cx, state, received_at)?;
         if let Some(error) = state.terminal_error.get() {
             return Err(error.clone());
         }
@@ -3761,9 +3756,7 @@ where
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
         let mut state = self.state.borrow_mut();
-        self.drain_abandoned_locked(cx, &mut state)?;
-        let received_at = Instant::now();
-        self.expire_timeouts_locked(cx, &mut state, received_at)?;
+        let received_at = self.service_pending_locked(cx, &mut state, None)?;
         if state.shutdown {
             return Err(McpError::internal_error(
                 "Client request executor is shut down",
@@ -4444,8 +4437,7 @@ where
         let turn = ExecutionTurn::new(cx);
         let cx = &turn;
         let mut state = self.state.borrow_mut();
-        self.drain_abandoned_locked(cx, &mut state)?;
-        self.expire_timeouts_locked(cx, &mut state, observed_at)?;
+        self.service_pending_locked(cx, &mut state, Some(observed_at))?;
         self.service_deferred_rejections_locked(cx, &mut state, true)
     }
 
@@ -4883,16 +4875,16 @@ where
         Ok(())
     }
 
-    fn drain_abandoned_locked(
+    fn service_pending_locked(
         &self,
         cx: &ExecutionTurn<'_>,
         state: &mut ExecutorState<T>,
-    ) -> McpResult<()> {
+        received_at: Option<Instant>,
+    ) -> McpResult<Instant> {
         let now = Instant::now();
         state.prune_abandoned_reverse_requests();
         state.prune_tombstones(now);
         state.prune_retained_terminals(now);
-        self.flush_deferred_cancellations_locked(cx, state)?;
         let abandoned = state
             .pending
             .values()
@@ -4904,19 +4896,40 @@ where
                 )
             })
             .collect::<Vec<_>>();
+        let mut controls = Vec::with_capacity(abandoned.len());
         for (request_id, generation) in abandoned {
-            let cancellation = self.cancel_pending_locked(
-                cx,
+            let cancellation = self.select_pending_cancellation_locked(
                 state,
                 &request_id,
                 ExecutionTerminalReason::CallerDropped,
+                true,
             );
             // A dropped owner has no waiter that can consume the local
             // outcome, so retain only its correlation tombstone.
             state.release_terminal(&(request_id, generation));
-            cancellation?;
+            if let Some(control) = cancellation? {
+                controls.push(control);
+            }
         }
-        Ok(())
+        if !controls.is_empty() || !state.deferred_cancellations.is_empty() {
+            // A failed older write fails every still-pending request. Elect
+            // all deadlines already due before that write, keeping wire order
+            // (queued controls, contended drops, then newly expired owners).
+            self.select_expired_controls_locked(
+                state,
+                received_at.unwrap_or_else(Instant::now),
+                &mut controls,
+            )?;
+            self.flush_deferred_cancellations_locked(cx, state)?;
+            for control in controls {
+                self.send_cancellation_control_locked(cx, state, control)?;
+            }
+        }
+        // Older writes can block. Reconcile stops during that work before
+        // admission, but never move a reader's original frame timestamp.
+        let observed_at = received_at.unwrap_or_else(Instant::now);
+        self.expire_timeouts_locked(cx, state, observed_at)?;
+        Ok(observed_at)
     }
 
     fn flush_deferred_cancellations_locked(
@@ -5546,6 +5559,20 @@ where
         state: &mut ExecutorState<T>,
         observed_at: Instant,
     ) -> McpResult<()> {
+        let mut controls = Vec::new();
+        self.select_expired_controls_locked(state, observed_at, &mut controls)?;
+        for control in controls {
+            self.send_cancellation_control_locked(cx, state, control)?;
+        }
+        Ok(())
+    }
+
+    fn select_expired_controls_locked(
+        &self,
+        state: &mut ExecutorState<T>,
+        observed_at: Instant,
+        controls: &mut Vec<PendingCancellationControl>,
+    ) -> McpResult<()> {
         let expired = state
             .pending
             .values()
@@ -5580,7 +5607,7 @@ where
                 Some((pending.record.request_id.clone(), reason))
             })
             .collect::<Vec<_>>();
-        let mut controls = Vec::with_capacity(expired.len());
+        controls.reserve(expired.len());
         // Every observed caller stop or timeout wins its local terminal
         // before any fallible I/O. HashMap iteration order must not turn a
         // sibling's already-stopped lifetime into connection loss on the
@@ -5591,9 +5618,6 @@ where
             {
                 controls.push(control);
             }
-        }
-        for control in controls {
-            self.send_cancellation_control_locked(cx, state, control)?;
         }
         Ok(())
     }
@@ -5934,6 +5958,20 @@ impl<T> RequestExecution<T> {
             .terminal_records
             .get(&(self.request_id.clone(), self.generation))
             .map(|record| record.terminal_reason)
+    }
+
+    /// A connection-owned drive can fail while sending a timeout control.
+    /// Deliver the elected timeout once, as `wait_for_terminal` does. Leave
+    /// other outcomes alone, including explicit cancellation write errors.
+    pub(super) fn take_timeout_or(&mut self, drive_error: McpError) -> McpError {
+        if matches!(
+            self.terminal_reason(),
+            Some(ExecutionTerminalReason::IdleTimeout | ExecutionTerminalReason::AbsoluteTimeout)
+        ) && let Ok(Some((ExecutionOutcome::Failure(timeout), _))) = self.take_terminal_outcome()
+        {
+            return timeout;
+        }
+        drive_error
     }
 
     /// A selected failure takes precedence over buffered subscription events.
@@ -10616,6 +10654,104 @@ mod tests {
             assert!(control.is_notification());
             assert_eq!(control.method, "notifications/cancelled");
             assert_eq!(control.params.unwrap()["requestId"], id);
+        }
+
+        #[test]
+        fn dropped_control_cannot_replace_an_elapsed_deadline() {
+            let cx = Cx::for_testing();
+            for contended in [false, true] {
+                for elapsed in [false, true] {
+                    let (transport, mut peer) = create_memory_transport_pair_with_capacity(3);
+                    let executor =
+                        RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+                    let limit = Duration::from_secs(10);
+                    let policy = RequestTimeoutPolicy::new(limit, limit).unwrap();
+                    let mut target = executor
+                        .execute_with_timeout_policy(&cx, request(1), policy)
+                        .unwrap();
+                    let deadline = executor.pending_records()[0].absolute_deadline;
+                    let mut live = executor.execute(&cx, request(2)).unwrap();
+                    let abandoned = executor.execute(&cx, request(3)).unwrap();
+                    // A contended drop leaves the flag for the next turn.
+                    // An uncontended drop queues its control immediately.
+                    let guard = contended.then(|| executor.state.borrow_mut());
+                    drop(abandoned);
+                    drop(guard);
+                    for id in 1..=3 {
+                        assert_request(take_queued(&mut peer, &cx), request(id));
+                    }
+                    peer.close(&cx).unwrap();
+                    let at = if elapsed {
+                        deadline
+                    } else {
+                        deadline - Duration::from_nanos(1)
+                    };
+                    let loss = executor.poll_timeouts_at(&cx, at).unwrap_err();
+                    assert_eq!(loss.code, McpErrorCode::InternalError);
+                    let lost = Some(ExecutionTerminalReason::ConnectionLost);
+                    assert_eq!(live.terminal_reason(), lost);
+                    let sibling = executor.try_take_response(&mut live).unwrap_err();
+                    assert_eq!(sibling.message, loss.message);
+                    let mut events = executor.take_cancellation_events().into_iter();
+                    let dropped = events.next().unwrap();
+                    assert_eq!(dropped.request_id, RequestId::Number(3));
+                    assert_eq!(dropped.reason, ExecutionTerminalReason::CallerDropped);
+                    if elapsed {
+                        let timeout = events.next().unwrap();
+                        assert_eq!(timeout.request_id, RequestId::Number(1));
+                        assert_eq!(timeout.reason, ExecutionTerminalReason::AbsoluteTimeout);
+                        let records = executor.terminal_records();
+                        assert_eq!(records.len(), 1);
+                        assert_eq!(records[0].cancellation_transport_attempts, 0);
+                        let error = executor.wait(&cx, &mut target).unwrap_err();
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                        assert_eq!(
+                            error.data,
+                            Some(serde_json::json!({"timeoutSource": "absolute"}))
+                        );
+                    } else {
+                        assert_eq!(target.terminal_reason(), lost);
+                        let error = executor.wait(&cx, &mut target).unwrap_err();
+                        assert_eq!(error.message, loss.message);
+                    }
+                    assert!(events.next().is_none());
+                    assert!(executor.terminal_records().is_empty());
+                    assert_eq!(executor.state.borrow().deferred_control_count(), 0);
+                }
+            }
+        }
+
+        #[test]
+        fn prior_cancellation_backpressure_preserves_timeout_and_fifo() {
+            let cx = Cx::for_testing();
+            let (transport, mut peer) = create_memory_transport_pair_with_capacity(3);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let idle = Duration::from_secs(10);
+            let policy = RequestTimeoutPolicy::new(idle, Duration::from_secs(20)).unwrap();
+            let mut timed = executor
+                .execute_with_timeout_policy(&cx, request(1), policy)
+                .unwrap();
+            let at = executor.pending_records()[0].idle_deadline;
+            let mut live = executor.execute(&cx, request(2)).unwrap();
+            let abandoned = executor.execute(&cx, request(3)).unwrap();
+            drop(abandoned);
+            executor.poll_timeouts_at(&cx, at).unwrap();
+            assert_eq!(executor.state.borrow().deferred_control_count(), 2);
+            assert_eq!(executor.pending_records().len(), 1);
+            let timeout = executor.try_take_response(&mut timed).unwrap_err();
+            assert_eq!(timeout.code, McpErrorCode::RequestCancelled);
+            assert_eq!(timeout.data, Some(serde_json::json!({"timeoutSource": "idle"})));
+            for id in 1..=3 {
+                assert_request(take_queued(&mut peer, &cx), request(id));
+            }
+            executor.poll_timeouts_at(&cx, at).unwrap();
+            assert_cancellation(&mut peer, &cx, 3);
+            assert_cancellation(&mut peer, &cx, 1);
+            peer.send(&cx, &JsonRpcMessage::Response(complete(2)))
+                .unwrap();
+            assert_eq!(executor.wait(&cx, &mut live).unwrap(), complete(2));
+            assert_memory_empty(&mut peer, &cx);
+            assert!(executor.terminal_error().is_none());
         }
 
         #[test]

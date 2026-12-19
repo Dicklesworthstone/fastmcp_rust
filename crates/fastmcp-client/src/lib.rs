@@ -25495,6 +25495,17 @@ impl Client {
         self.drive_multiplexed_stdio_until(&connection_cx, Some(receive_deadline))
     }
 
+    /// A failed turn already settled the connection. A waiter whose own
+    /// deadline won during that turn still owns its timeout diagnostic.
+    fn drive_stdio_request_slice(
+        &mut self,
+        waiter: &mut StdioRequestExecution,
+        operation_deadline: Option<Instant>,
+    ) -> McpResult<()> {
+        self.drive_yielding_stdio_slice_until(operation_deadline)
+            .map_err(|error| waiter.execution.take_timeout_or(error))
+    }
+
     /// Cancels one yielding stdio request through the connection-owned executor.
     /// A handle from another client or generation, or one whose result was
     /// already consumed, is rejected locally without sending a control.
@@ -25547,10 +25558,7 @@ impl Client {
             // silent-peer responsiveness bound is Unix-only: non-Unix child
             // pipe reads retain their existing blocking behavior after the
             // transport's one-time deadline check.
-            let receive_deadline = Instant::now()
-                .checked_add(REVERSE_CALLBACK_POLL_SLICE)
-                .unwrap_or_else(Instant::now);
-            self.drive_multiplexed_stdio_until(&connection_cx, Some(receive_deadline))?;
+            self.drive_stdio_request_slice(execution, None)?;
         }
     }
 
@@ -25626,10 +25634,7 @@ impl Client {
                 return Err(McpError::request_cancelled());
             }
 
-            let receive_deadline = Instant::now()
-                .checked_add(REVERSE_CALLBACK_POLL_SLICE)
-                .unwrap_or_else(Instant::now);
-            self.drive_multiplexed_stdio_until(&connection_cx, Some(receive_deadline))?;
+            self.drive_stdio_request_slice(&mut execution, None)?;
 
             if cx.checkpoint().is_err() {
                 self.cancel_multiplexed_request_with_connection_cx(
@@ -27048,7 +27053,7 @@ impl Client {
             {
                 return Ok(result);
             }
-            self.drive_yielding_stdio_slice()?;
+            self.drive_stdio_request_slice(&mut execution.execution, None)?;
         }
     }
 
@@ -27498,7 +27503,7 @@ impl Client {
             // arrives. A bounded ingress turn followed by an async yield lets
             // the outer Apps bridge poll its independent View-control receive
             // and cancel this exact request-owned execution.
-            self.drive_yielding_stdio_slice()?;
+            self.drive_stdio_request_slice(&mut execution, None)?;
             asupersync::runtime::yield_now().await;
         }
     }
@@ -33531,9 +33536,10 @@ impl Client {
                     if terminal.is_none() {
                         // A queued update cannot revive an idle or absolute
                         // deadline that expired before its observer runs.
-                        executor
-                            .service(&connection_cx)
-                            .map_err(|error| self.terminate_connection(error))?;
+                        if let Err(error) = executor.service(&connection_cx) {
+                            let failure = self.terminate_connection(error);
+                            return Err(execution.execution.take_timeout_or(failure));
+                        }
                         if let Some(error) = execution.execution.terminal_error() {
                             return Err(error);
                         }
@@ -33639,7 +33645,7 @@ impl Client {
                     receipt,
                 });
             }
-            self.drive_yielding_stdio_slice_until(operation_deadline)?;
+            self.drive_stdio_request_slice(&mut execution, operation_deadline)?;
             asupersync::runtime::yield_now().await;
         }
     }
@@ -34117,7 +34123,7 @@ impl Client {
                     _ => Err(unexpected_convenience_result("tools/call")),
                 };
             }
-            self.drive_yielding_stdio_slice_until(operation_deadline)?;
+            self.drive_stdio_request_slice(&mut execution.execution, operation_deadline)?;
             asupersync::runtime::yield_now().await;
         }
     }
@@ -34405,7 +34411,7 @@ impl Client {
                     ))
                 });
             }
-            self.drive_yielding_stdio_slice()?;
+            self.drive_stdio_request_slice(&mut request.execution, None)?;
             asupersync::runtime::yield_now().await;
         }
     }
