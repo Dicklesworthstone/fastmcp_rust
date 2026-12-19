@@ -9524,6 +9524,14 @@ where
         Ok(false)
     }
 
+    fn is_retired_websocket_subscription(&self, id: &RequestId) -> bool {
+        id.correlation_key().is_ok_and(|key| {
+            self.retired_requests
+                .iter()
+                .any(|retired| retired.subscription && retired.key == key)
+        })
+    }
+
     /// Events already sent before cancellation can arrive before the peer's
     /// late final response. They remain owned by that cancelled subscription,
     /// never by a new listener or the connection notification queue.
@@ -9545,21 +9553,16 @@ where
         {
             return Ok(false);
         }
-        let Some(key) = request
+        let Some(id) = request
             .params
             .as_ref()
             .and_then(|params| params.get("_meta"))
             .and_then(|meta| meta.get(FINAL_SUBSCRIPTION_ID_META_KEY))
             .and_then(|value| serde_json::from_value::<RequestId>(value.clone()).ok())
-            .and_then(|id| id.correlation_key().ok())
         else {
             return Ok(false);
         };
-        if !self
-            .retired_requests
-            .iter()
-            .any(|retired| retired.subscription && retired.key == key)
-        {
+        if !self.is_retired_websocket_subscription(&id) {
             return Ok(false);
         }
         #[cfg(feature = "tasks")]
@@ -11356,11 +11359,14 @@ where
             let candidate = self
                 .final_result_cache
                 .has_fresh_entry_at(key, Instant::now());
-            if !candidate
+            let lookup_allowed = !candidate
                 || self
                     .drain_ready_websocket_cache_frames(cx, cancellation, deadline)
-                    .await?
-            {
+                    .await?;
+            // The socket poll can cancel this caller, including when a
+            // partial frame forces a new request instead of a cache lookup.
+            self.check_websocket_cache_lifetime(cx, cancellation, deadline)?;
+            if lookup_allowed {
                 match self.final_result_cache.lookup_page_at(key, Instant::now()) {
                     FinalCachePageLookup::Fresh(page) => {
                         self.check_websocket_cache_lifetime(cx, cancellation, deadline)?;
@@ -12355,6 +12361,22 @@ where
                 Err(error) => return Err(self.terminal_transport_error(cx, error).await),
             };
             if let Some(error) = lifetime.expired() {
+                // This frame has already left the sole reader. As with a
+                // change received after retirement, fence stale results
+                // without delivering the event or restarting a traversal.
+                // Do so before cancellation cleanup can yield.
+                if let JsonRpcMessage::Request(request) = frame.message()
+                    && let Ok(notification) =
+                        decode_final_server_notification(request, frame.raw_params())
+                    && let Ok(owner) = subscription_notification_request_id(&notification)
+                    && owner.is_none_or(|id| {
+                        id.correlates_with(&request_id)
+                            || self.is_retired_websocket_subscription(&id)
+                    })
+                {
+                    self.final_result_cache
+                        .invalidate_notification(&notification);
+                }
                 let error = self
                     .retire_collected_websocket_subscription(request_id, error)
                     .await;
@@ -38397,6 +38419,8 @@ IFS= read -r end || exit 0
     struct WebSocketWriteProbe {
         opcode: AtomicU8,
         prefix_remaining: AtomicUsize,
+        cancel_on_pending_read: Mutex<Option<McpRequestCancellation>>,
+        cancel_on_ready_read: Mutex<Option<Cx>>,
         released: AtomicBool,
         started: AtomicBool,
         accepted: Mutex<Vec<u8>>,
@@ -38440,7 +38464,21 @@ IFS= read -r end || exit 0
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+            let this = self.get_mut();
+            let before = buf.filled().len();
+            let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+            if result.is_pending() {
+                let token = this.probe.cancel_on_pending_read.lock().unwrap().take();
+                if let Some(token) = token {
+                    token.cancel();
+                }
+            } else if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+                let listener = this.probe.cancel_on_ready_read.lock().unwrap().take();
+                if let Some(listener) = listener {
+                    listener.set_cancel_requested(true);
+                }
+            }
+            result
         }
     }
 
@@ -38566,10 +38604,7 @@ IFS= read -r end || exit 0
     }
 
     #[cfg(feature = "websocket-experimental")]
-    async fn write_server_text_frame(
-        peer: &mut asupersync::net::tcp::VirtualTcpStream,
-        source: &str,
-    ) {
+    fn server_text_frame(source: &str) -> Vec<u8> {
         let payload = source.as_bytes();
         let mut frame = Vec::with_capacity(payload.len() + 10);
         frame.push(0x81);
@@ -38584,7 +38619,15 @@ IFS= read -r end || exit 0
             );
         }
         frame.extend_from_slice(payload);
-        peer.write_all(&frame)
+        frame
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    async fn write_server_text_frame(
+        peer: &mut asupersync::net::tcp::VirtualTcpStream,
+        source: &str,
+    ) {
+        peer.write_all(&server_text_frame(source))
             .await
             .expect("write raw server WebSocket text frame");
     }
@@ -43947,6 +43990,78 @@ IFS= read -r end || exit 0
 
     #[cfg(feature = "websocket-experimental")]
     #[test]
+    fn cache_03_websocket_pending_probe_cancellation_spares_stats_and_request_ids() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            let change = server_text_frame(
+                r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}"#,
+            );
+            let (header, rest) = change.split_at(1);
+            for partial in [false, true] {
+                let (mut client, mut peer, probe) = connect_probed_modern_websocket(&cx).await;
+                let page = |id, name| {
+                    websocket_cache_test_response(id, "tools/list", name, None, "private")
+                };
+                write_server_text_frame(&mut peer, &page(2, "first")).await;
+                client.list_tools(&cx, None).await.unwrap();
+                let stats = client.final_result_cache_stats();
+                assert_eq!(stats.fills, 1);
+                if partial {
+                    peer.write_all(header).await.unwrap();
+                }
+                let cancelled = McpRequestCancellation::new();
+                *probe.cancel_on_pending_read.lock().unwrap() = Some(cancelled.clone());
+                let error = client
+                    .list_tools_with_cancellation(&cx, &cancelled, None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert!(cancelled.is_cancel_requested());
+                assert!(!cx.is_cancel_requested());
+                assert_eq!(client.final_result_cache_stats(), stats);
+                assert_eq!(client.next_id, 3);
+                assert!(client.take_final_server_notifications().is_empty());
+
+                // Only the reader holds the first header byte. A subsequent
+                // live caller must finish that frame before considering replay.
+                if partial {
+                    peer.write_all(rest).await.unwrap();
+                }
+                let live = McpRequestCancellation::new();
+                let result = {
+                    let mut next = Box::pin(client.list_tools_with_cancellation(&cx, &live, None));
+                    if partial {
+                        let polled =
+                            std::future::poll_fn(|task| Poll::Ready(next.as_mut().poll(task)));
+                        assert!(polled.await.is_pending());
+                        write_server_text_frame(&mut peer, &page(3, "fresh")).await;
+                    }
+                    next.await.unwrap().encode().unwrap()
+                };
+                assert!(!live.is_cancel_requested());
+                if partial {
+                    assert!(result.contains("fresh"));
+                    assert_eq!(client.next_id, 4);
+                    assert_eq!(client.final_result_cache_stats().invalidations, 1);
+                    assert_eq!(client.final_result_cache_stats().hits, 0);
+                    assert_eq!(client.final_result_cache_stats().fills, 2);
+                    assert!(matches!(
+                        client.take_final_server_notifications().as_slice(),
+                        [ServerNotification::ToolsListChanged(_)]
+                    ));
+                } else {
+                    assert!(result.contains("first"));
+                    assert_eq!(client.next_id, 3);
+                    assert_eq!(client.final_result_cache_stats().hits, 1);
+                    assert!(client.take_final_server_notifications().is_empty());
+                }
+                client.close(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
     fn cache_03_websocket_cancellation_during_ready_read_preserves_sibling_ingress() {
         struct CancelOnReadyReadIo {
             inner: asupersync::net::tcp::VirtualTcpStream,
@@ -48530,6 +48645,95 @@ IFS= read -r end || exit 0
                     );
                 }
                 client.close(&cx).await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(feature = "websocket-experimental")]
+    #[test]
+    fn websocket_collector_cancellation_during_change_fences_only_affected_cache() {
+        run_test(|| async {
+            let cx = Cx::current().unwrap();
+            for (method, owner) in [
+                (NOTIFICATIONS_TOOLS_LIST_CHANGED, 3),
+                (NOTIFICATIONS_PROMPTS_LIST_CHANGED, 3),
+                (NOTIFICATIONS_TOOLS_LIST_CHANGED, 4),
+            ] {
+                let region = cx
+                    .open_child_region(asupersync::cx::child_region::ChildRegionSpec::inherit())
+                    .await
+                    .unwrap();
+                let listener = region.cx();
+                let (mut client, mut peer, probe) = connect_probed_modern_websocket(&cx).await;
+                let page = |id, name| {
+                    websocket_cache_test_response(id, "tools/list", name, None, "private")
+                };
+                write_server_text_frame(&mut peer, &page(2, "first")).await;
+                client.list_tools(&cx, None).await.unwrap();
+                assert_eq!(client.final_result_cache_stats().fills, 1);
+                let filter = SubscriptionFilter {
+                    tools_list_changed: Some(true),
+                    prompts_list_changed: Some(true),
+                    ..SubscriptionFilter::default()
+                };
+                let ack = websocket_subscription_test_ack(3, serde_json::json!(filter));
+                write_server_text_frame(&mut peer, &ack).await;
+                let change = serde_json::json!({
+                    "jsonrpc":"2.0","method":method,
+                    "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":owner}},
+                })
+                .to_string();
+                let frame = server_text_frame(&change);
+                let (last, prefix) = frame.split_last().unwrap();
+                peer.write_all(prefix).await.unwrap();
+                let error = {
+                    let drained = McpRequestCancellation::new();
+                    *probe.cancel_on_pending_read.lock().unwrap() = Some(drained.clone());
+                    let mut listen = Box::pin(client.listen_subscriptions_typed(listener, filter));
+                    let polled =
+                        std::future::poll_fn(|task| Poll::Ready(listen.as_mut().poll(task)));
+                    assert!(polled.await.is_pending());
+                    assert!(drained.is_cancel_requested());
+                    // Only the last byte remains. Cancel inside the read
+                    // that makes the change available to the collector.
+                    *probe.cancel_on_ready_read.lock().unwrap() = Some(listener.clone());
+                    peer.write_all(&[*last]).await.unwrap();
+                    asupersync::time::timeout(cx.now(), Duration::from_secs(2), listen)
+                        .await
+                        .expect("the cancelled collector must finish without a peer terminal")
+                        .unwrap_err()
+                };
+                assert!(listener.is_cancel_requested());
+                assert!(!cx.is_cancel_requested());
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                let invalidations = u64::from(owner == 3);
+                let tools_changed = owner == 3 && method == NOTIFICATIONS_TOOLS_LIST_CHANGED;
+                assert_eq!(client.final_result_cache_stats().invalidations, invalidations);
+                assert_eq!(
+                    client.final_result_cache.retained_size().0,
+                    usize::from(!tools_changed)
+                );
+                assert_eq!(client.tools_list_generation, 0);
+                assert_eq!(client.prompts_list_generation, 0);
+                assert_eq!(client.retired_requests.len(), 1);
+                assert!(client.take_final_server_notifications().is_empty());
+
+                write_server_text_frame(&mut peer, &websocket_subscription_test_terminal(3)).await;
+                if tools_changed {
+                    write_server_text_frame(&mut peer, &page(4, "fresh")).await;
+                }
+                let tools = client.list_tools(&cx, None).await.unwrap().encode().unwrap();
+                assert!(tools.contains(if tools_changed { "fresh" } else { "first" }));
+                assert_eq!(client.next_id, if tools_changed { 5 } else { 4 });
+                assert_eq!(
+                    client.final_result_cache_stats().hits,
+                    u64::from(!tools_changed)
+                );
+                assert_eq!(client.final_result_cache_stats().invalidations, invalidations);
+                assert!(client.retired_requests.is_empty());
+                assert!(client.take_final_server_notifications().is_empty());
+                client.close(&cx).await.unwrap();
+                region.close().await.unwrap();
             }
         });
     }
