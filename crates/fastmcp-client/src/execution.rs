@@ -4987,18 +4987,18 @@ where
         let result = state
             .transport
             .send_with_commit_status(cx, &cancellation.message);
-        let error = match result {
-            Ok(()) => return Ok(None),
+        match result {
+            Ok(()) => Ok(None),
             Err(error) if retryable_send_refusal(cx, &error) => {
-                return Ok(Some(PendingCancellationControl {
+                Ok(Some(PendingCancellationControl {
                     request_id: key.0,
                     ..cancellation
-                }));
+                }))
             }
-            Err(error) => transport_error_to_mcp(send_failure_cause(error)),
-        };
-        state.fail_all(error.clone(), ExecutionTerminalReason::ConnectionLost);
-        Err(error)
+            // The target already owns its cancellation. Preserve the actual
+            // disconnect for still-pending siblings and the process owner.
+            Err(error) => Err(self.fail_send_locked(state, error)),
+        }
     }
 
     fn cancel_pending_locked(

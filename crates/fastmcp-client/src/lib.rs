@@ -15804,35 +15804,6 @@ fn recv_shared_child_transport(
     receiver.recv_until_with_source(cx, deadline)
 }
 
-#[cfg(unix)]
-fn send_child_server_response_during_receive(
-    transport: &Arc<Mutex<StdioSendHalf<ChildStdin>>>,
-    _cx: &Cx,
-    message: &JsonRpcMessage,
-) -> McpResult<()> {
-    lock_child_sender(transport)
-        .map_err(transport_error_to_mcp)?
-        .0
-        .try_send_control_message(message)
-        .map_err(transport_error_to_mcp)
-}
-
-#[cfg(not(unix))]
-fn send_child_server_response_during_receive(
-    transport: &Arc<Mutex<StdioSendHalf<ChildStdin>>>,
-    cx: &Cx,
-    message: &JsonRpcMessage,
-) -> McpResult<()> {
-    // Standard child pipes expose no portable nonblocking write on this path.
-    // Preserve frame-boundary behavior explicitly; the caller abandons the
-    // connection if this send itself fails.
-    transport
-        .lock()
-        .map_err(|_| McpError::internal_error("Client stdio response writer failed"))?
-        .send(cx, message)
-        .map_err(transport_error_to_mcp)
-}
-
 /// Maximum number of uncorrelated-response warnings emitted per connection.
 ///
 /// Unknown and late IDs are peer activity, not authority to mutate a live
@@ -27384,10 +27355,8 @@ impl Client {
         let JsonRpcMessage::Request(request) = frame.into_message() else {
             unreachable!("the frame was checked as a JSON-RPC request")
         };
-        if let Some(response) = self.server_request_response(&request)?
-            && let Err(error) = self.send_server_response_during_receive(response)
-        {
-            return Err(self.terminate_connection(error));
+        if let Some(response) = self.server_request_response(&request)? {
+            self.send_server_response_during_receive(&response)?;
         }
         Ok(None)
     }
@@ -28397,9 +28366,7 @@ impl Client {
                 unreachable!("the frame was checked as a JSON-RPC request")
             };
             if let Some(response) = self.server_request_response(&request)? {
-                if let Err(error) = self.send_server_response_during_receive(response) {
-                    return Err(self.terminate_connection(error));
-                }
+                self.send_server_response_during_receive(&response)?;
             } else if server_notification_kind(&request) == Some(ServerNotificationKind::LogMessage)
                 && let Some(params) = request.params.as_ref()
                 && let Ok(message) = serde_json::from_value::<LogMessageParams>(params.clone())
@@ -28526,11 +28493,7 @@ impl Client {
             }
             Err(error) => return Err(self.terminate_connection(error)),
         }
-        if let Err(control_error) = self.send_bounded_control_message(control) {
-            let terminal = self.terminate_connection(control_error);
-            return Err(terminal);
-        }
-        Ok(())
+        self.send_bounded_control_message(&control)
     }
 
     /// Records a transport send failure at the narrowest valid scope.
@@ -28546,7 +28509,7 @@ impl Client {
     ) -> McpError {
         let is_connection_terminal = !matches!(&error, TransportError::Codec(_));
         if is_connection_terminal {
-            return self.terminate_stdio_transport_error(error);
+            return self.terminate_stdio_write_error(error);
         }
         let error = transport_error_to_mcp(error);
         if let Some(request_id) = request_id {
@@ -28556,34 +28519,72 @@ impl Client {
         error
     }
 
-    fn send_bounded_control_message(&mut self, message: JsonRpcMessage) -> McpResult<()> {
+    /// A broken writer leaves committed work uncertain even if the peer
+    /// still owns stdout. Only a natural exit observed before cleanup can
+    /// authorize recovery, just as for a write through a cloned executor.
+    fn terminate_stdio_write_error(&mut self, error: TransportError) -> McpError {
+        #[cfg(unix)]
+        if let Some(stdio_restart::StdioRestartObservation::Active(generation)) =
+            self.stdio_restart_observation
+            && stdio_restart::StdioDisconnectKind::from_transport(&error).is_some()
+        {
+            let unconfirmed = stdio_restart::StdioInterruptedRequest {
+                generation,
+                process_exit: None,
+            };
+            let interrupted = self.observe_natural_stdio_exit().unwrap_or(unconfirmed);
+            return self.terminate_connection(interrupted.into_error());
+        }
+        self.terminate_stdio_transport_error(error)
+    }
+
+    /// A failed control cannot be skipped or retried. Release the writer
+    /// guard before teardown, which closes the same writer.
+    fn send_bounded_control_message(&mut self, message: &JsonRpcMessage) -> McpResult<()> {
         #[cfg(unix)]
         {
-            lock_child_sender(&self.response_sender)
-                .map_err(transport_error_to_mcp)?
-                .0
-                .try_send_control_message(&message)
-                .map_err(transport_error_to_mcp)
+            let write = lock_child_sender(&self.response_sender)
+                .map(|(mut sender, _)| sender.try_send_control_message(message));
+            match write {
+                Ok(result) => result.map_err(|error| self.terminate_stdio_write_error(error)),
+                // Failing to acquire a writer is not evidence of a pipe disconnect.
+                Err(error) => Err(self.terminate_connection(transport_error_to_mcp(error))),
+            }
         }
         #[cfg(not(unix))]
         {
             let _ = message;
-            Err(McpError::internal_error(
+            Err(self.terminate_connection(McpError::internal_error(
                 "Nonblocking stdio control is unavailable on this platform",
-            ))
+            )))
         }
     }
 
-    fn send_server_response_during_receive(&mut self, message: JsonRpcMessage) -> McpResult<()> {
-        // A peer-controlled server request must not turn the surrounding
-        // response deadline into an unbounded child-stdin write on platforms
-        // where child pipes expose the required nonblocking primitive.
-        send_child_server_response_during_receive(&self.response_sender, &self.cx, &message)
+    fn send_server_response_during_receive(&mut self, message: &JsonRpcMessage) -> McpResult<()> {
+        #[cfg(unix)]
+        {
+            self.send_bounded_control_message(message)
+        }
+        #[cfg(not(unix))]
+        {
+            // Standard child pipes expose no portable nonblocking write here.
+            // Preserve the frame-boundary behavior of reverse replies.
+            let result = self
+                .response_sender
+                .lock()
+                .map_err(|_| McpError::internal_error("Client stdio response writer failed"))
+                .and_then(|mut sender| {
+                    sender.send(&self.cx, message).map_err(transport_error_to_mcp)
+                });
+            result.map_err(|error| self.terminate_connection(error))
+        }
     }
 
     fn send_timeout_cancellation_control(&mut self, request_id: &RequestId) -> McpResult<()> {
-        let control = self.cancellation_control_message(request_id.clone(), None)?;
-        self.send_bounded_control_message(control)
+        let control = self
+            .cancellation_control_message(request_id.clone(), None)
+            .map_err(|error| self.terminate_connection(error))?;
+        self.send_bounded_control_message(&control)
     }
 
     fn finish_committed_request_locally(
@@ -28595,11 +28596,9 @@ impl Client {
         match self.responses.tombstone(request_id, outcome.clone()) {
             Ok(true) => match cancellation_claim {
                 Ok(true) => {
-                    if let Err(control_error) = self.send_timeout_cancellation_control(request_id)
-                        && self.responses.terminal_error().is_none()
-                    {
-                        let _ = self.terminate_connection(control_error);
-                    }
+                    // Preserve the elected local outcome. The send path
+                    // already publishes a connection failure to siblings.
+                    let _ = self.send_timeout_cancellation_control(request_id);
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -28775,9 +28774,7 @@ impl Client {
                 return timeout;
             };
             if let Some(response) = response {
-                if let Err(error) = self.send_bounded_control_message(response) {
-                    let _ = self.terminate_connection(error);
-                }
+                let _ = self.send_bounded_control_message(&response);
             } else if server_notification_kind(&request) == Some(ServerNotificationKind::LogMessage)
                 && let Some(params) = request.params.as_ref()
                 && let Ok(message) = serde_json::from_value::<LogMessageParams>(params.clone())
@@ -28989,9 +28986,7 @@ impl Client {
                     unreachable!("the frame was checked as a JSON-RPC request")
                 };
                 if let Some(response) = self.server_request_response(&request)? {
-                    if let Err(error) = self.send_server_response_during_receive(response) {
-                        return Err(self.terminate_connection(error));
-                    }
+                    self.send_server_response_during_receive(&response)?;
                     continue;
                 }
 
@@ -29363,9 +29358,7 @@ impl Client {
                 }
 
                 if let Some(response) = self.server_request_response(request)? {
-                    if let Err(error) = self.send_server_response_during_receive(response) {
-                        return Err(self.terminate_connection(error));
-                    }
+                    self.send_server_response_during_receive(&response)?;
                     continue;
                 }
 

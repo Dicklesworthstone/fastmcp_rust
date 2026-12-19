@@ -1701,6 +1701,16 @@ while IFS= read -r request; do
             ;;
         *'"method":"tools/call"'*)
             case "$SUPERVISION_MODE" in
+                reverse-exit|reverse-live-stdin)
+                    printf '%s\n' effect >> "$SUPERVISION_LOG"
+                    if [ "$SUPERVISION_MODE" = reverse-live-stdin ]; then
+                        exec 0<&-
+                        printf '%s\n' stdin-closed >> "$SUPERVISION_LOG"
+                    fi
+                    printf '%s\n' '{"jsonrpc":"2.0","id":"server-ping","method":"ping"}'
+                    if [ "$SUPERVISION_MODE" = reverse-exit ]; then exit 23; fi
+                    exec sleep 30
+                    ;;
                 malformed)
                     printf '%s\n' 'not-json'
                     exit 23
@@ -3113,6 +3123,309 @@ done
                     assert_eq!(fixture.count("effect"), 1);
                     owner.close_with_cx(&cx).await.unwrap();
                 }
+            });
+    }
+
+    async fn tool_then_disconnect(
+        cx: &Cx,
+        owner: &mut SupervisedStdioClient,
+        fixture: &Fixture,
+        live: bool,
+    ) -> (StdioRequestExecutor, StdioRequestExecution) {
+        if !live {
+            let handles = issue_effect(owner, cx);
+            wait_for_exit(owner, cx).await;
+            return handles;
+        }
+        let executor = owner.client().multiplexed_stdio_executor().unwrap();
+        let target = executor
+            .execute(
+                cx,
+                "tools/call",
+                Some(json!({"name": "held", "arguments": {}})),
+            )
+            .unwrap();
+        wait_for_closed_stdin(cx, fixture, owner).await;
+        (executor, target)
+    }
+
+    #[test]
+    fn supervised_stdio_control_disconnect_preserves_siblings_and_recovery() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for deferred in [false, true] {
+                    for live in [false, true] {
+                        let fixture = Fixture::new();
+                        let mode = if live { "held-live-stdin" } else { "effect" };
+                        let mut owner = fixture.connect(&cx, mode, quick_policy(2)).await;
+                        let old = open_catalog(&mut owner, &cx).await;
+                        let (executor, mut target) =
+                            tool_then_disconnect(&cx, &mut owner, &fixture, live).await;
+                        let client = owner.client_mut().unwrap();
+                        let before = client.peek_next_request_id();
+                        let error = if deferred {
+                            drop(target);
+                            client
+                                .start_multiplexed_request(&cx, "tools/list", None)
+                                .unwrap_err()
+                        } else {
+                            let error = client
+                                .cancel_yielding_stdio_request(&mut target)
+                                .unwrap_err();
+                            let local = executor.try_take_response(&mut target).unwrap_err();
+                            assert_eq!(local.code, McpErrorCode::RequestCancelled);
+                            error
+                        };
+                        assert_eq!(client.peek_next_request_id(), before);
+                        assert!(!client.is_initialized());
+                        assert!(owner.cleanly_settled());
+                        let evidence = StdioInterruptedRequest::from_error(&error).unwrap();
+                        assert_eq!(evidence.generation, 1);
+                        assert_eq!(evidence.process_exit, owner.restartable_exit());
+                        let cancellation = McpRequestCancellation::new();
+                        let observed = owner
+                            .next_subscription_event_with_cx(&cx, &cancellation)
+                            .await
+                            .unwrap_err();
+                        let StdioRestartError::Subscription(loss) = observed else {
+                            panic!("expected subscription loss, got {observed:?}");
+                        };
+                        // The executor elected the listener terminal before
+                        // the owner could probe the child.
+                        let sibling = StdioInterruptedRequest::from_error(&loss).unwrap();
+                        assert_eq!(sibling.generation, evidence.generation);
+                        assert_eq!(sibling.process_exit, None);
+                        assert_eq!(fixture.count("list"), 0);
+                        if live {
+                            assert!(evidence.process_exit.is_none());
+                            assert!(matches!(
+                                owner.recover(&cx, &cancellation).await,
+                                Err(StdioRestartError::NotRestartable)
+                            ));
+                            assert_eq!(fixture.count("start"), 1);
+                            assert_eq!(fixture.count("listen"), 1);
+                        } else {
+                            assert_eq!(evidence.process_exit.unwrap().code, Some(23));
+                            let recovery = owner.recover(&cx, &cancellation).await.unwrap();
+                            let restored = recovery.catalog_subscription.unwrap();
+                            assert_eq!(restored.previous_subscription_id, old);
+                            assert_ne!(restored.subscription_id, old);
+                            assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                            assert_eq!(fixture.count("discovery"), 2);
+                            assert_eq!(fixture.count("listen"), 2);
+                            assert_eq!(fixture.count("list"), 1);
+                        }
+                        assert_eq!(fixture.count(if live { "held" } else { "effect" }), 1);
+                        assert_eq!(fixture.count("cancel"), 0);
+                        owner.close_with_cx(&cx).await.unwrap();
+                    }
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_blocking_write_publishes_uncertainty_before_cleanup() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for live in [false, true] {
+                    let fixture = Fixture::new();
+                    let mode = if live { "held-live-stdin" } else { "effect" };
+                    let mut owner = fixture.connect(&cx, mode, quick_policy(2)).await;
+                    let (executor, mut sibling) =
+                        tool_then_disconnect(&cx, &mut owner, &fixture, live).await;
+                    let cancellation = McpRequestCancellation::new();
+                    let mut committed = false;
+                    let error = owner
+                        .client_mut()
+                        .unwrap()
+                        .request_core_with_cancellation(
+                            &cx,
+                            &cancellation,
+                            "tools/list",
+                            json!({}),
+                            |_| committed = true,
+                        )
+                        .unwrap_err();
+                    assert!(!committed);
+                    assert!(owner.cleanly_settled());
+                    let evidence = StdioInterruptedRequest::from_error(&error).unwrap();
+                    assert_eq!(evidence.generation, 1);
+                    assert_eq!(evidence.process_exit, owner.restartable_exit());
+                    let pending = executor.try_take_response(&mut sibling).unwrap_err();
+                    assert_eq!(pending.data, error.data);
+                    assert_eq!(fixture.count("list"), 0);
+                    if live {
+                        assert!(evidence.process_exit.is_none());
+                        assert!(matches!(
+                            owner.recover(&cx, &cancellation).await,
+                            Err(StdioRestartError::NotRestartable)
+                        ));
+                        assert_eq!(fixture.count("start"), 1);
+                    } else {
+                        assert_eq!(evidence.process_exit.unwrap().code, Some(23));
+                        let recovery = owner.recover(&cx, &cancellation).await.unwrap();
+                        assert_eq!(recovery.generation, 2);
+                        assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                        assert_eq!(fixture.count("list"), 1);
+                    }
+                    assert_eq!(fixture.count(if live { "held" } else { "effect" }), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_blocking_cancel_keeps_local_outcome_on_control_disconnect() {
+        use crate::RequestTimeoutSource;
+        use fastmcp_protocol::{JsonRpcMessage, JsonRpcRequest};
+
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for timeout in [false, true] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, "effect", quick_policy(2)).await;
+                    let client = owner.client_mut().unwrap();
+                    let executor = client.multiplexed_stdio_executor().unwrap();
+                    let mut sibling = executor
+                        .execute(
+                            &cx,
+                            "tools/call",
+                            Some(json!({"name": "held", "arguments": {}})),
+                        )
+                        .unwrap();
+                    // Hold the blocking waiter across a real committed write
+                    // so its outcome can be checked separately from the send.
+                    let next = client.next_request_id().unwrap();
+                    let id = RequestId::Number(i64::try_from(next).unwrap());
+                    let params = client
+                        .prepare_request_parameters(json!({"name": "effect", "arguments": {}}))
+                        .unwrap();
+                    let mut waiter = client.responses.register(id.clone()).unwrap();
+                    let request = JsonRpcRequest::new("tools/call", Some(params), id.clone());
+                    client
+                        .send_to_server(&JsonRpcMessage::Request(request))
+                        .unwrap();
+                    wait_for_exit(&mut owner, &cx).await;
+                    let client = owner.client_mut().unwrap();
+                    if timeout {
+                        let source = RequestTimeoutSource::Idle;
+                        let error = client.timeout_committed_request(&id, source);
+                        assert_eq!(error.data, Some(json!({"timeoutSource": "idle"})));
+                        let local = waiter.try_response().unwrap_err();
+                        assert_eq!(local.code, error.code);
+                        assert_eq!(local.data, error.data);
+                    } else {
+                        let error = client.cancel_request(id, None).unwrap_err();
+                        let evidence = StdioInterruptedRequest::from_error(&error).unwrap();
+                        assert_eq!(evidence.process_exit.unwrap().code, Some(23));
+                        let local = waiter.try_response().unwrap_err();
+                        assert_eq!(local.code, McpErrorCode::RequestCancelled);
+                    }
+                    assert!(owner.cleanly_settled());
+                    let lost = executor.try_take_response(&mut sibling).unwrap_err();
+                    let interrupted = StdioInterruptedRequest::from_error(&lost).unwrap();
+                    assert_eq!(interrupted.generation, 1);
+                    assert_eq!(interrupted.process_exit.unwrap().code, Some(23));
+                    assert_eq!(owner.restartable_exit(), interrupted.process_exit);
+                    let recovery = owner
+                        .recover(&cx, &McpRequestCancellation::new())
+                        .await
+                        .unwrap();
+                    assert_eq!(recovery.generation, 2);
+                    assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                    assert_eq!(fixture.count("held"), 1);
+                    assert_eq!(fixture.count("effect"), 1);
+                    assert_eq!(fixture.count("list"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_reverse_reply_disconnect_requires_natural_exit() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for mode in ["reverse-exit", "reverse-live-stdin"] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, mode, quick_policy(2)).await;
+                    let (executor, mut effect) = issue_effect(&mut owner, &cx);
+                    if mode == "reverse-exit" {
+                        wait_for_exit(&mut owner, &cx).await;
+                    } else {
+                        wait_for_closed_stdin(&cx, &fixture, &mut owner).await;
+                    }
+                    // One turn reads the server request. Its reply must fail
+                    // on write, without another turn to observe EOF.
+                    let error = owner
+                        .client_mut()
+                        .unwrap()
+                        .drive_multiplexed_stdio(&cx)
+                        .unwrap_err();
+                    let evidence = StdioInterruptedRequest::from_error(&error).unwrap();
+                    let old_error = executor.try_take_response(&mut effect).unwrap_err();
+                    assert_eq!(
+                        StdioInterruptedRequest::from_error(&old_error),
+                        Some(evidence)
+                    );
+                    assert_eq!(evidence.generation, 1);
+                    assert_eq!(owner.restartable_exit(), evidence.process_exit);
+                    assert!(owner.cleanly_settled());
+                    let cancellation = McpRequestCancellation::new();
+                    if mode == "reverse-exit" {
+                        assert_eq!(evidence.process_exit.unwrap().code, Some(23));
+                        let recovery = owner.recover(&cx, &cancellation).await.unwrap();
+                        assert_eq!(recovery.generation, 2);
+                        assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
+                        assert_eq!(fixture.count("list"), 1);
+                    } else {
+                        assert!(evidence.process_exit.is_none());
+                        assert!(matches!(
+                            owner.recover(&cx, &cancellation).await,
+                            Err(StdioRestartError::NotRestartable)
+                        ));
+                        assert_eq!(fixture.count("start"), 1);
+                    }
+                    assert_eq!(fixture.count("effect"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_closing_with_a_deferred_control_never_restarts() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                let fixture = Fixture::new();
+                let mut owner = fixture.connect(&cx, "effect", quick_policy(2)).await;
+                let (_, effect) = issue_effect(&mut owner, &cx);
+                wait_for_exit(&mut owner, &cx).await;
+                drop(effect);
+                let error = owner.close_with_cx(&cx).await.unwrap_err();
+                let lost = StdioInterruptedRequest::from_error(&error).unwrap();
+                assert_eq!(lost.process_exit, None);
+                assert!(owner.client().child_cleanup_complete());
+                assert!(owner.restartable_exit().is_none());
+                assert!(matches!(
+                    owner.recover(&cx, &McpRequestCancellation::new()).await,
+                    Err(StdioRestartError::Closed)
+                ));
+                assert_eq!(fixture.count("start"), 1);
+                assert_eq!(fixture.count("effect"), 1);
             });
     }
 
