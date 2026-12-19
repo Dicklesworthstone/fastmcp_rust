@@ -4698,11 +4698,22 @@ impl ReverseCallbackPool {
         }
     }
 
+    /// Check both sides of the join for a concurrent response write failure.
+    /// Shutdown still needs to reap workers after a terminal error.
+    fn check_completed(&self) -> McpResult<usize> {
+        if let Some(error) = self.state.terminal_error() {
+            return Err(error);
+        }
+        let active = self.reap_finished_tasks();
+        self.state.terminal_error().map_or(active, Err)
+    }
+
     fn reap_finished_tasks(&self) -> McpResult<usize> {
-        let mut tasks = self
-            .tasks
-            .lock()
-            .map_err(|_| McpError::internal_error("Client reverse callback registry failed"))?;
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            let error = McpError::internal_error("Client reverse callback registry failed");
+            self.state.fail_connection(error.clone());
+            error
+        })?;
         let mut panicked = false;
         tasks.retain_mut(|(request_id, cancellation, task)| {
             match task.try_join() {
@@ -4719,9 +4730,11 @@ impl ReverseCallbackPool {
             false
         });
         if panicked {
-            return Err(McpError::internal_error(
-                "Client reverse callback task panicked",
-            ));
+            // Publish before releasing the registry lock. A concurrent sender
+            // must not see an empty registry and miss the consumed panic.
+            let error = McpError::internal_error("Client reverse callback task panicked");
+            self.state.fail_connection(error.clone());
+            return Err(error);
         }
         Ok(tasks.len())
     }
@@ -21771,6 +21784,8 @@ struct ReceivedPreparedResult {
 #[derive(Clone)]
 pub struct StdioRequestExecutor {
     executor: RequestExecutor<SelectedStdioTransport>,
+    // A detached executor cannot keep the client's workers or context alive.
+    callbacks: std::sync::Weak<ReverseCallbackPool>,
     next_id: Arc<AtomicU64>,
     timeout_policy: Arc<Mutex<RequestTimeoutPolicy>>,
     peer_era: ProtocolEra,
@@ -21947,6 +21962,7 @@ impl StdioRequestExecution {
 impl StdioRequestExecutor {
     fn new(
         transport: SelectedStdioTransport,
+        callbacks: std::sync::Weak<ReverseCallbackPool>,
         next_id: Arc<AtomicU64>,
         peer_era: ProtocolEra,
         timeout_policy: RequestTimeoutPolicy,
@@ -21961,6 +21977,7 @@ impl StdioRequestExecutor {
             .map(Arc::new);
         Self {
             executor: RequestExecutor::with_protocol_era(transport, peer_era),
+            callbacks,
             next_id,
             timeout_policy: Arc::new(Mutex::new(timeout_policy)),
             peer_era,
@@ -22146,6 +22163,18 @@ impl StdioRequestExecutor {
             ));
         }
         self.admit_legacy_client_request(&method)?;
+        // A clone can submit between reader turns. Observe failures before
+        // allocating an ID or allowing another effect onto the wire.
+        if self.peer_era == ProtocolEra::Legacy2024 {
+            let callbacks = self
+                .callbacks
+                .upgrade()
+                .ok_or_else(|| McpError::internal_error("Client connection closed"))?;
+            if let Err(error) = callbacks.check_completed() {
+                self.fail_connection(error.clone());
+                return Err(error);
+            }
+        }
         let params = self.decorate_modern_request_parameters(params, metadata_policy)?;
         let id = next_stdio_request_id(&self.next_id)?;
         let id = i64::try_from(id).expect("client request ID allocator enforces the i64 bound");
@@ -22915,7 +22944,7 @@ pub struct Client {
     /// Application handlers for server-initiated requests on this connection.
     reverse_request_handlers: ReverseRequestHandlers,
     /// Fixed, owned callback workers for exact-2024 reverse requests.
-    reverse_callback_pool: ReverseCallbackPool,
+    reverse_callback_pool: Arc<ReverseCallbackPool>,
     /// Idle/absolute policy for ordinary stdio responses.
     ///
     /// Unix child pipes use bounded readiness polling, including while a peer
@@ -23416,7 +23445,7 @@ impl Client {
             last_core_result_receipt: None,
             last_final_cache_page: None,
             reverse_request_handlers: ReverseRequestHandlers::new(),
-            reverse_callback_pool,
+            reverse_callback_pool: Arc::new(reverse_callback_pool),
             timeout_policy: RequestTimeoutPolicy::default(),
             initialized: AtomicBool::new(false),
             initialization_error: None,
@@ -23618,7 +23647,7 @@ impl Client {
             last_core_result_receipt: None,
             last_final_cache_page: None,
             reverse_request_handlers: ReverseRequestHandlers::new(),
-            reverse_callback_pool,
+            reverse_callback_pool: Arc::new(reverse_callback_pool),
             timeout_policy,
             initialized: AtomicBool::new(true), // Already initialized by builder
             initialization_error: None,
@@ -23693,7 +23722,7 @@ impl Client {
             last_core_result_receipt: None,
             last_final_cache_page: None,
             reverse_request_handlers: ReverseRequestHandlers::new(),
-            reverse_callback_pool,
+            reverse_callback_pool: Arc::new(reverse_callback_pool),
             timeout_policy,
             initialized: AtomicBool::new(false),
             initialization_error: None,
@@ -23737,9 +23766,7 @@ impl Client {
         operation_deadline: Option<Instant>,
         caller: Option<(&Cx, &McpRequestCancellation)>,
     ) -> McpResult<()> {
-        if let Err(error) = self.drain_completed_reverse_callbacks() {
-            return Err(self.terminate_connection(error));
-        }
+        self.drain_completed_reverse_callbacks()?;
         if let Some(error) = self.responses.terminal_error() {
             return Err(error);
         }
@@ -24063,9 +24090,7 @@ impl Client {
     pub(crate) fn ensure_initialized_for_auto_modern_probe(
         &mut self,
     ) -> McpResult<Option<AutoStdioFallbackSignal>> {
-        if let Err(error) = self.drain_completed_reverse_callbacks() {
-            return Err(self.terminate_connection(error));
-        }
+        self.drain_completed_reverse_callbacks()?;
         if let Some(error) = self.responses.terminal_error() {
             return Err(error);
         }
@@ -24690,9 +24715,7 @@ impl Client {
     ) -> McpResult<Option<JsonRpcMessage>> {
         // A worker may have failed during the receive. Reap here, before
         // dispatch maps admission errors into replies to the new request.
-        if let Err(error) = self.drain_completed_reverse_callbacks() {
-            return Err(self.terminate_connection(error));
-        }
+        self.drain_completed_reverse_callbacks()?;
         let dispatch = live_server_request_dispatch(
             self.session.selected_era(),
             self.handshake_era(),
@@ -24724,19 +24747,9 @@ impl Client {
     }
 
     fn drain_completed_reverse_callbacks(&mut self) -> McpResult<usize> {
-        if let Some(error) = self.reverse_callback_pool.state.terminal_error() {
-            return Err(error);
-        }
-        let active = self.reverse_callback_pool.reap_finished_tasks();
-        if let Err(error) = &active {
-            self.reverse_callback_pool
-                .state
-                .fail_connection(error.clone());
-        }
         self.reverse_callback_pool
-            .state
-            .terminal_error()
-            .map_or(active, Err)
+            .check_completed()
+            .map_err(|error| self.terminate_connection(error))
     }
 
     /// Wake periodically to service callbacks without expiring a partial
@@ -24904,6 +24917,7 @@ impl Client {
         });
         self.multiplexed_executor = Some(StdioRequestExecutor::new(
             transport,
+            Arc::downgrade(&self.reverse_callback_pool),
             Arc::clone(&self.next_id),
             peer_era,
             self.timeout_policy,
@@ -25777,9 +25791,7 @@ impl Client {
         cx: &Cx,
         receive_deadline: Option<Instant>,
     ) -> McpResult<bool> {
-        let callbacks = self
-            .drain_completed_reverse_callbacks()
-            .map_err(|error| self.terminate_connection(error))?;
+        let callbacks = self.drain_completed_reverse_callbacks()?;
         let executor = self.multiplexed_stdio_executor()?;
         // Keep an expiring request's read boundary even when service retires
         // its handle before this turn reads the remaining frame prefix.
@@ -25821,9 +25833,7 @@ impl Client {
                         break Err(TransportError::ReceiveDeadlineExceeded);
                     }
                     Ok(None) => {
-                        active = self
-                            .drain_completed_reverse_callbacks()
-                            .map_err(|error| self.terminate_connection(error))?;
+                        active = self.drain_completed_reverse_callbacks()?;
                     }
                 }
             }
@@ -25839,9 +25849,7 @@ impl Client {
                 executor
                     .service(cx)
                     .map_err(|error| self.terminate_connection(error))?;
-                if let Err(error) = self.drain_completed_reverse_callbacks() {
-                    return Err(self.terminate_connection(error));
-                }
+                self.drain_completed_reverse_callbacks()?;
                 return Ok(false);
             }
             Err(error) => return Err(self.terminate_stdio_transport_error(error)),
@@ -25850,9 +25858,7 @@ impl Client {
             .service_at(cx, received_at)
             .map_err(|error| self.terminate_connection(error))?;
         self.process_selected_ingress_frame(cx, frame, received_at)?;
-        if let Err(error) = self.drain_completed_reverse_callbacks() {
-            return Err(self.terminate_connection(error));
-        }
+        self.drain_completed_reverse_callbacks()?;
         Ok(true)
     }
 
@@ -28842,13 +28848,14 @@ impl Client {
                 return Err(McpError::request_cancelled());
             }
 
+            // A busy peer can keep the pipe readable across every slice.
+            // Check before each read, even when the last turn had a frame.
+            if self.session.selected_era() == Some(ProtocolEra::Legacy2024) {
+                self.drain_completed_reverse_callbacks()?;
+            }
             let (frame, received_at) = match self.recv_child_callback_slice(cx, deadlines.next()) {
                 Ok(Some(received)) => received,
-                Ok(None) => {
-                    self.drain_completed_reverse_callbacks()
-                        .map_err(|error| self.terminate_connection(error))?;
-                    continue;
-                }
+                Ok(None) => continue,
                 Err(TransportError::ReceiveDeadlineExceeded) => {
                     let kind = deadlines
                         .expired_at(Instant::now())
@@ -29065,8 +29072,7 @@ impl Client {
             let (frame, received_at) = match self.recv_child_callback_slice(&cx, deadlines.next()) {
                 Ok(Some(received)) => received,
                 Ok(None) => {
-                    self.drain_completed_reverse_callbacks()
-                        .map_err(|error| self.terminate_connection(error))?;
+                    self.drain_completed_reverse_callbacks()?;
                     continue;
                 }
                 Err(TransportError::ReceiveDeadlineExceeded) => {
@@ -69252,6 +69258,167 @@ IFS= read -r end
         assert!(client.reverse_callback_pool.tasks.lock().unwrap().is_empty());
     }
 
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    fn wait_for_stdio_callback(pool: &ReverseCallbackPool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            {
+                let tasks = pool.tasks.lock().unwrap();
+                assert_eq!(tasks.len(), 1);
+                if tasks[0].2.is_finished() {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "callback did not retire");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    fn gated_stdio_roots_client(script: &str, panic: bool) -> (Client, impl FnOnce()) {
+        let (release, wait) = asupersync::channel::oneshot::channel::<()>();
+        let wait = Mutex::new(Some(wait));
+        let handlers = ReverseRequestHandlers::new().with_roots_list(move |cx, _, _| {
+            let mut wait = wait.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                wait.recv(cx).await.unwrap();
+                assert!(!panic, "planted failure between reader turns");
+                Ok(ListRootsResult::new(vec![fastmcp_protocol::Root::new(
+                    "file:///ready",
+                )]))
+            })
+        });
+        let client = make_shell_scripted_initialized_client_with_reverse_handlers(
+            script,
+            Duration::from_secs(4),
+            handlers,
+        );
+        let pool = Arc::clone(&client.reverse_callback_pool);
+        let cx = client.cx.clone();
+        (client, move || {
+            release.send(&cx, ()).unwrap();
+            wait_for_stdio_callback(&pool);
+        })
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn stdio_callback_failure_prevents_a_cloned_executor_from_sending() {
+        let script = r#"
+            IFS= read -r first || exit 90
+            printf '%s\n' '{"jsonrpc":"2.0","method":"roots/list","id":41}'
+            if ! IFS= read -r reply; then
+                [ -z "$reply" ] || exit 94
+                exit 0
+            fi
+            case "$reply" in *'"uri":"file:///ready"'*) ;; *) exit 91 ;; esac
+            IFS= read -r next || exit 92
+            case "$next" in *'"id":3'*) ;; *) exit 93 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+            IFS= read -r end || exit 0
+        "#;
+        for (panic, via_client) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut client, finish) = gated_stdio_roots_client(script, panic);
+            let cx = Cx::for_request();
+            let executor = client.multiplexed_stdio_executor().unwrap();
+            let publisher = executor.clone();
+            let mut first = executor.execute(&cx, "ping", None).unwrap();
+            client.drive_multiplexed_stdio(&cx).unwrap();
+            finish();
+            let next = if via_client {
+                client.start_multiplexed_request(&cx, "ping", None)
+            } else {
+                publisher.execute(&cx, "ping", None)
+            };
+            if panic {
+                let error = next.unwrap_err();
+                assert_eq!(error.message, "Client reverse callback task panicked");
+                assert_eq!(client.peek_next_request_id(), 3);
+                let pending = executor.try_take_response(&mut first).unwrap_err();
+                assert_eq!(pending.message, error.message);
+
+                if !via_client {
+                    // Only the owner tears down the transport. First let the
+                    // peer prove that no bytes arrived before EOF.
+                    client.response_sender.lock().unwrap().close(&cx).unwrap();
+                    let child = client.child.as_mut().unwrap();
+                    let bound = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        if let Some(exit) = child.try_wait().unwrap() {
+                            assert!(exit.success());
+                            break;
+                        }
+                        assert!(Instant::now() < bound, "peer did not observe EOF");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let terminal = client.drive_multiplexed_stdio(&cx).unwrap_err();
+                    assert_eq!(terminal.message, error.message);
+                }
+                assert!(client.child_cleanup_complete());
+            } else {
+                let mut next = next.unwrap();
+                assert_eq!(next.request_id(), &RequestId::Number(3));
+                client.wait_multiplexed_request(&cx, &mut next).unwrap();
+                client.wait_multiplexed_request(&cx, &mut first).unwrap();
+                client.close().unwrap();
+            }
+            drop(client);
+            assert!(publisher.callbacks.upgrade().is_none());
+        }
+    }
+
+    #[cfg(all(unix, feature = "legacy-2024-11-05"))]
+    #[test]
+    fn stdio_blocking_receive_observes_failed_worker_before_buffered_frames() {
+        let script = r#"
+            IFS= read -r first || exit 90
+            printf '%s\n' '{"jsonrpc":"2.0","method":"roots/list","id":41}'
+            IFS= read -r call || exit 91
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[]}}'
+            IFS= read -r reply || exit 0
+            case "$reply" in *'"uri":"file:///ready"'*) ;; *) exit 92 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+            IFS= read -r end || exit 0
+        "#;
+        for panic in [false, true] {
+            let (mut client, finish) = gated_stdio_roots_client(script, panic);
+            let cx = Cx::for_request();
+            let executor = client.multiplexed_stdio_executor().unwrap();
+            let mut first = executor.execute(&cx, "ping", None).unwrap();
+            client.drive_multiplexed_stdio(&cx).unwrap();
+            let input = Arc::clone(&client.transport);
+            let mut ready = false;
+            let result = client.request_core_with_cancellation(
+                &cx,
+                &McpRequestCancellation::new(),
+                "tools/call",
+                serde_json::json!({"name":"example","arguments":{}}),
+                |_| {
+                    finish();
+                    let bound = Instant::now() + Duration::from_secs(1);
+                    while !input.lock().unwrap().has_ready_input().unwrap() {
+                        assert!(Instant::now() < bound, "missing tool response");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    ready = true;
+                },
+            );
+            assert!(ready);
+            if panic {
+                let error = result.unwrap_err();
+                assert_eq!(error.message, "Client reverse callback task panicked");
+                let pending = executor.try_take_response(&mut first).unwrap_err();
+                assert_eq!(pending.message, error.message);
+                assert!(client.child_cleanup_complete());
+            } else {
+                assert_eq!(result.unwrap().method(), "tools/call");
+                client.wait_multiplexed_request(&cx, &mut first).unwrap();
+                client.close().unwrap();
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[cfg(feature = "legacy-2024-11-05")]
     #[test]
@@ -69294,22 +69461,8 @@ IFS= read -r end
                     client.recv_next_child_frame(&cx, Some(deadline)).unwrap();
                 client.process_selected_ingress_frame(&cx, frame, received_at)
             };
-            let wait_for_worker = |client: &Client| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    {
-                        let tasks = client.reverse_callback_pool.tasks.lock().unwrap();
-                        assert_eq!(tasks.len(), 1);
-                        if tasks[0].2.is_finished() {
-                            return;
-                        }
-                    }
-                    assert!(Instant::now() < deadline, "callback did not retire");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            };
             receive(&mut client).unwrap();
-            wait_for_worker(&client);
+            wait_for_stdio_callback(&client.reverse_callback_pool);
             if panic {
                 let mut waiter = client.responses.register(RequestId::Number(99)).unwrap();
                 let error = receive(&mut client).unwrap_err();
@@ -69323,7 +69476,7 @@ IFS= read -r end
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
             } else {
                 receive(&mut client).unwrap();
-                wait_for_worker(&client);
+                wait_for_stdio_callback(&client.reverse_callback_pool);
                 let result: serde_json::Value = client
                     .send_request("test/replies", serde_json::json!({}))
                     .unwrap();
