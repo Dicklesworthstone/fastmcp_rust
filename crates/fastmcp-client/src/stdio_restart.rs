@@ -811,10 +811,7 @@ impl SupervisedStdioClient {
                                 .request_id
                                 .correlates_with(live.execution.request_id())
                                 && live.cancellation_failure.is_none()
-                                && matches!(
-                                    live.execution.execution.terminal_reason(),
-                                    None | Some(crate::ExecutionTerminalReason::ConnectionLost)
-                                )
+                                && live.execution.execution.subscription_can_restart()
                         })
             });
         if !restartable {
@@ -2209,6 +2206,53 @@ done
                     assert!(recovery.catalog_subscription.is_none());
                     assert!(owner.catalog_subscription.is_none());
                     assert_eq!(fixture.count("listen"), 1);
+                    assert_eq!(fixture.count("effect"), 1);
+                    owner.close_with_cx(&cx).await.unwrap();
+                }
+            });
+    }
+
+    #[test]
+    fn supervised_stdio_recovery_requires_the_interrupted_listener_receipt() {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cx = Cx::current().unwrap();
+                for consume in [false, true] {
+                    let fixture = Fixture::new();
+                    let mut owner = fixture.connect(&cx, "effect", quick_policy(3)).await;
+                    let old = open_catalog(&mut owner, &cx).await;
+                    let (executor, mut effect, failure) = crash(&mut owner, &cx).await;
+                    let loss = StdioInterruptedRequest::from_error(&failure).unwrap();
+                    let live = owner.client.live_catalog_subscription.as_mut().unwrap();
+                    assert_eq!(live.execution.request_id(), &old);
+                    if consume {
+                        // Retire only the executor receipt. The listener slot
+                        // outlives it, just as it does after retention expiry.
+                        let error = executor.try_take_response(&mut live.execution).unwrap_err();
+                        assert_eq!(StdioInterruptedRequest::from_error(&error), Some(loss));
+                        assert_eq!(live.execution.execution.terminal_reason(), None);
+                    }
+                    assert!(owner.catalog_subscription.is_some());
+                    let recovery = owner
+                        .recover(&cx, &McpRequestCancellation::new())
+                        .await
+                        .unwrap();
+                    assert_eq!(recovery.generation, 2);
+                    if consume {
+                        assert!(recovery.catalog_subscription.is_none());
+                        assert!(owner.catalog_subscription.is_none());
+                        assert_eq!(fixture.count("listen"), 1);
+                    } else {
+                        let restored = recovery.catalog_subscription.unwrap();
+                        assert_eq!(restored.previous_subscription_id, old);
+                        assert_ne!(restored.subscription_id, old);
+                        assert_eq!(fixture.count("listen"), 2);
+                    }
+                    let error = executor.try_take_response(&mut effect).unwrap_err();
+                    assert_eq!(StdioInterruptedRequest::from_error(&error), Some(loss));
+                    assert!(owner.client_mut().unwrap().list_tools().unwrap().is_empty());
                     assert_eq!(fixture.count("effect"), 1);
                     owner.close_with_cx(&cx).await.unwrap();
                 }

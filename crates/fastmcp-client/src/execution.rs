@@ -2076,10 +2076,20 @@ impl<T> ExecutorState<T> {
     ) {
         let now = Instant::now();
         let expires_at = now.checked_add(DEFAULT_TOMBSTONE_RETENTION).unwrap_or(now);
-        // Only a delivered response can carry events through a later wait.
-        // A failure keeps its diagnostic, never the owner's byte charges.
+        // A server can end an acknowledged stream with a cancellation alone.
+        // Keep its earlier Tasks events charged until the listener drains them.
+        // Raw waiters still observe cancellation, never a synthetic response.
         if outcome.is_err() {
-            self.release_request_events(&key);
+            self.stream_notifications.remove(&key);
+            #[cfg(feature = "tasks")]
+            if record.terminal_reason != ExecutionTerminalReason::PeerSubscriptionTeardown
+                || self
+                    .task_subscriptions
+                    .get(&key)
+                    .is_none_or(|subscription| subscription.accepted_filter.is_none())
+            {
+                self.task_subscriptions.remove(&key);
+            }
         }
         self.terminal_records.insert(key.clone(), record);
         self.terminal_retention.insert(
@@ -4266,10 +4276,18 @@ where
                 if event.is_some() || !state.completed.contains_key(&key) {
                     return Ok(event);
                 }
+                // Only an acknowledged peer teardown retains a failed queue.
+                // Consume that receipt under the same lock as the last poll.
+                if state.terminal_records.get(&key).is_some_and(|record| {
+                    record.terminal_reason == ExecutionTerminalReason::PeerSubscriptionTeardown
+                }) {
+                    state.release_terminal(&key);
+                    execution.completed = true;
+                    return Ok(Some(StdioTaskSubscriptionEvent::Terminal));
+                }
             }
         }
-        // A failure releases its queue at election. Use the same terminal
-        // consumer for that error, expiry, and a fully drained response.
+        // Preserve ordinary failures, expiry, and validation of real results.
         self.try_take_tasks_subscription_terminal(execution)
             .map(|filter| filter.map(|_| StdioTaskSubscriptionEvent::Terminal))
     }
@@ -5948,16 +5966,17 @@ impl<T> RequestExecution<T> {
 
     /// Queue readers can run while ingress still has an earlier partial line.
     pub(crate) fn is_pending_subscription(&self) -> bool {
-        self.matches_subscription(|_, pending| pending.frame_written)
+        self.matches_subscription(&self.state.borrow(), |_, pending| pending.frame_written)
     }
 
     /// Whether this exact generation can receive the current notification.
     pub(crate) fn accepts_subscription_frame(&self) -> bool {
-        self.matches_subscription(ExecutorState::is_routable)
+        self.matches_subscription(&self.state.borrow(), ExecutorState::is_routable)
     }
 
     fn matches_subscription(
         &self,
+        state: &ExecutorState<T>,
         eligible: impl FnOnce(&ExecutorState<T>, &PendingExecution) -> bool,
     ) -> bool {
         if self.completed {
@@ -5966,11 +5985,10 @@ impl<T> RequestExecution<T> {
         let Ok(key) = self.request_id.correlation_key() else {
             return false;
         };
-        let state = self.state.borrow();
         state.pending.get(&key).is_some_and(|pending| {
             pending.record.execution_generation == self.generation
                 && pending.subscription.is_some()
-                && eligible(&state, pending)
+                && eligible(state, pending)
         })
     }
 
@@ -5981,6 +5999,40 @@ impl<T> RequestExecution<T> {
             .terminal_records
             .get(&(self.request_id.clone(), self.generation))
             .map(|record| record.terminal_reason)
+    }
+
+    /// After a proven child exit, restore only a live or interrupted listener.
+    /// A missing receipt alone cannot distinguish a live request from one
+    /// that completed before the exit and aged out of retention.
+    #[cfg(unix)]
+    pub(super) fn subscription_can_restart(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let key = state.prepare_event_read(self);
+        self.matches_subscription(&state, |_, pending| pending.frame_written)
+            || state.terminal_records.get(&key).is_some_and(|record| {
+                record.terminal_reason == ExecutionTerminalReason::ConnectionLost
+            })
+    }
+
+    /// Catalog data lives outside the executor. Check its exact generation
+    /// before either the listener or the resource relay drains that data.
+    pub(super) fn subscription_event_status(&self) -> McpResult<Option<ExecutionTerminalReason>> {
+        let mut state = self.state.borrow_mut();
+        let key = state.prepare_event_read(self);
+        if let Some(record) = state.terminal_records.get(&key) {
+            if record.terminal_reason != ExecutionTerminalReason::PeerSubscriptionTeardown
+                && let Some(Err(error)) = state.completed.get(&key)
+            {
+                return Err(error.clone());
+            }
+            return Ok(Some(record.terminal_reason));
+        }
+        if self.matches_subscription(&state, |_, pending| pending.frame_written) {
+            return Ok(None);
+        }
+        Err(McpError::internal_error(
+            "Request execution terminal result expired before it was consumed",
+        ))
     }
 
     /// A connection-owned drive can fail while sending a timeout control.
@@ -6000,7 +6052,7 @@ impl<T> RequestExecution<T> {
         drive_error
     }
 
-    /// A selected failure takes precedence over buffered subscription events.
+    /// Returns the raw failure, including cancellation by the peer.
     pub(crate) fn terminal_error(&self) -> Option<McpError> {
         match self
             .state
@@ -15435,6 +15487,148 @@ mod tests {
 
     #[test]
     #[cfg(feature = "tasks")]
+    fn acknowledged_task_teardown_drains_only_peer_events_and_releases_reservations() {
+        use StdioTaskSubscriptionEvent::{Acknowledged, Notification, Terminal};
+        use send_admission::{assert_cancellation, assert_memory_empty, assert_request, take_queued};
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for local in [false, true] {
+            let (transport, mut peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut listener = queued_task_listener(&executor, &cx, &task_id);
+            assert_request(
+                take_queued(&mut peer, &cx),
+                tasks_subscription_request(73, &task_id),
+            );
+            let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+            let first = bytes.load(Ordering::Acquire);
+            assert!(first > 0);
+            let source = completed_task_notification_source(73, &task_id, 1024);
+            executor
+                .drive_frame(&cx, task_notification_frame(&source))
+                .unwrap();
+            let total = first + source.len();
+            assert_eq!(bytes.load(Ordering::Acquire), total);
+            if local {
+                executor.cancel(&cx, &mut listener).unwrap();
+                assert_cancellation(&mut peer, &cx, 73);
+                assert_eq!(bytes.load(Ordering::Acquire), 0);
+            }
+            let teardown = JsonRpcRequest::notification(
+                "notifications/cancelled",
+                Some(serde_json::json!({
+                    "requestId": 73.0,
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": 73}
+                })),
+            );
+            for message in [
+                JsonRpcMessage::Request(teardown),
+                task_listener_completion(73, 73),
+            ] {
+                executor.drive_frame(&cx, source_frame(message)).unwrap();
+            }
+            assert_memory_empty(&mut peer, &cx);
+            let reason = if local {
+                ExecutionTerminalReason::CallerCancelled
+            } else {
+                ExecutionTerminalReason::PeerSubscriptionTeardown
+            };
+            assert_eq!(listener.terminal_reason(), Some(reason));
+            assert_eq!(
+                executor.take_cancellation_events(),
+                vec![CancellationRequested {
+                    request_id: RequestId::Number(73),
+                    reason,
+                }]
+            );
+            executor.fail_connection(McpError::internal_error("peer went away"));
+            let mut next = || executor.try_take_task_subscription_event(&mut listener);
+            if local {
+                assert_eq!(next().unwrap_err().code, McpErrorCode::RequestCancelled);
+            } else {
+                assert!(matches!(next(), Ok(Some(Acknowledged(_)))));
+                assert_eq!(bytes.load(Ordering::Acquire), total);
+                assert!(matches!(
+                    next(),
+                    Ok(Some(Notification(event))) if matches!(event.params.task, Task::Working(_))
+                ));
+                assert_eq!(bytes.load(Ordering::Acquire), source.len());
+                assert!(matches!(
+                    next(),
+                    Ok(Some(Notification(event)))
+                        if matches!(event.params.task, Task::Completed { .. })
+                ));
+                assert_eq!(bytes.load(Ordering::Acquire), 0);
+                assert!(matches!(next(), Ok(Some(Terminal))));
+            }
+            assert_eq!(next().unwrap_err().code, McpErrorCode::InvalidRequest);
+            assert!(listener.is_completed());
+            assert_eq!(bytes.load(Ordering::Acquire), 0);
+            assert!(executor.terminal_records().is_empty());
+            assert!(executor.state.borrow().task_subscriptions.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn peer_task_teardown_retention_ends_on_drop_expiry_or_raw_consumption() {
+        #[derive(Debug)]
+        enum Cleanup {
+            Drop,
+            Expiry,
+            Raw,
+        }
+
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for mode in [Cleanup::Drop, Cleanup::Expiry, Cleanup::Raw] {
+            let (transport, _peer) =
+                fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+            let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+            let mut listener = queued_task_listener(&executor, &cx, &task_id);
+            let key = (RequestId::Number(73), listener.generation());
+            let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+            let retained = bytes.load(Ordering::Acquire);
+            assert!(retained > 0);
+            executor
+                .accept_subscription_teardown(&cx, &mut listener)
+                .unwrap();
+            assert_eq!(bytes.load(Ordering::Acquire), retained);
+            match mode {
+                Cleanup::Drop => drop(listener),
+                Cleanup::Expiry => {
+                    {
+                        let mut state = executor.state.borrow_mut();
+                        state.terminal_retention.get_mut(&key).unwrap().expires_at = Instant::now();
+                    }
+                    let error = executor
+                        .try_take_task_subscription_event(&mut listener)
+                        .unwrap_err();
+                    assert!(error.message.contains("terminal result expired"));
+                }
+                Cleanup::Raw => {
+                    let error = executor
+                        .try_take_tasks_subscription_terminal(&mut listener)
+                        .unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                    assert!(listener.is_completed());
+                }
+            }
+            assert_eq!(bytes.load(Ordering::Acquire), 0, "{mode:?}");
+            let state = executor.state.borrow();
+            assert!(state.task_subscriptions.is_empty());
+            assert!(state.terminal_records.is_empty());
+            assert!(state.completed.is_empty());
+            assert!(state.terminal_retention.is_empty());
+            let correlation = key.0.correlation_key().unwrap();
+            assert!(state.tombstones.contains_key(&correlation));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
     fn incremental_task_delivery_keeps_unread_bytes_charged_and_preserves_fifo() {
         use StdioTaskSubscriptionEvent::{Acknowledged, Notification, Terminal};
 
@@ -17033,7 +17227,6 @@ mod tests {
         assert!(executor.state.borrow().transport.sent.is_empty());
     }
 
-    #[cfg(any(unix, feature = "tasks"))]
     fn catalog_subscription_request(id: i64) -> JsonRpcRequest {
         JsonRpcRequest::new(
             SUBSCRIPTIONS_LISTEN,
@@ -17045,6 +17238,78 @@ mod tests {
             })),
             id,
         )
+    }
+
+    #[test]
+    fn catalog_delivery_rejects_expired_or_replaced_receipts() {
+        let cx = Cx::for_testing();
+        let (transport, _peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let listen = || {
+            executor
+                .execute_subscription_with_retained_lifetime(
+                    &cx,
+                    catalog_subscription_request(73),
+                    SubscriptionTimeoutPolicy::default(),
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let mut old = listen();
+        assert_eq!(old.subscription_event_status().unwrap(), None);
+        #[cfg(unix)]
+        assert!(old.subscription_can_restart());
+        executor.accept_subscription_teardown(&cx, &mut old).unwrap();
+        assert_eq!(
+            old.subscription_event_status().unwrap(),
+            Some(ExecutionTerminalReason::PeerSubscriptionTeardown)
+        );
+        let key = (RequestId::Number(73), old.generation());
+        let correlation = key.0.correlation_key().unwrap();
+        {
+            let mut state = executor.state.borrow_mut();
+            state.terminal_retention.get_mut(&key).unwrap().expires_at = Instant::now();
+        }
+        let expired = old.subscription_event_status().unwrap_err();
+        assert!(expired.message.contains("terminal result expired"));
+        #[cfg(unix)]
+        assert!(!old.subscription_can_restart());
+        assert!(executor.terminal_records().is_empty());
+        executor
+            .state
+            .borrow_mut()
+            .tombstones
+            .get_mut(&correlation)
+            .unwrap()
+            .expires_at = Instant::now();
+        let mut replacement = listen();
+        assert_ne!(old.generation(), replacement.generation());
+        let before = executor.pending_records();
+        let stale = old.subscription_event_status().unwrap_err();
+        assert_eq!(stale.message, expired.message);
+        #[cfg(unix)]
+        assert!(!old.subscription_can_restart());
+        assert_eq!(executor.pending_records(), before);
+        assert_eq!(replacement.subscription_event_status().unwrap(), None);
+        let complete = response(
+            73,
+            serde_json::json!({
+                "resultType": "complete",
+                "_meta": {"io.modelcontextprotocol/subscriptionId": 73},
+            }),
+        );
+        executor.drive_frame(&cx, source_frame(complete)).unwrap();
+        assert!(old.subscription_event_status().is_err());
+        drop(old);
+        assert_eq!(
+            replacement.subscription_event_status().unwrap(),
+            Some(ExecutionTerminalReason::FinalResponse)
+        );
+        let reply = executor.try_take_response(&mut replacement).unwrap();
+        assert_eq!(reply.unwrap().id, Some(RequestId::Number(73)));
+        assert!(executor.terminal_records().is_empty());
     }
 
     #[test]

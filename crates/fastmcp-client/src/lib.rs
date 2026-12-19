@@ -21882,8 +21882,8 @@ pub enum StdioSubscriptionEvent {
     Acknowledged(SubscriptionFilter),
     /// One typed catalog or resource-update event, in upstream arrival order.
     Notification(ServerNotification),
-    /// The correlated listener completed, or an acknowledged WebSocket stream
-    /// was ended by the peer after all earlier admitted events were delivered.
+    /// The listener completed or the peer ended an acknowledged stream.
+    /// Earlier admitted events are delivered first.
     Terminal,
 }
 
@@ -21899,8 +21899,8 @@ pub enum StdioTaskSubscriptionEvent {
     Acknowledged(SubscriptionFilter),
     /// One typed status update, in upstream arrival order.
     Notification(FinalTaskStatusNotification),
-    /// The correlated listener completed, or an acknowledged WebSocket stream
-    /// was ended by the peer after all earlier admitted events were delivered.
+    /// The listener completed or the peer ended an acknowledged stream.
+    /// Earlier admitted events are delivered first.
     Terminal,
 }
 
@@ -32031,6 +32031,7 @@ impl Client {
         #[allow(clippy::large_enum_variant)]
         enum ReadyCatalog {
             Event(StdioSubscriptionEvent),
+            PeerTeardown,
             Terminal {
                 response: JsonRpcResponse,
                 raw_result: Option<String>,
@@ -32046,7 +32047,8 @@ impl Client {
             let subscription = self.live_catalog_subscription.as_mut().ok_or_else(|| {
                 McpError::invalid_request("No live final catalog stdio subscription is active")
             })?;
-            if let Some(error) = subscription.execution.execution.terminal_error() {
+            let status = subscription.execution.execution.subscription_event_status();
+            if let Err(error) = status {
                 ReadyCatalog::Failed(error)
             } else if !subscription.acknowledgement_delivered
                 && let Some(acknowledged) = subscription.accepted_filter.clone()
@@ -32055,6 +32057,13 @@ impl Client {
                 ReadyCatalog::Event(StdioSubscriptionEvent::Acknowledged(acknowledged))
             } else if let Some(notification) = subscription.pending_notifications.pop_front() {
                 ReadyCatalog::Event(StdioSubscriptionEvent::Notification(notification))
+            } else if subscription.acknowledgement_delivered
+                && matches!(
+                    status,
+                    Ok(Some(ExecutionTerminalReason::PeerSubscriptionTeardown))
+                )
+            {
+                ReadyCatalog::PeerTeardown
             } else {
                 match subscription
                     .executor
@@ -32074,6 +32083,10 @@ impl Client {
         };
         match ready {
             ReadyCatalog::Event(event) => Ok(Some(event)),
+            ReadyCatalog::PeerTeardown => {
+                self.live_catalog_subscription = None;
+                Ok(Some(StdioSubscriptionEvent::Terminal))
+            }
             ReadyCatalog::Waiting => Ok(None),
             ReadyCatalog::Failed(error) => {
                 // A supervisor retains the failed owner as its evidence that
@@ -32239,6 +32252,8 @@ impl Client {
 
     /// Moves already-queued connection notifications into the live catalog
     /// listener and returns resource URIs whose updates are ready.
+    /// A failed or expired listener yields no updates. Its next event poll
+    /// still owns the error, independent of the request driving the relay.
     pub fn take_ready_catalog_resource_updated_uris(&mut self) -> McpResult<Vec<String>> {
         if self.live_catalog_subscription.is_none() {
             return Ok(Vec::new());
@@ -32247,6 +32262,13 @@ impl Client {
         let Some(subscription) = self.live_catalog_subscription.as_mut() else {
             return Ok(Vec::new());
         };
+        let execution = &subscription.execution.execution;
+        if subscription.cancellation_failure.is_some()
+            || execution.subscription_event_status().is_err()
+        {
+            subscription.pending_notifications.clear();
+            return Ok(Vec::new());
+        }
         let mut uris = Vec::new();
         let mut kept = VecDeque::new();
         while let Some(notification) = subscription.pending_notifications.pop_front() {
@@ -37174,6 +37196,81 @@ exec sleep 2
             cleanup.unwrap();
         } else {
             assert_eq!(result.unwrap_err().code, McpErrorCode::InvalidRequest);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_catalog_resource_drain_obeys_the_selected_terminal() {
+        let discovery = modern_discovery_response("resource-drain", &[MODERN_PROTOCOL_VERSION]);
+        let probes = [3, 4].map(|id| discovery.replacen("\"id\":1", &format!("\"id\":{id}"), 1));
+        let script = r#"
+IFS= read -r discover || exit 90
+printf '%s\n' "$1"
+IFS= read -r listen || exit 91
+case "$listen" in *subscriptions/listen*'"id":2'*) ;; *) exit 92;; esac
+IFS= read -r ping || exit 93
+case "$ping" in *server/discover*'"id":3'*) ;; *) exit 94;; esac
+printf '%s\n' "$2" "$3"
+if [ "$5" = peer ]; then
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}'
+fi
+printf '%s\n' "$4"
+if [ "$5" = idle ]; then
+IFS= read -r cancel || exit 95
+case "$cancel" in *notifications/cancelled*'"requestId":2'*) ;; *) exit 96;; esac
+fi
+IFS= read -r ping || exit 97
+case "$ping" in *server/discover*'"id":4'*) ;; *) exit 98;; esac
+printf '%s\n' "$6"
+IFS= read -r end || exit 0
+"#;
+        for mode in ["peer", "idle"] {
+            let (request, accepted, emitted, _) = subscription_resource_relation_case("exact");
+            let [ack, event, _] = subscription_resource_relation_frames(&accepted, emitted);
+            let mut client = Client::stdio_with_protocol_plan_with_cx(
+                Cx::for_request(),
+                "sh",
+                &[
+                    "-c", script, "--", &discovery, &ack, &event, &probes[0], mode, &probes[1],
+                ],
+                ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+            )
+            .unwrap();
+            client.open_subscriptions_listener(request).unwrap();
+            client.ping().unwrap();
+            let cx = Cx::for_request();
+            let listener = client.live_catalog_subscription.as_ref().unwrap();
+            assert_eq!(listener.pending_notifications.len(), 1);
+            if mode == "idle" {
+                let executor = client.multiplexed_stdio_executor().unwrap();
+                let idle = executor.next_pending_deadline().unwrap();
+                executor.service_at(&cx, idle).unwrap();
+            }
+            let uris = client.take_ready_catalog_resource_updated_uris().unwrap();
+            let remaining = client.take_ready_catalog_resource_updated_uris().unwrap();
+            assert!(remaining.is_empty());
+            let cancellation = McpRequestCancellation::new();
+            let first = client.try_next_subscription_event(&cx, &cancellation);
+            if mode == "peer" {
+                assert_eq!(uris, [emitted]);
+                assert!(matches!(
+                    first.unwrap(),
+                    Some(StdioSubscriptionEvent::Acknowledged(filter)) if filter == accepted
+                ));
+                assert!(matches!(
+                    client.try_next_subscription_event(&cx, &cancellation),
+                    Ok(Some(StdioSubscriptionEvent::Terminal))
+                ));
+            } else {
+                assert!(uris.is_empty());
+                let error = first.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::RequestCancelled);
+                assert_eq!(error.data, Some(serde_json::json!({"timeoutSource":"idle"})));
+            }
+            assert!(client.live_catalog_subscription.is_none());
+            client.ping().expect("only idle expiry sends a cancellation");
+            client.close().unwrap();
         }
     }
 
@@ -86760,8 +86857,7 @@ exec sleep 2
     }
 
     #[cfg(all(unix, feature = "tasks"))]
-    #[test]
-    fn catalog_event_ownership_stdio_tasks_and_catalog_acknowledgements_keep_their_owners() {
+    fn overlapping_stdio_listeners(mode: &str) -> Client {
         let discovery =
             modern_tasks_discovery_response("overlapping-listeners", serde_json::json!({}));
         let probes = [4, 5].map(|id| discovery.replacen("\"id\":1", &format!("\"id\":{id}"), 1));
@@ -86776,17 +86872,25 @@ case "$catalog" in *subscriptions/listen*'"id":3'*) ;; *) exit 95;; esac
 case "$catalog" in *'"toolsListChanged":true'*) ;; *) exit 96;; esac
 IFS= read -r ping || exit 97
 case "$ping" in *'"method":"server/discover"'*'"id":4'*) ;; *) exit 98;; esac
+if [ "$4" != early ]; then
 printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":3e0},"notifications":{"toolsListChanged":true}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":3.0}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2e0},"notifications":{"taskIds":["task-owned"]}}}'
 printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tasks","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2.0},"taskId":"task-owned","status":"working","createdAt":"2026-07-28T12:00:00.000Z","lastUpdatedAt":"2026-07-28T12:00:00.000Z","ttlMs":null}}'
+fi
+if [ "$4" != complete ]; then
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2.0,"_meta":{"io.modelcontextprotocol/subscriptionId":2e0}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3.0,"_meta":{"io.modelcontextprotocol/subscriptionId":3e0}}}'
+fi
 printf '%s\n' "$2"
 IFS= read -r ping || exit 99
 case "$ping" in *'"method":"server/discover"'*'"id":5'*) ;; *) exit 100;; esac
+if [ "$4" = complete ]; then
 printf '%s\n' '{"jsonrpc":"2.0","id":2.0,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":2e0}}}'
 printf '%s\n' '{"jsonrpc":"2.0","id":3.0,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":3e0}}}'
+fi
 printf '%s\n' "$3"
-exec sleep 2
+IFS= read -r end || exit 0
 "#;
         let mut client = Client::stdio_with_protocol_plan_with_cx(
             Cx::for_request(),
@@ -86798,14 +86902,14 @@ exec sleep 2
                 &discovery,
                 &probes[0],
                 &probes[1],
+                mode,
             ],
             ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
         )
         .unwrap();
         let task_id = FinalTaskId::parse("task-owned").unwrap();
         let mut task_filter = SubscriptionFilter::default();
-        fastmcp_protocol::set_task_subscription_ids(&mut task_filter, vec![task_id.clone()])
-            .unwrap();
+        fastmcp_protocol::set_task_subscription_ids(&mut task_filter, vec![task_id]).unwrap();
         client
             .open_final_task_subscription_listener(task_filter)
             .unwrap();
@@ -86818,6 +86922,23 @@ exec sleep 2
         client
             .ping()
             .expect("a Tasks listener must not claim another listener's acknowledgement");
+        let owner = client.multiplexed_stdio_executor().unwrap();
+        let events = owner.executor.take_cancellation_events();
+        if mode == "complete" {
+            assert!(events.is_empty());
+        } else {
+            let expected = [2, 3].map(|id| CancellationRequested {
+                request_id: RequestId::Number(id),
+                reason: ExecutionTerminalReason::PeerSubscriptionTeardown,
+            });
+            assert_eq!(events, expected);
+        }
+        client
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    fn drain_overlapping_stdio_updates(client: &mut Client) {
+        let task_id = FinalTaskId::parse("task-owned").unwrap();
         let cx = Cx::for_request();
         let cancellation = McpRequestCancellation::new();
         assert!(matches!(
@@ -86841,21 +86962,65 @@ exec sleep 2
                 if notification.params.task.base().task_id == task_id
         ));
         assert!(client.take_final_server_notifications().is_empty());
-        client.ping().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    fn drain_overlapping_stdio_terminals(client: &mut Client) {
+        let cx = Cx::for_request();
+        let cancellation = McpRequestCancellation::new();
         assert!(matches!(
-            client
-                .next_final_task_subscription_event(&cx, &cancellation)
-                .unwrap(),
-            StdioTaskSubscriptionEvent::Terminal
+            client.try_next_final_task_subscription_event(&cx, &cancellation),
+            Ok(Some(StdioTaskSubscriptionEvent::Terminal))
         ));
         assert!(matches!(
-            client.next_subscription_event(&cx, &cancellation).unwrap(),
-            StdioSubscriptionEvent::Terminal
+            client.try_next_subscription_event(&cx, &cancellation),
+            Ok(Some(StdioSubscriptionEvent::Terminal))
         ));
         assert!(client.live_task_subscription.is_none());
         assert!(client.live_catalog_subscription.is_none());
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn catalog_event_ownership_stdio_tasks_and_catalog_acknowledgements_keep_their_owners() {
+        let mut client = overlapping_stdio_listeners("complete");
+        drain_overlapping_stdio_updates(&mut client);
+        client.ping().unwrap();
+        drain_overlapping_stdio_terminals(&mut client);
         assert!(client.is_initialized());
         assert_eq!(client.peek_next_request_id(), 6);
+        client.close().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn stdio_peer_teardown_drains_both_listeners_before_reuse() {
+        let mut client = overlapping_stdio_listeners("peer");
+        drain_overlapping_stdio_updates(&mut client);
+        drain_overlapping_stdio_terminals(&mut client);
+        assert_eq!(client.peek_next_request_id(), 5);
+        client
+            .ping()
+            .expect("neither listener echoes a peer teardown");
+        assert!(client.is_initialized());
+        assert_eq!(client.peek_next_request_id(), 6);
+        client.close().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn stdio_early_peer_teardown_does_not_acknowledge_listeners() {
+        let mut client = overlapping_stdio_listeners("early");
+        let cx = Cx::for_request();
+        let cancellation = McpRequestCancellation::new();
+        let catalog = client.try_next_subscription_event(&cx, &cancellation);
+        let tasks = client.try_next_final_task_subscription_event(&cx, &cancellation);
+        assert_eq!(catalog.unwrap_err().code, McpErrorCode::RequestCancelled);
+        assert_eq!(tasks.unwrap_err().code, McpErrorCode::RequestCancelled);
+        assert!(client.live_task_subscription.is_none());
+        assert!(client.live_catalog_subscription.is_none());
+        assert!(client.take_final_server_notifications().is_empty());
+        client.ping().expect("early teardown must not be echoed");
         client.close().unwrap();
     }
 
