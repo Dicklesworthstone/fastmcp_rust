@@ -2040,6 +2040,112 @@ fn async_stdio_client_terminal_cache_probe_releases_both_handles() {
 }
 
 #[test]
+fn async_stdio_client_full_listener_queue_cannot_hide_catalog_changes() {
+    run(|cx| async move {
+        for full in [false, true] {
+            let (mut client, peer) = connect(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut owner = client
+                .subscribe(
+                    &cx,
+                    &token,
+                    crate::SubscriptionFilter {
+                        tools_list_changed: Some(true),
+                        prompts_list_changed: Some(true),
+                        ..crate::SubscriptionFilter::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let meta = serde_json::json!({"io.modelcontextprotocol/subscriptionId":2});
+            let ack = serde_json::json!({
+                "jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged",
+                "params":{"_meta":meta, "notifications":{
+                    "toolsListChanged":true, "promptsListChanged":true
+                }}
+            });
+            peer.input(&format!("{ack}\n"));
+            assert!(matches!(
+                client
+                    .next_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap(),
+                Some(AsyncStdioSubscriptionEvent::Acknowledged { .. })
+            ));
+            let mut cached = tools();
+            cached["ttlMs"] = serde_json::json!(60_000);
+            peer.result(3, cached);
+            client.list_tools(&cx, &token, None).await.unwrap();
+            assert_eq!(client.final_result_cache_stats().fills, 1);
+
+            // An ordinary request drives the listener without draining its
+            // data. Only the last frame changes the cached tools catalog.
+            let mut driving = client
+                .execute_core(&cx, &token, "tools/list", serde_json::json!({}))
+                .await
+                .unwrap();
+            let change = |method: &str| {
+                let event = serde_json::json!({
+                    "jsonrpc":"2.0", "method":method, "params":{"_meta":meta}
+                });
+                format!("{event}\n")
+            };
+            let count = if full { 256 } else { 255 };
+            peer.input(&change("notifications/prompts/list_changed").repeat(count));
+            peer.input(&change("notifications/tools/list_changed"));
+            peer.result(4, tools());
+            assert!(matches!(
+                final_result(&cx, &mut client, &mut driving).await,
+                CoreResult::Final(FinalCoreResult::ToolsList { .. })
+            ));
+            assert_eq!(client.subscriptions.catalog_generation("tools/list"), 1);
+            assert_eq!(
+                client.subscriptions.catalog_generation("prompts/list"),
+                count as u64
+            );
+            let stats = client.final_result_cache_stats();
+            assert_eq!(stats.invalidations, count as u64 + 1);
+            if full {
+                let error = owner.try_next_event(&cx, &token).unwrap_err();
+                assert_eq!(error.message, "Memory subscription event queue is full");
+                client.flush_deferred_controls(&cx).await.unwrap();
+                assert_eq!(peer.messages().len(), 5);
+                assert!(matches!(
+                    peer.messages().last(),
+                    Some(JsonRpcMessage::Request(control))
+                        if control.method == "notifications/cancelled"
+                            && control.params.as_ref().unwrap()["requestId"] == 2
+                ));
+            } else {
+                for _ in 0..count {
+                    assert!(matches!(
+                        owner.try_next_event(&cx, &token).unwrap(),
+                        Some(AsyncStdioSubscriptionEvent::Notification(event))
+                            if event.method() == "notifications/prompts/list_changed"
+                    ));
+                }
+                assert!(matches!(
+                    owner.try_next_event(&cx, &token).unwrap(),
+                    Some(AsyncStdioSubscriptionEvent::Notification(event))
+                        if event.method() == "notifications/tools/list_changed"
+                ));
+                assert_eq!(peer.messages().len(), 4);
+            }
+            assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+            peer.result(5, tools());
+            client.list_tools(&cx, &token, None).await.unwrap();
+            assert_eq!(client.final_result_cache_stats().hits, 0);
+            assert!(matches!(
+                peer.messages().last(),
+                Some(JsonRpcMessage::Request(request))
+                    if request.method == "tools/list" && request.id == Some(RequestId::Number(5))
+            ));
+            client.close(&cx).unwrap();
+        }
+    });
+}
+
+#[test]
 fn async_stdio_client_partial_invalidation_prevents_cache_replay() {
     run(|cx| async move {
         let (mut client, peer) = connect(&cx).await;

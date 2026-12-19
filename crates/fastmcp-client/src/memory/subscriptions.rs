@@ -219,11 +219,6 @@ enum SubscriptionDrive {
 
 impl SubscriptionState {
     fn reserve_event(&self, source_bytes: usize) -> McpResult<SubscriptionEventReservation> {
-        if source_bytes > MAX_EVENT_SOURCE_BYTES {
-            return Err(McpError::invalid_request(
-                "Memory subscription event source byte bound exceeded",
-            ));
-        }
         let bytes = self.event_bytes.checked_add(source_bytes).ok_or_else(|| {
             McpError::invalid_request("Memory subscription event byte bound exceeded")
         })?;
@@ -435,17 +430,16 @@ impl MemorySubscriptionRegistry {
             return;
         }
         if let Ok(notification) = ServerNotification::decode(request) {
-            self.final_result_cache
-                .invalidate_notification(&notification);
-            self.record_catalog_change(&request.method);
+            self.observe_change(&notification);
         }
     }
 
-    fn record_catalog_change(&mut self, notification_method: &str) {
-        let generation = match notification_method {
-            "notifications/tools/list_changed" => &mut self.catalog_generations[0],
-            "notifications/resources/list_changed" => &mut self.catalog_generations[1],
-            "notifications/prompts/list_changed" => &mut self.catalog_generations[2],
+    fn observe_change(&mut self, notification: &ServerNotification) {
+        self.final_result_cache.invalidate_notification(notification);
+        let generation = match notification {
+            ServerNotification::ToolsListChanged(_) => &mut self.catalog_generations[0],
+            ServerNotification::ResourcesListChanged(_) => &mut self.catalog_generations[1],
+            ServerNotification::PromptsListChanged(_) => &mut self.catalog_generations[2],
             _ => return,
         };
         // A bounded traversal cannot receive 2^64 events. Wrapping preserves
@@ -570,26 +564,18 @@ impl MemorySubscriptionRegistry {
         if state.finished || !state.inner.accepts_subscription_frame() {
             return Ok(true);
         }
-        let result = admit_notification(&mut state, executor, cx, frame, received_at);
+        let result = admit_notification(self, &mut state, executor, cx, frame, received_at);
         if let Err(error) = result {
             let failed = executor.fail_subscription(cx, &mut state.inner, error);
             state.discard_failed_events();
             failed?;
-        } else {
-            // Only a notification accepted by this exact live listener can
-            // invalidate entries. Unknown owners and rejected filters above
-            // have no cache authority, just as they have no event authority.
-            if let Ok(notification) = ServerNotification::decode(request) {
-                self.final_result_cache
-                    .invalidate_notification(&notification);
-            }
-            self.record_catalog_change(method);
         }
         Ok(true)
     }
 }
 
 fn admit_notification(
+    registry: &mut MemorySubscriptionRegistry,
     state: &mut SubscriptionState,
     executor: &MemoryExecutor,
     cx: &Cx,
@@ -599,17 +585,19 @@ fn admit_notification(
     let JsonRpcMessage::Request(request) = frame.message() else {
         unreachable!("subscription router only admits notifications");
     };
-    // Teardown has a reserved executor terminal slot and never competes for
-    // data-queue bytes. All retained events reserve before decoding or cloning
-    // their potentially large Task result into the listener's typed queue.
-    let reservation = if request.method == "notifications/cancelled" {
-        None
-    } else {
-        Some(state.reserve_event(frame.source().len())?)
-    };
+    // Reject oversized data before decoding or trusting any cache effect.
+    // Teardown has a reserved executor terminal slot independent of data.
+    let source_bytes = frame.source().len();
+    if request.method != "notifications/cancelled" && source_bytes > MAX_EVENT_SOURCE_BYTES {
+        return Err(McpError::invalid_request(
+            "Memory subscription event source byte bound exceeded",
+        ));
+    }
     if request.method == "notifications/tasks" {
         #[cfg(feature = "tasks")]
         {
+            // Task results can be large and have no cache invalidation role.
+            let reservation = state.reserve_event(source_bytes)?;
             let accepted = state.accepted.as_ref().ok_or_else(|| {
                 McpError::invalid_request("Memory Task event preceded subscription acknowledgement")
             })?;
@@ -629,7 +617,7 @@ fn admit_notification(
             }
             state.queue(
                 MemorySubscriptionEvent::Task(Box::new(notification)),
-                reservation.expect("Task events reserve queue capacity before decoding"),
+                reservation,
             );
             executor.record_subscription_activity(&state.inner, received_at)?;
             return Ok(());
@@ -639,11 +627,16 @@ fn admit_notification(
             "Memory Tasks subscription events require the Tasks feature",
         ));
     }
-    let notification = ServerNotification::decode(request).map_err(|_| {
+    let invalid = || {
         McpError::invalid_request("Memory subscription received an invalid server notification")
-    })?;
-    match notification {
-        ServerNotification::SubscriptionsAcknowledged(acknowledgement) => {
+    };
+    let decode = || ServerNotification::decode(request).map_err(|_| invalid());
+    match request.method.as_str() {
+        "notifications/subscriptions/acknowledged" => {
+            let reservation = state.reserve_event(source_bytes)?;
+            let ServerNotification::SubscriptionsAcknowledged(acknowledgement) = decode()? else {
+                return Err(invalid());
+            };
             if state.accepted.is_some() {
                 return Err(McpError::invalid_request(
                     "Memory subscription received a duplicate acknowledgement",
@@ -663,12 +656,15 @@ fn admit_notification(
                     accepted: accepted.clone(),
                     unsupported,
                 },
-                reservation.expect("acknowledgements reserve queue capacity before decoding"),
+                reservation,
             );
             state.accepted = Some(accepted);
             executor.record_subscription_activity(&state.inner, received_at)?;
         }
-        ServerNotification::Cancelled(cancellation) => {
+        "notifications/cancelled" => {
+            let ServerNotification::Cancelled(cancellation) = decode()? else {
+                return Err(invalid());
+            };
             if state.accepted.is_none() {
                 return Err(McpError::invalid_request(
                     "Memory subscription cancellation preceded acknowledgement",
@@ -684,18 +680,27 @@ fn admit_notification(
             }
             executor.accept_subscription_teardown(cx, &mut state.inner)?;
         }
-        notification => {
+        _ => {
             let accepted = state.accepted.as_ref().ok_or_else(|| {
                 McpError::invalid_request("Memory event preceded subscription acknowledgement")
             })?;
+            // Reserve before decoding, but defer any delivery error until
+            // the bounded notification has been checked for cache effects.
+            let reservation = state.reserve_event(source_bytes);
+            let notification = decode()?;
             validate_subscription_notification_filter(
                 &notification,
                 accepted,
                 &state.resource_relations,
             )?;
+            // The peer's change is authoritative once the live owner and
+            // its accepted filter match. Local delivery pressure must not
+            // allow replay or an in-flight fill of the pre-change result.
+            registry.observe_change(&notification);
+            let reservation = reservation?;
             state.queue(
                 MemorySubscriptionEvent::Notification(Box::new(notification)),
-                reservation.expect("data events reserve queue capacity before decoding"),
+                reservation,
             );
             executor.record_subscription_activity(&state.inner, received_at)?;
         }
@@ -1893,6 +1898,12 @@ mod tests {
                 let cancelled = receive(&cx, &mut peer, "notifications/cancelled").await;
                 assert_eq!(cancelled.params.as_ref().unwrap()["requestId"], 2);
                 assert!(cancelled.params.as_ref().unwrap().get("_meta").is_none());
+                assert_eq!(
+                    client.final_result_cache_stats().invalidations,
+                    0,
+                    "{invalid}"
+                );
+                assert_eq!(client.subscriptions.catalog_generation("tools/list"), 0);
                 peer.send_async(
                     &cx,
                     &notification("notifications/tools/list_changed", 3, json!({})),
@@ -1988,13 +1999,24 @@ mod tests {
                     .unwrap();
                     client.drive_once(&cx, &token).await.unwrap();
                 }
+                let changes = if oversized_event { 0 } else { count as u64 };
+                assert_eq!(client.final_result_cache_stats().invalidations, changes);
                 assert_eq!(
-                    client
-                        .next_subscription_event(&cx, &token, &mut owner)
-                        .await
-                        .unwrap_err()
-                        .code,
-                    McpErrorCode::InvalidRequest
+                    client.subscriptions.catalog_generation("tools/list"),
+                    changes
+                );
+                let error = client
+                    .next_subscription_event(&cx, &token, &mut owner)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert_eq!(
+                    error.message,
+                    if oversized_event {
+                        "Memory subscription event source byte bound exceeded"
+                    } else {
+                        "Memory subscription event queue is full"
+                    }
                 );
                 assert_eq!(
                     client
@@ -2007,6 +2029,251 @@ mod tests {
                 client.drive_once(&cx, &token).await.unwrap();
                 receive(&cx, &mut peer, "notifications/cancelled").await;
                 ordinary_survives(&cx, &mut client, &mut peer).await;
+            }
+        });
+    }
+
+    async fn cache_listener(
+        cx: &Cx,
+        client: &mut MemoryClient,
+        peer: &mut MemoryTransport,
+        token: &McpRequestCancellation,
+        requested: SubscriptionFilter,
+        accepted: Value,
+    ) -> MemorySubscriptionExecution {
+        let mut owner = client.subscribe(cx, token, requested).await.unwrap();
+        let listen = receive(cx, peer, "subscriptions/listen").await;
+        assert_eq!(listen.id, Some(RequestId::Number(2)));
+        peer.send_async(cx, &acknowledgement(2, accepted))
+            .await
+            .unwrap();
+        assert!(matches!(
+            client
+                .next_subscription_event(cx, token, &mut owner)
+                .await
+                .unwrap(),
+            Some(MemorySubscriptionEvent::Acknowledged { .. })
+        ));
+        owner
+    }
+
+    fn tools_page(id: i64, name: &str) -> JsonRpcMessage {
+        response(
+            id,
+            json!({
+                "resultType":"complete", "ttlMs":60_000, "cacheScope":"private",
+                "tools":[{"name":name,"inputSchema":{"type":"object"}}],
+            }),
+        )
+    }
+
+    fn tool_name(page: &CoreResult) -> String {
+        let value: Value = serde_json::from_str(&page.encode().unwrap()).unwrap();
+        value["tools"][0]["name"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn memory_catalog_overflow_invalidates_only_accepted_changes() {
+        run(|cx| async move {
+            for accepted in [false, true] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let token = McpRequestCancellation::new();
+                let mut owner = cache_listener(
+                    &cx,
+                    &mut client,
+                    &mut peer,
+                    &token,
+                    tools_filter(),
+                    json!({"toolsListChanged":accepted}),
+                )
+                .await;
+                peer.send_async(&cx, &tools_page(3, "before")).await.unwrap();
+                let page = client.list_tools(&cx, &token, None).await.unwrap();
+                assert_eq!(tool_name(&page), "before");
+                receive(&cx, &mut peer, "tools/list").await;
+
+                let padding = client
+                    .subscriptions
+                    .queue_budget
+                    .reserve(MAX_CONNECTION_QUEUED_EVENT_BYTES)
+                    .unwrap();
+                for id in [99, 2] {
+                    assert_eq!(client.final_result_cache_stats().invalidations, 0);
+                    peer.send_async(
+                        &cx,
+                        &notification("notifications/tools/list_changed", id, json!({})),
+                    )
+                    .await
+                    .unwrap();
+                    client.drive_once(&cx, &token).await.unwrap();
+                }
+                let error = owner.try_next_event(&cx, &token).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                if accepted {
+                    assert!(error.message.contains("byte bound exceeded"));
+                } else {
+                    assert!(error.message.contains("outside its accepted filter"));
+                }
+                let expected = u64::from(accepted);
+                assert_eq!(client.final_result_cache_stats().invalidations, expected);
+                assert_eq!(
+                    client.subscriptions.catalog_generation("tools/list"),
+                    expected
+                );
+                assert_eq!(client.subscriptions.catalog_generation("prompts/list"), 0);
+                drop(padding);
+                assert_eq!(client.subscriptions.queued_event_bytes(), 0);
+                client.flush_deferred_controls(&cx).await.unwrap();
+                let control = receive(&cx, &mut peer, "notifications/cancelled").await;
+                assert_eq!(control.params.unwrap()["requestId"], 2);
+                if accepted {
+                    peer.send_async(&cx, &tools_page(4, "after")).await.unwrap();
+                }
+                let page = client.list_tools(&cx, &token, None).await.unwrap();
+                assert_eq!(tool_name(&page), if accepted { "after" } else { "before" });
+                assert_eq!(client.final_result_cache_stats().hits, u64::from(!accepted));
+                if accepted {
+                    let refresh = receive(&cx, &mut peer, "tools/list").await;
+                    assert_eq!(refresh.id, Some(RequestId::Number(4)));
+                }
+                ordinary_survives(&cx, &mut client, &mut peer).await;
+            }
+        });
+    }
+
+    #[test]
+    fn memory_overflow_fences_inflight_catalog_fill() {
+        run(|cx| async move {
+            let (mut client, mut peer) = connected(&cx).await;
+            let token = McpRequestCancellation::new();
+            let mut owner = cache_listener(
+                &cx,
+                &mut client,
+                &mut peer,
+                &token,
+                tools_filter(),
+                json!({"toolsListChanged":true}),
+            )
+            .await;
+            let padding = client
+                .subscriptions
+                .queue_budget
+                .reserve(MAX_CONNECTION_QUEUED_EVENT_BYTES)
+                .unwrap();
+            let mut serving = cx
+                .spawn(move |peer_cx| async move {
+                    let request = receive(&peer_cx, &mut peer, "tools/list").await;
+                    assert_eq!(request.id, Some(RequestId::Number(3)));
+                    peer.send_async(
+                        &peer_cx,
+                        &notification("notifications/tools/list_changed", 2, json!({})),
+                    )
+                    .await
+                    .unwrap();
+                    let control = receive(&peer_cx, &mut peer, "notifications/cancelled").await;
+                    assert_eq!(control.params.unwrap()["requestId"], 2);
+                    peer.send_async(&peer_cx, &tools_page(3, "racing"))
+                        .await
+                        .unwrap();
+                    peer
+                })
+                .unwrap();
+            let page = client.list_tools(&cx, &token, None).await.unwrap();
+            assert_eq!(tool_name(&page), "racing");
+            let mut peer = serving.join(&cx).await.unwrap();
+            drop(padding);
+            let error = owner.try_next_event(&cx, &token).unwrap_err();
+            assert!(error.message.contains("byte bound exceeded"));
+            assert_eq!(client.final_result_cache_stats().fills, 0);
+            assert_eq!(client.final_result_cache_stats().invalidations, 1);
+            peer.send_async(&cx, &tools_page(4, "current")).await.unwrap();
+            for _ in 0..2 {
+                let page = client.list_tools(&cx, &token, None).await.unwrap();
+                assert_eq!(tool_name(&page), "current");
+            }
+            let refresh = receive(&cx, &mut peer, "tools/list").await;
+            assert_eq!(refresh.id, Some(RequestId::Number(4)));
+            assert_eq!(client.final_result_cache_stats().fills, 1);
+            assert_eq!(client.final_result_cache_stats().hits, 1);
+        });
+    }
+
+    #[test]
+    fn memory_resource_overflow_keeps_unrelated_cached_reads() {
+        run(|cx| async move {
+            for uri in ["file:///one", "file:///two", "not an absolute URI"] {
+                let (mut client, mut peer) = connected(&cx).await;
+                let token = McpRequestCancellation::new();
+                let mut owner = cache_listener(
+                    &cx,
+                    &mut client,
+                    &mut peer,
+                    &token,
+                    SubscriptionFilter {
+                        resource_subscriptions: Some(vec!["file:///one".to_owned()]),
+                        ..SubscriptionFilter::default()
+                    },
+                    json!({"resourceSubscriptions":["file:///one"]}),
+                )
+                .await;
+                let resource = |id| {
+                    response(
+                        id,
+                        json!({
+                            "resultType":"complete", "contents":[],
+                            "ttlMs":60_000, "cacheScope":"private",
+                        }),
+                    )
+                };
+                for (id, key) in [(3, "file:///one"), (4, "file:///two")] {
+                    peer.send_async(&cx, &resource(id)).await.unwrap();
+                    client.read_resource(&cx, &token, key).await.unwrap();
+                    let wire = receive(&cx, &mut peer, "resources/read").await;
+                    assert_eq!(wire.params.unwrap()["uri"], key);
+                }
+                assert_eq!(client.final_result_cache_stats().fills, 2);
+                let padding = client
+                    .subscriptions
+                    .queue_budget
+                    .reserve(MAX_CONNECTION_QUEUED_EVENT_BYTES)
+                    .unwrap();
+                let update = notification("notifications/resources/updated", 2, json!({"uri":uri}));
+                peer.send_async(&cx, &update).await.unwrap();
+                client.drive_once(&cx, &token).await.unwrap();
+                drop(padding);
+                let matched = uri == "file:///one";
+                let error = owner.try_next_event(&cx, &token).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                let diagnostic = match uri {
+                    "file:///one" => "byte bound exceeded",
+                    "file:///two" => "outside its accepted filter",
+                    _ => "invalid server notification",
+                };
+                assert!(error.message.contains(diagnostic), "{error}");
+                client.flush_deferred_controls(&cx).await.unwrap();
+                let control = receive(&cx, &mut peer, "notifications/cancelled").await;
+                assert_eq!(control.params.unwrap()["requestId"], 2);
+                let stats = client.final_result_cache_stats();
+                assert_eq!(stats.invalidations, u64::from(matched));
+                assert_eq!(client.subscriptions.catalog_generation("resources/list"), 0);
+                client
+                    .read_resource(&cx, &token, "file:///two")
+                    .await
+                    .unwrap();
+                assert_eq!(client.next_id, 5);
+                if matched {
+                    peer.send_async(&cx, &resource(5)).await.unwrap();
+                }
+                client
+                    .read_resource(&cx, &token, "file:///one")
+                    .await
+                    .unwrap();
+                if matched {
+                    let wire = receive(&cx, &mut peer, "resources/read").await;
+                    assert_eq!(wire.params.unwrap()["uri"], "file:///one");
+                }
+                let hits = client.final_result_cache_stats().hits;
+                assert_eq!(hits, if matched { 1 } else { 2 });
             }
         });
     }
