@@ -306,6 +306,227 @@ fn websocket_owned_queue_preserves_order_validates_raw_terminal_and_rejects_stal
 }
 
 #[test]
+fn websocket_owned_catalog_preserves_selected_outcome_on_producer_drop() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        let complete = websocket_subscription_test_terminal(2);
+        let rejected = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"refused"}}"#;
+        let teardown =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#;
+        for (terminal, close) in [
+            (Some(complete.as_str()), false),
+            (Some(rejected), false),
+            (Some(teardown), false),
+            (None, false),
+            (Some(complete.as_str()), true),
+        ] {
+            let (mut client, mut peer) = websocket_subscription_test_client(
+                &cx,
+                SubscriptionTimeoutPolicy::default(),
+                false,
+                false,
+            )
+            .await;
+            let filter = websocket_catalog_test_filter();
+            let mut owner = client
+                .open_owned_subscriptions_listener(
+                    &cx,
+                    filter.clone(),
+                    FinalRequestMeta::new(ClientCapabilities::default()),
+                )
+                .await
+                .unwrap();
+            let ack =
+                websocket_subscription_test_ack(2, serde_json::json!({"toolsListChanged":true}));
+            write_server_text_frame(&mut peer, &ack).await;
+            write_server_text_frame(
+                &mut peer,
+                r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}"#,
+            )
+            .await;
+            if let Some(terminal) = terminal {
+                write_server_text_frame(&mut peer, terminal).await;
+            }
+            let reply = websocket_cache_test_response(3, "tools/list", "sibling", None, "private");
+            write_server_text_frame(&mut peer, &reply).await;
+            let tools = client.list_tools(&cx, None).await.unwrap();
+            assert!(tools.encode().unwrap().contains("sibling"));
+            assert_eq!(client.final_result_cache_stats().invalidations, 1);
+            if close {
+                client.close(&cx).await.unwrap();
+            }
+            drop(client);
+
+            let cancelled = McpRequestCancellation::new();
+            cancelled.cancel();
+            let first = owner.try_next_event(&cx, &cancelled);
+            if terminal.is_none() || close {
+                assert_eq!(first.unwrap_err().code, McpErrorCode::InternalError);
+            } else {
+                assert!(matches!(
+                    first.unwrap(),
+                    Some(StdioSubscriptionEvent::Acknowledged(accepted)) if accepted == filter
+                ));
+                assert!(matches!(
+                    owner.try_next_event(&cx, &cancelled).unwrap(),
+                    Some(StdioSubscriptionEvent::Notification(
+                        ServerNotification::ToolsListChanged(_)
+                    ))
+                ));
+                let last = owner.try_next_event(&cx, &cancelled);
+                if terminal == Some(rejected) {
+                    let error = last.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                    assert_eq!(error.message, "refused");
+                } else {
+                    assert!(matches!(
+                        last.unwrap(),
+                        Some(StdioSubscriptionEvent::Terminal)
+                    ));
+                }
+            }
+            assert_eq!(
+                owner.try_next_event(&cx, &cancelled).unwrap_err().code,
+                McpErrorCode::InvalidRequest
+            );
+        }
+    });
+}
+
+#[test]
+fn websocket_owned_catalog_refuses_malformed_or_early_success_before_sibling_rpc() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for acknowledged in [false, true] {
+            let (mut client, mut peer) = websocket_subscription_test_client(
+                &cx,
+                SubscriptionTimeoutPolicy::default(),
+                false,
+                false,
+            )
+            .await;
+            let mut owner = client
+                .open_owned_subscriptions_listener(
+                    &cx,
+                    websocket_catalog_test_filter(),
+                    FinalRequestMeta::new(ClientCapabilities::default()),
+                )
+                .await
+                .unwrap();
+            let terminal = if acknowledged {
+                let filter = serde_json::json!({"toolsListChanged":true});
+                write_server_text_frame(&mut peer, &websocket_subscription_test_ack(2, filter))
+                    .await;
+                r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete"}}"#.to_owned()
+            } else {
+                websocket_subscription_test_terminal(2)
+            };
+            write_server_text_frame(&mut peer, &terminal).await;
+            let reply = websocket_cache_test_response(3, "tools/list", "sibling", None, "private");
+            write_server_text_frame(&mut peer, &reply).await;
+            let error = client.list_tools(&cx, None).await.unwrap_err();
+            assert_eq!(error.code, McpErrorCode::InvalidRequest);
+            assert!(client.closed && client.close_settled);
+            assert_eq!(client.final_result_cache_stats().fills, 0);
+            assert_eq!(
+                owner
+                    .try_next_event(&cx, &McpRequestCancellation::new())
+                    .unwrap_err()
+                    .code,
+                McpErrorCode::InvalidRequest
+            );
+        }
+    });
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn websocket_owned_task_terminal_isolated_from_rpc_and_retained_on_producer_drop() {
+    run_test(|| async {
+        let cx = Cx::current().unwrap();
+        for inner_id in [3, 2] {
+            let (mut client, mut peer) = websocket_subscription_test_client(
+                &cx,
+                SubscriptionTimeoutPolicy::default(),
+                true,
+                false,
+            )
+            .await;
+            let mut catalog = client
+                .open_owned_subscriptions_listener(
+                    &cx,
+                    websocket_catalog_test_filter(),
+                    FinalRequestMeta::new(ClientCapabilities::default()),
+                )
+                .await
+                .unwrap();
+            let filter = serde_json::json!({"taskIds":["job-a"]});
+            let mut tasks = client
+                .open_owned_final_task_subscription_listener(
+                    &cx,
+                    serde_json::from_value(filter.clone()).unwrap(),
+                    websocket_explicit_tasks_test_metadata(),
+                )
+                .await
+                .unwrap();
+            write_server_text_frame(
+                &mut peer,
+                &websocket_subscription_test_ack(2, serde_json::json!({"toolsListChanged":true})),
+            )
+            .await;
+            write_server_text_frame(&mut peer, &websocket_subscription_test_ack(3, filter)).await;
+            write_server_text_frame(&mut peer, websocket_subscription_test_task_event()).await;
+            // A conflicting inner ID names the live catalog. Only the outer
+            // ID may route the response, even when both owners outlive I/O.
+            let terminal = serde_json::json!({
+                "jsonrpc":"2.0","id":3,"result":{
+                    "resultType":"complete",
+                    "_meta":{"io.modelcontextprotocol/subscriptionId":inner_id},
+                }
+            });
+            write_server_text_frame(&mut peer, &terminal.to_string()).await;
+            write_server_text_frame(&mut peer, &websocket_subscription_test_terminal(2)).await;
+            let reply = websocket_cache_test_response(4, "tools/list", "sibling", None, "private");
+            write_server_text_frame(&mut peer, &reply).await;
+            let tools = client.list_tools(&cx, None).await.unwrap();
+            assert!(tools.encode().unwrap().contains("sibling"));
+            drop(client);
+
+            let cancelled = McpRequestCancellation::new();
+            cancelled.cancel();
+            assert!(matches!(
+                tasks.try_next_event(&cx, &cancelled).unwrap(),
+                Some(StdioTaskSubscriptionEvent::Acknowledged(_))
+            ));
+            assert!(matches!(
+                tasks.try_next_event(&cx, &cancelled).unwrap(),
+                Some(StdioTaskSubscriptionEvent::Notification(event))
+                    if event.params.task.base().task_id.as_str() == "job-a"
+            ));
+            let outcome = tasks.try_next_event(&cx, &cancelled);
+            if inner_id == 3 {
+                assert!(matches!(
+                    outcome.unwrap(),
+                    Some(StdioTaskSubscriptionEvent::Terminal)
+                ));
+            } else {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert!(error.message.contains("terminal ID"));
+            }
+            assert!(matches!(
+                catalog.try_next_event(&cx, &cancelled).unwrap(),
+                Some(StdioSubscriptionEvent::Acknowledged(_))
+            ));
+            assert!(matches!(
+                catalog.try_next_event(&cx, &cancelled).unwrap(),
+                Some(StdioSubscriptionEvent::Terminal)
+            ));
+        }
+    });
+}
+
+#[test]
 fn websocket_owned_queue_retains_receipt_deadlines_and_waits_for_selected_cleanup() {
     run_test(|| async {
         let cx = Cx::current().unwrap();

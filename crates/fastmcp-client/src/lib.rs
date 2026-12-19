@@ -7067,8 +7067,8 @@ struct WebSocketSubscriptionDelivery<N> {
     accepted_filter: Option<SubscriptionFilter>,
     acknowledgement_delivered: bool,
     pending_notifications: VecDeque<N>,
-    /// Already checked on ingress. Even a peer error follows earlier events,
-    /// whereas a local protocol failure fences delivery immediately.
+    /// Checked on ingress. Request-scoped failures follow earlier events,
+    /// whereas a connection failure fences an unfinished listen immediately.
     terminal_response: Option<McpResult<()>>,
     peer_teardown: bool,
     terminal_error: Option<McpError>,
@@ -7090,33 +7090,34 @@ enum WebSocketDeliveryEvent<N> {
 
 #[cfg(feature = "websocket-experimental")]
 fn decode_websocket_subscription_success(
-    request_id: &RequestId,
     request: &CoreRequest,
     response: &JsonRpcResponse,
     raw_result: Option<&str>,
-) -> McpResult<(RequestId, CompleteResult<FinalSubscriptionsListenResult>)> {
-    let raw = raw_result.ok_or_else(|| {
-        McpError::invalid_request("WebSocket subscription terminal has no admitted result source")
-    })?;
-    let value = response.result.as_ref().ok_or_else(|| {
-        McpError::invalid_request("WebSocket subscription terminal response has no result")
-    })?;
+) -> Result<(RequestId, CompleteResult<FinalSubscriptionsListenResult>), CoreDispatchError> {
+    let invalid = || CoreDispatchError::InvalidResult {
+        era: request.era(),
+        method: request.method(),
+    };
+    let raw = raw_result.ok_or_else(invalid)?;
     let CoreResult::Final(FinalCoreResult::SubscriptionsListen {
         result,
         subscription_id,
         ..
-    }) = decode_core_result_from_source(request, value, Some(raw))?
+    }) = request.decode_response_result(response, raw)?
     else {
-        return Err(McpError::invalid_request(
-            "WebSocket subscription terminal result is not subscriptions/listen",
-        ));
+        return Err(invalid());
     };
-    if !subscription_id.correlates_with(request_id) {
-        return Err(McpError::invalid_request(
-            "WebSocket subscription terminal ID does not match its listener",
-        ));
-    }
     Ok((subscription_id, result))
+}
+
+#[cfg(feature = "websocket-experimental")]
+fn websocket_subscription_terminal_error(error: &CoreDispatchError) -> McpError {
+    McpError::invalid_request(match error {
+        CoreDispatchError::SubscriptionIdMismatch => {
+            "WebSocket subscription terminal ID does not match its listener"
+        }
+        _ => "WebSocket subscription terminal failed protocol decoding",
+    })
 }
 
 #[cfg(feature = "websocket-experimental")]
@@ -7188,6 +7189,7 @@ impl<N> WebSocketSubscriptionDelivery<N> {
         &mut self,
         response: &JsonRpcResponse,
         raw_result: Option<&str>,
+        independently_owned: bool,
     ) -> McpResult<()> {
         if self.terminal_error.is_some() || self.peer_teardown {
             return Ok(());
@@ -7206,13 +7208,16 @@ impl<N> WebSocketSubscriptionDelivery<N> {
                     "WebSocket subscription terminated before acknowledgement",
                 ));
             }
-            decode_websocket_subscription_success(
-                &self.request_id,
-                &self.core_request,
-                response,
-                raw_result,
-            )?;
-            Ok(())
+            // The outer RPC ID already selected this queue. A mismatched
+            // inner ID cannot redirect delivery to another owner. Report it
+            // in order to an independent reader, or fail the client reader.
+            match decode_websocket_subscription_success(&self.core_request, response, raw_result) {
+                Ok(_) => Ok(()),
+                Err(error @ CoreDispatchError::SubscriptionIdMismatch) if independently_owned => {
+                    Err(websocket_subscription_terminal_error(&error))
+                }
+                Err(error) => return Err(websocket_subscription_terminal_error(&error)),
+            }
         };
         self.terminal_response = Some(outcome);
         Ok(())
@@ -7332,7 +7337,9 @@ fn websocket_delivery_producer_dropped<N>(
     delivery: &Arc<StdMutex<WebSocketSubscriptionDelivery<N>>>,
 ) {
     update_websocket_delivery(delivery, |state| {
-        if !state.finished && (state.terminal_error.is_none() || state.cleanup_pending) {
+        // A detached reader can still drain a selected peer outcome. Only
+        // live listens and unsettled cleanup need the missing producer.
+        if !state.is_terminal() || state.cleanup_pending {
             state.finish_retirement(McpError::internal_error(
                 "WebSocket subscription receive owner was retired",
             ));
@@ -12401,13 +12408,15 @@ where
                             .await);
                     };
                     let (subscription_id, terminal) = match decode_websocket_subscription_success(
-                        &request_id,
                         &core_request,
                         response,
                         frame.raw_result(),
                     ) {
                         Ok(success) => success,
-                        Err(error) => return Err(self.terminal_callback_error(cx, error).await),
+                        Err(error) => {
+                            let error = websocket_subscription_terminal_error(&error);
+                            return Err(self.terminal_callback_error(cx, error).await);
+                        }
                     };
                     return Ok(SubscriptionListenCollector {
                         subscription_id,
@@ -12633,6 +12642,10 @@ where
     /// returned handle until the listener terminates. Dropping it retires this
     /// listen on the next native receive or connection operation, including an
     /// ordinary request, without closing the shared connection.
+    ///
+    /// After acknowledgement, a well-formed completion addressed to this
+    /// request with a conflicting subscription ID delivers an error to the
+    /// owner after its queued events. Sibling requests can still complete.
     pub async fn open_owned_subscriptions_listener(
         &mut self,
         cx: &Cx,
@@ -12977,7 +12990,11 @@ where
             && id.correlates_with(&subscription.request_id)
         {
             update_websocket_delivery(&subscription.delivery, |state| {
-                state.park_terminal(response, frame.raw_result())
+                state.park_terminal(
+                    response,
+                    frame.raw_result(),
+                    subscription.abandonment.is_some(),
+                )
             })?;
             return Ok(true);
         }
@@ -12986,7 +13003,11 @@ where
             && id.correlates_with(&subscription.request_id)
         {
             update_websocket_delivery(&subscription.delivery, |state| {
-                state.park_terminal(response, frame.raw_result())
+                state.park_terminal(
+                    response,
+                    frame.raw_result(),
+                    subscription.abandonment.is_some(),
+                )
             })?;
             return Ok(true);
         }
@@ -13094,6 +13115,10 @@ where
     /// It changes neither the negotiated session nor sibling requests. Keep
     /// the returned owner until completion; dropping it retires this listen
     /// before the connection admits further work.
+    ///
+    /// As with [`Self::open_owned_subscriptions_listener`], a conflicting
+    /// subscription ID in an otherwise valid, acknowledged completion is
+    /// reported to the owner after its queued events.
     #[cfg(feature = "tasks")]
     pub async fn open_owned_final_task_subscription_listener(
         &mut self,
