@@ -1405,7 +1405,7 @@ impl TakenTerminal {
         self,
         request: &CoreRequest,
     ) -> McpResult<(SubscriptionFilter, VecDeque<RetainedTaskNotification>)> {
-        let response = self.outcome?;
+        let response = self.outcome?.into_task_success()?;
         let subscription = self
             .subscription
             .ok_or_else(|| McpError::invalid_request("Tasks subscription state is unavailable"))?;
@@ -1563,6 +1563,31 @@ impl DecodedFinalResponse {
         })
     }
 
+    // A JSON-RPC refusal is a complete reply. Check it before requiring a
+    // success discriminator, a result source, or a listener acknowledgement.
+    #[cfg(feature = "tasks")]
+    fn into_task_success(self) -> McpResult<Self> {
+        if let Some(error) = self.response.error {
+            return Err(crate::json_rpc_error_to_mcp(error));
+        }
+        Ok(self)
+    }
+
+    #[cfg(feature = "tasks")]
+    fn decode_task_result<R: serde::de::DeserializeOwned>(self, method: &str) -> McpResult<R> {
+        let reply = self.into_task_success()?;
+        let result = reply.response.result.ok_or_else(|| {
+            McpError::invalid_request(format!("Peer {method} response did not contain a result"))
+        })?;
+        // A completed tasks/get embeds a tool result whose exact JSON must
+        // survive. Fall back to Value for transports without a source frame.
+        match reply.raw_result {
+            Some(source) => serde_json::from_str(&source),
+            None => serde_json::from_value(result),
+        }
+        .map_err(|_| McpError::invalid_request(format!("Peer {method} result is invalid")))
+    }
+
     fn into_decoded(self) -> McpResult<(DecodedResult, Option<ResultPeerDiagnostic>)> {
         match self.decoded {
             Some(AdmittedFinalResult::Core(decoded, diagnostic)) => Ok((*decoded, diagnostic)),
@@ -1580,25 +1605,7 @@ impl DecodedFinalResponse {
                     .response
                     .error
                     .expect("validated JSON-RPC final responses have either result or error");
-                match error.data {
-                    Some(data) => Err(McpError::with_data(
-                        error
-                            .code
-                            .as_i32()
-                            .map(McpErrorCode::from)
-                            .unwrap_or(McpErrorCode::InternalError),
-                        error.message,
-                        data,
-                    )),
-                    None => Err(McpError::new(
-                        error
-                            .code
-                            .as_i32()
-                            .map(McpErrorCode::from)
-                            .unwrap_or(McpErrorCode::InternalError),
-                        error.message,
-                    )),
-                }
+                Err(crate::json_rpc_error_to_mcp(error))
             }
         }
     }
@@ -2050,6 +2057,20 @@ impl<T> ExecutorState<T> {
         self.stream_notifications.remove(key);
         #[cfg(feature = "tasks")]
         self.task_subscriptions.remove(key);
+    }
+
+    // A direct read can be the first turn after expiry. Check only this
+    // generation, leaving its correlation tombstone and live siblings alone.
+    fn prepare_event_read(&mut self, execution: &RequestExecution<T>) -> (RequestId, u64) {
+        let key = (execution.request_id.clone(), execution.generation);
+        if self
+            .terminal_retention
+            .get(&key)
+            .is_some_and(|receipt| receipt.expires_at <= Instant::now())
+        {
+            self.release_terminal(&key);
+        }
+        key
     }
 
     fn prune_retained_terminals(&mut self, now: Instant) {
@@ -4087,11 +4108,12 @@ where
             matches!(operation, TaskExecutionOperation::ToolCall)
         })?;
         let core_request = self.decode_final_core_request_from_execution(execution)?;
-        let (response, result_source) = self.wait_with_raw_result(cx, execution)?;
-        let result_source = result_source.as_deref().ok_or_else(|| {
+        let response = self.wait_for_terminal(cx, execution)?.outcome?;
+        let reply = response.into_task_success()?;
+        let result_source = reply.raw_result.as_deref().ok_or_else(|| {
             McpError::invalid_request("Peer tools/call Task result lost its admitted result source")
         })?;
-        match core_request.decode_response_result(&response, result_source) {
+        match core_request.decode_response_result(&reply.response, result_source) {
             Ok(CoreResult::Final(FinalCoreResult::ToolsCallTask { result })) => Ok(result),
             Ok(_) | Err(_) => Err(McpError::invalid_request(
                 "Peer tools/call result is not a final Tasks creation result",
@@ -4113,8 +4135,8 @@ where
             | TaskExecutionOperation::Cancel
             | TaskExecutionOperation::Subscription => None,
         })?;
-        let response = self.wait(cx, execution)?;
-        let result = decode_task_response::<GetTaskResult>(&response, "tasks/get")?;
+        let response = self.wait_for_terminal(cx, execution)?.outcome?;
+        let result = response.decode_task_result::<GetTaskResult>("tasks/get")?;
         if result.task.base().task_id != expected {
             return Err(McpError::invalid_request(
                 "tasks/get response taskId does not match its request",
@@ -4133,8 +4155,8 @@ where
         execution.ensure_task_operation(|operation| {
             matches!(operation, TaskExecutionOperation::Update)
         })?;
-        let response = self.wait(cx, execution)?;
-        decode_task_response(&response, "tasks/update")
+        let response = self.wait_for_terminal(cx, execution)?.outcome?;
+        response.decode_task_result("tasks/update")
     }
 
     #[cfg(feature = "tasks")]
@@ -4147,10 +4169,12 @@ where
         execution.ensure_task_operation(|operation| {
             matches!(operation, TaskExecutionOperation::Cancel)
         })?;
-        let response = self.wait(cx, execution)?;
-        decode_task_response(&response, "tasks/cancel")
+        let response = self.wait_for_terminal(cx, execution)?.outcome?;
+        response.decode_task_result("tasks/cancel")
     }
 
+    /// Drains unread updates for this generation. After a successful response,
+    /// unread updates remain available until result consumption or expiry.
     #[cfg(feature = "tasks")]
     pub fn take_tasks_subscription_notifications(
         &self,
@@ -4161,9 +4185,10 @@ where
             matches!(operation, TaskExecutionOperation::Subscription)
         })?;
         let mut state = self.state.borrow_mut();
+        let key = state.prepare_event_read(execution);
         let subscription = state
             .task_subscriptions
-            .get_mut(&(execution.request_id.clone(), execution.generation))
+            .get_mut(&key)
             .ok_or_else(|| McpError::invalid_request("Tasks subscription is no longer active"))?;
         Ok(subscription.take_notifications())
     }
@@ -4182,10 +4207,11 @@ where
         execution.ensure_task_operation(|operation| {
             matches!(operation, TaskExecutionOperation::Subscription)
         })?;
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        let key = state.prepare_event_read(execution);
         let subscription = state
             .task_subscriptions
-            .get(&(execution.request_id.clone(), execution.generation))
+            .get(&key)
             .ok_or_else(|| McpError::invalid_request("Tasks subscription is no longer active"))?;
         Ok(subscription.accepted_filter.clone())
     }
@@ -4203,15 +4229,10 @@ where
         })?;
         {
             let mut state = self.state.borrow_mut();
-            let key = (execution.request_id.clone(), execution.generation);
-            let terminal = state.terminal_retention.get(&key);
-            let completed = terminal.is_some();
-            if terminal.is_some_and(|receipt| receipt.expires_at <= Instant::now()) {
-                state.release_terminal(&key);
-            }
+            let key = state.prepare_event_read(execution);
             if let Some(subscription) = state.task_subscriptions.get_mut(&key) {
                 let event = subscription.pop_event();
-                if event.is_some() || !completed {
+                if event.is_some() || !state.completed.contains_key(&key) {
                     return Ok(event);
                 }
             }
@@ -5947,18 +5968,6 @@ fn cancellation_control_message_for_era(
 }
 
 #[cfg(feature = "tasks")]
-fn decode_task_response<R>(response: &JsonRpcResponse, method: &'static str) -> McpResult<R>
-where
-    R: serde::de::DeserializeOwned,
-{
-    let result = response.result.clone().ok_or_else(|| {
-        McpError::invalid_request(format!("Peer {method} response did not contain a result"))
-    })?;
-    serde_json::from_value(result)
-        .map_err(|_| McpError::invalid_request(format!("Peer {method} result is invalid")))
-}
-
-#[cfg(feature = "tasks")]
 fn validate_task_subscription_filter(
     requested_filter: &SubscriptionFilter,
     accepted_filter: &SubscriptionFilter,
@@ -6125,18 +6134,17 @@ impl<T> RequestExecution<T> {
     ///
     /// Each stream holds at most 1,024 events or 16 MiB of serialized JSON,
     /// whichever comes first. Draining also releases its share of the 32 MiB
-    /// budget across ordinary progress and extension streams.
+    /// budget across ordinary progress and extension streams. An expired
+    /// result releases its unread stream, so a later drain is empty.
     pub fn take_stream_notifications(&mut self) -> McpResult<Vec<JsonRpcRequest>> {
         if self.completed {
             return Err(McpError::invalid_request(
                 "Request execution result was already consumed",
             ));
         }
-        Ok(self
-            .state
-            .borrow_mut()
-            .stream_notifications
-            .take(&(self.request_id.clone(), self.generation)))
+        let mut state = self.state.borrow_mut();
+        let key = state.prepare_event_read(self);
+        Ok(state.stream_notifications.take(&key))
     }
 
     /// Check for work before yielding without taking ownership of an event.
@@ -6170,19 +6178,16 @@ impl<T> RequestExecution<T> {
     /// Empty queues are removed on the last pop. A full driver can check for
     /// buffered work without moving an event or delaying a bare terminal.
     pub(super) fn has_stream_notification(&self) -> bool {
-        self.state
-            .borrow()
-            .stream_notifications
-            .queues
-            .contains_key(&(self.request_id.clone(), self.generation))
+        let mut state = self.state.borrow_mut();
+        let key = state.prepare_event_read(self);
+        state.stream_notifications.queues.contains_key(&key)
     }
 
     /// Single-event readers must leave unread siblings charged to the executor.
     pub(super) fn pop_stream_notification(&mut self) -> Option<JsonRpcRequest> {
-        self.state
-            .borrow_mut()
-            .stream_notifications
-            .pop_front(&(self.request_id.clone(), self.generation))
+        let mut state = self.state.borrow_mut();
+        let key = state.prepare_event_read(self);
+        state.stream_notifications.pop_front(&key)
     }
 
     fn ensure_owner(&self, state: &SharedExecutorState<T>) -> McpResult<()> {
@@ -10116,6 +10121,70 @@ mod tests {
         executor.state.borrow_mut().prune_retained_terminals(expiry);
         assert_eq!(retained(), 0);
         assert!(last.take_stream_notifications().unwrap().is_empty());
+    }
+
+    #[test]
+    fn request_stream_reads_respect_terminal_expiry_without_maintenance() {
+        enum Read {
+            Peek,
+            Pop,
+            Drain,
+        }
+
+        let cx = Cx::for_testing();
+        for expired in [false, true] {
+            for read in [Read::Peek, Read::Pop, Read::Drain] {
+                let (transport, _peer) =
+                    fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+                let executor = RequestExecutor::new(transport);
+                let mut owner = executor.execute(&cx, request(41)).unwrap();
+                let mut sibling = executor.execute(&cx, request(42)).unwrap();
+                for id in [41, 42] {
+                    let event = sized_progress(id, 1, 256);
+                    executor.drive_frame(&cx, source_frame(event)).unwrap();
+                    let reply = response(id, serde_json::json!({"content":[]}));
+                    executor.drive_frame(&cx, source_frame(reply)).unwrap();
+                }
+                let key = (owner.request_id().clone(), owner.generation());
+                let correlation = key.0.correlation_key().unwrap();
+                {
+                    let mut state = executor.state.borrow_mut();
+                    assert_eq!(state.stream_notifications.bytes, 512);
+                    if expired {
+                        state.terminal_retention.get_mut(&key).unwrap().expires_at = Instant::now();
+                    }
+                }
+                match read {
+                    Read::Peek => {
+                        assert_eq!(owner.has_stream_notification(), !expired);
+                        assert_eq!(owner.pop_stream_notification().is_some(), !expired);
+                    }
+                    Read::Pop => assert_eq!(owner.pop_stream_notification().is_some(), !expired),
+                    Read::Drain => {
+                        let events = owner.take_stream_notifications().unwrap();
+                        assert_eq!(events.len(), usize::from(!expired));
+                    }
+                }
+                {
+                    let state = executor.state.borrow();
+                    assert_eq!(state.completed.contains_key(&key), !expired);
+                    assert!(state.tombstones.contains_key(&correlation));
+                    assert_eq!(state.stream_notifications.bytes, 256);
+                }
+                let result = executor.try_take_response(&mut owner);
+                if expired {
+                    let error = result.unwrap_err();
+                    assert!(error.message.contains("terminal result expired"));
+                } else {
+                    assert_eq!(result.unwrap().unwrap().id, Some(RequestId::Number(41)));
+                }
+                let (reply, events) = executor.wait_with_stream(&cx, &mut sibling).unwrap();
+                assert_eq!(reply.id, Some(RequestId::Number(42)));
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].params.as_ref().unwrap()["progressToken"], 42);
+                assert_eq!(executor.state.borrow().stream_notifications.bytes, 0);
+            }
+        }
     }
 
     #[test]
@@ -14961,6 +15030,42 @@ mod tests {
         assert_eq!(executor.take_uncorrelated_responses().len(), 0);
     }
 
+    #[test]
+    fn decoded_peer_errors_keep_exact_diagnostics_and_raw_waiters_keep_the_envelope() {
+        let cx = Cx::for_testing();
+        let (transport, _peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let mut decoded = executor.execute(&cx, request(60)).unwrap();
+        let mut raw = executor.execute(&cx, request(61)).unwrap();
+        let code = "-999999999999999999999999999999999999999999999";
+        let refusal = fastmcp_protocol::JsonRpcError {
+            code: code.parse().unwrap(),
+            message: "peer refused".to_owned(),
+            data: Some(serde_json::json!(["policy", 7])),
+        };
+        for id in [61, 60] {
+            let reply = JsonRpcResponse::error(Some(RequestId::Number(id)), refusal.clone());
+            executor
+                .drive_frame(&cx, source_frame(JsonRpcMessage::Response(reply)))
+                .unwrap();
+        }
+        let error = executor.wait_decoded(&cx, &mut decoded).unwrap_err();
+        assert_eq!(error.code, McpErrorCode::InternalError);
+        assert_eq!(error.message, refusal.message);
+        let diagnostic = error.data.unwrap();
+        assert_eq!(diagnostic["jsonrpcErrorCode"].to_string(), code);
+        assert_eq!(
+            diagnostic["jsonrpcErrorData"],
+            serde_json::json!(["policy", 7])
+        );
+        let reply = executor.wait(&cx, &mut raw).unwrap();
+        assert_eq!(reply.id, Some(RequestId::Number(61)));
+        assert_eq!(reply.error, Some(refusal));
+        assert!(executor.terminal_records().is_empty());
+        assert!(executor.terminal_error().is_none());
+    }
+
     #[cfg(feature = "tasks")]
     fn executor_input_task() -> Task {
         serde_json::from_value(serde_json::json!({
@@ -14983,6 +15088,126 @@ mod tests {
             params["inputResponses"] = serde_json::json!({"roots":{"roots":[]}});
         }
         JsonRpcRequest::new(method, Some(params), id)
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn typed_task_waiters_propagate_peer_refusals_to_the_correct_owner() {
+        let cx = Cx::for_testing();
+        let (transport, _peer) =
+            fastmcp_transport::memory::create_memory_transport_pair_with_capacity(8);
+        let executor = RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+        let task_id = TaskId::parse("task-1").unwrap();
+        let mut call = executor
+            .execute_task_tool_call(&cx, task_tool_call_request(72))
+            .unwrap();
+        let mut live = queued_task_listener(&executor, &cx, &task_id);
+        let mut listen = executor
+            .execute_tasks_subscription(&cx, tasks_subscription_request(74, &task_id))
+            .unwrap();
+        let mut get = executor
+            .execute_tasks_get(&cx, executor_task_control("tasks/get", 75))
+            .unwrap();
+        let mut update = executor
+            .execute_tasks_update(
+                &cx,
+                executor_task_control("tasks/update", 76),
+                &executor_input_task(),
+            )
+            .unwrap();
+        let mut cancel = executor
+            .execute_tasks_cancel(&cx, executor_task_control("tasks/cancel", 77))
+            .unwrap();
+        let mut sibling = executor
+            .execute_tasks_cancel(&cx, executor_task_control("tasks/cancel", 78))
+            .unwrap();
+        let success = response(78, serde_json::json!({"resultType":"complete"}));
+        executor.drive_frame(&cx, source_frame(success)).unwrap();
+        for id in (72..=77).rev() {
+            let refusal = fastmcp_protocol::JsonRpcError {
+                code: (-32602).into(),
+                message: "peer refused".to_owned(),
+                data: Some(serde_json::json!({"owner": id})),
+            };
+            let reply = JsonRpcResponse::error(Some(RequestId::Number(id)), refusal);
+            executor
+                .drive_frame(&cx, source_frame(JsonRpcMessage::Response(reply)))
+                .unwrap();
+        }
+        // Updates admitted before the peer refusal still precede it.
+        assert!(matches!(
+            executor.try_take_task_subscription_event(&mut live),
+            Ok(Some(StdioTaskSubscriptionEvent::Acknowledged(_)))
+        ));
+        assert!(matches!(
+            executor.try_take_task_subscription_event(&mut live),
+            Ok(Some(StdioTaskSubscriptionEvent::Notification(_)))
+        ));
+        let errors = [
+            executor.wait_task_tool_call(&cx, &mut call).unwrap_err(),
+            executor
+                .try_take_task_subscription_event(&mut live)
+                .unwrap_err(),
+            executor
+                .wait_tasks_subscription(&cx, &mut listen)
+                .unwrap_err(),
+            executor.wait_tasks_get(&cx, &mut get).unwrap_err(),
+            executor.wait_tasks_update(&cx, &mut update).unwrap_err(),
+            executor.wait_tasks_cancel(&cx, &mut cancel).unwrap_err(),
+        ];
+        for (id, error) in (72..=77).zip(errors) {
+            assert_eq!(error.code, McpErrorCode::InvalidParams);
+            assert_eq!(error.message, "peer refused");
+            assert_eq!(error.data, Some(serde_json::json!({"owner": id})));
+        }
+        executor.wait_tasks_cancel(&cx, &mut sibling).unwrap();
+        assert!(executor.terminal_records().is_empty());
+        assert!(executor.state.borrow().task_subscriptions.is_empty());
+        assert!(executor.terminal_error().is_none());
+    }
+
+    #[cfg(feature = "tasks")]
+    #[test]
+    fn task_get_preserves_admitted_result_source_and_checks_task_identity() {
+        let cx = Cx::for_testing();
+        let nested =
+            r#"{"x-first":1.2300e+4,"content":[],"x-last":123456789012345678901234567890}"#;
+        for source in [false, true] {
+            for id in ["task-1", "task-2"] {
+                let (transport, _peer) =
+                    fastmcp_transport::memory::create_memory_transport_pair_with_capacity(1);
+                let executor =
+                    RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+                let mut get = executor
+                    .execute_tasks_get(&cx, executor_task_control("tasks/get", 75))
+                    .unwrap();
+                let result = format!(
+                    r#"{{"resultType":"complete","taskId":"{id}","status":"completed","createdAt":"2026-07-28T12:00:00.000Z","lastUpdatedAt":"2026-07-28T12:00:00.000Z","ttlMs":null,"result":{nested}}}"#
+                );
+                let reply = JsonRpcResponse::success(
+                    RequestId::Number(75),
+                    serde_json::from_str(&result).unwrap(),
+                );
+                executor
+                    .route_response_with_raw_result(&cx, reply, source.then_some(result))
+                    .unwrap();
+                let received = executor.wait_tasks_get(&cx, &mut get);
+                if id == "task-1" {
+                    let Task::Completed { result, .. } = received.unwrap().task else {
+                        panic!("tasks/get must return the completed task");
+                    };
+                    if source {
+                        assert_eq!(serde_json::to_string(&result).unwrap(), nested);
+                    }
+                } else {
+                    let error = received.unwrap_err();
+                    assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                    assert!(error.message.contains("taskId does not match"));
+                }
+                assert!(get.is_completed());
+                assert!(executor.terminal_error().is_none());
+            }
+        }
     }
 
     #[cfg(feature = "tasks")]
@@ -15324,11 +15549,15 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        assert!(matches!(next(), Acknowledged(filter)
-            if task_subscription_ids(&filter).unwrap() == Some(vec![task_id.clone()])));
+        let Acknowledged(filter) = next() else {
+            panic!("the acknowledgement must precede both updates");
+        };
+        assert_eq!(task_subscription_ids(&filter).unwrap(), Some(vec![task_id]));
         assert_eq!(bytes.load(Ordering::Acquire), first + source.len());
-        assert!(matches!(next(), Notification(event)
-            if matches!(event.params.task, Task::Working(_))));
+        assert!(matches!(
+            next(),
+            Notification(event) if matches!(event.params.task, Task::Working(_))
+        ));
         assert_eq!(bytes.load(Ordering::Acquire), source.len());
         {
             let state = executor.state.borrow();
@@ -15442,8 +15671,11 @@ mod tests {
             (&other, &mut foreign, &other_id),
         ] {
             let ack = owner.try_take_task_subscription_event(handle).unwrap();
-            assert!(matches!(ack, Some(Acknowledged(filter))
-                if task_subscription_ids(&filter).unwrap() == Some(vec![expected.clone()])));
+            let Some(Acknowledged(filter)) = ack else {
+                panic!("a foreign read must preserve each owner's acknowledgement");
+            };
+            let ids = task_subscription_ids(&filter).unwrap().unwrap();
+            assert_eq!(ids.as_slice(), std::slice::from_ref(expected));
         }
         assert_eq!(bytes.load(Ordering::Acquire), retained);
         executor
@@ -15481,9 +15713,66 @@ mod tests {
             Ok(Some(Acknowledged(_)))
         ));
         let update = executor.try_take_task_subscription_event(&mut replacement);
-        assert!(matches!(update, Ok(Some(Notification(event)))
-            if event.params.task.base().task_id == other_id));
+        assert!(matches!(
+            update,
+            Ok(Some(Notification(event))) if event.params.task.base().task_id == other_id
+        ));
         assert_eq!(bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "tasks")]
+    fn task_subscription_reads_respect_terminal_expiry_without_maintenance() {
+        let cx = Cx::for_testing();
+        let task_id = TaskId::parse("task-73").unwrap();
+        for expired in [false, true] {
+            for filter_first in [false, true] {
+                let (transport, _peer) =
+                    fastmcp_transport::memory::create_memory_transport_pair_with_capacity(2);
+                let executor =
+                    RequestExecutor::with_protocol_era(transport, ProtocolEra::Modern2026);
+                let mut listener = queued_task_listener(&executor, &cx, &task_id);
+                executor
+                    .drive_frame(&cx, source_frame(task_listener_completion(73, 73)))
+                    .unwrap();
+                let bytes = Arc::clone(&executor.state.borrow().task_subscription_bytes);
+                let retained = bytes.load(Ordering::Acquire);
+                assert!(retained > 0);
+                let key = (listener.request_id().clone(), listener.generation());
+                if expired {
+                    let mut state = executor.state.borrow_mut();
+                    state.terminal_retention.get_mut(&key).unwrap().expires_at = Instant::now();
+                }
+                let filter = || executor.tasks_subscription_acknowledgement(&listener);
+                let drain = || executor.take_tasks_subscription_notifications(&listener);
+                let (ack, updates) = if filter_first {
+                    let ack = filter();
+                    let expected = if expired { 0 } else { retained };
+                    assert_eq!(bytes.load(Ordering::Acquire), expected);
+                    (ack, drain())
+                } else {
+                    let updates = drain();
+                    assert_eq!(bytes.load(Ordering::Acquire), 0);
+                    (filter(), updates)
+                };
+                assert_eq!(bytes.load(Ordering::Acquire), 0);
+                let terminal = executor.try_take_tasks_subscription_terminal(&mut listener);
+                if expired {
+                    for error in [ack.unwrap_err(), updates.unwrap_err()] {
+                        assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                        assert_eq!(error.message, "Tasks subscription is no longer active");
+                    }
+                    let error = terminal.unwrap_err();
+                    assert!(error.message.contains("terminal result expired"));
+                } else {
+                    let accepted = ack.unwrap().unwrap();
+                    assert_eq!(terminal.unwrap(), Some(accepted));
+                    let updates = updates.unwrap();
+                    assert_eq!(updates.len(), 1);
+                    assert_eq!(updates[0].params.task.base().task_id, task_id);
+                }
+            }
+        }
     }
 
     #[test]

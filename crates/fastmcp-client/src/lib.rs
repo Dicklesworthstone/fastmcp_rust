@@ -87671,6 +87671,172 @@ exec sleep 2
         client.close().expect("live listener client cleanup");
     }
 
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn stdio_task_terminal_consumption_releases_slot_for_next_listener() {
+        use StdioTaskSubscriptionEvent::{Acknowledged, Terminal};
+
+        let discovery = modern_tasks_discovery_response("replacement", serde_json::json!({}));
+        let script = r#"
+IFS= read -r discover || exit 90
+printf '%s\n' "$1"
+IFS= read -r first || exit 91
+case "$first" in *subscriptions/listen*'"id":2'*) ;; *) exit 92;; esac
+if [ "$2" = yes ]; then
+    printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2},"notifications":{"taskIds":["task-live-73"]}}}'
+fi
+printf '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$3"
+IFS= read -r second || exit 93
+case "$second" in *subscriptions/listen*'"id":3'*) ;; *) exit 94;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":3},"notifications":{"taskIds":["task-live-73"]}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":3}}}'
+IFS= read -r end || exit 0
+"#;
+        let mut filter = SubscriptionFilter::default();
+        let task_id = FinalTaskId::parse("task-live-73").unwrap();
+        fastmcp_protocol::set_task_subscription_ids(&mut filter, vec![task_id]).unwrap();
+        for (ack, id, rejection) in [
+            ("yes", "2", None),
+            ("yes", "9", Some("matching subscriptions/listen")),
+            ("no", "2", Some("terminated before acknowledgement")),
+        ] {
+            let mut client = Client::stdio_with_protocol_plan_with_cx(
+                Cx::for_request(),
+                "sh",
+                &["-c", script, "replacement", &discovery, ack, id],
+                ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+            )
+            .unwrap();
+            let cx = Cx::for_request();
+            let cancellation = McpRequestCancellation::new();
+            client
+                .open_final_task_subscription_listener(filter.clone())
+                .unwrap();
+            if ack == "yes" {
+                assert!(matches!(
+                    client.next_final_task_subscription_event(&cx, &cancellation),
+                    Ok(Acknowledged(accepted)) if accepted == filter
+                ));
+            }
+            let first = client.next_final_task_subscription_event(&cx, &cancellation);
+            if let Some(reason) = rejection {
+                let error = first.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidRequest);
+                assert!(error.message.contains(reason), "{error:?}");
+            } else {
+                assert!(matches!(first, Ok(Terminal)));
+            }
+            assert!(client.live_task_subscription.is_none());
+            assert!(client.is_initialized());
+            client
+                .open_final_task_subscription_listener(filter.clone())
+                .unwrap();
+            assert!(matches!(
+                client.next_final_task_subscription_event(&cx, &cancellation),
+                Ok(Acknowledged(accepted)) if accepted == filter
+            ));
+            assert!(matches!(
+                client.next_final_task_subscription_event(&cx, &cancellation),
+                Ok(Terminal)
+            ));
+            assert_eq!(client.peek_next_request_id(), 4);
+            client.close().unwrap();
+        }
+    }
+
+    #[cfg(all(unix, feature = "tasks"))]
+    #[test]
+    fn stdio_task_events_survive_sibling_reads_and_keep_their_limit() {
+        use StdioTaskSubscriptionEvent::{Acknowledged, Notification, Terminal};
+
+        let discovery = modern_tasks_discovery_response("sibling-reads", serde_json::json!({}));
+        let probes = [3, 4, 5].map(|id| discovery.replacen("\"id\":1", &format!("\"id\":{id}"), 1));
+        let script = r#"
+emit_update() {
+    printf '{"jsonrpc":"2.0","method":"notifications/tasks","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2},"taskId":"task-live-73","status":"working","statusMessage":"%s","createdAt":"2026-07-28T12:00:00.000Z","lastUpdatedAt":"2026-07-28T12:00:00.000Z","ttlMs":null}}\n' "$1"
+}
+IFS= read -r discover || exit 90
+printf '%s\n' "$1"
+IFS= read -r listen || exit 91
+case "$listen" in *subscriptions/listen*'"id":2'*) ;; *) exit 92;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2},"notifications":{"taskIds":["task-live-73"]}}}'
+IFS= read -r ping || exit 93
+case "$ping" in *server/discover*'"id":3'*) ;; *) exit 94;; esac
+i=0
+while [ "$i" -lt 256 ]; do
+    emit_update "$i"
+    i=$((i+1))
+done
+printf '%s\n' "$2"
+IFS= read -r ping || exit 95
+case "$ping" in *server/discover*'"id":4'*) ;; *) exit 96;; esac
+emit_update 256
+if [ "$5" = overflow ]; then emit_update 257; fi
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":2}}}'
+printf '%s\n' "$3"
+if [ "$5" = overflow ]; then
+    IFS= read -r control || exit 97
+    case "$control" in *notifications/cancelled*'"requestId":2'*) ;; *) exit 98;; esac
+fi
+IFS= read -r ping || exit 99
+case "$ping" in *server/discover*'"id":5'*) ;; *) exit 100;; esac
+printf '%s\n' "$4"
+IFS= read -r end || exit 0
+"#;
+        for mode in ["fits", "overflow"] {
+            let mut client = Client::stdio_with_protocol_plan_with_cx(
+                Cx::for_request(),
+                "sh",
+                &[
+                    "-c",
+                    script,
+                    "sibling-reads",
+                    &discovery,
+                    &probes[0],
+                    &probes[1],
+                    &probes[2],
+                    mode,
+                ],
+                ClientProtocolPlan::stdio(ProtocolPolicy::ModernOnly),
+            )
+            .unwrap();
+            let cx = Cx::for_request();
+            let cancellation = McpRequestCancellation::new();
+            let task_id = FinalTaskId::parse("task-live-73").unwrap();
+            let mut filter = SubscriptionFilter::default();
+            fastmcp_protocol::set_task_subscription_ids(&mut filter, vec![task_id]).unwrap();
+            client.open_final_task_subscription_listener(filter).unwrap();
+            let next = |client: &mut Client| {
+                client.next_final_task_subscription_event(&cx, &cancellation)
+            };
+            client.ping().unwrap();
+            assert!(matches!(next(&mut client), Ok(Acknowledged(_))));
+            assert!(matches!(next(&mut client), Ok(Notification(event))
+                if event.params.task.base().status_message.as_deref() == Some("0")));
+            // One slot is free. The second probe refills it, then optionally
+            // sends one more update before the late listener completion.
+            client.ping().unwrap();
+            if mode == "overflow" {
+                let error = next(&mut client).unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InternalError);
+                assert_eq!(error.message, "Tasks subscription event queue is full");
+            } else {
+                for i in 1..=256 {
+                    let Notification(event) = next(&mut client).unwrap() else {
+                        panic!("missing unread update {i}");
+                    };
+                    assert_eq!(event.params.task.base().status_message, Some(i.to_string()));
+                }
+                assert!(matches!(next(&mut client), Ok(Terminal)));
+            }
+            assert!(client.live_task_subscription.is_none());
+            assert!(client.take_final_server_notifications().is_empty());
+            client.ping().unwrap();
+            assert!(client.is_initialized());
+            client.close().unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[cfg(feature = "tasks")]
