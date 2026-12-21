@@ -116,7 +116,7 @@ regex = { version = "=1.13.2" }
 clap = { version = "=4.6.10", features = ["derive", "env", "wrap_help"] }
 
 # Testing
-trybuild = { version = "=1.0.127", default-features = false }
+trybuild = { version = "=1.0.128", default-features = false }
 
 # Internal crates
 fastmcp-rust = { version = "0.15.0", path = "crates/fastmcp" }
