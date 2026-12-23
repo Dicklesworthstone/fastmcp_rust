@@ -451,15 +451,117 @@ mod tests {
     }
 
     fn await_wake(driver: &IoDriverHandle, wakes: &Wakes) {
-        for _ in 0..8 {
-            driver
-                .turn_with(Some(Duration::from_millis(100)), |_, _| {})
-                .unwrap();
+        // `try_turn_with` rather than `turn_with`, and the outcome is RECORDED
+        // rather than discarded. `IoDriverHandle::turn_with` delegates to this
+        // and collapses `Ok(None)` into `Ok(0)`, so the caller cannot tell
+        // "polled the reactor, saw no events" from "never polled at all
+        // because another holder had the is_polling CAS". asupersync's own doc
+        // on turn_with names this: "Callers that need explicit contention
+        // signaling can use try_turn_with."
+        //
+        // That distinction is the whole diagnosis here. A contended turn
+        // returns IMMEDIATELY, so eight of them spend none of the nominal
+        // 8 x 100 ms and the loop can fail in microseconds without any timeout
+        // having elapsed. The driver's own `polls` counter stays 0 in that
+        // case, which is outside the range the panic text below was written to
+        // interpret, and it makes `events_received == 0` uninformative about
+        // whether the pipe was ever armed.
+        //
+        // AND the contended branch now actually spends its slice. This is the
+        // defect the instrumentation found: measured over five failures, every
+        // one reported contended=8/8 polled=0 with elapsed between 1.2 and 5.2
+        // MICROSECONDS, against a nominal 8 x 100 ms. A contended turn returns
+        // instantly, so the loop burned all eight iterations and panicked
+        // having waited essentially no time at all. The driver's own `polls`
+        // counter was simultaneously 1, 2 or 4 while this loop polled ZERO
+        // times, which proves another holder was driving the same driver, and
+        // one failure reported events_received=1 wakers_dispatched=1: the
+        // readiness arrived and a waker was dispatched, microseconds after
+        // this loop had already given up.
+        //
+        // So when the CAS is lost there is a concurrent poller that will
+        // deliver the wake, and the correct response is to WAIT for it rather
+        // than to spin no-ops. Waiting on contention keeps the nominal budget
+        // exactly as it was, 8 x 100 ms = 800 ms worst case. The bound is
+        // unchanged and the assertion is unchanged; the only change is that
+        // the budget is now actually spent instead of being skipped. Without
+        // this the eight turns are not a wait at all.
+        // The budget is a DEADLINE rather than an iteration count, so that the
+        // same 800 ms covers both paths exactly. With a plain `for 0..8` the
+        // two paths cost different amounts of time for the same number of
+        // turns, which is how the contended path came to spend nothing at all.
+        //
+        // The contended slice is deliberately much finer than the turn
+        // timeout. Sleeping a full 100 ms on contention is correct but
+        // wasteful: measured, it took this crate's lib suite from 1.96 s to
+        // 7.83 s, because a wake that arrives a few ms in still costs the
+        // whole slice. 10 ms keeps the identical 800 ms ceiling while
+        // surrendering at most 10 ms after the wake is actually available.
+        const BUDGET: Duration = Duration::from_millis(800);
+        const TURN_SLICE: Duration = Duration::from_millis(100);
+        const CONTENDED_SLICE: Duration = Duration::from_millis(10);
+        let started = std::time::Instant::now();
+        let mut contended = 0_u32;
+        let mut polled = 0_u32;
+        loop {
+            let left = BUDGET.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            match driver
+                .try_turn_with(Some(TURN_SLICE.min(left)), |_, _| {})
+                .unwrap()
+            {
+                Some(_) => polled += 1,
+                None => {
+                    contended += 1;
+                    std::thread::sleep(CONTENDED_SLICE.min(left));
+                }
+            }
             if wakes.0.load(Ordering::SeqCst) > 0 {
                 return;
             }
         }
-        panic!("pipe readiness did not wake its registered task");
+        let elapsed = started.elapsed();
+        // Name the state rather than only the symptom. "did not wake" has
+        // THREE causes, and `polled` is the one that has to be read first
+        // because a zero there invalidates the other two:
+        //   polled == 0           -> this caller never polled the reactor at
+        //                            all; every turn lost the is_polling CAS.
+        //                            events_received is then 0 by construction
+        //                            and says NOTHING about whether the fd was
+        //                            armed. `elapsed` should still be close to
+        //                            the 800ms budget, because the contended
+        //                            branch now waits; an `elapsed` in the
+        //                            MICROSECONDS would mean the budget is
+        //                            being skipped again, which is the exact
+        //                            regression this loop was repaired for.
+        //   events_received == 0
+        //     with contended == 0 -> the reactor really was polled and really
+        //                            saw no readiness, so the fd is not armed
+        //                            even though a waker slot exists
+        //                            (waker_count > 0). This is the reading
+        //                            that implicates the pipe.
+        //   unknown_tokens > 0    -> readiness DID arrive but its token had no
+        //                            waker, i.e. the registration and the
+        //                            turned driver disagree.
+        // `polls` is the driver's own count and should equal this loop's
+        // `polled`; a disagreement means some other holder is also turning
+        // this driver, which is itself the answer to the contention question.
+        let stats = driver.stats();
+        panic!(
+            "pipe readiness did not wake its registered task \
+             (contended={contended} polled={polled} elapsed={elapsed:?} \
+             wakers={} polls={} events_received={} wakers_dispatched={} \
+             unknown_tokens={} registrations={} deregistrations={})",
+            driver.waker_count(),
+            stats.polls,
+            stats.events_received,
+            stats.wakers_dispatched,
+            stats.unknown_tokens,
+            stats.registrations,
+            stats.deregistrations,
+        );
     }
 
     fn fill(file: &File) -> usize {
