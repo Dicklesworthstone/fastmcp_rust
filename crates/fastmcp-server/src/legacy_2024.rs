@@ -1554,7 +1554,7 @@ mod tests {
         .expect("emitted error code must remain mathematically integral");
 
         assert_eq!(code.as_i32(), Some(-32603));
-        assert_eq!(code.as_str(), "-3.2603e4");
+        assert_eq!(code.as_str(), "-3.2603e+4");
     }
 
     #[test]

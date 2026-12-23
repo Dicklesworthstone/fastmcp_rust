@@ -1142,7 +1142,7 @@ fastmcp-derive = {{ path = "{derive_path}", features = ["tasks"] }}
 fastmcp-core = {{ path = "{core_path}" }}
 fastmcp-protocol = {{ path = "{protocol_path}", features = ["tasks"] }}
 fastmcp-server = {{ path = "{server_path}" }}
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 "#,
         ),
     )

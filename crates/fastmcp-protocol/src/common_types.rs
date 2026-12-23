@@ -450,33 +450,45 @@ impl OpaqueCursor {
 /// A JSON integer retained without an implementation-width bound.
 ///
 /// The final schema uses JSON Schema's `integer` type, which is not limited to
-/// Rust's fixed-width integer types. The workspace enables serde_json's
-/// arbitrary-precision feature, so retaining the original [`serde_json::Number`]
-/// preserves both large positive and negative integer spellings on re-encode.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JsonInteger(serde_json::Number);
+/// Rust's fixed-width integer types. Storing the validated token in a
+/// [`serde_json::value::RawValue`] preserves both arbitrary-precision digits
+/// and exact wire spellings (such as `-326e2` and `1e2`) on re-encode without
+/// exponent canonicalization.
+#[derive(Clone, Debug)]
+pub struct JsonInteger(Box<RawValue>);
+
+impl PartialEq for JsonInteger {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for JsonInteger {}
 
 impl JsonInteger {
     /// Admits one JSON number only when it is a mathematical integer.
     pub fn try_from_number(value: serde_json::Number) -> Result<Self, CommonTypeError> {
-        validate_json_integer(value.as_str())?;
-        Ok(Self(value))
+        value.as_str().parse()
     }
 
     /// Returns the exact retained JSON integer spelling.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.0.get()
     }
 
     /// Returns the retained number for direct `Value::Number` construction.
     ///
     /// Embedding a `JsonInteger` through `json!`/`to_value` re-parses the
     /// number and canonicalizes its spelling; building the `Value` from this
-    /// accessor keeps the retained lexeme.
+    /// accessor keeps the retained arbitrary-precision digits within
+    /// `serde_json::Number`'s public parser contract.
     #[must_use]
     pub fn to_number(&self) -> serde_json::Number {
-        self.0.clone()
+        self.0
+            .get()
+            .parse()
+            .expect("validated JSON integer must parse as serde_json::Number")
     }
 
     /// Returns the mathematical value when it fits the legacy signed 32-bit
@@ -499,12 +511,12 @@ impl std::str::FromStr for JsonInteger {
         validate_json_integer(value)?;
 
         // `validate_json_integer` verifies JSON-number grammar, bounds, and mathematical
-        // integrality before retaining the caller's exact token. serde_json's
-        // parser inserts `+` into a positive exponent, so parsing first would
-        // lose a valid lexeme such as `-326e2`.
-        Ok(Self(serde_json::Number::from_string_unchecked(
-            value.to_owned(),
-        )))
+        // integrality before retaining the caller's exact token via `RawValue`,
+        // avoiding `serde_json::Number`'s positive-exponent `+` normalization
+        // for valid lexemes such as `-326e2`.
+        RawValue::from_string(value.to_owned())
+            .map(Self)
+            .map_err(|_| CommonTypeError::Invalid("JSON integer"))
     }
 }
 
@@ -524,7 +536,7 @@ impl fmt::Display for JsonInteger {
 
 impl From<i32> for JsonInteger {
     fn from(value: i32) -> Self {
-        Self(serde_json::Number::from(value))
+        Self(RawValue::from_string(value.to_string()).expect("formatted i32 must be valid JSON"))
     }
 }
 
@@ -536,13 +548,13 @@ impl From<fastmcp_core::McpErrorCode> for JsonInteger {
 
 impl From<i64> for JsonInteger {
     fn from(value: i64) -> Self {
-        Self(serde_json::Number::from(value))
+        Self(RawValue::from_string(value.to_string()).expect("formatted i64 must be valid JSON"))
     }
 }
 
 impl From<u64> for JsonInteger {
     fn from(value: u64) -> Self {
-        Self(serde_json::Number::from(value))
+        Self(RawValue::from_string(value.to_string()).expect("formatted u64 must be valid JSON"))
     }
 }
 
@@ -3275,6 +3287,31 @@ mod tests {
     }
 
     #[test]
+    fn json_integer_serializes_verbatim_and_to_value_yields_number() {
+        for lexeme in [
+            "-326e2",
+            "1e2",
+            "-2147483648e0",
+            "123456789012345678901234567890",
+        ] {
+            let parsed = lexeme.parse::<JsonInteger>().expect("valid JSON integer");
+            assert_eq!(parsed.as_str(), lexeme);
+            assert_eq!(
+                serde_json::to_string(&parsed).expect("verbatim JSON encode"),
+                lexeme
+            );
+            let value = serde_json::to_value(&parsed).expect("to_value produces Number");
+            assert!(
+                value.is_number(),
+                "to_value must produce Value::Number, not a raw-value object: {value:?}"
+            );
+            let round_tripped: JsonInteger =
+                serde_json::from_value(value).expect("from_value round-trips");
+            assert_eq!(round_tripped.as_i32(), parsed.as_i32());
+        }
+    }
+
+    #[test]
     fn exact_finite_json_numbers_preserve_signed_lexemes_and_compare_mathematically() {
         let large = ExactNonNegativeJsonNumber::parse("123456789012345678901234567890")
             .expect("large integer exact progress number");
@@ -4077,10 +4114,17 @@ mod tests {
         let typed: CancellationRequestId =
             serde_json::from_value(accepted["params"]["requestId"].clone())
                 .expect("negative-zero cancellation ID decodes");
-        // The pinned serde_json (=1.0.151, arbitrary_precision) normalizes
-        // every natively representable number at parse time, so a wire `-0`
-        // reaches typed decoding as the integer 0; exact-lexeme retention
-        // applies only to integers that overflow the native representations.
+        // A wire `-0` reaches typed decoding as the integer 0, and exact-lexeme
+        // retention applies only to integers that overflow the native
+        // representations. Note WHERE that normalization happens, because it
+        // moved: under serde_json =1.0.151 the PARSER normalized every natively
+        // representable number, so a `-0` was already gone before typed
+        // decoding. Since 1.0.152 the parser preserves the sign, so the
+        // `serde_json::Value` here really is `-0` and it is THIS type that
+        // canonicalizes it -- `Integer` is the "canonically spelled" variant
+        // and `IntegerExact` the lexeme-retaining one. The observable outcome
+        // is unchanged; only the layer responsible for it is. Assertions below
+        // must therefore compare typed values, not wire representations.
         assert!(matches!(&typed, CancellationRequestId::Integer(0)));
         assert_eq!(
             serde_json::to_value(&typed).expect("negative-zero ID re-encodes"),
@@ -4108,9 +4152,21 @@ mod tests {
                 .is_err(),
             "typed cancellation ID decoding rejects the same fractional field"
         );
+        // `baseline` is the pre-planting document and the planting mutated only
+        // its clone, so RE-DECODING it here is a real check that the sibling
+        // rejection left the admitted ID intact. The previous form compared
+        // `to_value(&typed)` against the retained wire, which asserts lexeme
+        // equality for a natively representable number: `Integer` is documented
+        // as "canonically spelled" and `IntegerExact` is the lexeme-retaining
+        // variant, so that equality was never the guarantee. It held only while
+        // serde_json normalized `-0` at parse time, and 1.0.152 began preserving
+        // the sign. Comparing typed values is representation-independent and
+        // cannot be defeated by a future change to number handling.
+        let readmitted: CancellationRequestId =
+            serde_json::from_value(baseline["params"]["requestId"].clone())
+                .expect("the admitted cancellation ID still decodes after a sibling rejection");
         assert_eq!(
-            serde_json::to_value(&typed).expect("accepted ID remains serializable"),
-            baseline["params"]["requestId"].clone(),
+            readmitted, typed,
             "fractional rejection cannot mutate the admitted cancellation ID"
         );
     }
