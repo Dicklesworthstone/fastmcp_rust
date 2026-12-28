@@ -55,7 +55,7 @@ rich_rust = { version = "=0.2.4" }
 # Safe readiness polling for interruptible Unix child-stdout reads and
 # signal-free process-group existence probes after a managed leader is reaped.
 # The non-Unix std::process pipe path remains explicitly frame-boundary-only.
-rustix = { version = "=1.1.6", default-features = false }
+rustix = { version = "=1.1.7", default-features = false }
 
 # Serialization (only these)
 serde = { version = "=1.0.230", features = ["derive"] }
@@ -77,7 +77,7 @@ flate2 = { version = "=1.1.11" }
 chrono = { version = "=0.4.46", default-features = false, features = ["std", "clock"] }
 
 # File watching
-notify = { version = "=9.0.0" }
+notify = { version = "=9.0.1" }
 glob = { version = "=0.3.4" }
 
 # Console output
